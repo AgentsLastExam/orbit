@@ -22,6 +22,7 @@ from orbit.core.errors import (
 )
 from orbit.core.sandbox import (
     SANDBOX_PIDS_LIMIT,
+    GpuDevice,
     ImageKind,
     ImageRef,
     PreparedTaskImage,
@@ -48,6 +49,7 @@ from orbit.run.providers.cluster.provider import (
     EpisodeJob,
     _capacity,
     _Chain,
+    _gpu_allocation,
     _handle,
     _parse,
     _profiles,
@@ -1668,3 +1670,24 @@ async def test_a_sandbox_holds_its_tasks_before_its_agent_is_elevated(monkeypatc
     written = [step for step in order if gvisor.PIDS_MAX in step]
     assert written and written[0][-1] == str(SANDBOX_PIDS_LIMIT)
     assert order.index(written[0]) < order.index(("elevation",))
+
+
+async def test_two_nodes_cannot_report_the_same_whole_gpu():
+    gpu = GpuDevice(
+        id="GPU-a",
+        model="NVIDIA H100 80GB HBM3",
+        driver_version="570.195.03",
+        memory_total_mb=81559,
+    )
+    nodes = [
+        job_module.StepReady(image="i", devices=(gpu,), step="1", node=n) for n in ("n0", "n1")
+    ]
+
+    class Guest:
+        async def exec(self, args):
+            return (0, "" if args == ["ldconfig"] else gpu.id, "", False)
+
+    with pytest.raises(ProviderStartError, match="same whole GPU"):
+        await _gpu_allocation(
+            [Guest(), Guest()], nodes, Resources(gpus=1, nodes=2), chain(nodes=2), None
+        )
