@@ -117,27 +117,25 @@ EOF
 #   - gnome-settings-daemon:             stores + applies gsettings (eval round-trip).
 #   - dconf-{cli,service}:               dconf user db backend (where gsettings persists)
 #   - gsettings-desktop-schemas:         org.gnome.desktop.* schemas eval tasks read.
-# Pins: gnome-shell=42.9-0ubuntu2.3 (matches gnome-shell-common); gnome-settings-daemon
-#   42.1-1ubuntu2.2; gnome-terminal 3.44.0-1ubuntu1; nautilus 1:42.6-0ubuntu2;
-#   gnome-control-center 1:41.7-0ubuntu0.22.04.9; adwaita-icon-theme 41.0-1ubuntu1.
-#   ubuntu-session / ubuntu-dock / python3-dbusmock left unpinned (jammy-stable).
+# No package is pinned to a version: jammy-updates keeps only each package's newest one, so
+# a pin breaks the build at the package's next update, and a published base never changes.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        gnome-shell=42.9-0ubuntu2.3 \
+        gnome-shell \
         ubuntu-session \
         gnome-shell-extension-ubuntu-dock \
         gnome-shell-extension-desktop-icons-ng \
         gnome-shell-extension-appindicator \
         python3-dbusmock \
-        gnome-settings-daemon=42.1-1ubuntu2.2 \
-        gsettings-desktop-schemas=42.0-1ubuntu1 \
-        dconf-cli=0.40.0-3ubuntu0.1 \
-        dconf-service=0.40.0-3ubuntu0.1 \
-        dconf-gsettings-backend:amd64=0.40.0-3ubuntu0.1 \
-        gnome-terminal=3.44.0-1ubuntu1 \
-        nautilus=1:42.6-0ubuntu2 \
-        gnome-control-center=1:41.7-0ubuntu0.22.04.9 \
-        adwaita-icon-theme=41.0-1ubuntu1 \
-        gnome-shell-common=42.9-0ubuntu2.3 \
+        gnome-settings-daemon \
+        gsettings-desktop-schemas \
+        dconf-cli \
+        dconf-service \
+        dconf-gsettings-backend \
+        gnome-terminal \
+        nautilus \
+        gnome-control-center \
+        adwaita-icon-theme \
+        gnome-shell-common \
         ubuntu-wallpapers \
         papirus-icon-theme \
         humanity-icon-theme \
@@ -147,15 +145,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         librsvg2-common \
         fonts-ubuntu \
         hyphen-en-us \
-        at-spi2-core=2.44.0-3 \
-        python3-gi=3.42.1-0ubuntu1 \
-        python3-gi-cairo=3.42.1-0ubuntu1 \
-        gir1.2-gtk-3.0=3.24.33-1ubuntu2.2 \
-        gobject-introspection=1.72.0-1 \
-    && gdk-pixbuf-query-loaders --update-cache 2>/dev/null || true \
-    && gtk-update-icon-cache /usr/share/icons/Yaru 2>/dev/null || true \
-    && gtk-update-icon-cache /usr/share/icons/Papirus 2>/dev/null || true \
-    && update-mime-database /usr/share/mime 2>/dev/null || true \
+        at-spi2-core \
+        python3-gi \
+        python3-gi-cairo \
+        gir1.2-gtk-3.0 \
+        gobject-introspection \
+    && { gdk-pixbuf-query-loaders --update-cache 2>/dev/null || true; } \
+    && { gtk-update-icon-cache /usr/share/icons/Yaru 2>/dev/null || true; } \
+    && { gtk-update-icon-cache /usr/share/icons/Papirus 2>/dev/null || true; } \
+    && { update-mime-database /usr/share/mime 2>/dev/null || true; } \
     && rm -rf /var/lib/apt/lists/*
 # gnome-shell-common ships the org.gnome.shell.* schemas (e.g. favorite-apps, which
 # OSWorld eval tasks set and read); gnome-shell renders favorite-apps as the dash
@@ -211,10 +209,9 @@ f=/usr/share/gnome-session/sessions/ubuntu.session
 DONE
 
 # ----- TigerVNC + tools (Xvnc server) -----
-# Pin bumped: 1.12.0+dfsg-1.2ubuntu0.1 -> 1.12.0+dfsg-4ubuntu0.22.04.1 (actual jammy version)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        tigervnc-standalone-server=1.12.0+dfsg-4ubuntu0.22.04.1 \
-        tigervnc-common=1.12.0+dfsg-4ubuntu0.22.04.1 \
+        tigervnc-standalone-server \
+        tigervnc-common \
     && rm -rf /var/lib/apt/lists/*
 
 # ----- noVNC (pinned upstream trycua fork tag, mirroring cua-xfce) -----

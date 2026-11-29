@@ -112,7 +112,7 @@ def test_fixed_installation_in_setup_is_reported(tmp_path: Path) -> None:
     "base",
     [
         "python:3.12",
-        "ghcr.io/agentslastexam/container-ubuntu22-base:0.1.1",
+        "ghcr.io/agentslastexam/container-ubuntu22-base:0.1.3",
         "localhost:5000/base:1",
         "debian@sha256:" + "a" * 64,
         "scratch",
