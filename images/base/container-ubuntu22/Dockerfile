@@ -42,10 +42,7 @@ ENV DISPLAY=:1
 # text and file names; su takes it from /etc/default/locale instead.
 ENV LANG=C.UTF-8
 RUN echo 'LANG=C.UTF-8' > /etc/default/locale
-ENV VNC_PORT=5901
-ENV NOVNC_PORT=6901
 ENV VNC_RESOLUTION=1024x768
-ENV VNC_COL_DEPTH=24
 
 # ----- System utilities + common desktop apps -----
 # Desktop plumbing and the everyday GUI apps a task-agnostic desktop agent expects:
@@ -221,17 +218,13 @@ f=/usr/share/gnome-session/sessions/ubuntu.session
 [ -f "$f" ] && sed -i -E 's/^RequiredComponents=.*/RequiredComponents=org.gnome.Shell;/' "$f" || true
 DONE
 
-# ----- TigerVNC + tools (Xvnc server) -----
+# ----- TigerVNC's Xvnc, the desktop's X server -----
+# Nothing reaches the desktop through VNC: Cua Driver captures and drives it from inside.
+# Its VNC port therefore listens on loopback only, so no other host sees the desktop.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         tigervnc-standalone-server \
         tigervnc-common \
     && rm -rf /var/lib/apt/lists/*
-
-# ----- noVNC (pinned upstream trycua fork tag, mirroring cua-xfce) -----
-# Note: pin to whatever commit cua-xfce uses; for now use HEAD until verified.
-RUN git clone --depth 1 https://github.com/trycua/noVNC.git /opt/noVNC && \
-    git clone --depth 1 https://github.com/novnc/websockify /opt/noVNC/utils/websockify && \
-    ln -s /opt/noVNC/vnc.html /opt/noVNC/index.html
 
 # ----- [ISOLATION 4/5] Desktop account: ${USER} — NO sudo (the load-bearing edit) (templated; default `user`) -----
 # Note: /home/${USER} may already exist (apt drag-in during the GNOME
@@ -280,7 +273,7 @@ WORKDIR /home/${USER}
 #     the real osworld VM has GDM so canLock() is true and this branch never runs.
 #     dconf/gsettings cannot fix this: the string is gated on screenShield === null.
 RUN <<'DONE'
-mkdir -p $HOME/.config/autostart $HOME/.cache/dconf $HOME/.vnc \
+mkdir -p $HOME/.config/autostart $HOME/.cache/dconf \
          $HOME/storage $HOME/shared $HOME/.local/share $HOME/.local/state \
          $HOME/Desktop $HOME/Documents $HOME/Downloads $HOME/Music \
          $HOME/Pictures $HOME/Public $HOME/Templates $HOME/Videos \
@@ -305,12 +298,12 @@ DONE
 # ===== back to root for system-level config (the sections above ran as `user`) =====
 USER root
 
-# ----- supervisord configs (start Xvnc → noVNC → dbus → gnome-shell) -----
+# ----- supervisord configs (start Xvnc → dbus → gnome-shell) -----
 # NOTE on heredoc usage: supervisord configs reference %(ENV_X)s — the parens
 # break `printf` (it tries to interpret %( as a format directive). We use
 # `cat <<'EOF'` with single-quoted EOF so the shell does not interpolate $vars
 # or % directives — the file lands on disk verbatim.
-# The dir creation + the master supervisord.conf + the Xvnc/noVNC program configs
+# The dir creation + the master supervisord.conf + the Xvnc program config
 # are all static writes with no ordering dependency (beyond conf.d existing first),
 # so they collapse into ONE layer. The ${USER}-templating sed pass at the end of
 # this file still rewrites `user=user` across conf.d/*.conf regardless of grouping.
@@ -330,7 +323,7 @@ EOF
 # Xvnc — TigerVNC server on :1
 cat > /etc/supervisor/conf.d/10-xvnc.conf <<'EOF'
 [program:xvnc]
-command=/usr/bin/Xvnc :1 -depth 24 -geometry %(ENV_VNC_RESOLUTION)s -SecurityTypes None -localhost no -alwaysshared
+command=/usr/bin/Xvnc :1 -depth 24 -geometry %(ENV_VNC_RESOLUTION)s -SecurityTypes None -localhost yes -alwaysshared
 autostart=true
 autorestart=true
 user=user
@@ -338,17 +331,6 @@ environment=HOME="/home/user",USER="user"
 priority=10
 stdout_logfile=/var/log/supervisor/xvnc.log
 stderr_logfile=/var/log/supervisor/xvnc.err
-EOF
-# noVNC websockify (browser-side X access on :6901 → :5901)
-cat > /etc/supervisor/conf.d/20-novnc.conf <<'EOF'
-[program:novnc]
-command=/opt/noVNC/utils/websockify/run --web /opt/noVNC %(ENV_NOVNC_PORT)s localhost:5901
-autostart=true
-autorestart=true
-user=user
-priority=20
-stdout_logfile=/var/log/supervisor/novnc.log
-stderr_logfile=/var/log/supervisor/novnc.err
 EOF
 DONE
 
@@ -762,7 +744,7 @@ DONE
 # ONLY (precise anchors — no false hits; a no-op when USER=user). This is
 # what makes the GNOME-Shell session run as ${USER} with a matching HOME/runtime
 # dir. The `user=root` supervisord master (supervisord.conf) is untouched (no
-# `user=user` match); the xvnc/novnc/gnome programs all run as the templated
+# `user=user` match); the xvnc/gnome programs all run as the templated
 # desktop user.
 RUN sed -i \
         -e "s/^user=user$/user=${USER}/" \
@@ -794,7 +776,5 @@ RUN set -eux; \
     test -z "$(find /usr/local ! -user root)"; \
     node --version; npm --version
 
-
-EXPOSE 5901 6901
 
 CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/supervisord.conf"]
