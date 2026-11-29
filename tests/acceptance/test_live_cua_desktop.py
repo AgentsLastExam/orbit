@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from .trajectory import (
     LIVE,
-    WORKSPACE_ROOT,
     artifact,
     audit_episode,
     llm_audit_episode,
@@ -24,8 +25,7 @@ pytestmark = [
 
 def test_real_claude_uses_cua_desktop_to_solve_screen_task(tmp_path) -> None:
     task = task_path(
-        "ORBIT_LIVE_CUA_TASK",
-        WORKSPACE_ROOT / "ale-tasks-152/tasks/demo/screen_code",
+        "ORBIT_LIVE_CUA_TASK", Path(__file__).resolve().parents[1] / "fixtures/tasks/screen-code"
     )
     assert task.is_dir()
     episode = run_task(
