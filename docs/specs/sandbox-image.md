@@ -33,7 +33,9 @@ of the Task's own build or the image it names (the framework layer):
   tool, program installs and Harness helpers need no Python of the image's. The agent's
   PATH never includes it;
 - Cua Driver at a pinned version, the one desktop capture and input implementation, which
-  every account may run, because the agent's `cua-desktop` MCP server runs it too;
+  every account may run, because the agent's `cua-desktop` MCP server runs it too. No
+  Driver the framework starts or that server runs sends usage reports, since the Task never
+  asked for one to report on it;
 - for a VM, the boot-time unit that starts guestd: a systemd unit on Linux, a service on
   Windows that also starts Cua Driver in the agent's session; a macOS VM has none, since
   the Orchard Provider starts guestd through Orchard's exec for each connection;
@@ -544,7 +546,10 @@ it writes, so they have one implementation rather than one per backend. Links ar
 links; a link or hard link already at a destination is replaced, never written through,
 because the writer is root. Single-file writes, `mkdirs` and `remove` treat a link at
 their path the same way and leave its target alone; their parents, like an upload's,
-are framework-chosen paths and resolve normally.
+are framework-chosen paths and resolve normally. A write for the agent's identity gives the
+agent each directory it creates, as an upload does: nothing the framework makes in the
+agent's home belongs to root, which would leave the agent a file or directory it cannot
+change.
 
 Solver and oracle use the image's agent account. Windows guestd runs elevated in that
 account's interactive session and launches agent commands with the desktop's limited

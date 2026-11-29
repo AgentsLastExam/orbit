@@ -167,6 +167,10 @@ async def test_readiness_starts_the_driver_in_the_signed_in_session_then_probes_
         "/usr/bin/open",
     ]
     assert MACOS_DRIVER_SOCKET in starts[0][0]
+    # LaunchServices starts the app with only the variables open names, as guestd's.
+    command = starts[0][0]
+    setting = command.index("CUA_TELEMETRY_ENABLED=false")
+    assert command[setting - 1] == "--env" and setting < command.index("-a")
     ((argv, kwargs),) = client.probe_calls()
     assert argv[:4] == [MACOS_PYTHON, "-I", "-S", "-c"]
     assert argv[-3:] == ["evaluator", MACOS_DRIVER, MACOS_DRIVER_SOCKET]

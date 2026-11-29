@@ -34,6 +34,11 @@ _SESSION_KEYS = (
     "XDG_SESSION_TYPE",
     "XDG_CURRENT_DESKTOP",
 )
+#: What every Cua Driver process the framework starts, or the agent's ``cua-desktop`` tools
+#: run, is given: otherwise it reports usage to PostHog and keeps that state in
+#: ``$HOME/.cua-driver``. Its server's update check stays, since 0.38.0 turns that off only
+#: through a configuration file in the same directory.
+DRIVER_ENVIRONMENT = {"CUA_TELEMETRY_ENABLED": "false"}
 _server: subprocess.Popen[bytes] | None = None
 
 
@@ -172,6 +177,7 @@ def _invoke(tool: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
             "params": {"name": tool, "arguments": arguments or {}},
         },
     ]
+    client = _as_daemon_owner(socket)
     try:
         result = subprocess.run(
             command,
@@ -182,7 +188,7 @@ def _invoke(tool: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
             errors="replace",
             timeout=60,
             check=False,
-            **_as_daemon_owner(socket),
+            **client,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise GuiUnavailable(f"cua-driver {tool} failed: {exc}") from exc
@@ -205,19 +211,23 @@ def _as_daemon_owner(socket: str | None) -> dict[str, Any]:
     """Run the client as the account that owns the daemon's socket, usually the agent's.
 
     Cua Driver answers only its own account, and guestd runs as root on Linux and macOS.
+    With no daemon yet there is nothing to ask, so the call fails without running the client
+    until one is started: run as root with the image's ``HOME``, the agent's, the client
+    would leave files of root's there.
     """
+    env = dict(os.environ, **DRIVER_ENVIRONMENT)
     if os.name == "nt" or not socket or os.geteuid() != 0:
-        return {}
+        return {"env": env}
     try:
         owner = os.stat(socket).st_uid
-    except OSError:
-        return {}  # no daemon yet: the call fails, and guestd starts one
+    except OSError as exc:
+        raise GuiUnavailable(f"no Cua Driver daemon listens at {socket}") from exc
     if owner == 0:
-        return {}
+        return {"env": env}
     import pwd
 
     account = pwd.getpwuid(owner)
-    env = dict(os.environ, HOME=account.pw_dir, USER=account.pw_name, LOGNAME=account.pw_name)
+    env.update(HOME=account.pw_dir, USER=account.pw_name, LOGNAME=account.pw_name)
     return {"env": env, "preexec_fn": _demote(account)}
 
 
@@ -264,7 +274,7 @@ def _start_server() -> bool:
                 "unrestricted",
                 "--dangerously-bypass-approvals",
             ],
-            env=env,
+            env=env | DRIVER_ENVIRONMENT,
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=log,
