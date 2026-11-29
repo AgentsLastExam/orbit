@@ -62,7 +62,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Orbit verification requires Python 3.12+. Jammy's system 3.10 remains at its explicit
 # /usr/bin/python3.10 path for GNOME's distro Python modules; normal PATH lookup uses this
-# pinned, relocatable build for the guest service, Task stages, and agents.
+# pinned, relocatable build for the guest service, Task stages, and agents. Its bin
+# directory, where pip puts the commands a package installs, is on PATH with `python`
+# and `pip`.
 ARG PYTHON_VERSION=3.12.14
 ARG PYTHON_BUILD=20260814
 ARG PYTHON_SHA256=5acfa3e9ba26b51ae161c83aff278da915b590d22373a424b2ba55b8afe91fcc
@@ -78,6 +80,12 @@ RUN set -eux; \
     ln -s /opt/python/bin/pip3 /usr/local/bin/pip3; \
     python3 -m pip install --no-cache-dir Pillow==11.3.0 python-xlib==0.33; \
     python3 -c 'import sys; assert sys.version_info >= (3, 12); import PIL, Xlib'
+ENV PATH=/usr/local/sbin:/usr/local/bin:/opt/python/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# sudo sets PATH from its secure_path and su from /etc/environment instead.
+RUN sed -i 's#:/usr/local/bin:#:/usr/local/bin:/opt/python/bin:#' \
+        /etc/environment /etc/sudoers \
+    && grep -q /opt/python/bin /etc/environment && grep -q /opt/python/bin /etc/sudoers \
+    && visudo -c
 
 # Cua Driver, the one desktop capture and input implementation, is not baked here: the
 # engine adds it to every Task image it prepares, and guestd starts it in this session.
@@ -85,15 +93,15 @@ RUN set -eux; \
 # ----- Agent-terminal isolation: gnome-terminal forwards the LAUNCHER's environment to
 # every new terminal shell (the terminal server's own environment is ignored). A task
 # that opens one from a stage script would hand the agent whatever PATH that stage had.
-# Shadowing gnome-terminal with a wrapper that resets PATH means every terminal, however
-# it was launched, starts from the same clean session environment.
+# Shadowing gnome-terminal with a wrapper that resets PATH to the image's means every
+# terminal, however it was launched, starts from the same clean session environment.
 #
 # cua-lite needed this to keep an agent away from a separate engine interpreter. We have
 # only one interpreter, so that reason is gone — but a predictable PATH for anything the
 # agent opens is worth keeping on its own.
 RUN cat > /usr/local/bin/gnome-terminal <<'EOF' && chmod +x /usr/local/bin/gnome-terminal
 #!/bin/sh
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/usr/local/sbin:/usr/local/bin:/opt/python/bin:/usr/sbin:/usr/bin:/sbin:/bin
 exec /usr/bin/gnome-terminal "$@"
 EOF
 
