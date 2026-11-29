@@ -16,7 +16,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from orbit.core.errors import AssetError
-from orbit.core.task import CALIBRATION_DIR
+from orbit.core.task import CALIBRATION_DIR, TaskAssetObservation
 from orbit.run.assets import (
     ASSET_ROOTS,
     AssetLocation,
@@ -116,22 +116,69 @@ def _selection(task: Path) -> AssetRepositorySelection:
     return AssetRepositorySelection(source.repository_name, source.repository_root, (location,))
 
 
-def _paths(checkpoint: AssetCheckpoint) -> list[str]:
-    """Pathspecs covering every asset root of the Task in the dataset.
+def _paths(task_path: str) -> list[str]:
+    """Pathspecs covering every asset root of the Task at ``task_path`` in the dataset.
 
     ``git ls-tree`` matches no wildcard, so the calibration cases' roots are covered by the
     directory above them, which the dataset fills with nothing else.
     """
-    task = checkpoint.task_path
-    return [*(f"{task}/{root}" for root in ASSET_ROOTS), f"{task}/{CALIBRATION_DIR}"]
+    return [*(f"{task_path}/{root}" for root in ASSET_ROOTS), f"{task_path}/{CALIBRATION_DIR}"]
 
 
 def _metadata(workspace: Path) -> Path:
     return Path(_git(workspace, "rev-parse", "--absolute-git-dir")) / "orbit-assets.json"
 
 
+def _require_committed(workspace: Path) -> None:
+    if _git(workspace, "status", "--porcelain", "--untracked-files=all"):
+        raise AssetError("asset workspace contains uncommitted changes")
+
+
+def _changed(workspace: Path, before: str | None, after: str, task_path: str) -> bool:
+    """Whether the Task's assets differ between two commits; ``None`` is a commit without any."""
+    if before is None:
+        return bool(
+            _git(workspace, "ls-tree", "-r", "--name-only", after, "--", *_paths(task_path))
+        )
+    return bool(_git(workspace, "diff", "--name-only", before, after, "--", *_paths(task_path)))
+
+
+def _changed_since_main(
+    workspace: Path, task_path: str, observation: TaskAssetObservation | None, main: str
+) -> bool:
+    """Whether the Task has asset changes ``main`` lacks: local edits, or a recorded commit
+    that ``main`` does not hold.
+
+    The Task's base is where its recorded commit meets ``main``. If ``main`` changed the
+    Task's assets since then, pushing its changes would replace newer assets, so it is
+    refused; without changes there is nothing to push, whatever ``main`` holds.
+    """
+    recorded = observation.commit if observation else None
+    base = None
+    if recorded:
+        try:
+            _git(workspace, "cat-file", "-e", f"{recorded}^{{commit}}")
+        except AssetError:
+            _git(workspace, "fetch", "--quiet", "origin", recorded)
+        base = _git(workspace, "merge-base", recorded, main)
+    changed = bool(observation and observation.dirty) or (
+        recorded is not None and _changed(workspace, base, recorded, task_path)
+    )
+    if changed and _changed(workspace, base, main, task_path):
+        raise AssetError(
+            f"the dataset's main has newer assets for {task_path} than this checkout pulled; "
+            "pull them first"
+        )
+    return changed
+
+
 def _initialize(
-    selection: AssetRepositorySelection, workspace: Path, branch: str, collection: str | None
+    selection: AssetRepositorySelection,
+    workspace: Path,
+    branch: str,
+    collection: str | None,
+    *,
+    onto_main: bool,
 ) -> AssetCheckpoint:
     root = selection.repository_root
     common = Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
@@ -147,6 +194,18 @@ def _initialize(
                 raise AssetError("asset workspace belongs to a different Task repository or Task")
             if _git(workspace, "branch", "--show-current") != branch:
                 raise AssetError("asset workspace is on a different Job branch")
+            if not onto_main:
+                return checkpoint
+            # The checkpoint copies the Task's asset roots in full, so the workspace's own
+            # history holds nothing to keep; starting from the current main lets the push
+            # fast-forward it.
+            _git(workspace, "fetch", "origin", "main")
+            base = _git(workspace, "rev-parse", "refs/remotes/origin/main")
+            with _repository_lock(workspace, exclusive=True):
+                _require_committed(workspace)
+                _git(workspace, "reset", "--quiet", "--hard", base)
+            checkpoint = checkpoint.model_copy(update={"base_commit": base, "commit": base})
+            write_record(_metadata(workspace), checkpoint)
             return checkpoint
         _git(root, "check-ref-format", "--branch", branch)
         repo_id, slug = ensure_asset_repository(selection.repository_name, collection)
@@ -180,8 +239,20 @@ def _initialize(
 
 
 def checkpoint_assets(
-    task: Path, *, workspace: Path, branch: str, collection: str | None = None
+    task: Path,
+    *,
+    workspace: Path,
+    branch: str,
+    collection: str | None = None,
+    onto_main: bool = False,
 ) -> AssetCheckpoint:
+    """Commit the Task's assets in ``workspace``, a worktree on ``branch`` of the dataset.
+
+    A new workspace starts from the dataset's current ``main``; an existing one keeps its
+    branch, unless ``onto_main`` moves it to the current ``main`` first. With ``onto_main``,
+    a Task without changes ``main`` lacks keeps its recorded commit, as both base and
+    commit, and one whose assets ``main`` changed since it was pulled is refused.
+    """
     selection = _selection(task)
     task = selection.tasks[0].folder.root
     workspace = workspace.expanduser().resolve()
@@ -199,13 +270,16 @@ def checkpoint_assets(
             task_path=selection.tasks[0].source.task_relative_path or "",
             workspace=workspace,
         )
-    checkpoint = _initialize(selection, workspace, branch, collection)
+    checkpoint = _initialize(selection, workspace, branch, collection, onto_main=onto_main)
     with _repository_lock(workspace, exclusive=True):
-        if _git(workspace, "status", "--porcelain", "--untracked-files=all"):
-            raise AssetError("asset workspace contains uncommitted changes")
+        _require_committed(workspace)
         observation = observe_task_assets(selection.tasks[0])
         head = _git(workspace, "rev-parse", "HEAD")
-        if observation and not observation.dirty and observation.commit == head:
+        if onto_main:
+            if not _changed_since_main(workspace, checkpoint.task_path, observation, head):
+                recorded = observation.commit if observation else None
+                return checkpoint.model_copy(update={"commit": recorded, "base_commit": recorded})
+        elif observation and not observation.dirty and observation.commit == head:
             return checkpoint.model_copy(update={"commit": head})
         destination = workspace / checkpoint.task_path
         validate_asset_paths(destination)
@@ -242,7 +316,7 @@ def checkpoint_assets(
             checkpoint.base_commit,
             commit,
             "--",
-            *_paths(checkpoint),
+            *_paths(checkpoint.task_path),
         ):
             commit = checkpoint.base_commit
         if _asset_inventory(selection.tasks[0]) != inventory:
@@ -281,7 +355,7 @@ def check_assets(task: Path, checkpoint: AssetCheckpoint) -> None:
             "--name-only",
             checkpoint.commit,
             "--",
-            *_paths(checkpoint),
+            *_paths(checkpoint.task_path),
         )
     ):
         raise AssetError("Task assets are missing from the working copy")
@@ -297,7 +371,7 @@ def _materialized(checkpoint: AssetCheckpoint) -> Iterator[Path]:
             return
         _git(checkpoint.workspace, "worktree", "add", "--detach", str(root), checkpoint.commit)
         try:
-            paths = _paths(checkpoint)
+            paths = _paths(checkpoint.task_path)
             _git(root, "lfs", "checkout", *paths)
             include = ",".join(path + "/**" for path in paths)
             if any(
@@ -359,7 +433,7 @@ def diff_assets(before: AssetCheckpoint, after: AssetCheckpoint) -> list[str]:
             "--name-only",
             checkpoint.commit or "HEAD",
             "--",
-            *_paths(checkpoint),
+            *_paths(checkpoint.task_path),
         )
     else:
         paths = _git(
@@ -370,7 +444,7 @@ def diff_assets(before: AssetCheckpoint, after: AssetCheckpoint) -> list[str]:
             before.commit,
             after.commit,
             "--",
-            *_paths(checkpoint),
+            *_paths(checkpoint.task_path),
         )
     return sorted(
         path.removeprefix(checkpoint.task_path + "/") for path in paths.split("\0") if path
@@ -406,7 +480,7 @@ def publish_assets(
         base,
         checkpoint.commit,
         "--",
-        *_paths(checkpoint),
+        *_paths(checkpoint.task_path),
     ):
         result["status"] = "unchanged"
         write_record(output, result)

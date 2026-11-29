@@ -135,8 +135,15 @@ change and does create a deletion PR. Publication records include `repo_id`, `co
 `pr_number`, `pr_url`, and `status` (`no_assets`, `unchanged`, `pending`, or `published`).
 
 Manual `orbit assets push TASK` explicitly publishes selected assets to `main`, using the
-same local Git/LFS implementation and requiring a fast-forward. Brew uses `publish`
-instead, leaving both source and assets as draft PRs for administrator review.
+same local Git/LFS implementation and requiring a fast-forward. Each push moves the Task's
+worktree to the current `main` and copies the Task's asset roots in full over it, so pushes
+of different Tasks follow one another. A Task with no changes that `main` lacks has nothing
+to push and is skipped. One with changes is refused when `main` changed its assets since the
+commit the Task was pulled or pushed at, so an older copy never replaces newer assets; pull
+it again first. If another push lands between the checkpoint and the upload, the upload is
+rejected rather than overwriting it.
+Brew uses `publish` instead, leaving both source and assets as draft PRs for administrator
+review.
 
 ```bash
 orbit assets status TASK

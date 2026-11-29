@@ -267,6 +267,7 @@ def push_assets(
                 workspace=workspace,
                 branch=f"manual/{_task_path(task)}",
                 collection=collection,
+                onto_main=True,
             )
             if checkpoint.commit is None:
                 continue
