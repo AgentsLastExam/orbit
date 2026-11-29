@@ -16,8 +16,8 @@
 #
 # Their isolation model for the guest service is worth keeping — the engine installs it
 # under a root-owned directory the agent cannot read, so the agent cannot learn the
-# protocol driving its own sandbox. Their separate interpreter is not: what the guest
-# service needs is installed into the system Python instead.
+# protocol driving its own sandbox. The engine brings its own Python for the guest service
+# too, so the Python here is only for Tasks and agents.
 #
 # Rebuild with:
 #   docker build -f images/base/container-ubuntu22/Dockerfile -t ghcr.io/agentslastexam/container-ubuntu22-base .
@@ -62,11 +62,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         pulseaudio pulseaudio-utils \
     && rm -rf /var/lib/apt/lists/*
 
-# Orbit verification requires Python 3.12+. Jammy's system 3.10 remains at its explicit
+# A current Python for Task stages and agents. Jammy's system 3.10 remains at its explicit
 # /usr/bin/python3.10 path for GNOME's distro Python modules; normal PATH lookup uses this
-# pinned, relocatable build for the guest service, Task stages, and agents. Its bin
-# directory, where pip puts the commands a package installs, is on PATH with `python`
-# and `pip`.
+# pinned, relocatable build. Its bin directory, where pip puts the commands a package
+# installs, is on PATH with `python` and `pip`.
 ARG PYTHON_VERSION=3.12.14
 ARG PYTHON_BUILD=20260814
 ARG PYTHON_SHA256=5acfa3e9ba26b51ae161c83aff278da915b590d22373a424b2ba55b8afe91fcc
@@ -80,8 +79,7 @@ RUN set -eux; \
     rm /tmp/python.tar.gz; \
     ln -s /opt/python/bin/python3 /usr/local/bin/python3; \
     ln -s /opt/python/bin/pip3 /usr/local/bin/pip3; \
-    python3 -m pip install --no-cache-dir Pillow==11.3.0 python-xlib==0.33; \
-    python3 -c 'import sys; assert sys.version_info >= (3, 12); import PIL, Xlib'
+    python3 -c 'import sys; assert sys.version_info >= (3, 12)'
 ENV PATH=/usr/local/sbin:/usr/local/bin:/opt/python/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # sudo sets PATH from its secure_path and su from /etc/environment instead.
 RUN sed -i 's#:/usr/local/bin:#:/usr/local/bin:/opt/python/bin:#' \
