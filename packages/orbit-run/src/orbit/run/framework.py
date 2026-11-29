@@ -216,7 +216,7 @@ ExecStart={guestd.PYTHON["linux"]} -I /opt/orbit/volumes.py
 [Install]
 WantedBy=multi-user.target
 """
-_VOLUMES_SCRIPT = Path(__file__).parent / "providers" / "qemu" / "guest_volumes.py"
+_VOLUMES_SCRIPT = Path(__file__).parent / "providers" / "guest_volumes.py"
 
 #: Run as root while the layer is built. POSIX sh, so it works in any Linux image.
 _SETUP = r"""set -eu

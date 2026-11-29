@@ -4,7 +4,9 @@ The runner publishes guestd's port on the Host's loopback, behind a token the Pr
 issues and keeps beside the guest's disk for whoever reattaches. The guest reaches the
 Host at ``HOST_IP``, the runner's address on the guest's network, where the runner
 forwards the Gateway and the proxy. The runner's log is the guest's serial console, where
-a Linux guest's kernel writes each process its OOM killer ends.
+a Linux guest's kernel writes each process its OOM killer ends. A cloud VM's Provider
+connects to guestd the same way through a port it forwards itself, and reads its console
+from the cloud.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ import os
 import re
 import secrets
 import socket
-import zlib
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -33,7 +35,6 @@ __all__ = [
     "Console",
     "connect_guest",
     "free_port",
-    "is_blank",
     "issue_guest_token",
     "read_guest_token",
     "url_port",
@@ -73,23 +74,31 @@ _OOM_KILL = re.compile(
 
 
 class Console:
-    """A runner's log, the guest's serial console since it booted."""
+    """A Linux guest's serial console since it booted, as ``read`` gives it: a runner's log
+    (:meth:`of_runner`), or what a cloud keeps of the VM's serial port. ``read`` gives None
+    when the console cannot be read."""
 
-    def __init__(self, container: str, memory_mb: int) -> None:
-        self.container = container
+    def __init__(self, read: Callable[[], Awaitable[str | None]], memory_mb: int) -> None:
+        self._read = read
         #: The memory its Task declares.
         self.memory_mb = memory_mb
 
+    @classmethod
+    def of_runner(cls, container: str, memory_mb: int) -> Console:
+        """The log of the runner ``container``, which is its guest's serial console."""
+
+        async def read() -> str | None:
+            code, stdout, stderr = await run("docker", "logs", container, timeout=60)
+            return stdout + stderr if code == 0 else None
+
+        return cls(read, memory_mb)
+
     async def oom_killed(self) -> str | None:
         """What the guest's kernel said of the OOM kills it made, or None."""
-        code, stdout, stderr = await run("docker", "logs", self.container, timeout=60)
-        if code != 0:
+        text = await self._read()
+        if text is None:
             return None
-        found = [
-            match.group(0)
-            for line in (stdout + stderr).splitlines()
-            if (match := _OOM_KILL.search(line))
-        ]
+        found = [match.group(0) for line in text.splitlines() if (match := _OOM_KILL.search(line))]
         if not found:
             return None
         return (
@@ -168,37 +177,6 @@ def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
-
-
-def is_blank(png: bytes) -> bool:
-    """Whether an image is a single flat colour: a desktop that is up but has drawn nothing.
-
-    Decoded here rather than in the guest, and without an imaging library. Asking the
-    guest meant running Python in a process that has no display — the guest service finds
-    one when *it* needs one, which does nothing for a command run beside it — so the check
-    reported "nothing drawn" forever against a desktop that had painted twenty seconds in.
-    The bytes are already on this side; nothing else was needed.
-
-    A flat image compresses to almost nothing: every scanline is one filter byte followed
-    by the same pixel repeated, so the decompressed stream holds only a couple of distinct
-    values. Anything real holds hundreds.
-    """
-    data = bytearray()
-    offset = 8  # past the signature
-    while offset + 8 <= len(png):
-        length = int.from_bytes(png[offset : offset + 4], "big")
-        kind = png[offset + 4 : offset + 8]
-        if kind == b"IDAT":
-            data += png[offset + 8 : offset + 8 + length]
-        elif kind == b"IEND":
-            break
-        offset += 12 + length
-    if not data:
-        return False  # unreadable is not "blank"; let the caller keep what it was given
-    try:
-        return len(set(zlib.decompress(bytes(data)))) <= 2
-    except zlib.error:
-        return False
 
 
 def url_port(url: str | None) -> str:

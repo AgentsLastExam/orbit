@@ -37,6 +37,8 @@ from orbit.run.process import run
 from orbit.run.sources import cache_root
 
 __all__ = [
+    "BUILD_VM_CPUS",
+    "BUILD_VM_MEMORY_MB",
     "acquire_lock",
     "base_layer",
     "chain_identity",
@@ -62,6 +64,10 @@ __all__ = [
     "valid_qcow2",
 ]
 
+#: The machine a Task's VM image is built in, whatever Provider boots it; its disk follows
+#: the Task's storage.
+BUILD_VM_CPUS = 2
+BUILD_VM_MEMORY_MB = 4096
 #: A VM disk in a registry is an OCI artifact of this type. Its layers are the standalone
 #: qcow2 file cut into consecutive chunks, each compressed alone with zstd, so no layer
 #: nears a registry's layer limit, a pull reads several chunks at once and resumes chunk

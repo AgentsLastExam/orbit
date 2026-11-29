@@ -26,7 +26,7 @@ from orbit.core.errors import (
     TaskDefinitionError,
 )
 from orbit.core.ids import content_hash
-from orbit.core.sandbox import ImageRef, PreparedTaskImage, Provider, SandboxRequest
+from orbit.core.sandbox import ImageRef, PreparedTaskImage, Provider, Sandbox, SandboxRequest
 from orbit.core.task import Task, TaskFolder
 from orbit.core.taskspec import (
     ImageKind,
@@ -50,6 +50,8 @@ from orbit.run.framework import (
     with_framework,
 )
 from orbit.run.images import (
+    BUILD_VM_CPUS,
+    BUILD_VM_MEMORY_MB,
     acquire_lock,
     classify_image,
     finished_layer,
@@ -806,16 +808,7 @@ async def _prepare_qemu_image(
     discarded differ. The base must already hold the Task's account.
     """
     operating_system = task.spec.os
-    label = "Windows" if operating_system is OperatingSystem.WINDOWS else "Linux"
-    script = BUILD_SCRIPTS[operating_system]
-    folder = _task_folder(task)
-    if folder.build_script(operating_system) is None or task.image_source_digest is None:
-        raise TaskDefinitionError(f"a {label} image build requires environment/{script}")
-    context = folder.environment_dir
-    for entry in _vm_context_entries(context):
-        if entry.is_symlink():
-            raise TaskDefinitionError(f"{label} image inputs cannot be symlinks: {entry}")
-    context_identity = await asyncio.to_thread(_vm_context_identity, context)
+    context, context_identity = await _vm_build_context(task)
     runner_identity = await _docker_image_identity(RUNNER_IMAGE)
     user = task.spec.image.user
     windows = operating_system is OperatingSystem.WINDOWS
@@ -837,7 +830,9 @@ async def _prepare_qemu_image(
             ),
         }
     )
-    resources = Resources(cpus=2, memory_mb=4096, storage_mb=task.spec.resources.storage_mb)
+    resources = Resources(
+        cpus=BUILD_VM_CPUS, memory_mb=BUILD_VM_MEMORY_MB, storage_mb=task.spec.resources.storage_mb
+    )
     key = content_hash(
         {
             "base": base.prepared_identity,
@@ -913,7 +908,9 @@ async def _prepare_macos_image(
             "user": user,
         }
     )
-    resources = Resources(cpus=2, memory_mb=4096, storage_mb=task.spec.resources.storage_mb)
+    resources = Resources(
+        cpus=BUILD_VM_CPUS, memory_mb=BUILD_VM_MEMORY_MB, storage_mb=task.spec.resources.storage_mb
+    )
     identity = content_hash(
         {
             "base": base.prepared_identity,
@@ -1006,6 +1003,22 @@ async def _build_macos_image(
         raise ProviderStartError(f"could not remove image build inputs: {result.stderr}")
 
 
+async def _vm_build_context(task: Task) -> tuple[Path, str]:
+    """A Linux or Windows VM build's context, ``environment/``, and what the build reads of
+    it; refused without its build script, or with a link in it."""
+    operating_system = task.spec.os
+    label = "Windows" if operating_system is OperatingSystem.WINDOWS else "Linux"
+    script = BUILD_SCRIPTS[operating_system]
+    folder = _task_folder(task)
+    if folder.build_script(operating_system) is None or task.image_source_digest is None:
+        raise TaskDefinitionError(f"a {label} image build requires environment/{script}")
+    context = folder.environment_dir
+    for entry in _vm_context_entries(context):
+        if entry.is_symlink():
+            raise TaskDefinitionError(f"{label} image inputs cannot be symlinks: {entry}")
+    return context, await asyncio.to_thread(_vm_context_identity, context)
+
+
 def _vm_context_entries(context: Path) -> list[Path]:
     """A VM build's context: ``environment/`` less ``setup/``, as for a Dockerfile."""
     return [
@@ -1057,11 +1070,7 @@ async def _build_qemu_image(
 ) -> str:
     """Run the build script in a VM whose overlay on the base is framed before it boots, and
     keep that overlay as ``layer``; the layer's identity. ``changed`` says whether the
-    build's inputs changed meanwhile.
-
-    The script runs as the framework's own account (root, or an administrator on Windows)
-    in a copy of ``environment/``, with ``ORBIT_HOME`` set to the agent's home.
-    """
+    build's inputs changed meanwhile."""
     provider = QemuProvider(overlay_dir=context.parent / "vm", runner_image=runner_identity)
     sandbox = await provider.create_builder(
         SandboxRequest(
@@ -1074,6 +1083,35 @@ async def _build_qemu_image(
             user=user,
         )
     )
+    try:
+        await _run_vm_build(
+            sandbox,
+            context,
+            operating_system=operating_system,
+            timeout_sec=timeout_sec,
+            changed=changed,
+        )
+        return await sandbox.save_image(layer)
+    finally:
+        await asyncio.shield(sandbox.destroy())
+
+
+async def _run_vm_build(
+    sandbox: Sandbox,
+    context: Path,
+    *,
+    operating_system: OperatingSystem,
+    timeout_sec: float,
+    changed: Callable[[], bool],
+) -> None:
+    """Run a Task's build script in its build VM, whichever Provider runs it, before the VM
+    is saved. ``context`` is ``environment/`` less ``setup/``, staged; ``changed`` says
+    whether the build's inputs changed meanwhile, which refuses it.
+
+    The script runs as the framework's own account (root, or an administrator on Windows)
+    in a copy of ``context`` only that account may read, with ``ORBIT_HOME`` set to the
+    agent's home, and the copy is removed after it.
+    """
     script = BUILD_SCRIPTS[operating_system]
     if operating_system is OperatingSystem.WINDOWS:
         target = r"C:\ProgramData\Orbit\environment"
@@ -1099,28 +1137,24 @@ async def _build_qemu_image(
         target = "/opt/orbit/environment"
         build = ["bash", script]
         remove = ["rm", "-rf", target]
-    try:
-        await sandbox.upload_dir(str(context), target)
-        result = await sandbox.exec(
-            build,
-            cwd=target,
-            env={"ORBIT_HOME": sandbox.agent_home},
-            timeout_sec=timeout_sec,
+    await sandbox.upload_dir(str(context), target)
+    result = await sandbox.exec(
+        build,
+        cwd=target,
+        env={"ORBIT_HOME": sandbox.agent_home},
+        timeout_sec=timeout_sec,
+    )
+    if not result.ok:
+        raise TaskDefinitionError(
+            f"environment/{script} failed (exit={result.exit_code}, "
+            f"timeout={result.timed_out}): "
+            f"{result.stderr or result.stdout}"
         )
-        if not result.ok:
-            raise TaskDefinitionError(
-                f"environment/{script} failed (exit={result.exit_code}, "
-                f"timeout={result.timed_out}): "
-                f"{result.stderr or result.stdout}"
-            )
-        result = await sandbox.exec(remove, timeout_sec=60)
-        if not result.ok:
-            raise ProviderStartError(f"could not remove image build inputs: {result.stderr}")
-        if await asyncio.to_thread(changed):
-            raise TaskDefinitionError("image build inputs changed during the build")
-        return await sandbox.save_image(layer)
-    finally:
-        await asyncio.shield(sandbox.destroy())
+    result = await sandbox.exec(remove, timeout_sec=60)
+    if not result.ok:
+        raise ProviderStartError(f"could not remove image build inputs: {result.stderr}")
+    if await asyncio.to_thread(changed):
+        raise TaskDefinitionError("image build inputs changed during the build")
 
 
 async def _build_oci(

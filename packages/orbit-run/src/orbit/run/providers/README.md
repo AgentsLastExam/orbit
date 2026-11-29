@@ -24,14 +24,19 @@ Docker;
 images; `orchard/client.py` drives Orchard and Tart, `orchard/framing.py` frames images
 and `orchard/desktop.py` waits for the desktop; `fleet/tunnel.py` carries a Run's Gateway
 to its Sandboxes on a Node, both ends of it, and the node agent itself is the `orbit-fleet`
-package. Two files run elsewhere and import nothing from the engine:
-`firecracker/guest_init.py` is the init every microVM boots, and `qemu/ntfs_discard.py`
-runs in the VM builder. `desktop.py` and `privileges.py` serve several Providers, and
-`runner.py` holds what QEMU and Firecracker share, as each boots its guest in a runner
-container: the guest service's token and connection, the proxy's variables, the guest's
-console that shows its OOM kills, and the check for a desktop that has drawn nothing yet.
-`memory.py` counts the OOM kills in a gVisor, Kata or Daytona sandbox from inside it
-([Memory](#memory)).
+package. Three files run elsewhere and import nothing from the engine:
+`firecracker/guest_init.py` is the init every microVM boots, `qemu/ntfs_discard.py` runs in
+the VM builder, and `guest_volumes.py` mounts a Linux VM's volumes as it boots
+([Volumes in a VM](#volumes-in-a-vm)). `desktop.py` and `privileges.py` serve several
+Providers, and `runner.py` holds what QEMU and Firecracker share, as each boots its guest in
+a runner container: the guest service's token and connection, the proxy's variables and the
+guest's console that shows its OOM kills. `vm_guest.py` holds what a Provider does in a VM's
+guest through guestd alone, whatever hosts the VM: it reads the guest's account and desktop,
+grows its root filesystem, waits for a desktop that has drawn something, checks a Windows
+guest's tokens, resets the ACLs of a Windows upload, asks the guest to power off, finds the
+volumes the guest mounted (`mounted_volumes`), and mounts a verifier's views of a snapshot's
+volumes (`mount_views`). `memory.py` counts the OOM kills in a gVisor, Kata or Daytona
+sandbox from inside it ([Memory](#memory)).
 
 They implement the `orbit.core.sandbox.Provider` and `Sandbox` contracts: capability
 profiles, preflight, image verification, lifecycle, command/file transport, egress changes,
@@ -1429,7 +1434,7 @@ Docker CLI or daemon:
 ### Volumes in a VM
 
 A Linux disk's framework includes `orbit-volumes.service`, which runs
-[`qemu/guest_volumes.py`](qemu/guest_volumes.py) as the guest boots, before guestd, the
+[`guest_volumes.py`](guest_volumes.py) as the guest boots, before guestd, the
 display manager and any login. The runner hands it, as QEMU firmware configuration
 (`-fw_cfg name=opt/orbit/volumes`), the Sandbox's volume candidates, or a snapshot's volumes
 for a VM booted from it. It mounts an overlay at each that is a directory on the disk, with
