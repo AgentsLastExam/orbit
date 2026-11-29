@@ -38,6 +38,10 @@ ARG USER=user
 # writes into the agent's home (npm's cache, for one, then belongs to root there).
 ENV DEBIAN_FRONTEND=noninteractive
 ENV DISPLAY=:1
+# A UTF-8 locale, the C one the image already has, so every program reads and writes UTF-8
+# text and file names; su takes it from /etc/default/locale instead.
+ENV LANG=C.UTF-8
+RUN echo 'LANG=C.UTF-8' > /etc/default/locale
 ENV VNC_PORT=5901
 ENV NOVNC_PORT=6901
 ENV VNC_RESOLUTION=1024x768
