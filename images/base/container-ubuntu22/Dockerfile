@@ -767,15 +767,18 @@ RUN sed -i \
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
+# The archive's files belong to uid 1000, the agent account here, and tar run as root
+# keeps their owner unless told not to; root runs what it finds in /usr/local/bin.
 ARG NODE_VERSION=v24.15.0
 ARG NODE_SHA256=472655581fb851559730c48763e0c9d3bc25975c59d518003fc0849d3e4ba0f6
 RUN set -eux; \
     curl -fsSLo /tmp/node.tar.xz \
         "https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-linux-x64.tar.xz"; \
     echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c -; \
-    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
+    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner \
         --exclude=CHANGELOG.md --exclude=LICENSE --exclude=README.md; \
     rm /tmp/node.tar.xz; \
+    test -z "$(find /usr/local ! -user root)"; \
     node --version; npm --version
 
 
