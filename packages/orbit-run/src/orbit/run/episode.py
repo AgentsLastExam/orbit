@@ -318,6 +318,11 @@ class _Lease:
             return
         await self._destroy(entry, outcome="destroyed")
 
+    async def discard(self, sandbox: Sandbox) -> None:
+        entry = self._find(sandbox)
+        if entry is not None:
+            await self._destroy(entry, outcome="destroyed")
+
     async def release_snapshot(self, handle: str) -> None:
         entry = self._saved(handle)
         if entry is not None:

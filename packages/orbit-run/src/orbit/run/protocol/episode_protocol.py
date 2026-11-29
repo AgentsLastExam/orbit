@@ -195,17 +195,48 @@ MOVED_PROMPT = (
     "them, but every process you were running, and any command in progress, was stopped. "
     "Continue the task."
 )
-#: After it, where the agent's time is limited.
-MOVED_TIME = " Time left: {minutes} minutes."
+#: After a move's prompt and last in a validation round's, where the agent's time is
+#: limited: what is left of it.
+TIME_LEFT = "Time left: {minutes} minutes."
 
-#: Below the instruction, first: the agent's time, which all its turns share, where it is
-#: limited. Framework-owned and minimal: how the agent is scored, how often and on what, and
-#: what it may do with a round's result, are the Task's to say in its instruction.
-TIME_NOTE = (
-    "Your time limit is {minutes} minutes. If it runs out, your work is scored as it is then.\n"
+#: Below the instruction, first, the terms of the agent's work, from these sentences
+#: (:func:`_terms`): that ending its turn submits its work, what each validation round gives
+#: it where it has rounds, and its time, which all its turns share, where it is limited, and
+#: what is scored if that time runs out. Framework-owned and minimal: what the agent's work
+#: is checked against, and how, is the Task's to say, if anything.
+TIME_LIMIT = "Your time limit is {minutes} minutes."
+TIME_SHARED = "Your time limit is {minutes} minutes for all your turns together."
+SUBMITTED_FINAL = (
+    "Ending your turn submits your work as final: it is scored as you leave it, and you "
+    "cannot change it afterwards."
 )
-#: Last in each validation round's prompt: what is left of that time.
-TIME_LEFT_NOTE = "Time left: {minutes} minutes. If it runs out, your work is scored as it is then."
+SUBMITTED = "Ending your turn submits your work."
+#: Validation rounds, counted: how many of the agent's submissions get one.
+COUNTED_ROUNDS = (
+    "{first} {are} {rounds}: {each} checked, and you are then resumed with its "
+    "score and any feedback, to improve your work{free}. Your submission after {them} is "
+    "final: it is scored as you leave it, and you cannot change it afterwards."
+)
+UNLIMITED_ROUNDS = (
+    "Ending your turn submits your work, and each submission is a validation round: it is "
+    "checked, and you are then resumed with its score and any feedback, to improve your "
+    "work{free}."
+)
+#: Within a round's sentence, where the agent's time is limited.
+ROUNDS_FREE = "; the checks do not use your time"
+#: Last, where the agent's time is limited: what is scored if it runs out.
+TIME_OUT = (
+    "If your time runs out first, you are stopped at once and your work is scored as it is "
+    "at that moment."
+)
+#: Where its turns may end in rounds: its last submission, as a cut turn's work is not one.
+TIME_OUT_SUBMITTED = (
+    "{when}, you are stopped at once and your latest submission is scored{instead}, without "
+    "anything you changed after it; if you have not submitted yet, your work is scored as it "
+    "is at that moment."
+)
+#: In the prompt of the round after which no other follows.
+LAST_ROUND = "No validation rounds are left: your next submission is final."
 #: Below the instruction, last, the machine the agent has, each one of a Sandbox of several
 #: nodes, as its Sandbox was given it: tools in a container can report the host's instead.
 #: Framework-owned and neutral: it states the agent's limits, never how to do the Task.
@@ -447,6 +478,20 @@ class _Solver:
     """That snapshot's handle."""
     continuation: NativeContinuation | None = None
     """The native session the agent's work goes on in, once one was reported."""
+    submitted: str | None = None
+    """The snapshot of the agent's last submission, the state the last validation round
+    saved, which ``tests/`` scores instead where a later turn is ``cut``: kept through moves
+    until a later round saves another or the episode ends."""
+    cut: bool = False
+    """Set where the agent's last turn did not end by itself: its time or a Gateway limit ran
+    out, or its program failed."""
+
+    def held(self) -> list[str]:
+        """The snapshots it holds: the one it runs on and its last submission."""
+        held = list(self.rounds)
+        if self.submitted is not None and self.submitted not in held:
+            held.append(self.submitted)
+        return held
 
 
 @dataclass
@@ -562,7 +607,7 @@ def _moved_prompt(budget: _AgentTime) -> str:
     """The prompt that resumes a turn a move cut, with the agent's time left where it is
     limited."""
     time_left = (
-        "" if budget.total is None else MOVED_TIME.format(minutes=_minutes(budget.remaining))
+        "" if budget.total is None else " " + TIME_LEFT.format(minutes=_minutes(budget.remaining))
     )
     return MOVED_PROMPT + time_left + "\n"
 
@@ -788,6 +833,13 @@ class EpisodeProtocol:
                     await self._work(task, ctx, solver, logs=logs, budget=budget)
             if self.validates and not verifying:
                 await self._validation_rounds(task, ctx, solver, logs=logs, budget=budget)
+            scored_trajectory: Path | None = None
+            if solver.cut and solver.submitted is not None:
+                scored_trajectory = await self._back_to_submission(
+                    ctx, solver, logs=logs, budget=budget
+                )
+                # Its logs are copied: the solver booted from the submission has older ones.
+                logs = None
             self._segment_ends(ctx, solver, budget, "verifying")
             await self._verify_where_it_lasts(
                 ctx,
@@ -815,7 +867,7 @@ class EpisodeProtocol:
 
             async def verify() -> dict[str, float]:
                 if mode is VerificationMode.SHARED:
-                    return await self._verify(task, ctx, sandbox)
+                    return await self._verify(task, ctx, sandbox, trajectory=scored_trajectory)
                 if handle is None:
                     await self._sanitize_for_retention(ctx, sandbox)
                     await ctx.sandboxes.release(sandbox)
@@ -842,7 +894,7 @@ class EpisodeProtocol:
                     if separate:
                         await ctx.artifacts.restore(verifier)
                         await self._prune_views(ctx, verifier, views)
-                    return await self._verify(task, ctx, verifier)
+                    return await self._verify(task, ctx, verifier, trajectory=scored_trajectory)
                 finally:
                     await self._sanitize_for_retention(ctx, verifier)
                     await ctx.sandboxes.release(verifier)
@@ -880,7 +932,7 @@ class EpisodeProtocol:
                         solver.sandbox,
                         logs=logs,
                         snapshotted=solver.saved,
-                        rounds=solver.rounds,
+                        rounds=solver.held(),
                         capture=not handing_off,
                     ),
                 )
@@ -1324,7 +1376,7 @@ class EpisodeProtocol:
             except _AGENT_STOPS as error:
                 if isinstance(error, PhaseTimeoutError) and _cut(left, budget):
                     raise _unresumable(harness, budget) from error
-                ctx.agent_stop = error
+                ctx.agent_stop, solver.cut = error, True
             finally:
                 if ctx.open_agent_session is not None:
                     ctx.open_agent_session(False)
@@ -1458,7 +1510,7 @@ class EpisodeProtocol:
             # Past the backstop the guest no longer replies, so nothing there can be verified.
             if isinstance(error, PhaseTimeoutError) and isinstance(error.__cause__, TimeoutError):
                 raise
-            ctx.agent_stop = error
+            ctx.agent_stop, solver.cut = error, True
         finally:
             polling.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1603,6 +1655,9 @@ class EpisodeProtocol:
             rounds=[handle],
             booted_from=handle,
             continuation=continued.session,
+            # Handed off as a validation round booted the next turn, it is the agent's last
+            # submission; one handed off at a move carries only the move's.
+            submitted=handle if continued.turn.began == "round" else None,
         )
 
     def _handing_off(
@@ -1666,7 +1721,8 @@ class EpisodeProtocol:
                 ctx.failure_phase = Phase.AGENT
                 raise
             earlier, solver.rounds = solver.rounds, [handle]
-            await self._release_rounds(ctx, earlier)
+            # The agent's last submission stays, which tests/ scores where a turn is cut.
+            await self._release_rounds(ctx, [h for h in earlier if h != solver.submitted])
         validations = self._planned_after(solver.sandbox, len(ctx.validation_rounds))
 
         async def boot() -> Sandbox:
@@ -1781,14 +1837,14 @@ class EpisodeProtocol:
         )
 
     def _instruction(self, ctx: EpisodeContext) -> str:
-        """The first prompt: the instruction as the Run gives it, and below it the agent's time,
-        where it is limited, and the machine the solver was given, as provisioning recorded it."""
+        """The first prompt: the instruction as the Run gives it, and below it the terms of
+        the agent's work, its rounds and its time, and the machine the solver was given, as
+        provisioning recorded it."""
         spec = ctx.spec
-        total = self.timeouts.agent_time(spec)
-        below = [] if total is None else [TIME_NOTE.format(minutes=_minutes(total))]
+        below = [_terms(self.validation_rounds, self.timeouts.agent_time(spec))]
         if ctx.resource_allocation is not None:
             below.append(_machine(ctx.resource_allocation))
-        return self._given(spec.instruction) + ("\n\n---\n\n" + "".join(below) if below else "")
+        return self._given(spec.instruction) + "\n\n---\n\n" + "".join(below)
 
     def _given(self, instruction: str) -> str:
         """The Task's instruction, verbatim, between the Run's prefix and suffix, each a blank
@@ -1800,6 +1856,42 @@ class EpisodeProtocol:
         if self.instruction_suffix:
             instruction = _apart(instruction, self.instruction_suffix)
         return instruction
+
+    async def _back_to_submission(
+        self, ctx: EpisodeContext, solver: _Solver, *, logs: LogMirror | None, budget: _AgentTime
+    ) -> Path | None:
+        """Where the agent's last turn did not end by itself, put the solver back to the
+        agent's last submission, booted from the snapshot the last validation round saved,
+        for ``tests/`` to score, and return the trajectory up to that submission, which the
+        round converted. The cut turn's logs and trajectory are kept as evidence; its
+        Sandbox is destroyed, whatever the Run's retention, as its state is not scored."""
+        handle = solver.submitted
+        assert handle is not None
+        index = len(ctx.validation_rounds)
+        self._segment_ends(ctx, solver, budget, "verifying")
+        with self._traced(ctx, Phase.AGENT):
+            logging.getLogger("orbit.execution").info(
+                "the agent's last turn did not end by itself; tests/ scores its last submission",
+                extra={"orbit_data": {"round": index, "handle": handle}},
+            )
+            await self._capture_agent_logs(ctx, logs)
+            await ctx.sandboxes.discard(solver.sandbox)
+
+        async def boot() -> Sandbox:
+            try:
+                return await self._boot_when_there_is_room(ctx, handle, solver.image, validations=0)
+            except SandboxHandOff as error:
+                raise _HandedOff(handle, 0) from error
+
+        try:
+            booted = await self._timed(ctx, Phase.PROVISION, boot())
+        except _HandedOff as handed:
+            raise self._handing_off(
+                ctx, solver, budget, handed, TurnCursor(began="verifying")
+            ) from handed
+        solver.sandbox, solver.saved, solver.booted_from, solver.cut = booted, False, handle, False
+        trajectory = ctx.run_dir / "validation" / str(index) / "trajectory.json"
+        return trajectory if trajectory.is_file() else None
 
     async def _validation_rounds(
         self,
@@ -1839,6 +1931,7 @@ class EpisodeProtocol:
                     ctx.agent_stop = BudgetExceededError(
                         refusal.name, float(refusal.configured_value), refusal.observed_value
                     )
+                    solver.cut = True
                     return
                 run = ctx.agent_run
                 if run is None or run.continuation is None:
@@ -1900,7 +1993,9 @@ class EpisodeProtocol:
                 except BaseException:
                     ctx.failure_phase = Phase.AGENT
                     raise
-                earlier, solver.rounds = solver.rounds, [handle]
+                # The agent's latest submission, which replaces the one before.
+                earlier = solver.held()
+                solver.rounds, solver.submitted = [handle], handle
                 logger.info(
                     "a validation round saved the solver",
                     extra={"orbit_data": {"round": index, "handle": handle}},
@@ -2341,20 +2436,20 @@ class EpisodeProtocol:
             command = ["test", "-d", path]
         return (await sandbox.exec(command, identity=Identity.AGENT)).ok
 
-    async def _verify(self, task: Task, ctx: EpisodeContext, sandbox: Sandbox) -> dict[str, float]:
-        """Score the episode using the task's own tests.
+    async def _verify(
+        self, task: Task, ctx: EpisodeContext, sandbox: Sandbox, *, trajectory: Path | None = None
+    ) -> dict[str, float]:
+        """Score the episode using the task's own tests, with ``trajectory``, or else the
+        episode's, where there is one.
 
         A crash or malformed output here is a task defect, reported as ``task_error``:
         deliberately distinguishable from an agent that simply scored zero.
         """
-        trajectory = ctx.run_dir / "trajectory.json"
+        if trajectory is None:
+            episode = ctx.run_dir / "trajectory.json"
+            trajectory = episode if episode.is_file() else None
         reward, _ = await self._score(
-            task,
-            ctx,
-            sandbox,
-            Stage.TESTS,
-            ctx.run_dir,
-            trajectory=trajectory if trajectory.is_file() else None,
+            task, ctx, sandbox, Stage.TESTS, ctx.run_dir, trajectory=trajectory
         )
         return {"reward": reward}
 
@@ -2646,6 +2741,13 @@ class EpisodeProtocol:
     ) -> None:
         if ctx.solver_evidence_captured:
             return
+        await self._capture_agent_logs(ctx, logs)
+        await self._collect_artifacts(ctx, sandbox, ctx.artifacts, viewed)
+        ctx.solver_evidence_captured = True
+
+    async def _capture_agent_logs(self, ctx: EpisodeContext, logs: LogMirror | None) -> None:
+        """Copy the Harness's logs one last time, redacted, and convert the agent's
+        trajectory from them, once it has started."""
         logger = logging.getLogger("orbit.execution")
         # The harness's own logs, in their own place. What the agent produced and how the
         # harness went about producing it are different questions with different owners:
@@ -2671,9 +2773,6 @@ class EpisodeProtocol:
 
         if ctx.agent_started and not ctx.trajectory_written:
             self._parse_harness_trajectory(ctx, collection_failed=collection_failed)
-
-        await self._collect_artifacts(ctx, sandbox, ctx.artifacts, viewed)
-        ctx.solver_evidence_captured = True
 
     async def _viewing(
         self,
@@ -3603,6 +3702,41 @@ def _apart(above: str, below: str) -> str:
     return above + "\n" * max(0, 2 - ending) + below
 
 
+def _terms(rounds: int | Literal["unlimited"], seconds: float | None) -> str:
+    """The terms of the agent's work below its instruction: that ending its turn submits
+    it, what ``rounds`` validation rounds give it, and its time, ``seconds`` where limited,
+    and what is scored if that time runs out."""
+    free = ROUNDS_FREE if seconds is not None else ""
+    if not rounds:
+        sentences = [SUBMITTED_FINAL]
+    elif rounds == "unlimited":
+        sentences = [UNLIMITED_ROUNDS.format(free=free)]
+    else:
+        many = rounds > 1
+        sentences = [
+            SUBMITTED,
+            COUNTED_ROUNDS.format(
+                first=f"Your first {rounds} submissions" if many else "Your first submission",
+                are="are" if many else "is",
+                rounds="validation rounds" if many else "a validation round",
+                each="each is" if many else "it is",
+                free=free,
+                them="them" if many else "it",
+            ),
+        ]
+    if seconds is None:
+        return " ".join(sentences) + "\n"
+    minutes = _minutes(seconds)
+    if not rounds:
+        return " ".join([TIME_LIMIT.format(minutes=minutes), *sentences, TIME_OUT]) + "\n"
+    unlimited = rounds == "unlimited"
+    out = TIME_OUT_SUBMITTED.format(
+        when="When your time runs out" if unlimited else "If your time runs out first",
+        instead="" if unlimited else " instead",
+    )
+    return " ".join([TIME_SHARED.format(minutes=minutes), *sentences, out]) + "\n"
+
+
 def _round_prompt(
     record: ValidationRound,
     rounds: int | None,
@@ -3611,11 +3745,12 @@ def _round_prompt(
     seconds_left: float | None,
 ) -> str:
     """The prompt that gives the agent one validation round's result: framework-owned and
-    minimal, which round it was, of how many where they are counted, and its reward, or that
+    minimal, which round it was, of how many where they are counted, and its score, or that
     it has none and why, the feedback of the stage that validates verbatim, if it wrote any,
-    and the rounds left and the time the agent has left, each where it is limited."""
+    and the rounds left, where they are counted, or that the next submission is final, and
+    the time the agent has left, where it is limited."""
     result = (
-        f"reward {record.reward:.2f}"
+        f"score {record.reward:.2f}"
         if record.reward is not None
         else f"no score ({record.status.value})"
     )
@@ -3623,9 +3758,9 @@ def _round_prompt(
     lines = [f"Validation round {record.index}{counted}: {result}."]
     if feedback is not None:
         lines += ["", "Feedback:", "<feedback>", feedback.rstrip("\n"), "</feedback>"]
-    last = [] if left is None else [f"Validation rounds left: {left or 'none'}."]
+    last = [] if left is None else [f"Validation rounds left: {left}." if left else LAST_ROUND]
     if seconds_left is not None:
-        last.append(TIME_LEFT_NOTE.format(minutes=_minutes(seconds_left)))
+        last.append(TIME_LEFT.format(minutes=_minutes(seconds_left)))
     if last:
         lines += ["", " ".join(last)]
     return "\n".join(lines)

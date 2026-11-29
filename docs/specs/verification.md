@@ -154,7 +154,8 @@ structured-response or rubric-scoring mode.
 `Trajectory`, or `None` where the episode recorded none, as when its agent never started. An
 oracle's, as in calibration, holds the instruction and its final message, its agent named
 `oracle`. A validation round receives the trajectory up to the turn that ended, `tests/` all
-of it, and `orbit reverify` its source episode's.
+of it, or up to the agent's last submission where it scores that one, and `orbit reverify`
+its source episode's.
 
 A `Trajectory` holds the ATIF v1.8 `document` and `incomplete`, which names why it is
 incomplete (`agent_interrupted`, `collection_failed` or `conversion_failed`) and is

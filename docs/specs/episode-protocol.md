@@ -97,13 +97,16 @@ instruction. The framework composes this text, so every Harness receives it alik
 Harness setting that adds to its program's system prompt. Later prompts, the oracle and the
 verifier's `instruction.md` never carry the prefix or suffix.
 
-Below that text, the first prompt of an autonomous Harness states the agent's time
-limit in minutes and that the work is scored as it is when it runs out, where its time is
-limited, and the machine the agent has, as its Sandbox was given it rather than as the Task
-asked: its CPUs, memory, disk limit and GPUs, since tools in a container, such as `nproc`
-and `nvidia-smi`, may report the Host's. It says nothing of how, where or when the work is
-verified: the agent could game what it is told, so what the agent needs to know of it is the
-instruction's. For a Sandbox of several [nodes](task-authoring.md#nodes) it states each
+Below that text, the first prompt of an autonomous Harness states the terms of the agent's
+work: that ending its turn submits it, as final where no [validation
+round](#validation-rounds) follows, what each round gives it where it has rounds, and, where
+its time is limited, the time limit in minutes and what is scored if it runs out, the work
+as it is then or, once the agent has submitted for a round, its latest submission. Then it
+states the machine the agent has, as its Sandbox was given it rather than as the Task asked:
+its CPUs, memory, disk limit and GPUs, since tools in a container, such as `nproc` and
+`nvidia-smi`, may report the Host's. It says nothing of what the work is checked against,
+how or where: the agent could game what it is told, so what the agent needs to know of it is
+the instruction's. For a Sandbox of several [nodes](task-authoring.md#nodes) it states each
 node's, names the nodes, and says that `ssh` reaches them and that `/shared` is one
 directory they all see.
 
@@ -240,8 +243,8 @@ saves snapshots and serves its verifier too, which selection chooses for both, a
 snapshot it keeps is the one its verifier booted from. It cannot be kept, since saving the
 snapshot stops it, and a kept verifier needs the snapshot kept, since it runs on it; a Run
 asking otherwise is refused before anything is prepared.
-With validation rounds, retention concerns the last solver and the verifier that scores
-the final state.
+With validation rounds, retention concerns the last solver, or the one booted from the
+agent's last submission where `tests/` scores that, and the verifier that scores it.
 No solver of an episode with rounds is kept running: each after the first runs on a
 round's snapshot, which is never kept, and `snapshot` keeps the last one's disk. A setting
 whose effective policy would keep such a solver running, `keep` for the solver, or for the
@@ -269,10 +272,17 @@ snapshots it stacks in a row ends the rounds there, and the turn after the last 
 save for is the last. Only the evaluated agent receives rounds; the oracle never does. A
 turn ends when the Harness's program finishes normally, exiting zero with no limit, timeout
 or failure, so the agent submits by ending its turn and needs no command in the Sandbox to
-do it, and any Harness that resumes its session can take part. A turn that anything else
-ends, or that leaves none of the agent's time, is the last, and its state is verified as any
-stopped agent's is, but for one its Sandbox's deadline cuts, which [moves](#moves) and goes
-on. Each round, whatever the verification mode:
+do it, and any Harness that resumes its session can take part. A turn that ends so but
+leaves none of the agent's time is the last, its state the final submission. A turn that
+anything else ends, its time, a Gateway limit or its program's failure, is the last too, but
+for one its Sandbox's deadline cuts, which [moves](#moves) and goes on, and what it changed
+is no submission: `tests/` scores the agent's last submission, in a solver booted from the
+snapshot the last round saved, as a round's next solver is, so it sees no process the agent
+or setup left running, with the trajectory up to that submission, which the round converted.
+Before any round there is none, and the state the agent stopped in is scored. The cut turn's
+logs and trajectory stay the episode's evidence, and its solver is destroyed whatever the
+Run's retention. Only work the agent submitted counts, so an edit its time cuts short never
+costs it a state it validated. Each round, whatever the verification mode:
 
 1. copies the agent's logs, as the final copy does, converts its trajectory of the turns
    so far into the round's directory, and, under separate verification, captures the
@@ -280,7 +290,9 @@ on. Each round, whatever the verification mode:
 2. sanitizes the solver as for retention, the credential files every Harness declares
    included, and saves it as a snapshot, which stops it and every process in it, under the
    framework bound the save for a snapshot verifier has; once the save succeeds, the
-   previous round's snapshot is released, so at most one round's snapshot exists at a time;
+   previous round's snapshot is released, so at most one round's snapshot exists at a time,
+   and this one, the agent's last submission, is kept through moves until a later round
+   saves or the episode ends;
 3. runs `validation/`, or else `tests/`, with that trajectory, in the round's verifier, a
    new Sandbox that the verifier of validation rounds, `[verifier.validation]` over
    `[verifier]`, places: shared, booted from the snapshot with the solver's resources and no
@@ -311,13 +323,18 @@ again, is recorded with its failure and given
 to the agent as unscored, and the episode goes on; a save or boot that fails ends the
 episode without a score, as a failed save for a snapshot verifier does.
 
-The prompts are framework-owned and minimal. The first states the agent's time limit below
-the instruction, as for every episode. Each round's prompt gives which round it was, of how
-many where they are counted, and its reward, or that it has none and why, the
-[feedback](verification.md#feedback) of the stage that validated verbatim, if it wrote any,
-the rounds left, where they are counted, as a Provider that caps its saves counts unlimited
-ones, and, where the agent's time is limited, the time left. Neither says what ending a turn
-does or what scores the final state: what rounds are for is the instruction's to say.
+The prompts are framework-owned and minimal, and only the framework knows what they state:
+how many rounds a Run gives a Task and what a cut turn scores. The first states the terms
+below the instruction, as for every episode ([Agent or oracle](#agent-or-oracle)): that
+ending a turn submits the work, that the first `N` submissions, or each where rounds are
+unlimited, are validation rounds whose score and feedback the agent is resumed with, that
+the one after them is final, and what is scored if its time runs out. Each round's prompt
+gives which round it was, of how many where they are counted, and its score, or that it has
+none and why, the [feedback](verification.md#feedback) of the stage that validated verbatim,
+if it wrote any, the rounds left where they are counted, as a Provider that caps its saves
+counts unlimited ones, or that the next submission is final, and, where the agent's time is
+limited, the time left. Neither says what the work is checked against: that is the
+instruction's to say, if anything.
 
 Rounds need what each step does: a Harness with native resume, since every turn after the
 first resumes the session, and a leaf that saves as many snapshots in a row as the solver
@@ -342,7 +359,8 @@ solver moves, so that an episode can be longer than any one Sandbox lasts.
    for retention and saved as a snapshot, which stops it and every process in it.
 2. A solver boots from the snapshot where its Provider holds it, with the solver's resources
    and network, without running setup again, as the next turn's solver of a round boots, and
-   the snapshot is released once the next save succeeds.
+   the snapshot is released once the next save succeeds; the agent's last submission, a
+   round's snapshot, stays.
 3. The Harness resumes the session the cut run left with a framework prompt, neutral as the
    rounds' are: the work was interrupted and moved to another machine, the files are as the
    agent left them, every process and any command in progress was stopped, and the time
@@ -384,9 +402,12 @@ records keep out still. A new process continues the same episode from the record
 directory: it boots the solver from the snapshot without setup, owns the snapshot as a
 move's, goes on with the cut turn as a move does, or begins the next, or verifies, then with
 the rounds still to come and verification, and its result, RunLock and trajectory describe
-the whole episode. A move before a verifier hands off the same way, and the new process
-begins with that round or the episode's verification; one that would still not last the
-verifier ends the episode with the Provider's error.
+the whole episode. The record carries only the snapshot that process boots from: one a round
+handed off is the agent's last submission, while after a move's hand-off the submission
+before it stays behind, so a turn cut later is scored as the agent stopped. A move before a
+verifier hands off the same way, and the new process begins with that round or the episode's
+verification; one that would still not last the verifier ends the episode with the
+Provider's error.
 
 The result records each solver Sandbox the agent worked in as a
 [segment](trace.md#result-and-run-status), the agent's phase that a move cut as `moved`, and

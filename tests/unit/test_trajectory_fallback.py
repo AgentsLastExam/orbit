@@ -59,10 +59,12 @@ def test_conversion_failure_keeps_a_minimal_trajectory_and_the_native_logs(
 
     assert ctx.trajectory_written
     trajectory = json.loads((tmp_path / "trajectory.json").read_text())
-    # The first prompt as it was sent, with the time stated below the instruction.
+    # The first prompt as it was sent, with the terms stated below the instruction.
     assert [step["message"] for step in trajectory["steps"]] == [
-        "Write the report.\n\n---\n\nYour time limit is 30 minutes. If it runs out, your work "
-        "is scored as it is then.\n",
+        "Write the report.\n\n---\n\nYour time limit is 30 minutes. Ending your turn submits "
+        "your work as final: it is scored as you leave it, and you cannot change it afterwards. "
+        "If your time runs out first, you are stopped at once and your work is scored as it is "
+        "at that moment.\n",
         "Report written.",
     ]
     orbit = trajectory["extra"]["orbit"]

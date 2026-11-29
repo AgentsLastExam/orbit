@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from orbit.core.config import RunTimeouts
 from orbit.core.sandbox import Provider
 from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import Status
@@ -140,7 +141,7 @@ def _check(result: Any, rounds: int = 2, *, shown: bool = False) -> None:
     assert verification["lines"] == [
         INSTRUCTION.strip(),
         *(
-            f"Validation round {index} of {rounds}: reward {score:.2f}."
+            f"Validation round {index} of {rounds}: score {score:.2f}."
             for index, score in enumerate(scores, start=1)
         ),
     ]
@@ -228,6 +229,53 @@ async def test_an_agent_improves_over_rounds_whose_snapshots_docker_flattens(
     _check(result)
     # Each round's save, and the final one a snapshot verifier boots from.
     assert layers == [1] * (2 + (mode == "snapshot"))
+
+
+class OutlastsItsSecondTurn(ScriptedCliHarness):
+    """The scripted CLI, whose second turn writes its line of work and then outlasts the
+    agent's time."""
+
+    async def prepare_command(  # type: ignore[no-untyped-def]
+        self, prompt_path, sandbox, session, *, native_session_id
+    ):
+        scripted = await super().prepare_command(
+            prompt_path, sandbox, session, native_session_id=native_session_id
+        )
+        *body, last = scripted.script.splitlines()
+        script = "\n".join([*body, 'if [ "$turn" -ge 2 ]; then sleep 300; fi', last])
+        return replace(scripted, script=script)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["shared", "separate", "snapshot"])
+async def test_a_turn_the_agents_time_cuts_scores_its_last_submission_in_docker(
+    tmp_path: Path, mode: str
+) -> None:
+    """tests/ scores the state round 1 saved, in a container booted from its snapshot, with
+    the trajectory up to it: never the line the cut turn wrote."""
+    root = _task(tmp_path / f"rounds-cut-{mode}", mode)
+    task = load_tasks(root)[0]
+    resolve_task_variables([task], oracle=False, protected={})
+    result = await run_episode(
+        task,
+        EpisodeProtocol(
+            OutlastsItsSecondTurn(), validation_rounds=2, timeouts=RunTimeouts(agent=60.0)
+        ),
+        provider_registry(DockerProvider()),
+        run_dir=tmp_path / "runs",
+    )
+    assert result.verdict.status is Status.TIMEOUT, result.verdict.failure
+    assert [(item.index, item.reward) for item in result.record.validation_rounds] == [(1, 0.33)]
+    assert result.verdict.rewards == {"reward": 0.33}
+    verification = json.loads((result.run_dir / "verification.json").read_text())
+    assert len(verification["lines"]) == 1
+    # The trajectory up to the submission holds the instruction alone; the episode's has the
+    # cut turn's prompt too.
+    assert verification["prompts"] == 1
+    trajectory = AtifTrajectory.model_validate_json(
+        (result.run_dir / "trajectory.json").read_text()
+    )
+    assert sum(step.source == "user" for step in trajectory.steps) == 2
 
 
 @pytest.mark.asyncio

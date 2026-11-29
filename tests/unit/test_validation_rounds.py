@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 from tests.support import (
+    ROUNDS_WORK,
     MemoryProvider,
     MemorySandbox,
     RoundsProvider,
@@ -72,15 +73,26 @@ from orbit.run.tasksets.manifest import ManifestTask, load_tasks
 
 pytestmark = pytest.mark.unit
 
-#: What the first prompt says below the instruction, of the Task's ten minutes, and what each
-#: round's prompt says last of what is left of them, when no time passes.
-_TIME = "Your time limit is 10 minutes. If it runs out, your work is scored as it is then."
-_TIME_LEFT = "Time left: 10 minutes. If it runs out, your work is scored as it is then."
+#: What the first prompt says below the instruction of the Task's ten minutes and two
+#: validation rounds, and what each round's prompt says last of what is left of that time,
+#: when no time passes.
+_TERMS = (
+    "Your time limit is 10 minutes for all your turns together. Ending your turn submits your "
+    "work. Your first 2 submissions are validation rounds: each is checked, and you are then "
+    "resumed with its score and any feedback, to improve your work; the checks do not use "
+    "your time. Your submission after them is final: it is scored as you leave it, and you "
+    "cannot change it afterwards. If your time runs out first, you are stopped at once and "
+    "your latest submission is scored instead, without anything you changed after it; if you "
+    "have not submitted yet, your work is scored as it is at that moment."
+)
+_TIME_LEFT = "Time left: 10 minutes."
+#: What a round's prompt says where no round follows it.
+_LAST = "No validation rounds are left: your next submission is final."
 
 
-def _left(rounds: str) -> str:
+def _left(rounds: int) -> str:
     """The last line of a round's prompt with ``rounds`` left and no time passed."""
-    return f"Validation rounds left: {rounds}. {_TIME_LEFT}"
+    return f"{f'Validation rounds left: {rounds}.' if rounds else _LAST} {_TIME_LEFT}"
 
 
 IMAGE = PreparedTaskImage(
@@ -190,12 +202,13 @@ async def test_n_rounds_give_n_validations_and_n_plus_one_turns_then_tests_once(
 
 
 @pytest.mark.asyncio
-async def test_the_prompts_state_the_time_alone_and_show_validation_never_tests(
+async def test_the_prompts_state_the_terms_and_show_validation_never_tests(
     tmp_path: Path, verifiers: Verifiers
 ) -> None:
-    """Below the instruction only the agent's time; each round's prompt is which round of
-    how many it was, its reward, the feedback, and the rounds and time left. How the work is
-    verified and what scores the final state are the instruction's to say."""
+    """Below the instruction the terms of the agent's work: that ending its turn submits it,
+    what its rounds give it, its time and what is scored if it runs out; each round's prompt
+    is which round of how many it was, its score, the feedback, and the rounds and time
+    left. How the work is checked is the instruction's to say, if anything."""
     harness = TurnsHarness()
     task = _task(tmp_path, rounds=2)
     result = await _run(tmp_path, RoundsProvider(), task, harness)
@@ -203,23 +216,22 @@ async def test_the_prompts_state_the_time_alone_and_show_validation_never_tests(
 
     first, second, third = harness.prompts
     # The instruction stays verbatim above what the framework states.
-    assert first.startswith(task.spec.instruction + "\n\n---\n\n" + _TIME + "\n")
+    assert first.startswith(task.spec.instruction + "\n\n---\n\n" + _TERMS + "\n")
     for prompt in harness.prompts:
-        for unsaid in ("validation set", "test set", "survive", "process", "turn"):
+        for unsaid in ("validation set", "test set", "survive", "process", "snapshot"):
             assert unsaid not in prompt.removeprefix(task.spec.instruction).lower()
-    assert "round" not in first.removeprefix(task.spec.instruction).lower()
     assert second.splitlines() == [
-        "Validation round 1 of 2: reward 0.33.",
+        "Validation round 1 of 2: score 0.33.",
         "",
         "Feedback:",
         "<feedback>",
         "1 lines; write more",
         "</feedback>",
         "",
-        _left("1"),
+        _left(1),
     ]
-    assert third.splitlines()[0] == "Validation round 2 of 2: reward 0.67."
-    assert third.splitlines()[-1] == _left("none")
+    assert third.splitlines()[0] == "Validation round 2 of 2: score 0.67."
+    assert third.splitlines()[-1] == _left(0)
     # What tests/ says never reaches the agent.
     assert not any("hidden test detail" in prompt for prompt in harness.prompts)
 
@@ -234,6 +246,64 @@ async def test_the_prompts_state_the_time_alone_and_show_validation_never_tests(
         1,
         2,
     ]
+
+
+_FINAL = "it is scored as you leave it, and you cannot change it afterwards."
+_CHECKED = "checked, and you are then resumed with its score and any feedback, to improve your work"
+_CUT = (
+    "you are stopped at once and your latest submission is scored{}, without anything you "
+    "changed after it; if you have not submitted yet, your work is scored as it is at that "
+    "moment."
+)
+
+
+@pytest.mark.parametrize(
+    ("rounds", "seconds", "terms"),
+    [
+        (
+            0,
+            600,
+            f"Your time limit is 10 minutes. Ending your turn submits your work as final: {_FINAL} "
+            "If your time runs out first, you are stopped at once and your work is scored as it "
+            "is at that moment.",
+        ),
+        (
+            1,
+            600,
+            "Your time limit is 10 minutes for all your turns together. Ending your turn submits "
+            f"your work. Your first submission is a validation round: it is {_CHECKED}; the "
+            f"checks do not use your time. Your submission after it is final: {_FINAL} If your "
+            f"time runs out first, {_CUT.format(' instead')}",
+        ),
+        (
+            "unlimited",
+            600,
+            "Your time limit is 10 minutes for all your turns together. Ending your turn submits "
+            f"your work, and each submission is a validation round: it is {_CHECKED}; the checks "
+            f"do not use your time. When your time runs out, {_CUT.format('')}",
+        ),
+        (0, None, f"Ending your turn submits your work as final: {_FINAL}"),
+        (
+            2,
+            None,
+            "Ending your turn submits your work. Your first 2 submissions are validation rounds: "
+            f"each is {_CHECKED}. Your submission after them is final: {_FINAL}",
+        ),
+        (
+            "unlimited",
+            None,
+            "Ending your turn submits your work, and each submission is a validation round: it "
+            f"is {_CHECKED}.",
+        ),
+    ],
+    ids=["no-rounds", "one-round", "unlimited-rounds", "no-time", "rounds-no-time", "neither"],
+)
+def test_the_terms_below_the_instruction_follow_its_rounds_and_time(
+    rounds: int | str, seconds: float | None, terms: str
+) -> None:
+    """What ending a turn does, what the rounds give the agent, and its time where limited,
+    with what is scored if it runs out: the latest submission once there is one."""
+    assert episode_protocol._terms(rounds, seconds) == terms + "\n"  # type: ignore[arg-type]
 
 
 LIMITS = (
@@ -328,7 +398,7 @@ async def test_the_first_prompt_states_the_machine_its_solver_was_given(
     result = await _run(tmp_path, _Giving(**given), task, harness)
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     first, second = harness.prompts
-    assert first.endswith(f"{_TIME}\n{machine}\n")
+    assert first.endswith(f"is at that moment.\n{machine}\n")
     assert machine not in second
     trajectory = AtifTrajectory.model_validate_json(
         (result.run_dir / "trajectory.json").read_text()
@@ -362,7 +432,7 @@ async def test_each_turn_has_what_is_left_of_the_agents_time(
     # Each round's prompt says what is left.
     assert [prompt.splitlines()[-1].partition(" minutes")[0] for prompt in harness.prompts[1:]] == [
         "Validation rounds left: 1. Time left: 9",
-        "Validation rounds left: none. Time left: 8",
+        f"{_LAST} Time left: 8",
     ]
 
 
@@ -392,14 +462,14 @@ async def test_an_agent_whose_time_is_unlimited_runs_without_a_limit_and_is_told
     first, second = harness.prompts
     assert "time limit" not in first.lower() and "time left" not in second.lower()
     assert second.splitlines() == [
-        "Validation round 1 of 1: reward 0.33.",
+        "Validation round 1 of 1: score 0.33.",
         "",
         "Feedback:",
         "<feedback>",
         "1 lines; write more",
         "</feedback>",
         "",
-        "Validation rounds left: none.",
+        _LAST,
     ]
     # Its progress names no limit.
     assert "agent_sec" not in json.loads((result.run_dir / "progress.json").read_text())
@@ -454,14 +524,14 @@ async def test_unlimited_rounds_end_where_the_solvers_provider_saves_no_more(
     assert [item.index for item in result.record.validation_rounds] == [1, 2, 3]
     assert len(harness.prompts) == 4
     assert [prompt.splitlines()[0] for prompt in harness.prompts[1:]] == [
-        "Validation round 1: reward 0.33.",
-        "Validation round 2: reward 0.67.",
-        "Validation round 3: reward 1.00.",
+        "Validation round 1: score 0.33.",
+        "Validation round 2: score 0.67.",
+        "Validation round 3: score 1.00.",
     ]
     assert [prompt.splitlines()[-1].partition(" Time")[0] for prompt in harness.prompts[1:]] == [
         "Validation rounds left: 2.",
         "Validation rounds left: 1.",
-        "Validation rounds left: none.",
+        _LAST,
     ]
     assert result.lock is not None and result.lock.validation_rounds == "unlimited"
 
@@ -476,7 +546,7 @@ async def test_unlimited_rounds_go_on_until_the_agents_time_runs_out(
     result = await _unlimited(tmp_path, RoundsProvider(), harness)
     assert result.verdict.status is Status.TIMEOUT, result.verdict.failure
     assert [item.index for item in result.record.validation_rounds] == [1, 2, 3]
-    assert harness.prompts[1].splitlines()[0] == "Validation round 1: reward 0.33."
+    assert harness.prompts[1].splitlines()[0] == "Validation round 1: score 0.33."
     assert all("rounds left" not in prompt for prompt in harness.prompts)
     assert all(prompt.splitlines()[-1] == _TIME_LEFT for prompt in harness.prompts[1:])
 
@@ -502,17 +572,58 @@ def test_a_run_whose_agent_nothing_limits_is_refused() -> None:
         (AgentError("the agent failed"), Status.AGENT_ERROR),
     ],
 )
-async def test_a_turn_that_did_not_end_normally_is_the_last(
+async def test_a_turn_that_did_not_end_by_itself_is_the_last_and_its_last_submission_is_scored(
     tmp_path: Path, verifiers: Verifiers, stop: Exception, status: Status
 ) -> None:
+    """tests/ scores the state the last round saved, in a solver booted from its snapshot,
+    with the trajectory up to it; the cut turn's work is not scored."""
     provider, harness = RoundsProvider(), TurnsHarness(stops={2: stop})
     result = await _run(tmp_path, provider, _task(tmp_path, rounds=3), harness)
-    # Two turns and one round; its state is still scored, as any stopped agent's is.
+    # Two turns and one round; the second turn's line, which would score 0.67, is not.
     assert result.verdict.status is status
     assert len(harness.prompts) == 2
     assert [item.index for item in result.record.validation_rounds] == [1]
-    assert result.record.rewards == {"reward": 0.67}
-    assert [stage for stage, _ in verifiers.runs][-1] == "/opt/orbit/tests"
+    assert result.record.rewards == {"reward": 0.33}
+    stage, scored = verifiers.runs[-1]
+    assert stage == "/opt/orbit/tests" and scored not in harness.sandboxes
+    solvers = {sandbox.sandbox_id: sandbox for sandbox in provider.sandboxes}
+    cut = solvers[harness.sandboxes[-1]]
+    assert solvers[scored].request.snapshot == cut.request.snapshot is not None
+    given = solvers[scored].files["/opt/orbit/tests/trajectory.json"]
+    assert given == (result.run_dir / "validation/1/trajectory.json").read_bytes()
+    # The episode's trajectory still has the cut turn.
+    episode = AtifTrajectory.model_validate_json((result.run_dir / "trajectory.json").read_text())
+    assert [step.message for step in episode.steps if step.source == "user"] == harness.prompts
+    assert any(
+        record.get("message", "").startswith("the agent's last turn did not end by itself")
+        for record in _trace(result)
+    )
+    assert provider.snapshots == {}
+    assert all(sandbox.destroyed for sandbox in provider.sandboxes)
+
+
+@pytest.mark.asyncio
+async def test_retention_keeps_the_last_submission_that_was_scored_never_the_cut_turn(
+    tmp_path: Path, verifiers: Verifiers
+) -> None:
+    provider = RoundsProvider()
+    harness = TurnsHarness(stops={2: AgentError("the agent failed")})
+    result = await _run(tmp_path, provider, _task(tmp_path, rounds=3), harness, solver="snapshot")
+    assert result.verdict.status is Status.AGENT_ERROR
+    assert [files[ROUNDS_WORK] for files in provider.snapshots.values()] == [b"line\n"]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_cut_before_any_submission_is_scored_as_it_stopped(
+    tmp_path: Path, verifiers: Verifiers
+) -> None:
+    provider = RoundsProvider()
+    harness = TurnsHarness(stops={1: PhaseTimeoutError("agent", 600)})
+    result = await _run(tmp_path, provider, _task(tmp_path, rounds=3), harness)
+    assert result.verdict.status is Status.TIMEOUT
+    assert result.record.validation_rounds == ()
+    assert result.record.rewards == {"reward": 0.33}
+    assert verifiers.runs[-1] == ("/opt/orbit/tests", harness.sandboxes[0])
     assert provider.snapshots == {}
     assert all(sandbox.destroyed for sandbox in provider.sandboxes)
 
@@ -637,7 +748,7 @@ async def test_a_round_without_a_score_is_reported_as_such_and_the_loop_goes_on(
     assert harness.prompts[1].splitlines() == [
         "Validation round 1 of 2: no score (task_error).",
         "",
-        _left("1"),
+        _left(1),
     ]
     assert len(harness.prompts) == 3
     # The failed round leaves the episode's own failure phase alone.
@@ -908,15 +1019,15 @@ async def test_without_validation_tests_validates_each_round_as_a_copy_of_it_wou
 
     first, second, third = harness.prompts
     # The prompts read as they do where validation/ validates.
-    assert first.removeprefix(task.spec.instruction).startswith("\n\n---\n\n" + _TIME + "\n")
+    assert first.removeprefix(task.spec.instruction).startswith("\n\n---\n\n" + _TERMS + "\n")
     assert second.splitlines()[:5] == [
-        "Validation round 1 of 2: reward 0.33.",
+        "Validation round 1 of 2: score 0.33.",
         "",
         "Feedback:",
         "<feedback>",
         "hidden test detail",
     ]
-    assert third.splitlines()[0] == "Validation round 2 of 2: reward 0.67."
+    assert third.splitlines()[0] == "Validation round 2 of 2: score 0.67."
 
     # The RunLock says the agent's rounds were the test set's.
     assert result.lock is not None
@@ -1595,19 +1706,22 @@ async def test_a_later_turn_that_cannot_start_in_what_the_agent_left_is_its_stop
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [1, 2])
 async def test_a_turn_that_ended_after_a_gateway_limit_is_the_last(
-    tmp_path: Path, verifiers: Verifiers
+    tmp_path: Path, verifiers: Verifiers, refused: int
 ) -> None:
-    """It exited normally, but the Gateway had refused one of its calls: a budget stop."""
+    """It exited normally, but the Gateway had refused one of its calls: a budget stop, which
+    did not end by itself, so tests/ scores the last submission where there is one."""
     from orbit.run.gateway.session import LimitReached, SessionRegistry
 
     registry = SessionRegistry()
 
     class Limited(TurnsHarness):
         async def _turn(self, prompt: str, sandbox: Any, session: Any, timeout: float) -> Any:
-            opened = registry.resolve(session.token)
-            assert opened is not None
-            opened.refusal = LimitReached("max_model_calls", 1, 2)
+            if len(self.prompts) + 1 == refused:
+                opened = registry.resolve(session.token)
+                assert opened is not None
+                opened.refusal = LimitReached("max_model_calls", 1, 2)
             return await super()._turn(prompt, sandbox, session, timeout)
 
     harness = Limited()
@@ -1619,8 +1733,10 @@ async def test_a_turn_that_ended_after_a_gateway_limit_is_the_last(
         episode={"session_registry": registry},
     )
     assert result.verdict.status is Status.BUDGET_EXCEEDED, result.verdict.failure
-    assert len(harness.prompts) == 1
-    assert result.record.validation_rounds == ()
+    assert len(harness.prompts) == refused
+    assert len(result.record.validation_rounds) == refused - 1
+    # The state as it stopped, or round 1's submission, never the second turn's 0.67.
+    assert result.verdict.rewards == {"reward": 0.33}
 
 
 @pytest.mark.asyncio
