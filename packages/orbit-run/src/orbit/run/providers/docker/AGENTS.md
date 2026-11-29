@@ -815,7 +815,7 @@ no longer write to the root of a view of its own home. An overlay's options, whi
 each layer's mount point, must fit in one page: 60 layers of
 `/var/lib/docker/volumes/orbit-v-<12 hex>/_data` do. Several episodes on one daemon remove
 snapshot images while another lists them. A Docker engine in a gVisor Sandbox whose storage
-is an overlay view (g2, Docker 26.1.5, gVisor 0.1.4) showed again files its images' layers
+is an overlay view (Docker 26.1.5, gVisor 0.1.4) showed again files its images' layers
 had deleted, the view hiding their whiteouts, and failed to delete another (`Operation not
 permitted`).
 
