@@ -1,9 +1,13 @@
-"""Guest sessions and a host-initiated gateway tunnel for remote Linux containers."""
+"""Guest sessions and a host-initiated gateway tunnel for remote sandboxes, and the probe of
+whether such a sandbox's network reaches the internet (``handshakes``), which a Provider that
+seals it outside the sandbox waits on."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Protocol
@@ -19,39 +23,108 @@ from orbit.core.sandbox import (
     SandboxFile,
     SandboxRequest,
 )
+from orbit.core.taskspec import OperatingSystem
 from orbit.run import guestd
 from orbit.run.guestd.tunnel import Mux
 from orbit.run.process import end
 from orbit.run.providers import relay
-from orbit.run.transport import GuestClient
+from orbit.run.transport import GuestClient, TcpTransport
 
 PROXY_PORT = SANDBOX_GATEWAY_PORT + 1
+#: How long a tunnel's guestd connection may take to answer, its first request included.
+_GUESTD_TIMEOUT_SEC = 30
+#: A public TLS endpoint that tells an open network from a closed one, as (address, name):
+#: an address, so that telling needs no name resolution, and a name it serves.
+EGRESS_PROBE = ("1.1.1.1:443", "one.one.one.one")
+
+#: How many of a number of TLS handshakes with ``host:port``, naming ``name``, made at once
+#: from the sandbox, complete. A bare TCP connect cannot tell: under Daytona's
+#: ``networkBlockAll`` the platform accepts connections to ports 80 and 443 and passes
+#: nothing on. Several at once, each a connection of its own, tell a network that lets some
+#: connections through and not others, as GCE's does while an opening takes effect.
+_HANDSHAKE = r"""
+import concurrent.futures, socket, ssl, sys
+host, _, port = sys.argv[1].rpartition(":")
+name, timeout, attempts = sys.argv[2], float(sys.argv[3]), int(sys.argv[4])
+context = ssl.create_default_context()
+context.check_hostname = False
+context.verify_mode = ssl.CERT_NONE
+
+
+def once(_):
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout) as raw:
+            with context.wrap_socket(raw, server_hostname=name):
+                return True
+    except OSError:
+        return False
+
+
+with concurrent.futures.ThreadPoolExecutor(attempts) as pool:
+    print(sum(pool.map(once, range(attempts))))
+"""
 
 
 class CommandChannel(Protocol):
+    """Runs a command in the sandbox as a session whose input and output the Host holds,
+    such as an SSH session."""
+
     async def argv(self, remote_command: str) -> list[str]: ...
 
 
+@dataclass(frozen=True)
+class GuestdEndpoint:
+    """Where the Host reaches a sandbox's guestd over TCP, such as a forwarded port, and the
+    sandbox's framework token every connection there presents."""
+
+    host: str
+    port: int
+    token: str
+
+
+@dataclass
+class _Pipe:
+    """One connection that carries the tunnel into the sandbox: an SSH session's ``process``
+    running ``tunnel.py``, or, without one, a guestd connection given to the tunnel."""
+
+    reader: asyncio.StreamReader
+    writer: asyncio.StreamWriter
+    process: asyncio.subprocess.Process | None = None
+
+    async def end(self) -> None:
+        """Close the Host's side; the sandbox's end exits once it reads that."""
+        if self.process is not None:
+            await end(self.process)
+            return
+        self.writer.close()
+        with contextlib.suppress(OSError):
+            await self.writer.wait_closed()
+
+    async def said(self) -> str:
+        """What the sandbox's end wrote of itself once it ended: an SSH session's stderr."""
+        if self.process is None or self.process.stderr is None:
+            return ""
+        return (await self.process.stderr.read()).decode("utf-8", "replace").strip()
+
+
 class GatewayTunnel:
-    """The Host end of the stream tunnel; reconnects if its SSH session drops."""
+    """The Host end of the stream tunnel. Its pipe into the sandbox is an SSH session that
+    runs ``tunnel.py`` (a ``CommandChannel``) or a guestd connection of its own (a
+    ``GuestdEndpoint``); it opens a new one when the pipe drops."""
 
     def __init__(
         self,
-        ssh: CommandChannel,
+        channel: CommandChannel | GuestdEndpoint,
         *,
         listeners: list[tuple[int, int]],
         targets: list[tuple[str, int]],
     ) -> None:
-        self._ssh = ssh
+        self._channel = channel
+        self._listeners = listeners
         self._targets = targets
-        self._command = "cd / && exec {} -I {} {}".format(
-            guestd.PYTHON["linux"],
-            "/opt/orbit/guestd/tunnel.py",
-            " ".join(f"--listen {port}:{target}" for port, target in listeners),
-        )
         self._closing = False
         self._first: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._process: asyncio.subprocess.Process | None = None
+        self._pipe: _Pipe | None = None
         self._task: asyncio.Task[None] | None = None
 
     async def start(self, timeout_sec: float = 120) -> None:
@@ -67,8 +140,8 @@ class GatewayTunnel:
         if self._first.done() and not self._first.cancelled():
             self._first.exception()  # mark retrieved
         try:
-            if self._process is not None:
-                await end(self._process)
+            if self._pipe is not None:
+                await self._pipe.end()
         finally:
             if self._task is not None:
                 self._task.cancel()
@@ -78,21 +151,27 @@ class GatewayTunnel:
         host, port = self._targets[index]
         return await asyncio.open_connection(host, port)
 
+    async def _open(self) -> _Pipe:
+        """A new pipe whose sandbox end listens for the tunnel's ports."""
+        if isinstance(self._channel, GuestdEndpoint):
+            return await _guestd_pipe(self._channel, self._listeners)
+        process = await asyncio.create_subprocess_exec(
+            *await self._channel.argv(_relay_command(self._listeners)),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert process.stdin is not None and process.stdout is not None
+        return _Pipe(process.stdout, process.stdin, process)
+
     async def _supervise(self) -> None:
         failures = 0
         detail = ""
         while not self._closing:
             ready = False
             try:
-                process = await asyncio.create_subprocess_exec(
-                    *await self._ssh.argv(self._command),
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                self._process = process
-                assert process.stdin is not None and process.stdout is not None
-                mux = Mux(process.stdout, process.stdin, dial=self._dial)
+                pipe = self._pipe = await self._open()
+                mux = Mux(pipe.reader, pipe.writer, dial=self._dial)
                 running = asyncio.ensure_future(mux.run())
                 try:
                     waiting = asyncio.ensure_future(mux.ready.wait())
@@ -108,9 +187,8 @@ class GatewayTunnel:
                         await running
                 finally:
                     running.cancel()
-                    await end(process)
-                    assert process.stderr is not None
-                    detail = (await process.stderr.read()).decode("utf-8", "replace").strip()
+                    await pipe.end()
+                    detail = await pipe.said()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -126,6 +204,33 @@ class GatewayTunnel:
                         )
                     return
             await asyncio.sleep(min(2**failures, 15))
+
+
+def _relay_command(listeners: list[tuple[int, int]]) -> str:
+    """How an SSH session runs the sandbox's end of the tunnel in a Linux sandbox."""
+    return "cd / && exec {} -I {} {}".format(
+        guestd.PYTHON["linux"],
+        "/opt/orbit/guestd/tunnel.py",
+        " ".join(f"--listen {port}:{target}" for port, target in listeners),
+    )
+
+
+async def _guestd_pipe(endpoint: GuestdEndpoint, listeners: list[tuple[int, int]]) -> _Pipe:
+    """A guestd connection of the tunnel's own, which its ``tunnel`` operation has made the
+    sandbox's end of the pipe; it answers once it listens on every port."""
+    transport = TcpTransport(endpoint.host, endpoint.port, token=endpoint.token)
+    try:
+        await transport.start(timeout_sec=_GUESTD_TIMEOUT_SEC)
+        await GuestClient(transport).call(
+            "tunnel",
+            {"listen": [[port, target] for port, target in listeners]},
+            timeout_sec=_GUESTD_TIMEOUT_SEC,
+        )
+        reader, writer = transport.detach()
+    except BaseException:
+        await transport.close()
+        raise
+    return _Pipe(reader, writer)
 
 
 def tunnel_plan(
@@ -255,3 +360,31 @@ class TunneledSandbox(Sandbox):
             for action in actions
         ]
         return await self._client.inject_input(payload)
+
+
+async def handshakes(
+    client: GuestClient,
+    operating_system: OperatingSystem = OperatingSystem.LINUX,
+    *,
+    attempts: int = 1,
+) -> int:
+    """How many of ``attempts`` TLS handshakes with a public host, made at once on the
+    framework's Python, complete: how open the sandbox's network is to the internet."""
+    address, name = EGRESS_PROBE
+    _, stdout, _, _ = await client.exec(
+        [
+            guestd.PYTHON[operating_system.value],
+            "-I",
+            "-c",
+            _HANDSHAKE,
+            address,
+            name,
+            "3",
+            str(attempts),
+        ],
+        timeout_sec=30,
+    )
+    try:
+        return int(stdout.strip())
+    except ValueError:
+        return 0

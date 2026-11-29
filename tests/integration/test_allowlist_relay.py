@@ -12,15 +12,21 @@ from pathlib import Path
 
 import pytest
 
-from orbit.core.sandbox import Identity, ImageRef, PreparedTaskImage, Provider, SandboxRequest
+from orbit.core.sandbox import Identity, PreparedTaskImage, Provider, SandboxRequest
 from orbit.core.taskspec import NetworkMode, NetworkPolicy, OperatingSystem, Resources
 from orbit.run.gateway.proxy import EgressProxy
 from orbit.run.gateway.session import GatewaySession, SessionRegistry
 from orbit.run.providers.docker import DockerProvider
-from orbit.run.providers.qemu import QemuProvider
 from orbit.run.task_images import prepare_task_image, resolve_image_kinds
 from orbit.run.tasksets.manifest import load_tasks
-from tests.support import CONTAINER_BASE, VM_BASE, VM_RESOURCES, prepare_reference
+from tests.support import (
+    CONTAINER_BASE,
+    VM_PROVIDERS,
+    VM_RESOURCES,
+    prepare_reference,
+    vm_base_image,
+    vm_provider,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.needs_docker]
 
@@ -120,7 +126,7 @@ async def _check_linux_desktop(
     mode, hosts, http_host, http_port, https_host, https_port = relayed.stdout.strip().split("|")
     assert (mode, http_host, https_host) == ("'manual'", "'127.0.0.1'", "'127.0.0.1'")
     assert http_port == https_port
-    assert hosts == f"['{host}', 'localhost', '127.0.0.1']"
+    assert hosts == str(list(dict.fromkeys([host, "localhost", "127.0.0.1"])))
     # The commands' variables name the same relay, with no token in them.
     assert variables.stdout.strip() == f"http://127.0.0.1:{https_port}"
     assert settings.stdout.strip() == "200", settings.stdout + settings.stderr
@@ -142,20 +148,32 @@ async def test_a_sealed_container_desktop_names_the_relay_in_its_gnome_settings(
     )
 
 
-@pytest.mark.needs_kvm
+#: The address each VM Provider's guest reaches the Host's Gateway at: QEMU's runner, or the
+#: guest's own loopback, where GCE's tunnel carries it.
+GATEWAY_HOST = {"qemu": "172.30.0.1", "gce": "127.0.0.1"}
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", VM_PROVIDERS)
 @pytest.mark.parametrize("policy", POLICIES)
 async def test_a_sealed_vm_desktop_names_the_relay_in_its_gnome_settings(
-    tmp_path: Path, write_repo: Callable[..., Path], docker_buildx: None, policy: NetworkPolicy
+    tmp_path: Path,
+    write_repo: Callable[..., Path],
+    docker_buildx: None,
+    request: pytest.FixtureRequest,
+    backend: str,
+    policy: NetworkPolicy,
 ) -> None:
-    task = write_repo(
-        tmp_path / "repo", config={"environment": {"image": VM_BASE}}, dockerfile=None
-    )
+    if backend == "qemu":
+        request.getfixturevalue("kvm_host")
+    provider, base = vm_provider(backend, tmp_path)
+    task = write_repo(tmp_path / "repo", config={"environment": {"image": base}}, dockerfile=None)
     tasks = load_tasks(task)
     await resolve_image_kinds(tasks)
-    provider = QemuProvider(overlay_dir=tmp_path / "overlays")
     image = await prepare_task_image(tasks[0], provider)
-    await _check_linux_desktop(provider, image, Resources(**VM_RESOURCES), "172.30.0.1", policy)
+    await _check_linux_desktop(
+        provider, image, Resources(**VM_RESOURCES), GATEWAY_HOST[backend], policy
+    )
 
 
 POWERSHELL = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"]
@@ -169,6 +187,20 @@ OWN_SETTINGS = (
 )
 
 
+#: The Windows base's browser, which takes its proxy from the account's settings, as every
+#: Windows browser does.
+EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+
+
+def _browse(url: str) -> list[str]:
+    """The page Edge shows for ``url``, headless, in a profile of its own."""
+    return [
+        *POWERSHELL,
+        f"& '{EDGE}' --headless --disable-gpu --no-first-run "
+        f"--user-data-dir=$env:TEMP\\orbit-edge --dump-dom {url} 2>$null | Out-String",
+    ]
+
+
 def _fetch(url: str) -> list[str]:
     """PowerShell 5.1's web client, which ignores the proxy variables, as a browser does."""
     return [
@@ -178,24 +210,22 @@ def _fetch(url: str) -> list[str]:
     ]
 
 
-@pytest.mark.needs_kvm
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", VM_PROVIDERS)
 @pytest.mark.parametrize("policy", POLICIES)
 async def test_a_sealed_windows_agent_reaches_its_list_through_the_system_proxy(
-    tmp_path: Path, policy: NetworkPolicy
+    tmp_path: Path, backend: str, policy: NetworkPolicy
 ) -> None:
-    disk = os.environ.get("ORBIT_TEST_WINDOWS_IMAGE")
-    if not disk or not Path(disk).is_file():
-        pytest.skip("set ORBIT_TEST_WINDOWS_IMAGE to an Orbit Windows base disk")
-    provider = QemuProvider(image=Path(disk), overlay_dir=tmp_path / "overlays")
+    provider, base = vm_provider(backend, tmp_path, windows=True)
+    user = os.environ.get("ORBIT_TEST_WINDOWS_USER", "user")
     settings = [*POWERSHELL, OWN_SETTINGS]
     async with _proxy(policy) as (proxy, token):
         request = SandboxRequest(
             episode_id=f"allowlist-{uuid.uuid4().hex[:8]}",
             os=OperatingSystem.WINDOWS,
-            user=os.environ.get("ORBIT_TEST_WINDOWS_USER", "user"),
+            user=user,
             sudo=False,
-            prepared_image=await provider.prepare_image(ImageRef(kind="vm", reference=disk)),
+            prepared_image=await vm_base_image(provider, base, windows=True, user=user),
             resources=Resources(cpus=2, memory_mb=8192),
             network=policy,
             proxy_url=proxy.url,
@@ -214,14 +244,20 @@ async def test_a_sealed_windows_agent_reaches_its_list_through_the_system_proxy(
             refused = await sandbox.exec(
                 _fetch("https://www.iana.org/"), identity=Identity.AGENT, timeout_sec=120
             )
+            browsed, browsed_refused = [
+                await sandbox.exec(_browse(url), identity=Identity.AGENT, timeout_sec=180)
+                for url in ("https://example.com/", "https://www.iana.org/")
+            ]
             await sandbox.open_egress()
             restored = await sandbox.exec(settings, identity=Identity.AGENT)
 
     enabled, server, bypass, _ = relayed.stdout.strip().split("|")
     assert (enabled, server.rpartition(":")[0]) == ("1", "127.0.0.1"), relayed.stdout
-    assert bypass == "172.30.0.1;localhost;127.0.0.1"
+    assert bypass == ";".join(dict.fromkeys([GATEWAY_HOST[backend], "localhost", "127.0.0.1"]))
     assert variables.stdout.strip() == f"http://{server}"
     assert allowed.stdout.strip() == "200", allowed.stdout + allowed.stderr
     assert "(403)" in refused.stdout, refused.stdout + refused.stderr
+    assert "Example Domain" in browsed.stdout, browsed.stdout[-1000:] + browsed.stderr[-1000:]
+    assert "Internet Assigned Numbers" not in browsed_refused.stdout, browsed_refused.stdout
     # The framework's phases run as the agent's account, so they get its own settings back.
     assert own.ok and restored.stdout == own.stdout

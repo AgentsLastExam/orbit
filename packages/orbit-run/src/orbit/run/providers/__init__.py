@@ -1,4 +1,4 @@
-"""Sandbox providers: local container, microVM, virtual machine and cloud container backends.
+"""Sandbox providers: local container, microVM and virtual machine backends, and cloud ones.
 
 A provider creates and destroys sandboxes, attaches a guest transport, applies the
 network policy, and declares its capability profiles. All in-sandbox operations go through
@@ -28,6 +28,7 @@ from orbit.core.config import (
     CLUSTER_PROVIDERS,
     ClusterProviderConfig,
     DockerProviderConfig,
+    GceProviderConfig,
     RunConfig,
     RunTimeouts,
     SandboxConfig,
@@ -75,6 +76,7 @@ RETAINING_PROVIDERS = (
     "docker",
     "firecracker",
     "qemu",
+    "gce",
     "daytona",
     "orchard",
     "slurm",
@@ -108,11 +110,13 @@ def leaf(
     *,
     docker: DockerProviderConfig = DockerProviderConfig(),
     cluster: ClusterProviderConfig | None = None,
+    gce: GceProviderConfig | None = None,
 ) -> Provider:
     """The leaf a provider id names: ``docker:<runtime>`` for each runtime Docker's table
-    holds, ``qemu``, ``firecracker``, ``orchard``, or a cluster's workload manager, ``slurm``,
-    ``pbs`` or ``lsf``. ``docker`` holds a Docker leaf's settings: the Host GPUs it may lease
-    and the margin it admits a shared one with; ``cluster``, the cluster's."""
+    holds, ``qemu``, ``firecracker``, ``orchard``, ``gce``, or a cluster's workload manager,
+    ``slurm``, ``pbs`` or ``lsf``. ``docker`` holds a Docker leaf's settings: the Host GPUs it
+    may lease and the margin it admits a shared one with; ``cluster``, the cluster's;
+    ``gce``, the Google Cloud project, zones and network GCE's Sandboxes live in."""
     if provider_id in CLUSTERS:
         from orbit.run.providers.cluster import ClusterProvider
 
@@ -142,6 +146,10 @@ def leaf(
         from orbit.run.providers.orchard import OrchardProvider
 
         return OrchardProvider()
+    elif provider_id == "gce":
+        from orbit.run.providers.gce import GceProvider
+
+        return GceProvider(gce or GceProviderConfig())
     raise ProviderCapabilityError(f"{provider_id!r} names no leaf")
 
 
@@ -351,7 +359,7 @@ class ProviderRegistry:
             return DaytonaProvider(settings.daytona)
         if provider_id in CLUSTERS:
             return leaf(provider_id, cluster=getattr(settings, provider_id))
-        return leaf(provider_id, docker=settings.docker)
+        return leaf(provider_id, docker=settings.docker, gce=settings.gce)
 
     async def select(
         self, tasks: Sequence[Task], *, solvers: bool = True, snapshots: bool = False
@@ -604,6 +612,10 @@ def provider_named(name: str, settings: SandboxConfig | None = None) -> Provider
         return leaf("docker:runc")
     if name in {"firecracker", "qemu", "orchard"}:
         return leaf(name)
+    if name == "gce":
+        # Its instances are listed in the project the configuration names, its snapshots
+        # from the records on this Host.
+        return leaf(name, gce=(settings or SandboxConfig()).gce)
     if name in CLUSTERS:
         # Its snapshots are listed from its cache, whatever the partitions.
         return leaf(name, cluster=getattr(settings or SandboxConfig(), name))

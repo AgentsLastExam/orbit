@@ -84,7 +84,13 @@ from orbit.run.providers.desktop import CONTAINER_VARIABLE, require_resolution
 from orbit.run.providers.docker import DockerProvider
 from orbit.run.providers.memory import WATCHER, GuestEvents, shm_mb
 from orbit.run.providers.privileges import set_and_prove_elevation
-from orbit.run.providers.tunnel import PROXY_PORT, GatewayTunnel, TunneledSandbox, tunnel_plan
+from orbit.run.providers.tunnel import (
+    PROXY_PORT,
+    GatewayTunnel,
+    TunneledSandbox,
+    handshakes,
+    tunnel_plan,
+)
 from orbit.run.sources import cache_root
 from orbit.run.transport import GuestClient, StdioTransport
 
@@ -119,8 +125,6 @@ _SSH_MINUTES = 60
 _START_TIMEOUT_SEC = 900
 #: How long a cancelled start waits for Daytona's reply to the create it already sent.
 _CREATE_REPLY_SEC = 30
-#: A public TLS endpoint that tells an open network from a closed one, as (address, name).
-_EGRESS_PROBE = ("1.1.1.1:443", "one.one.one.one")
 #: What root in a Daytona sandbox has without being granted anything, as measured (see the
 #: Providers README): sandboxes run in a user namespace that holds every capability, with
 #: ``/dev/fuse``, and a container engine runs inside one.
@@ -261,23 +265,6 @@ libc = ctypes.CDLL(None, use_errno=True)
 options = f"size={sys.argv[1]}m,mode=1777".encode()
 if libc.mount(b"shm", b"/dev/shm", b"tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, options):
     sys.exit(f"mount: {os.strerror(ctypes.get_errno())}")
-"""
-
-#: Whether a TLS handshake with ``host:port``, naming ``name``, completes from the sandbox.
-#: A bare TCP connect cannot tell: under ``networkBlockAll`` Daytona accepts connections to
-#: ports 80 and 443 and passes nothing on.
-_HANDSHAKE = r"""
-import socket, ssl, sys
-host, _, port = sys.argv[1].rpartition(":")
-context = ssl.create_default_context()
-context.check_hostname = False
-context.verify_mode = ssl.CERT_NONE
-try:
-    with socket.create_connection((host, int(port)), timeout=float(sys.argv[3])) as raw:
-        with context.wrap_socket(raw, server_hostname=sys.argv[2]):
-            print("open")
-except OSError:
-    print("closed")
 """
 
 
@@ -477,10 +464,9 @@ class DaytonaSandbox(TunneledSandbox):
                 f"Daytona stored {stored}, not {settings}, on sandbox {self.daytona_id}"
             )
         want_open = settings == {"networkBlockAll": False}
-        address, name = _EGRESS_PROBE
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 60
-        while await _handshakes(self._client, address, name) is not want_open:
+        while (await handshakes(self._client) > 0) is not want_open:
             if loop.time() >= deadline:
                 wanted = "open" if want_open else "closed"
                 raise ProviderStartError(
@@ -1127,13 +1113,6 @@ async def _seal_daemon(client: GuestClient, request: SandboxRequest) -> None:
             f"{agent_user} can still reach Daytona's daemon at {', '.join(reached)}, which "
             "would run its commands as root though the Task did not request elevation"
         )
-
-
-async def _handshakes(client: GuestClient, address: str, name: str) -> bool:
-    _, stdout, _, _ = await client.exec(
-        [PYTHON, "-c", _HANDSHAKE, address, name, "3"], timeout_sec=30
-    )
-    return stdout.strip() == "open"
 
 
 async def _created(api: DaytonaApi, body: dict[str, Any]) -> str:

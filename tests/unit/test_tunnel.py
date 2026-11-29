@@ -1,18 +1,25 @@
-"""The sandbox tunnel: streams in both directions over one pipe, bounded and contained."""
+"""The sandbox tunnel: streams in both directions over one pipe, bounded and contained, and
+its pipe over one of guestd's TCP connections."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import hashlib
+import json
 import os
 import socket
-from collections.abc import AsyncIterator
+import threading
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 
 import pytest
 
+from orbit.core.errors import ProviderStartError
+from orbit.run.guestd.main import Handler, ProtocolError, _Server, _TCPHandler
 from orbit.run.guestd.tunnel import CHUNK_BYTES, WINDOW_BYTES, Mux
+from orbit.run.providers.tunnel import GatewayTunnel, GuestdEndpoint
+from orbit.run.transport import TcpTransport
 
 pytestmark = pytest.mark.unit
 
@@ -243,3 +250,213 @@ async def test_the_pipe_ending_closes_every_stream_and_stops_the_mux() -> None:
 
 def test_a_window_holds_several_frames() -> None:
     assert WINDOW_BYTES >= 2 * CHUNK_BYTES
+
+
+# --- over one of guestd's own TCP connections -------------------------------------
+
+TOKEN = "t" * 43
+
+
+@contextlib.contextmanager
+def guestd() -> Iterator[tuple[str, int]]:
+    """guestd's TCP server, as a VM runs it, on the loopback."""
+    with _Server(("127.0.0.1", 0), _TCPHandler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server.server_address  # type: ignore[misc]
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+async def _request(
+    address: tuple[str, int], op: str, **params: object
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, dict[str, object]]:
+    """A connection that authenticated and sent ``op``, with guestd's answer to it."""
+    reader, writer = await asyncio.open_connection(*address)
+    for line in (
+        {"id": 1, "op": "auth", "params": {"token": TOKEN}},
+        {"id": 2, "op": op, "params": params},
+    ):
+        writer.write(json.dumps(line).encode() + b"\n")
+        await writer.drain()
+        reply = json.loads(await asyncio.wait_for(reader.readline(), 10))
+    return reader, writer, reply
+
+
+async def ask(port: int, message: bytes) -> bytes:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(message)
+    await writer.drain()
+    reply = await asyncio.wait_for(reader.read(65536), 10)
+    writer.close()
+    return reply
+
+
+async def test_a_guestd_connection_becomes_the_sandbox_end_of_the_tunnel() -> None:
+    server, target = await serve(echo)
+    sandbox_port = free_port()
+    with guestd() as address:
+        reader, writer, reply = await _request(address, "tunnel", listen=[[sandbox_port, 0]])
+        assert reply == {"id": 2, "ok": True, "data": {}}
+
+        async def dial(index: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            return await asyncio.open_connection("127.0.0.1", [target][index])
+
+        host = Mux(reader, writer, dial=dial)
+        running = asyncio.ensure_future(host.run())
+        await asyncio.wait_for(host.ready.wait(), 10)
+        assert await ask(sandbox_port, b"through guestd") == b"through guestd"
+
+        writer.close()  # the Host leaves: guestd stops listening
+        await asyncio.wait_for(running, 10)
+        for _ in range(50):
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", sandbox_port)) != 0:
+                    break
+            await asyncio.sleep(0.1)
+        else:
+            pytest.fail("guestd kept listening after its tunnel ended")
+    server.close()
+
+
+async def test_a_tunnel_names_ports_and_targets_guestd_can_listen_for() -> None:
+    with guestd() as address:
+        for listen in ([], [[0, 0]], [[7412, 256]], [[7412]], [["7412", 0]], None):
+            reader, writer, reply = await _request(address, "tunnel", listen=listen)
+            assert reply["ok"] is False and reply["error"]["code"] == "bad_request"  # type: ignore[index]
+            # The connection still serves requests.
+            writer.write(b'{"id": 3, "op": "health", "params": {}}\n')
+            assert json.loads(await asyncio.wait_for(reader.readline(), 10))["ok"] is True
+            writer.close()
+
+
+async def test_a_port_guestd_cannot_listen_on_ends_the_request_and_the_connection() -> None:
+    with socket.socket() as taken, guestd() as address:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        free = free_port()
+        reader, _, reply = await _request(address, "tunnel", listen=[[free, 0], [port, 1]])
+        assert reply["ok"] is False
+        assert f"cannot listen on port {port}" in reply["error"]["message"]  # type: ignore[index]
+        assert await asyncio.wait_for(reader.read(), 10) == b""
+        with socket.socket() as probe:  # and the port it had is given back
+            assert probe.connect_ex(("127.0.0.1", free)) != 0
+
+
+def test_a_tunnel_takes_a_tcp_connection_of_its_own() -> None:
+    replies: list[dict[str, object]] = []
+    with pytest.raises(ProtocolError, match="TCP connection of its own"):
+        Handler(replies.append).dispatch(1, "tunnel", {"listen": [[7412, 0]]})
+
+
+async def test_the_host_tunnel_runs_over_guestd_and_reconnects_when_its_connection_drops() -> None:
+    server, target = await serve(echo)
+    sandbox_port = free_port()
+    with guestd() as (host, port):
+        # The framework's first connection claims guestd, as a Provider's does.
+        claimant = TcpTransport(host, port, token=TOKEN)
+        await claimant.start(timeout_sec=10)
+        tunnel = GatewayTunnel(
+            GuestdEndpoint(host, port, TOKEN),
+            listeners=[(sandbox_port, 0)],
+            targets=[("127.0.0.1", target)],
+        )
+        await tunnel.start(timeout_sec=30)
+        try:
+            assert await ask(sandbox_port, b"over guestd") == b"over guestd"
+
+            first = tunnel._pipe
+            assert first is not None and first.process is None
+            first.writer.transport.abort()  # the forwarded connection drops
+            for _ in range(100):
+                try:
+                    assert await ask(sandbox_port, b"after the drop") == b"after the drop"
+                    break
+                except (OSError, AssertionError):
+                    await asyncio.sleep(0.3)
+            else:
+                pytest.fail("the tunnel did not come back")
+            assert tunnel._pipe is not first
+        finally:
+            await tunnel.close()
+            await claimant.close()
+    server.close()
+
+
+async def test_a_host_tunnel_whose_guestd_cannot_listen_fails_the_start_with_its_reason() -> None:
+    with socket.socket() as taken, guestd() as (host, port):
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        tunnel = GatewayTunnel(
+            GuestdEndpoint(host, port, TOKEN),
+            listeners=[(taken.getsockname()[1], 0)],
+            targets=[("127.0.0.1", 1)],
+        )
+        try:
+            with pytest.raises(ProviderStartError, match="cannot listen on port"):
+                await tunnel.start(timeout_sec=60)
+        finally:
+            await tunnel.close()
+
+
+async def test_a_tunnel_replaces_an_older_one_whose_connection_does_not_end_when_shut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Windows a receive pending on a connection that is shut down never completes, so
+    the older tunnel's own event loop is asked to end it, and its ports are given back."""
+    monkeypatch.setattr(socket.socket, "shutdown", lambda self, how: None)
+    sandbox_port = free_port()
+    with guestd() as address:
+        old_reader, old_writer, reply = await _request(
+            address, "tunnel", listen=[[sandbox_port, 0]]
+        )
+        assert reply["ok"] is True
+        _, new_writer, reply = await _request(address, "tunnel", listen=[[sandbox_port, 0]])
+        assert reply == {"id": 2, "ok": True, "data": {}}
+        await asyncio.wait_for(old_reader.read(), 10)
+        assert old_reader.at_eof()
+        new_writer.close()
+        old_writer.close()
+
+
+async def test_a_tunnel_for_ports_an_older_one_holds_replaces_it() -> None:
+    """An IAP connection may be lost without its VM side closing: the Host's next tunnel
+    ends the older one, and listens on the ports it held."""
+    server, target = await serve(echo)
+    sandbox_port, other_port = free_port(), free_port()
+    with guestd() as address:
+        old_reader, old_writer, reply = await _request(
+            address, "tunnel", listen=[[sandbox_port, 0], [other_port, 0]]
+        )
+        assert reply["ok"] is True
+        new_reader, new_writer, reply = await _request(
+            address, "tunnel", listen=[[sandbox_port, 0]]
+        )
+        assert reply == {"id": 2, "ok": True, "data": {}}
+        # The older connection was ended, after its READY, and the port it alone held given
+        # back.
+        await asyncio.wait_for(old_reader.read(), 10)
+        assert old_reader.at_eof()
+        with socket.socket() as probe:
+            assert probe.connect_ex(("127.0.0.1", other_port)) != 0
+
+        async def dial(index: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            return await asyncio.open_connection("127.0.0.1", [target][index])
+
+        host = Mux(new_reader, new_writer, dial=dial)
+        running = asyncio.ensure_future(host.run())
+        await asyncio.wait_for(host.ready.wait(), 10)
+        assert await ask(sandbox_port, b"the newest tunnel") == b"the newest tunnel"
+        new_writer.close()
+        old_writer.close()
+        await asyncio.wait_for(running, 10)
+    server.close()

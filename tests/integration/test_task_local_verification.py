@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from pathlib import Path
 
@@ -16,7 +15,6 @@ from orbit.run.harnesses.builtin import OracleHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.providers.docker import DockerProvider
 from orbit.run.providers.firecracker import FirecrackerProvider
-from orbit.run.providers.qemu import QemuProvider
 from orbit.run.scaffold import scaffold_task
 from orbit.run.task_images import (
     _OciBuild,
@@ -25,12 +23,13 @@ from orbit.run.task_images import (
 from orbit.run.tasksets.manifest import load_tasks
 from tests.support import (
     CONTAINER_BASE,
-    VM_BASE,
+    VM_PROVIDERS,
     VM_RESOURCES,
     edit_task_config,
     provider_registry,
     skip_without_gvisor,
     skip_without_kata,
+    vm_provider,
     write_task,
 )
 
@@ -612,39 +611,31 @@ write(v)
 """
 
 
-@pytest.mark.needs_kvm
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", VM_PROVIDERS)
 @pytest.mark.parametrize("guest", ["linux", "windows"])
 async def test_a_snapshot_verifier_boots_a_vm_of_its_own_size_on_the_solvers_disk(
     tmp_path: Path,
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
+    backend: str,
     guest: str,
 ) -> None:
     request.getfixturevalue("docker_buildx")
-    request.getfixturevalue("kvm_host")
+    if backend == "qemu":
+        request.getfixturevalue("kvm_host")
     root = tmp_path / "snapshot-vm"
     verifier = {"environment_mode": "snapshot", "environment": {"cpus": 4, "memory_mb": 6144}}
+    provider, image = vm_provider(backend, tmp_path, windows=guest == "windows")
     if guest == "windows":
-        image = Path(os.environ.get("ORBIT_TEST_WINDOWS_IMAGE", ""))
-        if not image.is_file():
-            pytest.skip("set ORBIT_TEST_WINDOWS_IMAGE to the Windows base qcow2")
         monkeypatch.setattr("orbit.run.task_images.cache_root", lambda: tmp_path / "cache")
-        provider = QemuProvider(
-            image=image, overlay_dir=tmp_path / "qemu", snapshot_dir=tmp_path / "snapshots"
-        )
         home = "C:/Users/user"
         write_task(
             root,
             name="agentslastexam/snapshot-vm",
             config={
                 "artifacts": [],
-                "environment": {
-                    "os": "windows",
-                    "image": "local/windows-base",
-                    "cpus": 2,
-                    "memory_mb": 4096,
-                },
+                "environment": {"os": "windows", "image": image, "cpus": 2, "memory_mb": 4096},
                 "agent": {"timeout_sec": 600},
                 "verifier": {**verifier, "timeout_sec": 600},
             },
@@ -664,14 +655,13 @@ async def test_a_snapshot_verifier_boots_a_vm_of_its_own_size_on_the_solvers_dis
             "& $env:ORBIT_VERIFY_PYTHON .\\verify.py\nexit $LASTEXITCODE\n"
         )
     else:
-        provider = QemuProvider(overlay_dir=tmp_path / "qemu", snapshot_dir=tmp_path / "snapshots")
         home = "/home/user"
         scaffold_task(root)
         edit_task_config(
             root,
             {
                 "artifacts": [],
-                "environment": {"image": VM_BASE, **VM_RESOURCES},
+                "environment": {"image": image, **VM_RESOURCES},
                 "verifier": verifier,
             },
         )
@@ -701,7 +691,11 @@ async def test_a_snapshot_verifier_boots_a_vm_of_its_own_size_on_the_solvers_dis
         assert by_role[("verifier",)].outcome == "destroyed"
         assert by_role[("solver",)].outcome == "snapshotted"
         assert kept == [by_role[("solver",)].handle]
-        assert {str(item["handle"]) for item in await provider.list_retained()} == set(kept)
+        listed = await provider.list_retained()
+        # Its listing is of the Host, where other episodes may keep Sandboxes of their own.
+        assert {str(item["handle"]) for item in listed if item["episode"] == result.episode_id} == (
+            set(kept)
+        )
         # The kept snapshot is the solver's disk as it was: the verifier wrote nothing to it.
         assert task.prepared_image is not None
         probe = await provider.create(
@@ -723,4 +717,6 @@ async def test_a_snapshot_verifier_boots_a_vm_of_its_own_size_on_the_solvers_dis
     finally:
         for handle in kept:
             await provider.destroy_retained(handle)
-    assert not list((tmp_path / "snapshots").iterdir())
+    assert not {str(item["handle"]) for item in await provider.list_retained()} & set(kept)
+    if backend == "qemu":
+        assert not list((tmp_path / "snapshots").iterdir())

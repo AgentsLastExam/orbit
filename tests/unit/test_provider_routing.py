@@ -846,6 +846,8 @@ async def test_retained_sandbox_commands_route_by_the_provider_named_in_the_hand
         "docker:z",
         "firecracker:a",
         "firecracker:z",
+        "gce:a",
+        "gce:z",
         "lsf:a",
         "lsf:z",
         "orchard:a",
@@ -864,6 +866,7 @@ async def test_retained_sandbox_commands_route_by_the_provider_named_in_the_hand
     await _destroy_retained_sandbox("orchard:orbit-vm:uid")
     await _destroy_retained_sandbox("orchard:snapshot:abc")
     await _destroy_retained_sandbox("slurm:login/orbit-0/1")
+    await _destroy_retained_sandbox("gce:us-central1-a/orbit-e1-abc123")
     assert destroyed == [
         ("docker", "docker:orbit-docker"),
         ("firecracker", "firecracker:orbit-fc"),
@@ -872,6 +875,7 @@ async def test_retained_sandbox_commands_route_by_the_provider_named_in_the_hand
         ("orchard", "orchard:orbit-vm:uid"),
         ("orchard", "orchard:snapshot:abc"),
         ("slurm", "slurm:login/orbit-0/1"),
+        ("gce", "gce:us-central1-a/orbit-e1-abc123"),
     ]
     with pytest.raises(ProviderCapabilityError, match="must start"):
         await _destroy_retained_sandbox("orbit-ambiguous")

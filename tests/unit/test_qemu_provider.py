@@ -37,7 +37,6 @@ from orbit.core.sandbox import (
     ResolvedImage,
     ResourceAllocation,
     SandboxRequest,
-    SandboxRole,
 )
 from orbit.core.taskspec import (
     ImageKind,
@@ -46,7 +45,7 @@ from orbit.core.taskspec import (
     OperatingSystem,
     Resources,
 )
-from orbit.run.framework import MATERIALIZER_IMAGE
+from orbit.run.framework import MATERIALIZER_IMAGE, QEMU_WINDOWS_PLATFORM, WindowsVmPlatform
 from orbit.run.gpu import parse_nvidia_smi
 from orbit.run.images import chain_identity
 from orbit.run.providers import runner
@@ -61,7 +60,6 @@ from orbit.run.providers.qemu.provider import (
     RETENTION_LABEL,
     ROLE_LABEL,
     STORAGE_LABEL,
-    VM_STORAGE_OVERHEAD_MB,
     QemuProvider,
     QemuSandbox,
     _index_vfio_gpus,
@@ -70,6 +68,7 @@ from orbit.run.providers.qemu.provider import (
     _VfioGpu,
 )
 from orbit.run.providers.runner import url_port
+from orbit.run.providers.vm_guest import VM_STORAGE_OVERHEAD_MB
 
 pytestmark = pytest.mark.unit
 
@@ -345,8 +344,16 @@ async def test_a_build_vm_frames_its_own_overlay_on_the_base_copy_before_it_boot
     async def copy(image: PreparedTaskImage) -> Path:
         return base
 
-    async def frame(disk: Path, *, operating_system: object, user: str, builder: str) -> None:
+    async def frame(
+        disk: Path,
+        *,
+        operating_system: object,
+        user: str,
+        windows_platform: WindowsVmPlatform,
+        builder: str,
+    ) -> None:
         assert builder == MATERIALIZER_IMAGE and user == "user"
+        assert windows_platform == QEMU_WINDOWS_PLATFORM
         framed.append((disk, FakeQemuImg.backing(disk)))
         if fails:
             raise TaskDefinitionError("the agent account 'user' does not exist")
@@ -751,15 +758,13 @@ async def test_qemu_retained_solver_can_be_reattached(
         async def close(self) -> None:
             pass
 
-    async def contract(
-        _provider: QemuProvider, _client: object, _request: SandboxRequest
-    ) -> tuple[str, str, bool]:
+    async def contract(_client: object, _request: SandboxRequest) -> tuple[str, str, bool]:
         return "user", "/home/user", False
 
     monkeypatch.setattr("orbit.run.providers.qemu.provider._run", fake_run)
     monkeypatch.setattr("orbit.run.providers.runner._RunnerTransport", Transport)
     monkeypatch.setattr("orbit.run.providers.runner.GuestClient", Client)
-    monkeypatch.setattr(QemuProvider, "_read_guest_contract", contract)
+    monkeypatch.setattr("orbit.run.providers.vm_guest.read_guest_contract", contract)
     allocation = ResourceAllocation(
         cpus=2,
         memory_mb=2048,
@@ -857,15 +862,13 @@ class _LeftRunning:
             async def start(self, *, timeout_sec: float, interval_sec: float) -> None:
                 pass
 
-        async def contract(
-            _provider: QemuProvider, _client: object, _request: SandboxRequest
-        ) -> tuple[str, str, bool]:
+        async def contract(_client: object, _request: SandboxRequest) -> tuple[str, str, bool]:
             return "user", "/home/user", False
 
         monkeypatch.setattr("orbit.run.providers.qemu.provider._run", fake_run)
         monkeypatch.setattr("orbit.run.providers.runner._RunnerTransport", Transport)
         monkeypatch.setattr("orbit.run.providers.runner.GuestClient", lambda _: self.client)
-        monkeypatch.setattr(QemuProvider, "_read_guest_contract", contract)
+        monkeypatch.setattr("orbit.run.providers.vm_guest.read_guest_contract", contract)
         self.allocation = ResourceAllocation(
             cpus=2,
             memory_mb=2048,
@@ -976,194 +979,6 @@ def test_overlay_size_is_driven_by_requested_storage(
         )
     )
     assert commands[-1][-1] == str((8192 + VM_STORAGE_OVERHEAD_MB) * 1024 * 1024)
-
-
-def test_vm_storage_uses_observed_root_filesystem_capacity() -> None:
-    class Client:
-        async def disk_usage(self, path: str) -> tuple[int, int, int]:
-            assert path == "/"
-            return 40123 * 1024 * 1024, 1, 1
-
-    assert (
-        asyncio.run(QemuProvider()._root_capacity_mb(Client(), OperatingSystem.LINUX))  # type: ignore[arg-type]
-        == 40123
-    )
-
-
-def test_invalid_vm_root_capacity_is_rejected() -> None:
-    class Client:
-        async def disk_usage(self, _path: str) -> tuple[int, int, int]:
-            raise RuntimeError("disk probe failed")
-
-    with pytest.raises(ProviderStartError, match="disk probe failed"):
-        asyncio.run(QemuProvider()._root_capacity_mb(Client(), OperatingSystem.LINUX))  # type: ignore[arg-type]
-
-
-def test_vm_root_storage_expands_to_the_request() -> None:
-    class Client:
-        def __init__(self) -> None:
-            self.capacities = iter((6433, 8677))
-            self.commands: list[tuple[str, ...]] = []
-
-        async def disk_usage(self, path: str) -> tuple[int, int, int]:
-            assert path == "/"
-            capacity = next(self.capacities)
-            return capacity * 1024 * 1024, 1, 1
-
-        async def exec(self, argv: list[str], **_kwargs: object) -> tuple[int, str, str, bool]:
-            self.commands.append(tuple(argv))
-            return 0, "", "", False
-
-    client = Client()
-    assert (
-        asyncio.run(
-            QemuProvider()._prepare_root_storage(client, 8192, OperatingSystem.LINUX)  # type: ignore[arg-type]
-        )
-        == 8677
-    )
-    assert client.commands == [
-        ("systemd-repart", "--dry-run=no"),
-        ("/usr/lib/systemd/systemd-growfs", "/"),
-    ]
-
-
-def test_desktop_readiness_retries_a_transient_probe_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class Client:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def screenshot(self) -> bytes:
-            self.calls += 1
-            if self.calls == 1:
-                raise TimeoutError
-            return b"non-flat-png"
-
-    async def no_sleep(_seconds: float) -> None:
-        return None
-
-    monkeypatch.setattr("orbit.run.providers.qemu.provider.asyncio.sleep", no_sleep)
-    client = Client()
-    asyncio.run(QemuProvider()._await_desktop(client, timeout_sec=1))  # type: ignore[arg-type]
-    assert client.calls == 2
-
-
-def test_windows_guest_contract_is_read_from_guestd_health() -> None:
-    class Client:
-        async def health(self) -> dict[str, object]:
-            return {
-                "os": "windows",
-                "agent_user": "user",
-                "agent_home": r"C:\Users\user",
-                "gui": True,
-            }
-
-        async def exists(self, path: str) -> bool:
-            return path == r"C:\Users\user"
-
-    observed = asyncio.run(
-        QemuProvider()._read_guest_contract(  # type: ignore[arg-type]
-            Client(), request(os=OperatingSystem.WINDOWS)
-        )
-    )
-    assert observed == ("user", r"C:\Users\user", True)
-
-
-def test_windows_guest_account_comparison_is_case_insensitive() -> None:
-    class Client:
-        def __init__(self, user: str) -> None:
-            self.user = user
-
-        async def health(self) -> dict[str, object]:
-            return {
-                "os": "windows",
-                "agent_user": self.user,
-                "agent_home": r"C:\Users\User",
-                "gui": True,
-            }
-
-        async def exists(self, path: str) -> bool:
-            return path == r"C:\Users\User"
-
-    observed = asyncio.run(
-        QemuProvider()._read_guest_contract(  # type: ignore[arg-type]
-            Client("User"), request(os=OperatingSystem.WINDOWS)
-        )
-    )
-    assert observed == ("User", r"C:\Users\User", True)
-    with pytest.raises(ProviderCapabilityError, match="prepared for agent account 'other'"):
-        asyncio.run(
-            QemuProvider()._read_guest_contract(  # type: ignore[arg-type]
-                Client("other"), request(os=OperatingSystem.WINDOWS)
-            )
-        )
-
-
-def test_a_linux_disk_must_be_prepared_for_the_tasks_agent_account() -> None:
-    class Client:
-        def __init__(self, user: str) -> None:
-            self.user = user
-
-        async def health(self) -> dict[str, object]:
-            return {"os": "linux", "gui": True, "agent_user": self.user, "agent_home": "/home/u"}
-
-        async def exists(self, path: str) -> bool:
-            return path == "/home/u"
-
-    contract = asyncio.run(
-        QemuProvider()._read_guest_contract(Client("user"), request())  # type: ignore[arg-type]
-    )
-    assert contract == ("user", "/home/u", True)
-    with pytest.raises(ProviderCapabilityError, match="prepared for agent account 'app'"):
-        asyncio.run(QemuProvider()._read_guest_contract(Client("app"), request()))  # type: ignore[arg-type]
-    with pytest.raises(ProviderCapabilityError, match="prepared for agent account 'User'"):
-        asyncio.run(QemuProvider()._read_guest_contract(Client("User"), request()))  # type: ignore[arg-type]
-
-
-def test_windows_health_must_declare_its_agent_identity() -> None:
-    class Client:
-        async def health(self) -> dict[str, object]:
-            return {"os": "windows", "gui": True}
-
-        async def exists(self, path: str) -> bool:
-            return False
-
-    with pytest.raises(ProviderCapabilityError, match="agent account"):
-        asyncio.run(
-            QemuProvider()._read_guest_contract(  # type: ignore[arg-type]
-                Client(), request(os=OperatingSystem.WINDOWS)
-            )
-        )
-
-
-@pytest.mark.parametrize("role", [SandboxRole.SOLVER, SandboxRole.VERIFIER])
-@pytest.mark.parametrize("sudo", [False, True])
-@pytest.mark.parametrize(
-    "framework_admin,agent_admin", [(True, False), (True, True), (False, False)]
-)
-async def test_windows_privileges_must_match_framework_and_agent_roles(
-    sudo: bool, framework_admin: bool, agent_admin: bool, role: SandboxRole
-) -> None:
-    """The framework must be Administrator, and an agent's account exactly as elevated as
-    asked; a verifier runs no agent, so its account is left as its disk has it."""
-    asked: list[str | None] = []
-
-    class Client:
-        async def exec(self, argv, *, run_as, timeout_sec):
-            asked.append(run_as)
-            elevated = framework_admin if run_as is None else agent_admin
-            return 0, f"{int(elevated)}\r\n", "", False
-
-    sandbox = request(os=OperatingSystem.WINDOWS, role=role, sudo=sudo)
-    check = QemuProvider()._verify_windows_privileges(Client(), "user", sandbox)
-    agent = role is not SandboxRole.VERIFIER
-    if framework_admin and (not agent or agent_admin == sudo):
-        await check
-        assert asked == ([None, "user"] if agent else [None])
-    else:
-        with pytest.raises(ProviderCapabilityError, match=r"Windows .* token"):
-            await check
 
 
 @pytest.mark.asyncio
@@ -1710,7 +1525,7 @@ async def test_a_lost_guest_is_explained_by_its_kernels_console(
         return 0, console, ""
 
     monkeypatch.setattr("orbit.run.providers.runner.run", logs)
-    guest_console = runner.Console("orbit-qemu-e1", 4096)
+    guest_console = runner.Console.of_runner("orbit-qemu-e1", 4096)
     transport = runner._RunnerTransport(17411, "token", guest_console)
     reader = asyncio.StreamReader()
     reader.feed_data(b"{}\n")

@@ -3,8 +3,8 @@
 The Daytona backend runs Linux container Tasks on [Daytona](https://www.daytona.io)'s cloud
 instead of the local Docker daemon. Use it when the Host cannot run enough sandboxes at
 once. Docker stays on the Host: it builds and checks each Task image, and the Provider
-pushes the result to Daytona. Linux and Windows VMs stay with the QEMU backend, macOS VMs
-with the local Orchard. How the backend holds Orbit's guarantees on Daytona is in
+pushes the result to Daytona. Linux and Windows VMs stay with the QEMU or GCE backend, macOS
+VMs with the local Orchard. How the backend holds Orbit's guarantees on Daytona is in
 [Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#daytona).
 
 ## Before the first run
@@ -27,7 +27,8 @@ with the local Orchard. How the backend holds Orbit's guarantees on Daytona is i
 ## Select the backend
 
 Name `daytona` in the Run's Providers, in a run TOML or with `--set` on the command line.
-This list sends every container Task to Daytona and every VM Task to QEMU or Orchard
+This list sends every container Task to Daytona and every VM Task to QEMU or Orchard; a
+Linux or Windows VM Task can go to [GCE](gce.md) instead
 ([Provider selection](../specs/sandbox-image.md#provider-selection)):
 
 ```toml

@@ -12,8 +12,9 @@ Constraints that shape this file:
   reconstructible, and interleaved streams are not worth the confusion.
 
 Two transports, one implementation: ``--stdio`` for a piped exec session (a container's,
-Daytona's over SSH, a macOS VM's over Orchard) and ``--tcp`` for a QEMU VM (reached
-through a forwarded port).
+Daytona's over SSH, a macOS VM's over Orchard) and ``--tcp`` for a VM (reached through a
+forwarded port). A TCP connection can also stop serving requests and carry the Host's
+stream tunnel instead (``op_tunnel``).
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ import os
 import queue
 import select
 import shutil
+import socket
 import socketserver
 import stat
 import subprocess
@@ -37,7 +39,7 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, BinaryIO, TextIO
+from typing import Any, BinaryIO, ClassVar, TextIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -71,12 +73,23 @@ class _Desync(Exception):
     """A request body that cannot be parsed further; the session must end."""
 
 
-class Handler:
-    """Executes operations. Transport-agnostic by construction."""
+class _HandedOver(Exception):
+    """The connection carried something other than requests; the session is over."""
 
-    def __init__(self, emit: Any, reader: BinaryIO | None = None) -> None:
+
+class Handler:
+    """Executes operations. Transport-agnostic by construction, but for ``tunnel``, which
+    takes the TCP ``connection`` the requests arrive on."""
+
+    def __init__(
+        self,
+        emit: Any,
+        reader: BinaryIO | None = None,
+        connection: socket.socket | None = None,
+    ) -> None:
         self._emit = emit
         self._reader = reader
+        self._connection = connection
 
     def dispatch(self, req_id: int, op: str, params: dict[str, Any]) -> dict[str, Any]:
         handler = getattr(self, f"op_{op}", None)
@@ -540,11 +553,131 @@ class Handler:
         )
         return ok(req_id, address=address)
 
+    def op_tunnel(self, req_id: int, params: dict[str, Any]) -> dict[str, Any]:
+        """Make this connection the sandbox end of the Host's stream tunnel (``tunnel.py``)
+        for as long as it lasts: listen on each loopback ``port`` of ``listen`` for the Host
+        target it names, answer, and from then on carry frames instead of requests.
+
+        The Host sends nothing after the request until it has the answer, so no frame waits
+        in the request reader's buffer. The session ends with the tunnel, and at once when a
+        port cannot be had, since the tunnel's event loop already holds the connection then.
+
+        A tunnel that asks for a port an older tunnel of this guestd still holds replaces
+        it: the older one's connection is ended, and its ports given back, first. The Host's
+        connection may be lost on its way, as an IAP tunnel's is, without this end of it
+        closing, and the Host's next tunnel, or a later run's, must not then find its ports
+        taken. Only a connection that presented the framework's token gets this far.
+        """
+        import asyncio
+
+        from tunnel import ListenerError, Mux, carry, open_listeners
+
+        listeners = _listeners(params.get("listen"))
+        connection = self._connection
+        if connection is None:
+            raise ProtocolError(ERR_UNSUPPORTED, "a tunnel takes a TCP connection of its own")
+        tunnel = _Tunnel(connection, {port for port, _ in listeners})
+        _Tunnel.replace(tunnel)
+
+        async def run() -> None:
+            tunnel.running(asyncio.get_running_loop(), asyncio.current_task())
+            reader, writer = await asyncio.open_connection(sock=connection)
+            mux = Mux(reader, writer)
+            try:
+                servers = await open_listeners(mux, listeners)
+            except ListenerError as exc:
+                writer.write((encode(err(req_id, ERR_INTERNAL, str(exc))) + "\n").encode())
+                await writer.drain()
+                writer.close()
+                return
+            writer.write((encode(ok(req_id)) + "\n").encode())
+            await carry(mux, servers)
+
+        # A pipe that ends, or carries what is not a frame, ends the connection; there is no
+        # one left to answer.
+        try:
+            # A newer tunnel for its ports stops it, as a pipe that ends does.
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                asyncio.run(run())
+        finally:
+            tunnel.ended()
+        raise _HandedOver
+
+
+class _Tunnel:
+    """One connection that carries a tunnel, and the loopback ports it listens on."""
+
+    #: The tunnel that holds each port, of every connection of this guestd.
+    _holders: ClassVar[dict[int, _Tunnel]] = {}
+    _lock: ClassVar[threading.Lock] = threading.Lock()
+    #: How long a replaced tunnel may take to give its ports back.
+    REPLACE_WAIT_SEC: ClassVar[float] = 10.0
+
+    def __init__(self, connection: socket.socket, ports: set[int]) -> None:
+        self.connection = connection
+        self.ports = ports
+        self._ended = threading.Event()
+        #: The event loop that carries it and its task there, once it runs.
+        self._loop: Any = None
+        self._task: Any = None
+
+    def running(self, loop: Any, task: Any) -> None:
+        self._loop, self._task = loop, task
+
+    def stop(self) -> None:
+        """Ask its event loop to end it, closing its listeners: on Windows a receive pending
+        on a connection that is shut down never completes, so the loop would not see it end.
+        A tunnel not running yet, or already ended, has nothing to stop."""
+        with contextlib.suppress(AttributeError, RuntimeError):
+            self._loop.call_soon_threadsafe(self._task.cancel)
+
+    @classmethod
+    def replace(cls, tunnel: _Tunnel) -> None:
+        """Make ``tunnel`` the holder of its ports, once every older tunnel that holds any
+        of them has ended and given its ports back."""
+        with cls._lock:
+            older = {cls._holders[port] for port in tunnel.ports if port in cls._holders}
+            cls._holders.update(dict.fromkeys(tunnel.ports, tunnel))
+        for old in older:
+            # Its event loop reads the end of its connection, closes its listeners and ends.
+            with contextlib.suppress(OSError):
+                old.connection.shutdown(socket.SHUT_RDWR)
+            old.stop()
+        for old in older:
+            old._ended.wait(cls.REPLACE_WAIT_SEC)
+
+    def ended(self) -> None:
+        """This tunnel's listeners are closed: its ports are no longer its own."""
+        with self._lock:
+            for port in self.ports:
+                if self._holders.get(port) is self:
+                    del self._holders[port]
+        self._ended.set()
+
 
 def _require(params: dict[str, Any], key: str) -> Any:
     if key not in params:
         raise ProtocolError(ERR_BAD_REQUEST, f"missing parameter: {key}")
     return params[key]
+
+
+def _listeners(value: object) -> list[tuple[int, int]]:
+    """A tunnel's ``listen``: ``[port, target]`` pairs, a loopback port and the index of a
+    Host target, which one byte of its ``OPEN`` frame carries."""
+    if not isinstance(value, list) or not value:
+        raise ProtocolError(ERR_BAD_REQUEST, "listen names no [port, target] pair")
+    listeners = []
+    for pair in value:
+        if not (
+            isinstance(pair, list)
+            and len(pair) == 2
+            and all(type(part) is int for part in pair)
+            and 0 < pair[0] < 65536
+            and 0 <= pair[1] < 256
+        ):
+            raise ProtocolError(ERR_BAD_REQUEST, f"not a [port, target] pair: {pair!r}")
+        listeners.append((pair[0], pair[1]))
+    return listeners
 
 
 def _is_link(info: os.stat_result) -> bool:
@@ -1028,19 +1161,25 @@ def _authenticate(line: str, claim: Claim, emit: Any) -> bool:
     return True
 
 
-def serve_stream(reader: BinaryIO, writer: TextIO, claim: Claim | None = None) -> None:
+def serve_stream(
+    reader: BinaryIO,
+    writer: TextIO,
+    claim: Claim | None = None,
+    connection: socket.socket | None = None,
+) -> None:
     """Serve requests from a byte stream until it closes.
 
     Requests are lines; an operation with a body reads its frames from the same stream.
     With a ``claim``, the first request must authenticate; anything else closes the
-    connection before an operation can run.
+    connection before an operation can run. ``connection`` is the TCP connection the
+    stream reads, which a ``tunnel`` request takes over.
     """
 
     def emit(payload: dict[str, Any]) -> None:
         writer.write(encode(payload) + "\n")
         writer.flush()
 
-    handler = Handler(emit, reader)
+    handler = Handler(emit, reader, connection)
     authenticated = claim is None
     last_acknowledged_exec: int | None = None
     while raw := reader.readline():
@@ -1071,6 +1210,8 @@ def serve_stream(reader: BinaryIO, writer: TextIO, claim: Claim | None = None) -
             # The rest of the stream cannot be framed, so no later reply could be trusted.
             emit(err(req_id, ERR_BAD_REQUEST, str(exc)))
             return
+        except _HandedOver:
+            return
         except ProtocolError as exc:
             emit(err(req_id, exc.code, exc.message))
         except Exception as exc:  # keep the session alive; one bad request is not fatal
@@ -1090,7 +1231,7 @@ class _TCPHandler(socketserver.StreamRequestHandler):
             def flush() -> None:
                 writer.flush()
 
-        serve_stream(self.rfile, _TextWriter(), self.server.claim)  # type: ignore[arg-type, attr-defined]
+        serve_stream(self.rfile, _TextWriter(), self.server.claim, self.connection)  # type: ignore[arg-type, attr-defined]
 
 
 class _Descriptor:

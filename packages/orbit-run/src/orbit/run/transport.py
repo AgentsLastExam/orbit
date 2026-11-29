@@ -189,6 +189,15 @@ class TcpTransport:
     async def explain(self, error: GuestUnreachableError) -> GuestUnreachableError:
         return error
 
+    def detach(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Give the caller the connection, once the guest reads no more requests on it, as
+        after ``tunnel``; the transport then holds none."""
+        reader, writer = self._reader, self._writer
+        if reader is None or writer is None:
+            raise GuestUnreachableError("transport is not started")
+        self._reader = self._writer = None
+        return reader, writer
+
     async def close(self) -> None:
         writer, self._writer = self._writer, None
         self._reader = None

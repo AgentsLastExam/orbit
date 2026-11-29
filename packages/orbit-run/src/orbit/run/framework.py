@@ -32,7 +32,9 @@ file; a disk that already carries this framework is used as it is.
 
 On Windows the pieces are guestd, Cua Driver and a boot service that starts both in the
 agent's session, which replaces the logon tasks only a running Windows could register
-(``framework_windows.py`` installs them). A Linux or Windows Task image's build VM boots an
+(``framework_windows.py`` installs them). The service is framed for the platform the VM
+will run on (``WindowsVmPlatform``): whom its firewall lets reach guestd, and where it reads
+each boot's grant of elevation. A Linux or Windows Task image's build VM boots an
 overlay on its base that is framed first, so the framework is already there when the
 Task's own image script runs, and the overlay becomes the Task's layer with the framework
 in it. There too elevation is not part of the image; the Host grants it per boot.
@@ -62,7 +64,9 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path, PureWindowsPath
 
 from orbit.core.capability import Arch
@@ -96,7 +100,10 @@ __all__ = [
     "MARKER",
     "MATERIALIZER_IMAGE",
     "MULTINODE_SSH_IMAGE",
+    "QEMU_WINDOWS_PLATFORM",
     "WINDOWS_MARKER",
+    "SudoGrantSource",
+    "WindowsVmPlatform",
     "container_framework",
     "frame_disk",
     "framed_disk",
@@ -104,7 +111,9 @@ __all__ = [
     "framework_on_disk",
     "macos_framework_identity",
     "macos_framework_payload",
+    "run_vm_builder",
     "stage_container_framework",
+    "vm_builder_identity",
     "windows_framework_identity",
     "with_framework",
 ]
@@ -172,6 +181,39 @@ _CUA_DRIVER_BINARY = {
 }
 #: Run inside the VM builder to install the Windows framework into a disk.
 _WINDOWS_INSTALLER = Path(__file__).with_name("framework_windows.py")
+
+
+class SudoGrantSource(StrEnum):
+    """Where a Windows VM's boot service reads, at each boot, whether the Task grants the
+    agent Administrator access (``guestd/service.py``)."""
+
+    #: The VM's SMBIOS system serial reads ``orbit-sudo``.
+    SMBIOS_SERIAL = "smbios-serial"
+    #: The GCE instance metadata attribute ``orbit-sudo`` reads ``1``.
+    GCE_METADATA = "gce-metadata"
+
+
+@dataclass(frozen=True)
+class WindowsVmPlatform:
+    """What a Windows disk's boot service is framed to know of the platform its VM runs on.
+
+    It is part of the Windows framework's identity, so a disk framed for one platform never
+    passes for one framed for another.
+    """
+
+    #: The address or CIDR range guestd's connections come from: Windows' firewall lets no
+    #: other reach guestd's port.
+    guestd_clients: str
+    #: Where the service reads each boot's grant of elevation.
+    sudo_grant: SudoGrantSource
+
+
+#: A QEMU VM: its runner forwards guestd's port from the Host's address on the VM's network
+#: and sets the SMBIOS serial when the Task grants elevation.
+QEMU_WINDOWS_PLATFORM = WindowsVmPlatform(
+    guestd_clients=guestd.HOST_ADDRESS, sudo_grant=SudoGrantSource.SMBIOS_SERIAL
+)
+
 #: Where the macOS framework puts its Python, which every account may run.
 MACOS_PYTHON = guestd.PYTHON["macos"]
 MACOS_DRIVER_APP = "/Applications/CuaDriver.app"
@@ -200,7 +242,8 @@ RestartSec=1
 WantedBy=multi-user.target
 """
 #: Mounts a VM's volumes as it boots, before the guest service, the display manager or any
-#: login starts, from what the Provider hands it in QEMU's firmware configuration.
+#: login starts, from what the Provider hands it in QEMU's firmware configuration or a GCE
+#: VM's instance metadata.
 _VOLUMES_UNIT = f"""\
 [Unit]
 Description=Orbit volumes
@@ -216,7 +259,7 @@ ExecStart={guestd.PYTHON["linux"]} -I /opt/orbit/volumes.py
 [Install]
 WantedBy=multi-user.target
 """
-_VOLUMES_SCRIPT = Path(__file__).parent / "providers" / "qemu" / "guest_volumes.py"
+_VOLUMES_SCRIPT = Path(__file__).parent / "providers" / "guest_volumes.py"
 
 #: Run as root while the layer is built. POSIX sh, so it works in any Linux image.
 _SETUP = r"""set -eu
@@ -287,15 +330,17 @@ def framework_identity(
     )
 
 
-def windows_framework_identity(*, user: str) -> str:
-    """Everything the Windows framework is built from, so a change to any of it reframes."""
+def windows_framework_identity(*, user: str, platform: WindowsVmPlatform) -> str:
+    """Everything the Windows framework is built from, for the VM platform it is framed for,
+    so a change to any of it reframes."""
     return content_hash(
         {
             "guestd": _guestd_digests(),
             "cua_driver": _CUA_DRIVER["windows"][1],
             "python": _PYTHON["windows"][1],
             "installer": hashlib.sha256(_WINDOWS_INSTALLER.read_bytes()).hexdigest(),
-            "runner": guestd.HOST_ADDRESS,
+            "guestd_clients": platform.guestd_clients,
+            "sudo_grant": platform.sudo_grant.value,
             "user": user,
         }
     )
@@ -328,7 +373,7 @@ def fleet_framework_identity() -> str:
         {
             "linux": framework_identity(user="user", vm=False),
             "linux-vm": framework_identity(user="user", vm=True),
-            "windows": windows_framework_identity(user="user"),
+            "windows": windows_framework_identity(user="user", platform=QEMU_WINDOWS_PLATFORM),
             "macos": macos_framework_identity(user="user"),
         }
     )
@@ -397,9 +442,14 @@ async def with_framework(
 
 
 async def framed_disk(
-    image: PreparedTaskImage, *, operating_system: OperatingSystem, user: str
+    image: PreparedTaskImage,
+    *,
+    operating_system: OperatingSystem,
+    user: str,
+    windows_platform: WindowsVmPlatform,
 ) -> tuple[PreparedTaskImage, bool]:
-    """A VM disk with the framework installed, and whether it was already there.
+    """A VM disk with the framework installed, and whether it was already there; a Windows
+    disk's for ``windows_platform``.
 
     A disk that already carries this exact framework, such as one Orbit prepared, is used as
     it is; that is read from the disk once and then recorded. Any other disk is framed once
@@ -408,7 +458,7 @@ async def framed_disk(
     what it installs; the framed disk is that overlay, recorded as a layer on the disk.
     """
     identity = (
-        windows_framework_identity(user=user)
+        windows_framework_identity(user=user, platform=windows_platform)
         if operating_system is OperatingSystem.WINDOWS
         else framework_identity(user=user, vm=True)
     )
@@ -416,7 +466,7 @@ async def framed_disk(
         {
             "disk": image.prepared_identity,
             "framework": identity,
-            "builder": await _builder_identity(),
+            "builder": await vm_builder_identity(),
         }
     )
     root = cache_root() / "vm-builds"
@@ -454,6 +504,7 @@ async def framed_disk(
                     partial,
                     operating_system=operating_system,
                     user=user,
+                    windows_platform=windows_platform,
                     builder=MATERIALIZER_IMAGE,
                 )
                 if not await valid_qcow2(partial):
@@ -489,12 +540,11 @@ async def framework_on_disk(
     Judged by what is printed: virt-cat can print the file and still exit non-zero over
     an unrelated mount it could not follow.
     """
-    _, output, _ = await _in_container(
-        "--device=/dev/kvm", "--network=none",
-        *await chain_mounts(disk),
-        "--entrypoint", "virt-cat", builder,
-        "--format", "qcow2", "--add", str(disk.resolve()),
+    _, output, _ = await run_vm_builder(
+        "virt-cat", "--format", "qcow2", "--add", str(disk.resolve()),
         WINDOWS_MARKER if operating_system is OperatingSystem.WINDOWS else MARKER,
+        options=("--device=/dev/kvm", "--network=none", *await chain_mounts(disk)),
+        builder=builder,
         timeout=300,
     )  # fmt: skip
     found = output.strip()
@@ -502,23 +552,31 @@ async def framework_on_disk(
 
 
 async def frame_disk(
-    disk: Path, *, operating_system: OperatingSystem, user: str, builder: str
+    disk: Path,
+    *,
+    operating_system: OperatingSystem,
+    user: str,
+    windows_platform: WindowsVmPlatform,
+    builder: str,
 ) -> None:
-    """Install the framework into a VM disk, in place, without booting it.
+    """Install the framework into a VM disk, in place, without booting it; a Windows disk's
+    for ``windows_platform``.
 
     ``disk`` is an overlay, which takes everything the framework writes; the layers below
     it are only read. ``builder`` is the VM builder image. Its libguestfs edits the
     disk from a small appliance VM of its own, never on the Host.
     """
     if operating_system is OperatingSystem.WINDOWS:
-        await _frame_windows_disk(disk, user=user, builder=builder)
+        await _frame_windows_disk(disk, user=user, platform=windows_platform, builder=builder)
     else:
         await _frame_linux_disk(disk, user=user, builder=builder)
 
 
-async def _frame_windows_disk(disk: Path, *, user: str, builder: str) -> None:
+async def _frame_windows_disk(
+    disk: Path, *, user: str, platform: WindowsVmPlatform, builder: str
+) -> None:
     """Check the disk and install the framework, by ``framework_windows.py`` in the builder."""
-    identity = windows_framework_identity(user=user)
+    identity = windows_framework_identity(user=user, platform=platform)
     driver = await asyncio.to_thread(_cua_driver, "windows")
     python = await asyncio.to_thread(_python, "windows")
     with tempfile.TemporaryDirectory(prefix="orbit-framework-") as temporary:
@@ -526,14 +584,17 @@ async def _frame_windows_disk(disk: Path, *, user: str, builder: str) -> None:
         shutil.copytree(guestd.SOURCE, context / "guestd", ignore=_only(guestd.FILES))
         shutil.copytree(driver, context / "cua-driver")
         shutil.copy2(_WINDOWS_INSTALLER, context / "install.py")
-        code, output, stderr = await _in_container(
-            "--device=/dev/kvm", "--network=none",
-            *await chain_mounts(disk, writable=True),
-            "--mount", f"type=bind,src={context},dst=/framework,readonly",
-            "--mount", f"type=bind,src={python},dst=/python,readonly",
-            "--entrypoint", "python3", builder,
-            "/framework/install.py", str(disk.resolve()), "/framework", "/python",
-            "--user", user, "--identity", identity, "--runner-address", guestd.HOST_ADDRESS,
+        code, output, stderr = await run_vm_builder(
+            "python3", "/framework/install.py", str(disk.resolve()), "/framework", "/python",
+            "--user", user, "--identity", identity,
+            "--guestd-clients", platform.guestd_clients, "--sudo-grant", platform.sudo_grant,
+            options=(
+                "--device=/dev/kvm", "--network=none",
+                *await chain_mounts(disk, writable=True),
+                "--mount", f"type=bind,src={context},dst=/framework,readonly",
+                "--mount", f"type=bind,src={python},dst=/python,readonly",
+            ),
+            builder=builder,
             timeout=1800,
         )  # fmt: skip
     if code != 0:
@@ -551,12 +612,8 @@ async def _frame_linux_disk(disk: Path, *, user: str, builder: str) -> None:
         context = Path(temporary)
         _stage(context, driver, user=user, vm=True)
         setup = shlex.join(["/bin/sh", "/opt/orbit/setup.sh", user, identity, "/tmp/python"])
-        code, output, stderr = await _in_container(
-            "--device=/dev/kvm",
-            *await chain_mounts(disk, writable=True),
-            "--mount", f"type=bind,src={context},dst=/framework,readonly",
-            "--mount", f"type=bind,src={python},dst=/python,readonly",
-            "--entrypoint", "virt-customize", builder,
+        code, output, stderr = await run_vm_builder(
+            "virt-customize",
             "--format", "qcow2", "--add", str(disk.resolve()), "--no-logfile",
             "--delete", "/opt/orbit/guestd",
             "--mkdir", "/opt/orbit",
@@ -570,6 +627,13 @@ async def _frame_linux_disk(disk: Path, *, user: str, builder: str) -> None:
             "--copy-in", "/python:/tmp",
             "--run-command", setup,
             "--delete", "/tmp/python",
+            options=(
+                "--device=/dev/kvm",
+                *await chain_mounts(disk, writable=True),
+                "--mount", f"type=bind,src={context},dst=/framework,readonly",
+                "--mount", f"type=bind,src={python},dst=/python,readonly",
+            ),
+            builder=builder,
             timeout=1800,
         )  # fmt: skip
     if code != 0:
@@ -782,24 +846,69 @@ async def _inspect(reference: str, *, missing_ok: bool = False) -> dict:
     return loaded
 
 
-async def _builder_identity() -> str:
-    """The VM builder's local image ID, pulling it first when this host lacks it."""
-    if found := await _inspect(MATERIALIZER_IMAGE, missing_ok=True):
-        return found["Id"]
-    code, _, stderr = await _run("docker", "pull", MATERIALIZER_IMAGE, timeout=900)
+async def vm_builder_identity() -> str:
+    """The VM builder's identity, the same on every Host: the digest its registry gives the
+    image, pulled first when this Host lacks it. Docker's image ID is not the same: a store
+    of image layers gives the image's config digest, the containerd store its index's. A
+    builder built on this Host, which no registry names, is known by its image ID."""
+    found = await _registry_digests(MATERIALIZER_IMAGE)
+    if found is None:
+        code, _, stderr = await _run("docker", "pull", MATERIALIZER_IMAGE, timeout=900)
+        found = await _registry_digests(MATERIALIZER_IMAGE) if code == 0 else None
+        if found is None:
+            raise ProviderStartError(
+                f"could not acquire image {MATERIALIZER_IMAGE}: {stderr.strip()}"
+            )
+    digests, image_id = found
+    repository = _repository(MATERIALIZER_IMAGE)
+    return next(
+        (
+            digest
+            for name, _, digest in (entry.partition("@") for entry in digests)
+            if name == repository
+        ),
+        image_id,
+    )
+
+
+async def _registry_digests(reference: str) -> tuple[list[str], str] | None:
+    """The ``repository@digest`` names registries give the local image ``reference``, and
+    its image ID; None when this Host has no such image."""
+    code, output, _ = await _run(
+        "docker", "image", "inspect", "--format",
+        '{{json .RepoDigests}}{{"\\n"}}{{.Id}}', reference, timeout=60,
+    )  # fmt: skip
     if code != 0:
-        raise ProviderStartError(f"could not acquire image {MATERIALIZER_IMAGE}: {stderr.strip()}")
-    return (await _inspect(MATERIALIZER_IMAGE))["Id"]
+        return None
+    digests, _, image_id = output.strip().rpartition("\n")
+    return list(json.loads(digests or "null") or ()), image_id.strip()
 
 
-async def _in_container(*argv: str, timeout: float) -> tuple[int, str, str]:
-    """``docker run --rm`` that ends with this call: killing the client alone would leave
-    the container running, still writing into files this process has given up."""
+def _repository(reference: str) -> str:
+    """``reference`` without its tag or digest, as Docker names a repository."""
+    name = reference.partition("@")[0]
+    head, slash, last = name.rpartition("/")
+    return f"{head}{slash}{last.partition(':')[0]}"
+
+
+async def run_vm_builder(
+    *command: str,
+    options: Sequence[str] = (),
+    builder: str = MATERIALIZER_IMAGE,
+    timeout: float,
+) -> tuple[int, str, str]:
+    """Run ``command``, its first word the program, in a container of the VM builder image
+    ``builder`` with the ``docker run`` ``options``: ``docker run --rm`` that ends with this
+    call, as killing the client alone would leave the container running, still writing into
+    files this process has given up."""
     name = f"orbit-framework-{uuid.uuid4().hex[:12]}"
+    program, *arguments = command
     try:
         return await _run(
-            "docker", "run", "--rm", *HELPER_RUNTIME, "--name", name, *argv, timeout=timeout
-        )
+            "docker", "run", "--rm", *HELPER_RUNTIME, "--name", name, *options,
+            "--entrypoint", program, builder, *arguments,
+            timeout=timeout,
+        )  # fmt: skip
     except BaseException:
         with contextlib.suppress(Exception):
             await asyncio.shield(_run("docker", "rm", "--force", name, timeout=60))

@@ -113,6 +113,7 @@ write between two measurements, a few GiB at a fast disk's speed
 | `docker:gvisor` | each Linux container on gVisor's kernel in user space, in local Docker |
 | `firecracker` | each Linux container as a Firecracker microVM |
 | `qemu` | Linux and Windows VMs |
+| `gce` | Linux and Windows VMs on Google Compute Engine; see [GCE](gce.md) |
 | `orchard` | macOS VMs on this Mac's local Orchard |
 | `daytona` | Linux containers on Daytona's cloud; see [Daytona](daytona.md) |
 | `fleet` | any Sandbox, on the Nodes of a Fleet; see [Fleet](fleet.md) |

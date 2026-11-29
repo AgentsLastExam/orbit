@@ -26,7 +26,7 @@ from orbit.core.errors import (
     TaskDefinitionError,
 )
 from orbit.core.ids import content_hash
-from orbit.core.sandbox import ImageRef, PreparedTaskImage, Provider, SandboxRequest
+from orbit.core.sandbox import ImageRef, PreparedTaskImage, Provider, Sandbox, SandboxRequest
 from orbit.core.task import Task, TaskFolder
 from orbit.core.taskspec import (
     ImageKind,
@@ -41,15 +41,18 @@ from orbit.core.taskspec import (
 from orbit.run.content import tree_digest
 from orbit.run.framework import (
     KEEP_ALIVE,
-    MATERIALIZER_IMAGE,
+    QEMU_WINDOWS_PLATFORM,
     fleet_framework_identity,
     framed_disk,
     framework_identity,
     macos_framework_identity,
+    vm_builder_identity,
     windows_framework_identity,
     with_framework,
 )
 from orbit.run.images import (
+    BUILD_VM_CPUS,
+    BUILD_VM_MEMORY_MB,
     acquire_lock,
     classify_image,
     finished_layer,
@@ -61,6 +64,8 @@ from orbit.run.providers.cluster import ClusterProvider
 from orbit.run.providers.cluster.images import Recipe, pin
 from orbit.run.providers.cluster.images import key as cluster_key
 from orbit.run.providers.fleet import FleetProvider
+from orbit.run.providers.gce.images import TaskBuild, build_gpus
+from orbit.run.providers.gce.provider import GceProvider
 from orbit.run.providers.orchard import OrchardProvider, OrchardSandbox
 from orbit.run.providers.orchard.client import CONTROL_ACCOUNT
 from orbit.run.providers.qemu.provider import (
@@ -215,6 +220,8 @@ async def prepare_task_image_result(task: Task, provider: Provider) -> ImagePrep
         return _on_fleet(task, "solver", provider)
     if isinstance(provider, ClusterProvider):
         return await _on_cluster(task, "solver", provider)
+    if isinstance(provider, GceProvider):
+        return await _on_gce(task, "solver", provider)
     if spec.base_ref is not None:
         base = await _stage(
             "base-resolution",
@@ -268,7 +275,12 @@ async def prepare_task_image_result(task: Task, provider: Provider) -> ImagePrep
             # The Orchard Provider frames a macOS image the first time it boots it.
             image, reused = await _stage(
                 "framework-layer",
-                framed_disk(image, operating_system=task.spec.os, user=spec.user),
+                framed_disk(
+                    image,
+                    operating_system=task.spec.os,
+                    user=spec.user,
+                    windows_platform=QEMU_WINDOWS_PLATFORM,
+                ),
             )
             steps.append(
                 ImagePreparationStep(
@@ -368,8 +380,14 @@ async def prepare_verifier_image_result(
         if task.verifier_provider != task.provider:
             # The solver's image, for the Provider the verifier's own needs selected: the
             # very image the solver ran, checked by that Provider, unless either is the
-            # Fleet, which prepares an image on its Nodes from what the Task declares.
-            if isinstance(provider, FleetProvider) or task.provider == FleetProvider.name:
+            # Fleet, which prepares an image on its Nodes from what the Task declares, or
+            # GCE, whose images are its own.
+            if isinstance(provider, GceProvider):
+                return await _on_gce(_pinned(task, image), role, provider, solvers=True)
+            if isinstance(provider, FleetProvider) or task.provider in (
+                FleetProvider.name,
+                GceProvider.name,
+            ):
                 result = await prepare_task_image_result(_pinned(task, image), provider)
                 return dataclasses.replace(result, role=role)
             image = await _stage("artifact-check", provider.prepare_image(image))
@@ -396,6 +414,8 @@ async def prepare_verifier_image_result(
         return _on_fleet(task, role, provider)
     if isinstance(provider, ClusterProvider):
         return await _on_cluster(task, role, provider)
+    if isinstance(provider, GceProvider):
+        return await _on_gce(task, role, provider)
     if declared.ref is not None:
         image = await _stage(
             "reference-resolution",
@@ -425,7 +445,12 @@ async def prepare_verifier_image_result(
         elif task.spec.os is not OperatingSystem.MACOS:
             image, reused = await _stage(
                 "framework-layer",
-                framed_disk(image, operating_system=task.spec.os, user=declared.user),
+                framed_disk(
+                    image,
+                    operating_system=task.spec.os,
+                    user=declared.user,
+                    windows_platform=QEMU_WINDOWS_PLATFORM,
+                ),
             )
             steps.append(
                 ImagePreparationStep(
@@ -625,6 +650,136 @@ async def _on_cluster(
     return _result(task, role, prepared, *steps)
 
 
+async def _on_gce(
+    task: Task, role: ImageRole, provider: GceProvider, *, solvers: bool = False
+) -> ImagePreparationResult:
+    """One of a Task's images as the GCE Provider prepares it; with ``solvers``, the
+    solver's, for a verifier that runs it.
+
+    GCE keeps no layers, so the disk the Task names becomes a GCE base image whole, and a
+    build script runs in a VM of that base, through the build every VM build runs, whose
+    disk becomes the Task's image (``providers/gce/images.py``). A Sandbox with GPUs gets
+    an image with NVIDIA's driver, which the Provider installs on a GPU of a model GCE offers
+    that Sandbox: its own resources decide, the solver's storage for the solver's image. A
+    verifier that boots the solver's image here, or its snapshot, gets no driver but the
+    image's, so the solver's image gets one for such a verifier's GPUs when the solver
+    needs none.
+    """
+    placed = {
+        "solver": None,
+        "verifier": task.spec.verify,
+        "validation": task.spec.validation_spec,
+    }[role]
+    image = task.spec.image if solvers or placed is None else placed.image
+    assert image is not None
+    operating_system = task.spec.os
+    if _kind(image) is not ImageKind.VM or operating_system is OperatingSystem.MACOS:
+        raise TaskDefinitionError(f"{provider.name} runs Linux and Windows VM images only")
+    own = (
+        task.spec.resources
+        if placed is None or placed.resources is None
+        else placed.resources.as_resources()
+    )
+    storage_mb = task.spec.resources.storage_mb if solvers else own.storage_mb
+    gpus = build_gpus(own, operating_system)
+    if placed is None and not gpus:
+        gpus = next(
+            (
+                found
+                for resources in _solver_image_verifiers(task)
+                if (found := build_gpus(resources, operating_system))
+            ),
+            (),
+        )
+    named = image.base_ref or image.ref
+    assert named is not None, "a VM image names its disk"
+    resolution = "base-resolution" if image.base_ref is not None else "reference-resolution"
+    base, reused = await _stage(
+        "gce-base-image",
+        provider.images.base_image(
+            ImageRef(kind=ImageKind.VM, reference=named),
+            operating_system=operating_system,
+            user=image.user,
+        ),
+    )
+    steps = [
+        ImagePreparationStep(resolution, "executed", base.input_identity, base.resolved_reference),
+        ImagePreparationStep(
+            "gce-base-image",
+            "reused" if reused else "executed",
+            base.prepared_identity,
+            base.runtime_ref,
+        ),
+    ]
+    if image.base_ref is None:
+        if gpus:
+            base, reused = await _stage(
+                "gpu-driver",
+                provider.images.gpu_image(
+                    base,
+                    operating_system=operating_system,
+                    user=image.user,
+                    gpus=gpus,
+                    storage_mb=storage_mb,
+                ),
+            )
+            steps.append(
+                ImagePreparationStep(
+                    "gpu-driver",
+                    "reused" if reused else "executed",
+                    base.prepared_identity,
+                    base.runtime_ref,
+                )
+            )
+        return _result(task, role, base, *steps)
+
+    context, context_identity = await _vm_build_context(task)
+    source_identity = task.image_source_digest
+    assert source_identity is not None, "a Task with a build script has a source identity"
+
+    async def run_build(sandbox: Sandbox) -> None:
+        root = cache_root() / "gce-images"
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".context-", dir=root) as temporary:
+            staged = Path(temporary) / "context"
+            await asyncio.to_thread(_stage_vm_context, context, staged)
+            await _run_vm_build(
+                sandbox,
+                staged,
+                operating_system=operating_system,
+                timeout_sec=image.build_timeout_sec,
+                changed=lambda: _vm_context_identity(context) != context_identity,
+            )
+
+    step = f"{operating_system.value}-build"
+    built, reused = await _stage(
+        step,
+        provider.images.task_image(
+            base,
+            TaskBuild(
+                contract=(
+                    WINDOWS_BUILD_CONTRACT
+                    if operating_system is OperatingSystem.WINDOWS
+                    else LINUX_BUILD_CONTRACT
+                ),
+                context_identity=context_identity,
+                image_source_identity=source_identity,
+                storage_mb=storage_mb,
+                run=run_build,
+            ),
+            operating_system=operating_system,
+            user=image.user,
+            gpus=gpus,
+        ),
+    )
+    steps.append(
+        ImagePreparationStep(
+            step, "reused" if reused else "executed", built.prepared_identity, built.runtime_ref
+        )
+    )
+    return _result(task, role, built, *steps)
+
+
 def _result(
     task: Task,
     role: str,
@@ -806,16 +961,7 @@ async def _prepare_qemu_image(
     discarded differ. The base must already hold the Task's account.
     """
     operating_system = task.spec.os
-    label = "Windows" if operating_system is OperatingSystem.WINDOWS else "Linux"
-    script = BUILD_SCRIPTS[operating_system]
-    folder = _task_folder(task)
-    if folder.build_script(operating_system) is None or task.image_source_digest is None:
-        raise TaskDefinitionError(f"a {label} image build requires environment/{script}")
-    context = folder.environment_dir
-    for entry in _vm_context_entries(context):
-        if entry.is_symlink():
-            raise TaskDefinitionError(f"{label} image inputs cannot be symlinks: {entry}")
-    context_identity = await asyncio.to_thread(_vm_context_identity, context)
+    context, context_identity = await _vm_build_context(task)
     runner_identity = await _docker_image_identity(RUNNER_IMAGE)
     user = task.spec.image.user
     windows = operating_system is OperatingSystem.WINDOWS
@@ -824,20 +970,22 @@ async def _prepare_qemu_image(
             "contract": WINDOWS_BUILD_CONTRACT if windows else LINUX_BUILD_CONTRACT,
             "runner": runner_identity,
             # Frame the build VM's disk and discard its free space.
-            "vm_builder": await _docker_image_identity(MATERIALIZER_IMAGE),
+            "vm_builder": await vm_builder_identity(),
             "discard": (
                 hashlib.sha256(NTFS_DISCARD.read_bytes()).hexdigest()
                 if windows
                 else shlex.join(LINUX_DISCARD)
             ),
             "framework": (
-                windows_framework_identity(user=user)
+                windows_framework_identity(user=user, platform=QEMU_WINDOWS_PLATFORM)
                 if windows
                 else framework_identity(user=user, vm=True)
             ),
         }
     )
-    resources = Resources(cpus=2, memory_mb=4096, storage_mb=task.spec.resources.storage_mb)
+    resources = Resources(
+        cpus=BUILD_VM_CPUS, memory_mb=BUILD_VM_MEMORY_MB, storage_mb=task.spec.resources.storage_mb
+    )
     key = content_hash(
         {
             "base": base.prepared_identity,
@@ -913,7 +1061,9 @@ async def _prepare_macos_image(
             "user": user,
         }
     )
-    resources = Resources(cpus=2, memory_mb=4096, storage_mb=task.spec.resources.storage_mb)
+    resources = Resources(
+        cpus=BUILD_VM_CPUS, memory_mb=BUILD_VM_MEMORY_MB, storage_mb=task.spec.resources.storage_mb
+    )
     identity = content_hash(
         {
             "base": base.prepared_identity,
@@ -1006,6 +1156,22 @@ async def _build_macos_image(
         raise ProviderStartError(f"could not remove image build inputs: {result.stderr}")
 
 
+async def _vm_build_context(task: Task) -> tuple[Path, str]:
+    """A Linux or Windows VM build's context, ``environment/``, and what the build reads of
+    it; refused without its build script, or with a link in it."""
+    operating_system = task.spec.os
+    label = "Windows" if operating_system is OperatingSystem.WINDOWS else "Linux"
+    script = BUILD_SCRIPTS[operating_system]
+    folder = _task_folder(task)
+    if folder.build_script(operating_system) is None or task.image_source_digest is None:
+        raise TaskDefinitionError(f"a {label} image build requires environment/{script}")
+    context = folder.environment_dir
+    for entry in _vm_context_entries(context):
+        if entry.is_symlink():
+            raise TaskDefinitionError(f"{label} image inputs cannot be symlinks: {entry}")
+    return context, await asyncio.to_thread(_vm_context_identity, context)
+
+
 def _vm_context_entries(context: Path) -> list[Path]:
     """A VM build's context: ``environment/`` less ``setup/``, as for a Dockerfile."""
     return [
@@ -1057,11 +1223,7 @@ async def _build_qemu_image(
 ) -> str:
     """Run the build script in a VM whose overlay on the base is framed before it boots, and
     keep that overlay as ``layer``; the layer's identity. ``changed`` says whether the
-    build's inputs changed meanwhile.
-
-    The script runs as the framework's own account (root, or an administrator on Windows)
-    in a copy of ``environment/``, with ``ORBIT_HOME`` set to the agent's home.
-    """
+    build's inputs changed meanwhile."""
     provider = QemuProvider(overlay_dir=context.parent / "vm", runner_image=runner_identity)
     sandbox = await provider.create_builder(
         SandboxRequest(
@@ -1074,6 +1236,35 @@ async def _build_qemu_image(
             user=user,
         )
     )
+    try:
+        await _run_vm_build(
+            sandbox,
+            context,
+            operating_system=operating_system,
+            timeout_sec=timeout_sec,
+            changed=changed,
+        )
+        return await sandbox.save_image(layer)
+    finally:
+        await asyncio.shield(sandbox.destroy())
+
+
+async def _run_vm_build(
+    sandbox: Sandbox,
+    context: Path,
+    *,
+    operating_system: OperatingSystem,
+    timeout_sec: float,
+    changed: Callable[[], bool],
+) -> None:
+    """Run a Task's build script in its build VM, whichever Provider runs it, before the VM
+    is saved. ``context`` is ``environment/`` less ``setup/``, staged; ``changed`` says
+    whether the build's inputs changed meanwhile, which refuses it.
+
+    The script runs as the framework's own account (root, or an administrator on Windows)
+    in a copy of ``context`` only that account may read, with ``ORBIT_HOME`` set to the
+    agent's home, and the copy is removed after it.
+    """
     script = BUILD_SCRIPTS[operating_system]
     if operating_system is OperatingSystem.WINDOWS:
         target = r"C:\ProgramData\Orbit\environment"
@@ -1099,28 +1290,24 @@ async def _build_qemu_image(
         target = "/opt/orbit/environment"
         build = ["bash", script]
         remove = ["rm", "-rf", target]
-    try:
-        await sandbox.upload_dir(str(context), target)
-        result = await sandbox.exec(
-            build,
-            cwd=target,
-            env={"ORBIT_HOME": sandbox.agent_home},
-            timeout_sec=timeout_sec,
+    await sandbox.upload_dir(str(context), target)
+    result = await sandbox.exec(
+        build,
+        cwd=target,
+        env={"ORBIT_HOME": sandbox.agent_home},
+        timeout_sec=timeout_sec,
+    )
+    if not result.ok:
+        raise TaskDefinitionError(
+            f"environment/{script} failed (exit={result.exit_code}, "
+            f"timeout={result.timed_out}): "
+            f"{result.stderr or result.stdout}"
         )
-        if not result.ok:
-            raise TaskDefinitionError(
-                f"environment/{script} failed (exit={result.exit_code}, "
-                f"timeout={result.timed_out}): "
-                f"{result.stderr or result.stdout}"
-            )
-        result = await sandbox.exec(remove, timeout_sec=60)
-        if not result.ok:
-            raise ProviderStartError(f"could not remove image build inputs: {result.stderr}")
-        if await asyncio.to_thread(changed):
-            raise TaskDefinitionError("image build inputs changed during the build")
-        return await sandbox.save_image(layer)
-    finally:
-        await asyncio.shield(sandbox.destroy())
+    result = await sandbox.exec(remove, timeout_sec=60)
+    if not result.ok:
+        raise ProviderStartError(f"could not remove image build inputs: {result.stderr}")
+    if await asyncio.to_thread(changed):
+        raise TaskDefinitionError("image build inputs changed during the build")
 
 
 async def _build_oci(
@@ -1187,6 +1374,23 @@ async def _build_oci(
         oci_identity=image_id,
         base_materials=_materials(metadata),
     )
+
+
+def _solver_image_verifiers(task: Task) -> list[Resources]:
+    """The resources of each verifier of its own that boots the solver's image on the
+    solver's Provider: one booted from the solver's snapshot, or a separate one that declares
+    no image and runs where the solver does."""
+    found: list[Resources] = []
+    for placed in dict.fromkeys((task.spec.verify, task.spec.validation_spec)):
+        mode = placed.environment_mode
+        boots_it = mode is VerificationMode.SNAPSHOT or (
+            mode is VerificationMode.SEPARATE
+            and placed.image is None
+            and task.verifier_provider in (None, task.provider)
+        )
+        if boots_it and placed.resources is not None:
+            found.append(placed.resources.as_resources())
+    return found
 
 
 def _input_identity(source: str, source_digest: str) -> str:

@@ -43,6 +43,7 @@ __all__ = [
     "DockerProviderConfig",
     "FleetConfig",
     "GatewayLimits",
+    "GceProviderConfig",
     "LLMJudgeConfig",
     "LSFProviderConfig",
     "LSFQueue",
@@ -303,6 +304,7 @@ ProviderId = Literal[
     "qemu",
     "firecracker",
     "orchard",
+    "gce",
     "fleet",
     "daytona",
 ]
@@ -496,6 +498,28 @@ class DaytonaProviderConfig(BaseModel):
     """The same limit for sandboxes kept with ``sandbox_retention``."""
 
 
+class GceProviderConfig(BaseModel):
+    """Settings for the Google Compute Engine leaf. Its credentials are gcloud's active
+    account, which its IAP tunnels use too, so they are never a setting."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project: str | None = Field(default=None, min_length=1)
+    """The Google Cloud project sandboxes are created and billed in."""
+    zones: tuple[Annotated[str, Field(min_length=1)], ...] = ()
+    """The zones sandboxes are created in, in order of preference: each goes to the first
+    that offers its machine and has capacity for it."""
+    vpc_network: str = Field(default="orbit-sandboxes", min_length=1)
+    """The name of the VPC network Orbit's sandboxes live in, which ``orbit gce setup`` makes."""
+    image_staging_bucket: str | None = Field(default=None, min_length=1)
+    """The Cloud Storage bucket disk images are uploaded to on their way into GCE images."""
+    lifetime_hours: int = Field(default=24, ge=1, le=2880, strict=True)
+    """GCE deletes a sandbox this long after it starts, so a crashed run cannot leak one; at
+    most 120 days, GCE's limit."""
+    retained_lifetime_hours: int = Field(default=72, ge=1, le=2880, strict=True)
+    """The same limit for sandboxes kept with ``sandbox_retention``."""
+
+
 class FleetConfig(BaseModel):
     """Where a Run finds its Fleet's control plane. The token is read from the environment."""
 
@@ -520,6 +544,7 @@ class SandboxConfig(BaseModel):
     pbs: PBSProviderConfig = PBSProviderConfig()
     lsf: LSFProviderConfig = LSFProviderConfig()
     daytona: DaytonaProviderConfig = DaytonaProviderConfig()
+    gce: GceProviderConfig = GceProviderConfig()
     fleet: FleetConfig = FleetConfig()
 
     @property
@@ -566,6 +591,10 @@ class SandboxConfig(BaseModel):
             )
         if "fleet" in self.providers and not self.fleet.url:
             raise ValueError("the fleet Provider needs sandbox.fleet.url, its control plane")
+        if "gce" in self.providers and self.gce.project is None:
+            raise ValueError("the gce Provider needs sandbox.gce.project")
+        if "gce" in self.providers and not self.gce.zones:
+            raise ValueError("the gce Provider needs sandbox.gce.zones, in order of preference")
         return self
 
 

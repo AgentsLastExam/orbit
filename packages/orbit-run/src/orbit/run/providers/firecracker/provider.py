@@ -77,11 +77,11 @@ from orbit.run.providers.runner import (
     Console,
     connect_guest,
     free_port,
-    is_blank,
     issue_guest_token,
     read_guest_token,
     url_port,
 )
+from orbit.run.providers.vm_guest import is_blank
 from orbit.run.sources import cache_root
 from orbit.run.transport import GuestClient
 
@@ -772,7 +772,7 @@ class FirecrackerProvider(Provider):
             raise
 
         clients: list[GuestClient] = []
-        console = Console(container, request.resources.memory_mb)
+        console = Console.of_runner(container, request.resources.memory_mb)
         try:
             host_ip = await self._wire_network(container, request)
             client = await self._first_connection(container, host_port, token, console)
@@ -1353,7 +1353,7 @@ class FirecrackerProvider(Provider):
             raise ProviderCapabilityError(f"{handle!r} has no guest service port") from exc
         token = read_guest_token(storage)
         attached_request = request.model_copy(update={"role": SandboxRole(role)})
-        console = Console(container, allocation.memory_mb)
+        console = Console.of_runner(container, allocation.memory_mb)
         client = await _connect(host_port, token, console)
         try:
             agent_user, agent_home, _ = await self._read_guest_contract(client, attached_request)

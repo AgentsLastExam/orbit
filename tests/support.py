@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import http.server
 import json
 import os
 import shlex
 import shutil
 import subprocess
+import threading
 import tomllib
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -17,7 +19,13 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from orbit.core.capability import CapabilityProfile, SandboxNeeds
-from orbit.core.config import ClusterProviderConfig, RunConfig, SandboxConfig, SlurmProviderConfig
+from orbit.core.config import (
+    ClusterProviderConfig,
+    GceProviderConfig,
+    RunConfig,
+    SandboxConfig,
+    SlurmProviderConfig,
+)
 from orbit.core.errors import ProviderStartError
 from orbit.core.harness import (
     AgentRun,
@@ -116,6 +124,65 @@ def slurm_config() -> SlurmProviderConfig:
     return SlurmProviderConfig.model_validate(settings)
 
 
+def gce_config() -> GceProviderConfig:
+    """The Google Cloud project ``$ORBIT_TEST_GCE_CONFIG`` names: a Run TOML with
+    ``sandbox.gce`` settings, of a project ``orbit gce setup`` has prepared."""
+    path = os.environ.get("ORBIT_TEST_GCE_CONFIG")
+    if not path:
+        pytest.skip("set ORBIT_TEST_GCE_CONFIG to a Run TOML with sandbox.gce settings")
+    settings = tomllib.loads(Path(path).read_text())["sandbox"]["gce"]
+    return GceProviderConfig.model_validate(settings)
+
+
+#: The Windows base as published, which the GCE tests' Windows Tasks name; QEMU's boot a
+#: local copy of it, ``$ORBIT_TEST_WINDOWS_IMAGE``, in place of theirs.
+WINDOWS_BASE = "ghcr.io/agentslastexam/vm-windows10-base:0.1.4"
+#: The VM Providers a VM test runs on, each selected by its own marker.
+VM_PROVIDERS = [
+    pytest.param("qemu", marks=pytest.mark.needs_kvm),
+    pytest.param("gce", marks=pytest.mark.needs_gce),
+]
+
+
+def vm_provider(name: str, tmp_path: Path, *, windows: bool = False) -> tuple[Provider, str]:
+    """The VM Provider ``name`` and the image a Task it runs names: QEMU, with its disks
+    below ``tmp_path``, whose Windows Tasks name ``local/windows-base`` for the local copy
+    it boots in their place; or GCE, in ``$ORBIT_TEST_GCE_CONFIG``'s project, whose Tasks
+    name the bases as published."""
+    if name == "gce":
+        from orbit.run.providers.gce import GceProvider
+
+        return GceProvider(gce_config()), WINDOWS_BASE if windows else VM_BASE
+    from orbit.run.providers.qemu import QemuProvider
+
+    disks = {"overlay_dir": tmp_path / "qemu", "snapshot_dir": tmp_path / "snapshots"}
+    if not windows:
+        return QemuProvider(**disks), VM_BASE
+    image = Path(os.environ.get("ORBIT_TEST_WINDOWS_IMAGE", ""))
+    if not image.is_file():
+        pytest.skip("set ORBIT_TEST_WINDOWS_IMAGE to the Windows base qcow2")
+    return QemuProvider(image=image, **disks), "local/windows-base"
+
+
+async def vm_base_image(
+    provider: Provider, image: str, *, windows: bool = False, user: str = "user"
+) -> PreparedTaskImage:
+    """The VM base ``image``, as :func:`vm_provider` names it, prepared for ``provider`` to
+    boot directly: GCE makes a disk an image for an operating system and an account."""
+    from orbit.run.providers.gce import GceProvider
+
+    if isinstance(provider, GceProvider):
+        prepared, _ = await provider.images.base_image(
+            ImageRef(kind=ImageKind.VM, reference=image),
+            operating_system=OperatingSystem.WINDOWS if windows else OperatingSystem.LINUX,
+            user=user,
+        )
+        return prepared
+    if windows:
+        image = os.environ["ORBIT_TEST_WINDOWS_IMAGE"]
+    return await provider.prepare_image(ImageRef(kind=ImageKind.VM, reference=image))
+
+
 def provider_in_job(config: ClusterProviderConfig | None = None) -> ClusterProvider:
     """The cluster's Provider in the batch job these tests run in, on its first node, as
     Orbit runs each episode in one: an ``sbatch``, ``qsub`` or ``bsub`` job's script, or
@@ -177,6 +244,7 @@ def provider_registry(*providers: Provider, only: bool = False) -> ProviderRegis
     if not providers:
         return ProviderRegistry(RunConfig())
     from orbit.run.providers.cluster import ClusterProvider
+    from orbit.run.providers.gce import GceProvider
 
     only = only or any(isinstance(provider, ClusterProvider) for provider in providers)
     ids = [provider.id for provider in providers]
@@ -186,6 +254,9 @@ def provider_registry(*providers: Provider, only: bool = False) -> ProviderRegis
         if isinstance(provider, ClusterProvider):
             # A Run that names a cluster configures its partitions.
             sandbox[provider.name] = provider.config.model_dump(mode="json")
+        elif isinstance(provider, GceProvider):
+            # A Run that names GCE names its project and zones.
+            sandbox["gce"] = provider.config.model_dump(mode="json")
     registry = ProviderRegistry(RunConfig.model_validate({"sandbox": sandbox}))
     for provider in providers:
         registry._instances[provider.id] = provider
@@ -431,6 +502,44 @@ async def cli_sandbox(
         yield sandbox, sandbox.agent_home
     finally:
         await sandbox.destroy()
+
+
+class GceMetadata:
+    """A GCE metadata server on the loopback that answers each request with the next of
+    ``answers``, a status and a body, and with the last once they run out."""
+
+    def __init__(self, answers: Sequence[tuple[int, str]]) -> None:
+        self.answers = list(answers)
+        #: Each request's path and its ``Metadata-Flavor`` header.
+        self.asked: list[tuple[str, str | None]] = []
+        served = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                served.asked.append((self.path, self.headers.get("Metadata-Flavor")))
+                answers = served.answers
+                status, body = answers.pop(0) if len(answers) > 1 else answers[0]
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        self._server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+
+    def url(self, attribute: str) -> str:
+        """Where the guest reads the instance metadata attribute ``attribute``."""
+        host, port = self._server.server_address[:2]
+        return f"http://{host!s}:{port}/computeMetadata/v1/instance/attributes/{attribute}"
+
+    def __enter__(self) -> GceMetadata:
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
 
 
 def write_qcow2(path: Path, *, backing: str | None = None, data: bytes = b"") -> Path:

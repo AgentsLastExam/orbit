@@ -11,7 +11,7 @@ import pytest
 from orbit.core.sandbox import Identity, ImageRef, SandboxRequest
 from orbit.core.taskspec import NetworkPolicy, OperatingSystem, Resources
 from orbit.run import guestd
-from orbit.run.framework import WINDOWS_MARKER, windows_framework_identity
+from orbit.run.framework import QEMU_WINDOWS_PLATFORM, WINDOWS_MARKER, windows_framework_identity
 from orbit.run.providers.qemu import QemuProvider
 
 pytestmark = [pytest.mark.integration, pytest.mark.needs_docker, pytest.mark.needs_kvm]
@@ -39,7 +39,9 @@ async def test_a_bare_windows_disk_boots_with_the_framework_closed_to_the_agent(
     )
     async with await provider.create(request) as sandbox:
         marker = await sandbox.read_file(r"C:\ProgramData\Orbit" + "\\framework")
-        assert marker.decode().strip() == windows_framework_identity(user=user)
+        assert marker.decode().strip() == windows_framework_identity(
+            user=user, platform=QEMU_WINDOWS_PLATFORM
+        )
         assert WINDOWS_MARKER.endswith("/framework")
         # The agent cannot read or change the framework it is driven through.
         read = await sandbox.exec(

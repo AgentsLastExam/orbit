@@ -15,7 +15,7 @@ CLI → Task loading/image preparation → Episode → EpisodeProtocol
 | `src/orbit/run/cli/main.py` | Typer command definitions and presentation |
 | `src/orbit/run/cli/tasks.py` | Task run, calibration and image-preparation composition |
 | `src/orbit/run/protocol/` | the episode protocol: phase ordering for one Task episode |
-| `src/orbit/run/providers/` | Docker, Slurm, QEMU, Firecracker, Daytona, Orchard (macOS) and Fleet Sandbox implementations, and the choice among them; see its local README |
+| `src/orbit/run/providers/` | Docker, Slurm, QEMU, Firecracker, GCE, Daytona, Orchard (macOS) and Fleet Sandbox implementations, and the choice among them; see its local README |
 | `src/orbit/run/harnesses/` | native agent adapters; see its local README |
 | `src/orbit/run/gateway/` | authenticated model routing, limits and Transport Trace; see its local README |
 | `src/orbit/run/guestd/` | dependency-free service running inside the Sandbox |

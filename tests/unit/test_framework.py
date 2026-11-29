@@ -21,7 +21,10 @@ from orbit.run.framework import (
     MARKER,
     MATERIALIZER_IMAGE,
     MULTINODE_SSH_IMAGE,
+    QEMU_WINDOWS_PLATFORM,
     WINDOWS_MARKER,
+    SudoGrantSource,
+    WindowsVmPlatform,
     container_framework,
     frame_disk,
     framed_disk,
@@ -34,6 +37,11 @@ from orbit.run.guestd import gui
 from orbit.run.images import chain_identity
 
 pytestmark = pytest.mark.unit
+
+#: A Windows VM platform other than QEMU's, as a cloud Provider frames for.
+CLOUD_PLATFORM = WindowsVmPlatform(
+    guestd_clients="35.235.240.0/20", sudo_grant=SudoGrantSource.GCE_METADATA
+)
 
 
 @pytest.fixture(autouse=True)
@@ -199,7 +207,13 @@ async def test_a_vm_disk_gets_the_same_pieces_offline(
     monkeypatch.setattr(framework, "_run", run)
     base = write_qcow2(tmp_path / "base.qcow2")
     disk = write_qcow2(tmp_path / "disk.qcow2", backing="base.qcow2")
-    await frame_disk(disk, operating_system=OperatingSystem.LINUX, user="app", builder="builder:1")
+    await frame_disk(
+        disk,
+        operating_system=OperatingSystem.LINUX,
+        user="app",
+        windows_platform=QEMU_WINDOWS_PLATFORM,
+        builder="builder:1",
+    )
     argv = seen["argv"]
     assert isinstance(argv, tuple)
     assert argv[argv.index("--entrypoint") + 1] == "virt-customize"
@@ -239,6 +253,7 @@ async def test_a_disk_that_cannot_be_framed_fails_with_the_reason(
             write_qcow2(tmp_path / "disk.qcow2"),
             operating_system=OperatingSystem.LINUX,
             user="app",
+            windows_platform=QEMU_WINDOWS_PLATFORM,
             builder="b",
         )
     assert str(failure.value).endswith(reason)
@@ -298,17 +313,22 @@ def framing(
         return "sha256:" + "9" * 64
 
     async def frame(
-        disk: Path, *, operating_system: OperatingSystem, user: str, builder: str
+        disk: Path,
+        *,
+        operating_system: OperatingSystem,
+        user: str,
+        windows_platform: WindowsVmPlatform,
+        builder: str,
     ) -> None:
         assert builder == MATERIALIZER_IMAGE
-        seen["framed"].append((disk, operating_system))  # type: ignore[attr-defined]
+        seen["framed"].append((disk, operating_system, windows_platform))  # type: ignore[attr-defined]
         with disk.open("ab") as written:
             written.write(b"framework")
 
     async def on_disk(disk: Path, *, operating_system: OperatingSystem, builder: str) -> str | None:
         return seen["carried"].get(disk)  # type: ignore[attr-defined]
 
-    monkeypatch.setattr(framework, "_builder_identity", builder_identity)
+    monkeypatch.setattr(framework, "vm_builder_identity", builder_identity)
     monkeypatch.setattr(framework, "_run", qemu_img)
     monkeypatch.setattr(framework, "frame_disk", frame)
     monkeypatch.setattr(framework, "framework_on_disk", on_disk)
@@ -324,7 +344,11 @@ async def test_a_vm_disk_is_framed_once_and_a_framed_disk_is_used_as_it_is(
     carried: dict[Path, str | None] = framing["carried"]  # type: ignore[assignment]
     qemu_img: FakeQemuImg = framing["qemu-img"]  # type: ignore[assignment]
     image = _external_disk(str(source), "sha256:" + "d" * 64)
-    linux = {"operating_system": OperatingSystem.LINUX, "user": "user"}
+    linux = {
+        "operating_system": OperatingSystem.LINUX,
+        "user": "user",
+        "windows_platform": QEMU_WINDOWS_PLATFORM,
+    }
 
     first, reused = await framed_disk(image, **linux)  # type: ignore[arg-type]
     assert not reused and len(framed) == 1
@@ -355,24 +379,28 @@ async def test_a_vm_disk_is_framed_once_and_a_framed_disk_is_used_as_it_is(
 
 
 @pytest.mark.asyncio
-async def test_a_windows_disk_is_framed_for_its_account(
+async def test_a_windows_disk_is_framed_for_its_account_and_platform(
     tmp_path: Path, framing: dict[str, object]
 ) -> None:
     source = write_qcow2(tmp_path / "windows.qcow2", data=b"disk")
-    framed: list[tuple[Path, OperatingSystem]] = framing["framed"]  # type: ignore[assignment]
+    framed: list[tuple[Path, OperatingSystem, WindowsVmPlatform]] = framing["framed"]  # type: ignore[assignment]
     carried: dict[Path, str | None] = framing["carried"]  # type: ignore[assignment]
     image = _external_disk(str(source), "sha256:" + "d" * 64)
-    windows = {"operating_system": OperatingSystem.WINDOWS}
+    qemu = {"operating_system": OperatingSystem.WINDOWS, "windows_platform": QEMU_WINDOWS_PLATFORM}
 
-    first, reused = await framed_disk(image, user="user", **windows)  # type: ignore[arg-type]
-    assert not reused and framed[0][1] is OperatingSystem.WINDOWS
-    assert await framed_disk(image, user="user", **windows) == (first, True)  # type: ignore[arg-type]
-    await framed_disk(image, user="other", **windows)  # type: ignore[arg-type]
+    first, reused = await framed_disk(image, user="user", **qemu)  # type: ignore[arg-type]
+    assert not reused and framed[0][1:] == (OperatingSystem.WINDOWS, QEMU_WINDOWS_PLATFORM)
+    assert await framed_disk(image, user="user", **qemu) == (first, True)  # type: ignore[arg-type]
+    await framed_disk(image, user="other", **qemu)  # type: ignore[arg-type]
     assert len(framed) == 2  # the account is part of the framework
-    carried[source] = windows_framework_identity(user="user")
+    cloud = {**qemu, "windows_platform": CLOUD_PLATFORM}
+    elsewhere, _ = await framed_disk(image, user="user", **cloud)  # type: ignore[arg-type]
+    assert len(framed) == 3 and framed[2][2] == CLOUD_PLATFORM  # and so is the platform
+    assert elsewhere.runtime_ref != first.runtime_ref
+    carried[source] = windows_framework_identity(user="user", platform=QEMU_WINDOWS_PLATFORM)
     ready = image.model_copy(update={"prepared_identity": "sha256:" + "e" * 64})
-    assert await framed_disk(ready, user="user", **windows) == (ready, True)  # type: ignore[arg-type]
-    assert len(framed) == 2
+    assert await framed_disk(ready, user="user", **qemu) == (ready, True)  # type: ignore[arg-type]
+    assert len(framed) == 3
 
 
 @pytest.mark.asyncio
@@ -389,7 +417,7 @@ async def test_a_framing_container_does_not_outlive_its_call(
 
     monkeypatch.setattr(framework, "_run", run)
     with pytest.raises(ProviderStartError):
-        await framework._in_container("builder", timeout=1)
+        await framework.run_vm_builder("true", builder="builder", timeout=1)
     name = calls[0][calls[0].index("--name") + 1]
     assert calls[1] == ("docker", "rm", "--force", name)
 
@@ -443,8 +471,13 @@ async def test_qemu_frames_a_disk_unless_it_carries_exactly_this_framework(
     asked: list[tuple[PreparedTaskImage, OperatingSystem, str]] = []
 
     async def frame(
-        image: PreparedTaskImage, *, operating_system: OperatingSystem, user: str
+        image: PreparedTaskImage,
+        *,
+        operating_system: OperatingSystem,
+        user: str,
+        windows_platform: WindowsVmPlatform,
     ) -> tuple:
+        assert windows_platform == QEMU_WINDOWS_PLATFORM
         asked.append((image, operating_system, user))
         return next(answers), False
 
@@ -609,7 +642,11 @@ async def test_a_windows_disk_is_framed_by_the_installer_inside_the_builder(
     monkeypatch.setattr(framework, "_run", run)
     disk = write_qcow2(tmp_path / "disk.qcow2")
     await frame_disk(
-        disk, operating_system=OperatingSystem.WINDOWS, user="user", builder="builder:1"
+        disk,
+        operating_system=OperatingSystem.WINDOWS,
+        user="user",
+        windows_platform=CLOUD_PLATFORM,
+        builder="builder:1",
     )
     argv = seen["argv"]
     assert isinstance(argv, tuple)
@@ -619,8 +656,11 @@ async def test_a_windows_disk_is_framed_by_the_installer_inside_the_builder(
     assert install[:4] == ("/framework/install.py", str(disk), "/framework", "/python")
     assert f"type=bind,src={pythons / 'windows' / 'python'},dst=/python,readonly" in argv
     assert install[install.index("--user") + 1] == "user"
-    assert install[install.index("--identity") + 1] == windows_framework_identity(user="user")
-    assert install[install.index("--runner-address") + 1] == guestd.HOST_ADDRESS
+    assert install[install.index("--identity") + 1] == windows_framework_identity(
+        user="user", platform=CLOUD_PLATFORM
+    )
+    assert install[install.index("--guestd-clients") + 1] == "35.235.240.0/20"
+    assert install[install.index("--sudo-grant") + 1] == "gce-metadata"
     assert {f"guestd/{name}" for name in guestd.FILES} | {
         "cua-driver/cua-driver.exe",
         "install.py",
@@ -643,6 +683,7 @@ async def test_a_windows_disk_that_cannot_be_framed_fails_with_the_reason(
             write_qcow2(tmp_path / "disk.qcow2"),
             operating_system=OperatingSystem.WINDOWS,
             user="app",
+            windows_platform=QEMU_WINDOWS_PLATFORM,
             builder="b",
         )
     assert str(failure.value).endswith(reason)
@@ -651,13 +692,22 @@ async def test_a_windows_disk_that_cannot_be_framed_fails_with_the_reason(
 def test_the_windows_identity_follows_everything_it_installs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    base = windows_framework_identity(user="user")
-    assert windows_framework_identity(user="user") == base
-    assert windows_framework_identity(user="admin") != base
+    qemu = QEMU_WINDOWS_PLATFORM
+    base = windows_framework_identity(user="user", platform=qemu)
+    assert windows_framework_identity(user="user", platform=qemu) == base
+    assert windows_framework_identity(user="admin", platform=qemu) != base
+    # A disk framed for one platform never passes for one framed for another.
+    for platform in (
+        WindowsVmPlatform(guestd_clients="35.235.240.0/20", sudo_grant=qemu.sudo_grant),
+        WindowsVmPlatform(
+            guestd_clients=qemu.guestd_clients, sudo_grant=SudoGrantSource.GCE_METADATA
+        ),
+    ):
+        assert windows_framework_identity(user="user", platform=platform) != base
     installer = tmp_path / "install.py"
     installer.write_text("changed\n")
     monkeypatch.setattr(framework, "_WINDOWS_INSTALLER", installer)
-    assert windows_framework_identity(user="user") != base
+    assert windows_framework_identity(user="user", platform=qemu) != base
     assert "service.py" in guestd.FILES  # the boot service is part of guestd's files
 
 
@@ -759,3 +809,39 @@ def test_an_unreachable_driver_is_started_and_asked_again(monkeypatch: pytest.Mo
     monkeypatch.setattr(gui, "_start_server", lambda: started.append(True) or True)
     assert gui._call("get_cursor_position") == {"x": 5, "y": 6}
     assert started == [True] and len(runs) == 2 and runs[0][1] == "mcp"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("digests", "image_id", "identity"),
+    [
+        # A store of image layers gives the config digest as the image ID ...
+        (
+            ["{repository}@sha256:index", "mirror.example/builder@sha256:other"],
+            "sha256:config",
+            "sha256:index",
+        ),
+        # ... and the containerd store the index's: the registry's digest is both's.
+        (["{repository}@sha256:index"], "sha256:index", "sha256:index"),
+        # A builder built on this Host, which no registry names, is known by its image ID.
+        ([], "sha256:local", "sha256:local"),
+    ],
+)
+async def test_the_vm_builder_is_known_by_its_registry_digest_on_every_host(
+    monkeypatch: pytest.MonkeyPatch, digests: list[str], image_id: str, identity: str
+) -> None:
+    repository = MATERIALIZER_IMAGE.rpartition(":")[0]
+    pulled: list[str] = []
+
+    async def run(*argv: str, timeout: float = 300) -> tuple[int, str, str]:
+        if argv[:2] == ("docker", "pull"):
+            pulled.append(argv[2])
+            return 0, "", ""
+        if not pulled:
+            return 1, "", "No such image"
+        names = [name.format(repository=repository) for name in digests]
+        return 0, f"{json.dumps(names or None)}\n{image_id}\n", ""
+
+    monkeypatch.setattr(framework, "_run", run)
+    assert await framework.vm_builder_identity() == identity
+    assert pulled == [MATERIALIZER_IMAGE]
