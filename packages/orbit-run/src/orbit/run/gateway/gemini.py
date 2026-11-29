@@ -15,6 +15,7 @@ from typing import Any
 from orbit.run.gateway.session import CallUsage
 
 __all__ = [
+    "MAX_REQUEST_BYTES",
     "METHODS",
     "PolicyRefusal",
     "error_body",
@@ -28,6 +29,9 @@ __all__ = [
     "usage_from_stream",
     "web_tools",
 ]
+
+#: The largest request the Gemini API accepts with its data inline: 100 MB.
+MAX_REQUEST_BYTES = 100 * 1024 * 1024
 
 #: The methods the Gateway forwards, each mapped to whether it streams. Each runs on the
 #: run's model and leaves nothing stored with Google; any other method is refused.

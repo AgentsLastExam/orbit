@@ -9,6 +9,7 @@ from typing import Any
 from orbit.run.gateway.session import CallUsage
 
 __all__ = [
+    "MAX_REQUEST_BYTES",
     "extract_usage",
     "policy_body",
     "quota",
@@ -18,6 +19,9 @@ __all__ = [
     "usage_from_stream",
     "web_tools",
 ]
+
+#: The largest request body OpenAI accepts: 512 MB, with up to 1,500 images.
+MAX_REQUEST_BYTES = 512 * 1024 * 1024
 
 #: Hosted tool types that reach the network from the provider's side: web search in every
 #: version and preview spelling, which all start with ``web_search``; remote MCP servers

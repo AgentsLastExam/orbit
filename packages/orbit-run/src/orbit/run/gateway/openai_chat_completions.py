@@ -9,6 +9,7 @@ from orbit.run.gateway.openai_responses import policy_body, quota, refusal_body
 from orbit.run.gateway.session import CallUsage
 
 __all__ = [
+    "MAX_REQUEST_BYTES",
     "extract_usage",
     "policy_body",
     "quota",
@@ -18,6 +19,9 @@ __all__ = [
     "usage_from_stream",
     "web_tools",
 ]
+
+#: The largest request body OpenAI accepts: 512 MB, with up to 1,500 images.
+MAX_REQUEST_BYTES = 512 * 1024 * 1024
 
 #: Tools a provider runs on its own side: Z.ai's ``web_search``, and Moonshot's built-in
 #: functions, such as ``$web_search``.

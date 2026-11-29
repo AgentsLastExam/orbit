@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import uuid
 from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -187,7 +189,8 @@ class Gateway:
     # --- routes ---
 
     def _build_app(self) -> web.Application:
-        app = web.Application(client_max_size=64 * 1024 * 1024)
+        # Request bodies are read by _read_body, under the ceiling of each session's dialect.
+        app = web.Application()
         app.router.add_get("/healthz", self._healthz)
         # First, so every `v1beta` path is Gemini's, its model listing included.
         app.router.add_route("*", _GEMINI_ROUTE, self._gemini)
@@ -219,8 +222,14 @@ class Gateway:
                 content_type="application/json",
             )
         started = asyncio.get_running_loop().time()
-        body = await request.read()
-        payload = self._authoritative(json.loads(body or b"{}"), session)
+        body = await _read_body(request, self._dialect(session).MAX_REQUEST_BYTES)
+        if isinstance(body, _Oversized):
+            return self._refused_size(session, body)
+        parsed = json.loads(body or b"{}")
+        # The parsed request holds the body's content; the bytes are not needed again.
+        del body
+        payload = self._authoritative(parsed, session)
+        del parsed
         if (refused := self._refused_web_tools(session, payload)) is not None:
             return refused
         return await self._call(
@@ -250,10 +259,14 @@ class Gateway:
                 f"this episode's Gateway dialect is {self._dialect_name(session)}, not gemini",
                 "ORBIT_WRONG_DIALECT",
             )
+        body = await _read_body(request, gemini.MAX_REQUEST_BYTES)
+        if isinstance(body, _Oversized):
+            return self._refused_size(session, body)
         try:
-            payload = json.loads(await request.read() or b"{}")
+            payload = json.loads(body or b"{}")
         except json.JSONDecodeError:
             payload = None
+        del body
         if not isinstance(payload, dict):
             return _google_error(
                 400, "INVALID_ARGUMENT", "request body is not a JSON object", "ORBIT_INVALID_BODY"
@@ -601,6 +614,31 @@ class Gateway:
             headers={"x-should-retry": "false"},
         )
 
+    def _refused_size(self, session: GatewaySession, body: _Oversized) -> web.Response:
+        """Refuse a request body larger than the session's dialect accepts.
+
+        A dialect's ceiling is the largest request its provider documents, so the Gateway is
+        never the tighter limit; it has one at all because it holds each body whole.
+        """
+        dialect = self._dialect(session)
+        self._record(
+            session,
+            call_id=f"call_{uuid.uuid4().hex}",
+            request_digest=body.digest,
+            refused="request_bytes",
+            request_bytes=body.size,
+        )
+        message = (
+            f"the request body has {body.size} bytes; the Orbit Gateway forwards at most "
+            f"{dialect.MAX_REQUEST_BYTES} in the {self._dialect_name(session)} dialect"
+        )
+        return web.json_response(
+            dialect.policy_body("request_bytes", message),
+            status=gemini.REFUSAL_STATUS if self._dialect_name(session) == "gemini" else 413,
+            # A body does not shrink by waiting; SDKs that honor this stop retrying.
+            headers={"x-should-retry": "false"},
+        )
+
     def _authenticate(self, request: web.Request) -> GatewaySession:
         header = request.headers.get("authorization", "")
         token = header.removeprefix("Bearer ").strip() or request.headers.get("x-api-key", "")
@@ -881,6 +919,7 @@ class Gateway:
         upstream_status: int | None = None,
         upstream_error: UpstreamError | None = None,
         latency_ms: int = 0,
+        request_bytes: int | None = None,
     ) -> None:
         trace = self._traces.get(session.token)
         if trace is None:
@@ -900,6 +939,7 @@ class Gateway:
                 stop_reason=stop_reason,
                 disposition=disposition or ("refused" if refused is not None else "forwarded"),  # type: ignore[arg-type]
                 refusal_limit=refused,
+                request_bytes=request_bytes,
                 upstream_status=upstream_status,
                 upstream_error=upstream_error,
                 latency_ms=latency_ms,
@@ -1076,6 +1116,35 @@ def _json_object(raw: bytes) -> dict[str, Any]:
 def _elapsed_ms(started: float) -> int:
     """Milliseconds since ``started``, on the loop's own clock."""
     return int((asyncio.get_running_loop().time() - started) * 1000)
+
+
+@dataclass(frozen=True)
+class _Oversized:
+    """A request body larger than its dialect's ceiling, measured but not kept."""
+
+    size: int
+    digest: str
+
+
+async def _read_body(request: web.Request, ceiling: int) -> bytearray | _Oversized:
+    """The request's body, holding at most ``ceiling`` bytes of it, in one buffer.
+
+    A larger body is still read to its end, so its size and digest are exact and its client
+    receives the refusal rather than a reset connection.
+    """
+    kept = bytearray()
+    size = 0
+    digest = None
+    async for chunk in request.content.iter_any():
+        size += len(chunk)
+        if digest is None and size > ceiling:
+            digest = hashlib.sha256(kept)
+            kept = bytearray()
+        if digest is None:
+            kept += chunk
+        else:
+            digest.update(chunk)
+    return kept if digest is None else _Oversized(size, digest.hexdigest())
 
 
 def _request_digest(payload: dict[str, Any], path: str | None = None) -> str:

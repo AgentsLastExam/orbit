@@ -107,6 +107,8 @@ class TransportCall(_Event):
     latency_ms: int = Field(default=0, ge=0)
     disposition: Literal["forwarded", "refused", "failed"]
     refusal_limit: str | None = None
+    request_bytes: int | None = Field(default=None, ge=0)
+    """The size of a body refused as ``request_bytes``, larger than its dialect accepts."""
     upstream_status: int | None = None
     upstream_error: UpstreamError | None = None
     """How the provider failed a failed call: overloaded, limiting its rate, failing, not
@@ -120,6 +122,8 @@ class TransportCall(_Event):
             raise ValueError("refused calls require refusal_limit")
         if self.disposition != "refused" and self.refusal_limit is not None:
             raise ValueError("refusal_limit is valid only for refused calls")
+        if (self.refusal_limit == "request_bytes") != (self.request_bytes is not None):
+            raise ValueError("request_bytes is the size of a call refused as request_bytes")
         if self.disposition != "failed" and self.upstream_error is not None:
             raise ValueError("upstream_error is valid only for failed calls")
         return self

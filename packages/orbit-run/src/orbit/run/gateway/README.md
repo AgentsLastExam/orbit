@@ -80,6 +80,25 @@ policy. This section records how each dialect meets them.
 A stream that ends without its terminal event, or with an in-band error, is not complete
 and is not replayed to a retry. Every limit refusal carries `x-should-retry: false`.
 
+The Gateway holds each request body whole, so it accepts one up to its dialect's ceiling:
+the largest request that dialect's own provider documents, so the Gateway is never the
+tighter limit. A larger body is read to its end and refused as `request_bytes`, with its
+size in the call's `request_bytes`, `x-should-retry: false`, status 413 (400
+`FAILED_PRECONDITION` for Gemini) and the dialect's error format. Its `request_digest`
+hashes the raw bytes received, since the Gateway parses no body over the ceiling; every
+other call's hashes its canonical request. Another provider of the dialect with a lower
+limit refuses the request itself, as a failed call.
+
+| Dialect | Ceiling | Provider's documented limit |
+|---|---|---|
+| `anthropic` | 128 MiB | Messages API, 128 MB ([API overview](https://platform.claude.com/docs/en/api/overview#request-size-limits)) |
+| `openai-chat-completions`, `openai-responses` | 512 MiB | 512 MB and 1,500 images per request ([images and vision](https://developers.openai.com/api/docs/guides/images-vision)) |
+| `gemini` | 100 MiB | 100 MB of inline data per request ([file input methods](https://aistudio.google.com/docs/file-input-methods)) |
+
+Anthropic's ceiling is also its measured limit: a 126.4 MiB request is answered and a
+128.1 MiB one is not. Gemini's comes from Google's documentation alone, which does not say
+whether base64-encoded data counts toward it.
+
 Request changes beyond the model:
 
 - Chat Completions streaming requests get `stream_options.include_usage=true`, the only
