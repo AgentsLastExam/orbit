@@ -550,7 +550,7 @@ A Windows Task provides `environment/build.ps1`; its base includes WinGet and Ch
 ```toml
 [environment]
 os = "windows"
-image = "ghcr.io/agentslastexam/vm-windows10-base:0.1.4"
+image = "ghcr.io/agentslastexam/vm-windows10-base:0.1.5"
 ```
 
 ```powershell

@@ -159,6 +159,10 @@ Get-Service -ErrorAction SilentlyContinue | Where-Object {
 }
 
 reagentc.exe /disable | Out-Null
+# Reserved Storage keeps 6.3 GiB of C: for updates, which a sandbox never installs, and C:
+# is shrunk to what it holds offline: a reserve it could not keep stopped sign-in.
+dism.exe /Online /Set-ReservedStorageState /State:Disabled | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "DISM could not disable Reserved Storage ($LASTEXITCODE)." }
 Disable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction SilentlyContinue
 vssadmin.exe delete shadows /all /quiet | Out-Null
 Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl" `

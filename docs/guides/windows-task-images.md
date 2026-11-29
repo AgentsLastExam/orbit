@@ -14,7 +14,7 @@ a base works too:
 ```toml
 [environment]
 os = "windows"
-image = "ghcr.io/agentslastexam/vm-windows10-base:0.1.4"
+image = "ghcr.io/agentslastexam/vm-windows10-base:0.1.5"
 ```
 
 Keep software materials under `environment/assets/softwares/editor_1/` and deployment

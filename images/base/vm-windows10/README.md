@@ -20,8 +20,9 @@ the disk, with `orbit vm-image push`.
 The recipe installs pinned Python, WinGet, Chocolatey, Node.js/npm and Git Bash. It
 removes GCP/VMware integration and inherited domain applications, cleans their stale data
 and uninstall inventory, and cleans stable system state. The recipe fixes the system at
-en-US and UTC; disables update, rollback, recovery, sleep, hibernation, automatic
-maintenance and background prompt paths; and clears the seed user's credentials, profiles,
+en-US and UTC; disables update, rollback, recovery, Reserved Storage, sleep, hibernation,
+automatic maintenance and background prompt paths; and clears the seed user's credentials,
+profiles,
 history, caches, stale startup tasks, window placement and its own per-user Python. The
 page file is zeroed at every shutdown, so neither the base nor a Task image saved from it
 stores its contents. The recipe installs no part of Orbit's framework, and removes what an
@@ -32,7 +33,11 @@ Back on the Host, finish and compact the prepared disk. `compact.sh` runs `final
 in Orbit's VM builder, which edits the disk in place while Windows is off: it disables
 Defender and the Security Center that would warn about it (Tamper Protection keeps them on
 while Windows runs), deletes their data, the last cumulative update's unpacked copy under
-`servicing\LCU` and the page file, and zeroes free space. Then it rewrites the disk
+`servicing\LCU` and the page file; deletes the recovery partition a cloud image keeps after C:
+and shrinks C: to what it holds and 4 GiB, ending the disk 1 MiB after it with the GPT's
+backup there, so that a Sandbox's disk can extend C: (`ntfsresize`'s check-at-boot mark is
+cleared; Reserved Storage must be off, or Windows stopped at sign-in); and zeroes free space.
+Then it rewrites the disk
 uncompressed and without the zeroed clusters. The registry carries it compressed in chunks,
 and a Host builds Task layers on the disk it pulled, where compressed clusters would slow
 every read:
@@ -48,8 +53,8 @@ warm pool. Publish the resulting disk under a new version after `docker login gh
 describes how it travels.
 
 ```bash
-uv run orbit vm-image push output.qcow2 ghcr.io/agentslastexam/vm-windows10-base:0.1.4
-uv run orbit vm-image pull ghcr.io/agentslastexam/vm-windows10-base:0.1.4 output.qcow2
+uv run orbit vm-image push output.qcow2 ghcr.io/agentslastexam/vm-windows10-base:0.1.5
+uv run orbit vm-image pull ghcr.io/agentslastexam/vm-windows10-base:0.1.5 output.qcow2
 ```
 
 A GUI base is not qualified by an oracle-only Task. Before publication, run a real visual

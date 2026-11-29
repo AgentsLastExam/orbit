@@ -2,7 +2,7 @@
 # Finish a prepared Windows base offline (finalize.py, in Orbit's VM builder), then rewrite
 # it without its zeroed clusters, uncompressed: `orbit vm-image push` compresses each chunk
 # for the registry, and a Host builds Task layers on the pulled disk as it is. INPUT is
-# finished in place.
+# finished, and shrunk to what C: holds, in place.
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
