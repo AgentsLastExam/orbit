@@ -27,6 +27,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any, Literal, cast
 
@@ -923,7 +924,8 @@ class EpisodeProtocol:
                 self._segment_ends(ctx, solver, budget)
             # Teardown runs on every path, including cancellation; one that hands the episode
             # off leaves its evidence as it is for the next process, which captures it.
-            await asyncio.shield(
+            await self._shielded_teardown(
+                ctx,
                 self._timed(
                     ctx,
                     Phase.TEARDOWN,
@@ -935,7 +937,7 @@ class EpisodeProtocol:
                         rounds=solver.held(),
                         capture=not handing_off,
                     ),
-                )
+                ),
             )
 
         ctx.verified_rewards = rewards
@@ -2857,6 +2859,34 @@ class EpisodeProtocol:
             logging.getLogger("orbit.execution").info(
                 "artifact collection attempted",
                 extra={"orbit_data": {"source": path, "name": name}},
+            )
+
+    async def _shielded_teardown(self, ctx: EpisodeContext, teardown: Awaitable[None]) -> None:
+        """Run ``teardown``, shielded from a cancellation of the episode. Cancelled, the
+        episode does not wait for it, so the lease destroys its Sandboxes at once, within a
+        supervisor's grace; what the teardown raises then is logged when it ends, not lost."""
+        task = asyncio.ensure_future(teardown)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(partial(self._report_teardown, ctx))
+            raise
+
+    def _report_teardown(self, ctx: EpisodeContext, task: asyncio.Future[None]) -> None:
+        """Log what a teardown raised after its episode was cancelled, which has no result."""
+        if task.cancelled() or (error := task.exception()) is None:
+            return
+        assert ctx.execution is not None
+        with execution_logging(
+            ctx.execution,
+            episode_id=ctx.episode_id,
+            phase=Phase.TEARDOWN.value,
+            component=self.component,
+            secrets=ctx.secrets,
+        ):
+            logging.getLogger("orbit.execution").error(
+                "teardown after the episode was cancelled failed",
+                extra={"orbit_data": {"error": type(error).__name__, "message": str(error)}},
             )
 
     async def _teardown(

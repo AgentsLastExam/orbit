@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,7 +13,12 @@ from tests.support import edit_task_config
 from tests.unit.test_runtime_contracts import DIGEST, make_lock
 
 from orbit.core.config import RunConfig, SandboxRetentionConfig
-from orbit.core.errors import ConfigError, ProviderCapabilityError, TaskDefinitionError
+from orbit.core.errors import (
+    ConfigError,
+    GuestUnreachableError,
+    ProviderCapabilityError,
+    TaskDefinitionError,
+)
 from orbit.core.harness import NativeContinuation
 from orbit.core.lock import ResourceProvenance, ResumedFrom, RunLock
 from orbit.core.result import ResultRecord, SandboxOutcome
@@ -404,6 +410,46 @@ async def test_a_failed_stage_clearing_stops_retention_with_its_reason() -> None
     assert not await protocol._sanitize_for_retention(ctx, sandbox)  # type: ignore[arg-type]
     assert len(calls) == 1
     assert sanitized == [(False, "permission denied")]
+
+
+def _teardown_context(events: list[Any]) -> SimpleNamespace:
+    return SimpleNamespace(
+        execution=SimpleNamespace(append=lambda event, durable=False: events.append(event)),
+        episode_id="episode",
+        secrets=(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_teardown_goes_on_and_what_it_raises_is_logged() -> None:
+    """The episode does not wait for it, so its Sandboxes go at once; and what it raises is
+    no longer lost to "Task exception was never retrieved"."""
+    events: list[Any] = []
+    release = asyncio.Event()
+    ended: list[bool] = []
+
+    async def teardown() -> None:
+        await release.wait()
+        ended.append(True)
+        raise GuestUnreachableError("transport is not started")
+
+    protocol = EpisodeProtocol(ClaudeCodeHarness())
+    ctx = _teardown_context(events)
+    running = asyncio.ensure_future(protocol._shielded_teardown(ctx, teardown()))  # type: ignore[arg-type]
+    await asyncio.sleep(0.01)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert not ended and not events
+    release.set()
+    await asyncio.sleep(0.01)
+    assert ended
+    [logged] = events
+    assert logged.message == "teardown after the episode was cancelled failed"
+    assert logged.data == {
+        "error": "GuestUnreachableError",
+        "message": "transport is not started",
+    }
 
 
 # --- the trajectory segment ---
