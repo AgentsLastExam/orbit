@@ -60,7 +60,7 @@ leaked = marker.exists()
 marker.write_text("a verifier's own")
 result = {"reward": round(min(1.0, len(lines) / 3), 2), "lines": lines, "seen": seen,
           "leaked": leaked}
-write(result, feedback=f"{len(lines)} of 3 lines")
+write(result, validation_feedback=f"{len(lines)} of 3 lines")
 """
 TEST = '#!/usr/bin/env bash\nset -euo pipefail\nexec "$ORBIT_VERIFY_PYTHON" verify.py\n'
 #: The image's home holds what copying never carries, which no separate verifier's view may
@@ -186,7 +186,8 @@ marker = volume / "verifier-was-here"
 leaked = marker.exists()
 marker.write_text("a verifier's own")
 reward = round(min(1.0, len(turns) / 3), 2)
-write({"reward": reward, "turns": turns, "leaked": leaked}, feedback=f"{len(turns)} of 3")
+result = {"reward": reward, "turns": turns, "leaked": leaked}
+write(result, validation_feedback=f"{len(turns)} of 3")
 """
 WINDOWS_TEST = "& $env:ORBIT_VERIFY_PYTHON .\\verify.py\nexit $LASTEXITCODE\n"
 

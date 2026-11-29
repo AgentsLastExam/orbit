@@ -66,7 +66,8 @@ result = {
     "split": os.environ.get("SPLIT"),
     **turns,
 }
-write(result, feedback=f"{len(lines)} of 3 lines; the last: {lines[-1] if lines else ''}")
+last = lines[-1] if lines else ""
+write(result, validation_feedback=f"{len(lines)} of 3 lines; the last: {last}")
 """
 TEST = '#!/usr/bin/env bash\nset -euo pipefail\nexec "$ORBIT_VERIFY_PYTHON" verify.py\n'
 TEST_PS1 = "& $env:ORBIT_VERIFY_PYTHON .\\verify.py\nexit $LASTEXITCODE\n"

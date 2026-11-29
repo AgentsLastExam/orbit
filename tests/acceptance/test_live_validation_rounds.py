@@ -36,11 +36,11 @@ answer = Path("/home/user/answer.txt")
 text = answer.read_text().strip() if answer.is_file() else ""
 guess = int(text) if text.isdigit() else None
 if guess is None:
-    write({"reward": 0.0}, feedback="/home/user/answer.txt holds no integer.")
+    write({"reward": 0.0}, validation_feedback="/home/user/answer.txt holds no integer.")
 else:
     side = "right" if guess == 5 else "too low" if guess < 5 else "too high"
     reward = round(max(0.0, 1 - abs(guess - 5) / 4), 2)
-    write({"reward": reward, "guess": guess}, feedback=f"{guess} is {side}.")
+    write({"reward": reward, "guess": guess}, validation_feedback=f"{guess} is {side}.")
 """
 TEST = '#!/usr/bin/env bash\nset -euo pipefail\nexec "$ORBIT_VERIFY_PYTHON" verify.py\n'
 
