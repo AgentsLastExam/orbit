@@ -197,3 +197,31 @@ exists. It writes into no other entry.
 **Decision.** Orbit refreshes `ale-transient` until that entry is gone: it is the older
 entry, written by the engine before the rename, and Daytona pulls with it. This is the one
 piece of compatibility with that engine.
+
+## Daytona keeps a failed build
+
+**Problem.** Once a sandbox's build had failed to pull its image, every later sandbox of the
+same image failed within seconds with the same `401 Unauthorized` for hours, after the
+Provider had pushed the image again with new credentials and after every registry entry held
+credentials that read the image (November 2026).
+
+**Context.** Measured on Daytona's `us` region (November 2026):
+- A sandbox built from a Dockerfile carries a build record named by a hash of the
+  Dockerfile's text. The failing sandboxes shared one made four hours before.
+- The same `FROM` line followed by a comment, with the same digest and credentials, built
+  and started; the `FROM` line alone kept failing until Daytona dropped the failure, between
+  four and six hours after it was kept.
+- Daytona's source, public up to v0.190.0, fails a sandbox at once with the stored reason
+  when a runner's build of its Dockerfile is in error.
+- The image pushed again has the same digest, so the Provider's retry was built from the
+  very text that had failed.
+
+**Solution.** A publication in [image.py](image.py) records its own Dockerfile: `FROM` the
+digest, then a comment with a random name for the publication. Sandboxes of one publication
+share Daytona's build; the publication made after a failed pull has a new name, and Daytona
+builds it afresh.
+
+**Decisions.**
+- A comment, which changes nothing in the image: the sandbox runs the digest Orbit pushed.
+- A name per publication, not per sandbox: a Dockerfile per sandbox would make Daytona build
+  the image again for every sandbox.

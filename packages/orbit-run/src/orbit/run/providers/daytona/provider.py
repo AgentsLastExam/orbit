@@ -691,7 +691,7 @@ class DaytonaProvider(Provider):
 
         Daytona can lose a pushed image, or its builder can hold stale registry
         credentials; both look like a failed pull. That is repaired once, by publishing
-        again with new credentials.
+        again with new credentials, whose Dockerfile Daytona has not seen fail.
 
         The caller learns the sandbox only from the return value, so every other way out,
         cancellation included, deletes what Daytona created.
@@ -725,7 +725,7 @@ class DaytonaProvider(Provider):
         hours = self.config.retained_lifetime_hours if retained else self.config.lifetime_hours
         body: dict[str, Any] = {
             "name": _sandbox_name(sandbox_id),
-            "buildInfo": {"dockerfileContent": f"FROM {published.ref}\n"},
+            "buildInfo": {"dockerfileContent": published.dockerfile},
             "cpu": resources.cpus,
             "memory": resources.memory_mb // 1024,
             "target": self.config.target,
@@ -1232,7 +1232,8 @@ def _parse_ssh(command: str) -> tuple[str, str, str]:
 
 def _from_reference(data: dict[str, Any]) -> str:
     content = str((data.get("buildInfo") or {}).get("dockerfileContent") or "").strip()
-    return content.removeprefix("FROM").strip() if content.startswith("FROM") else ""
+    first = content.partition("\n")[0]
+    return first.removeprefix("FROM").strip() if first.startswith("FROM") else ""
 
 
 def _image_unavailable(message: str) -> bool:

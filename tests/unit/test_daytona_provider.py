@@ -459,7 +459,7 @@ def gpu_request(gpus: int = 1, gpu_types: tuple[str, ...] = ("H100",)) -> Sandbo
 
 
 async def test_a_gpu_request_names_the_task_s_models_daytona_offers_and_is_never_spot() -> None:
-    published = PublishedImage(f"registry/orbit-task@{DIGEST}", DIGEST, "framed", DIGEST)
+    published = PublishedImage(f"registry/orbit-task@{DIGEST}", DIGEST, "framed", DIGEST, "")
     provider = DaytonaProvider()
     body = provider._body(gpu_request(2), published, "s", None)
     assert (body["gpu"], body["gpuType"], body["spot"]) == (2, ["H100"], False)
@@ -636,8 +636,26 @@ async def test_a_published_image_is_not_pushed_again_until_it_is_lost(docker: Fa
     assert await publisher.publish(DIGEST) == first
     assert await publisher.lookup(DIGEST) == first
     assert docker.pushes == 1
-    await publisher.publish(DIGEST, force=True)
+    again = await publisher.publish(DIGEST, force=True)
     assert docker.pushes == 2
+    # Daytona answers a Dockerfile whose build failed with that failure, so the same bytes
+    # published again are built from another text.
+    assert again.ref == first.ref and again.dockerfile != first.dockerfile
+    for published in (first, again):
+        assert published.dockerfile.startswith(f"FROM {published.ref}\n#")
+    sandbox = {"buildInfo": {"dockerfileContent": again.dockerfile}}
+    assert daytona_module._from_reference(sandbox) == again.ref
+
+
+async def test_a_record_without_a_dockerfile_is_published_again(docker: FakeDocker) -> None:
+    publisher = ImagePublisher(FakeRegistryApi())  # type: ignore[arg-type]
+    first = await publisher.publish(DIGEST)
+    record = next((docker.tmp_path / "cache" / "daytona" / "images").glob("*.json"))
+    data = json.loads(record.read_text())
+    del data["dockerfile"]
+    record.write_text(json.dumps(data))
+    assert await publisher.lookup(DIGEST) is None
+    assert (await publisher.publish(DIGEST)).dockerfile != first.dockerfile
 
 
 async def test_the_organization_registry_entry_is_updated_not_duplicated(
@@ -916,7 +934,7 @@ class StartingApi:
 
 class PublishedImages:
     async def publish(self, framed_id: str, *, force: bool = False) -> PublishedImage:
-        return PublishedImage(f"registry/orbit-task@{DIGEST}", DIGEST, framed_id, DIGEST)
+        return PublishedImage(f"registry/orbit-task@{DIGEST}", DIGEST, framed_id, DIGEST, "")
 
 
 def starting(api: StartingApi) -> DaytonaProvider:
@@ -924,6 +942,42 @@ def starting(api: StartingApi) -> DaytonaProvider:
     provider._api_client = api  # type: ignore[assignment]
     provider._images_client = PublishedImages()  # type: ignore[assignment]
     return provider
+
+
+class RefusingFirstApi:
+    """Daytona refusing the first sandbox's pull and starting the next."""
+
+    def __init__(self) -> None:
+        self.bodies: list[dict[str, Any]] = []
+        self.deleted: list[str] = []
+
+    async def create_sandbox(self, body: dict[str, Any]) -> dict[str, Any]:
+        self.bodies.append(body)
+        return {"id": f"sandbox-{len(self.bodies)}"}
+
+    async def wait_started(self, sandbox_id: str, *, timeout_sec: float) -> dict[str, Any]:
+        if sandbox_id == "sandbox-1":
+            raise ProviderStartError("Daytona sandbox entered build_failed: x: 401 Unauthorized")
+        return {"id": sandbox_id, "state": "started"}
+
+    async def delete_sandbox(self, sandbox_id: str) -> None:
+        self.deleted.append(sandbox_id)
+
+
+async def test_a_refused_pull_is_retried_from_a_dockerfile_daytona_has_not_seen(
+    docker: FakeDocker,
+) -> None:
+    """Daytona answers a Dockerfile whose build failed with that failure, so the retry's
+    sandbox is built from the new publication's own Dockerfile."""
+    api = RefusingFirstApi()
+    provider = DaytonaProvider()
+    provider._api_client = api  # type: ignore[assignment]
+    provider._images_client = ImagePublisher(FakeRegistryApi())  # type: ignore[arg-type]
+    published, daytona_id, _ = await provider._start(request(), DIGEST, "s", None)
+    first, retried = (body["buildInfo"]["dockerfileContent"] for body in api.bodies)
+    assert (daytona_id, api.deleted, docker.pushes) == ("sandbox-2", ["sandbox-1"], 2)
+    assert retried == published.dockerfile != first
+    assert first.startswith(f"FROM {published.ref}\n")
 
 
 @pytest.mark.parametrize("reply_delay", [0.0, 0.2], ids=["while-starting", "while-creating"])

@@ -5,6 +5,12 @@ image lives in the local Docker store, so it is adapted, pushed to Daytona's own
 and referenced there by digest. Nothing is rebuilt remotely: the bytes Daytona runs are
 the bytes Orbit prepared, plus one small layer.
 
+A sandbox is built from a Dockerfile of one ``FROM`` line and a comment naming the
+publication. Daytona keeps a failed build of a Dockerfile and answers every later sandbox
+built from the same text with that failure, so an image published again to repair a failed
+pull must be built from a different text; while one publication lasts, its sandboxes share
+Daytona's build.
+
 The adaptation layer exists because Daytona starts its own daemon as the image's final
 ``USER`` and runs every command, including ours over SSH, as that user. The framework
 needs root to start guestd, so the layer ends in ``USER root``; it also makes sure the
@@ -25,6 +31,7 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import tempfile
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -83,6 +90,9 @@ class PublishedImage:
     """The local image the Task prepared, with the framework layer."""
     adapted_id: str
     """The local image after the Daytona layer, which is what was pushed."""
+    dockerfile: str
+    """What a sandbox is built from: ``FROM`` the reference, then a comment naming this
+    publication."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -127,7 +137,8 @@ class ImagePublisher:
         """The image in Daytona's registry, pushing it first if it is not there already.
 
         ``force`` pushes again even when a record says it was pushed, for when Daytona
-        reports it lost the image.
+        refused to pull the image or lost it: the new publication is built from a Dockerfile
+        Daytona has not seen fail.
         """
         key = content_hash({"adapter": ADAPTER_VERSION, "image": framed_id})
         record = _record_path(key)
@@ -137,7 +148,8 @@ class ImagePublisher:
                 return found
             adapted = await self._adapt(framed_id, key)
             digest, reference = await self._push(adapted, key)
-            published = PublishedImage(reference, digest, framed_id, adapted)
+            dockerfile = f"FROM {reference}\n# orbit publication {secrets.token_hex(8)}\n"
+            published = PublishedImage(reference, digest, framed_id, adapted, dockerfile)
             _write(record, published)
             return published
 
