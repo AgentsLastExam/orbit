@@ -34,8 +34,9 @@ FROM ubuntu:22.04
 # is only the in-container unix user.)
 ARG USER=user
 
+# HOME is not set here: Docker gives each account its own, so what root installs never
+# writes into the agent's home (npm's cache, for one, then belongs to root there).
 ENV DEBIAN_FRONTEND=noninteractive
-ENV HOME=/home/${USER}
 ENV DISPLAY=:1
 ENV VNC_PORT=5901
 ENV NOVNC_PORT=6901
