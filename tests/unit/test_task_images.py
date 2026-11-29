@@ -28,6 +28,7 @@ from orbit.run.harnesses.builtin import NopHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.providers import ProviderRegistry
 from orbit.run.providers.fleet import FleetProvider
+from orbit.run.sources import cache_root
 from orbit.run.task_images import (
     prepare_task_image,
     prepare_task_image_result,
@@ -231,6 +232,7 @@ def _qemu_builder(  # type: ignore[no-untyped-def]
                         environment = seen.task.folder.environment_dir
                         (environment / "added-during-build").mkdir()
                     if failure == "script":
+                        await kwargs["output_sink"]("stderr", b"installer failed\n")
                         return ExecResult(exit_code=1, stderr="installer failed")
                 return ExecResult(exit_code=0)
 
@@ -416,8 +418,13 @@ async def test_failed_vm_build_does_not_publish_or_fall_back(
     seen, built = _qemu_builder(monkeypatch, tmp_path, failure)
     seen.task = task
     registry = _Registry()
-    with pytest.raises((TaskDefinitionError, ProviderStartError), match=f"{step}-build:"):
+    with pytest.raises((TaskDefinitionError, ProviderStartError), match=f"{step}-build:") as raised:
         await prepare_task_image(task, registry.providers[ImageKind.VM])  # type: ignore[arg-type]
+    if failure == "script":
+        # What the script printed is kept beside the layer it did not make, and quoted.
+        (log,) = (tmp_path / "cache/vm-builds").glob("*.log")
+        assert log.read_text() == "installer failed\n"
+        assert str(raised.value).endswith(f"its output is in {log} and ends: installer failed")
     assert len(registry.providers[ImageKind.VM].inputs) == 1
     assert isinstance(registry.providers[ImageKind.VM].inputs[0], ImageRef)
     assert built == {} and list((tmp_path / "cache").rglob("*.qcow2")) == []
@@ -461,10 +468,14 @@ def _macos_builder(  # type: ignore[no-untyped-def]
     sandbox = AsyncMock(spec=OrchardSandbox)
     sandbox.agent_home = "/Users/admin"
     sandbox.account_home.side_effect = list(homes)
-    sandbox.exec.side_effect = [
-        ExecResult(exit_code=build_exit, stderr="build failed" if build_exit else ""),
-        ExecResult(exit_code=0),
-    ]
+
+    async def run(argv, **kwargs):  # type: ignore[no-untyped-def]
+        if argv == ["bash", "build.sh"]:
+            await kwargs["output_sink"]("stderr", b"build failed\n" if build_exit else b"")
+            return ExecResult(exit_code=build_exit, stderr="build failed" if build_exit else "")
+        return ExecResult(exit_code=0)
+
+    sandbox.exec.side_effect = run
     sandbox.save_image.side_effect = lambda image: kept.add(image.runtime_ref)
     requests = []
 
@@ -561,8 +572,10 @@ async def test_failed_macos_build_keeps_no_image(
 
     monkeypatch.setattr(images, "cache_root", lambda: tmp_path / "cache")
     registry, sandbox, _, _ = _macos_builder(monkeypatch, build_exit=1)
-    with pytest.raises(TaskDefinitionError, match=r"macos-build:.*build failed"):
+    with pytest.raises(TaskDefinitionError, match=r"macos-build:.*build failed") as raised:
         await prepare_task_image(macos_task, registry)  # type: ignore[arg-type]
+    (log,) = (tmp_path / "cache/macos-builds").glob("*.log")
+    assert str(raised.value).endswith(f"its output is in {log} and ends: build failed")
     sandbox.save_image.assert_not_awaited()
     sandbox.destroy.assert_awaited_once()
 
@@ -576,12 +589,15 @@ async def test_buildx_uses_fixed_context_and_observes_container_identity(
     commands: list[tuple[str, ...]] = []
     ignored: list[str] = []
 
-    async def fake_run(*argv: str, timeout: float = 1800) -> tuple[int, str, str]:
+    async def fake_run(
+        *argv: str, timeout: float = 1800, log: Path | None = None
+    ) -> tuple[int, str, str]:
         commands.append(argv)
         if argv[:3] == ("docker", "buildx", "version"):
             return 0, "buildx", ""
         if argv[:3] == ("docker", "buildx", "build"):
             assert timeout == task.spec.image.build_timeout_sec
+            assert log is not None and log.parent == cache_root() / "images"
             dockerfile = Path(argv[argv.index("--file") + 1])
             assert dockerfile.read_text() == f"FROM {CONTAINER_BASE}\n"
             ignored.extend(dockerfile.with_name("Dockerfile.dockerignore").read_text().split())
@@ -620,7 +636,9 @@ async def test_a_containerd_image_store_is_found_by_its_manifest_digest(
     task = _task(write_task_repo)
     manifest = "sha256:" + "d" * 64
 
-    async def fake_run(*argv: str, timeout: float = 1800) -> tuple[int, str, str]:
+    async def fake_run(
+        *argv: str, timeout: float = 1800, log: Path | None = None
+    ) -> tuple[int, str, str]:
         if argv[:3] == ("docker", "buildx", "version"):
             return 0, "buildx", ""
         if argv[:3] == ("docker", "buildx", "build"):
@@ -653,7 +671,9 @@ async def test_unchanged_task_uses_its_prepared_image_without_building(
     builds: list[tuple[str, ...]] = []
     images = {"sha256:" + "c" * 64}
 
-    async def fake_run(*argv: str, timeout: float = 1800) -> tuple[int, str, str]:
+    async def fake_run(
+        *argv: str, timeout: float = 1800, log: Path | None = None
+    ) -> tuple[int, str, str]:
         if argv[:3] == ("docker", "buildx", "version"):
             return 0, "", ""
         if argv[:3] == ("docker", "buildx", "build"):
@@ -720,7 +740,9 @@ async def test_build_failure_never_falls_back(
 ) -> None:  # type: ignore[no-untyped-def]
     task = _task(write_task_repo)
 
-    async def fake_run(*argv: str, timeout: float = 1800) -> tuple[int, str, str]:
+    async def fake_run(
+        *argv: str, timeout: float = 1800, log: Path | None = None
+    ) -> tuple[int, str, str]:
         if argv[:3] == ("docker", "buildx", "version"):
             return 0, "", ""
         return 1, "", "Dockerfile line 3 failed"
@@ -804,7 +826,9 @@ async def test_image_assets_do_not_change_the_local_source_identity(
     asset.parent.mkdir()
     asset.write_text("one")
 
-    async def fake_run(*argv: str, timeout: float = 1800) -> tuple[int, str, str]:
+    async def fake_run(
+        *argv: str, timeout: float = 1800, log: Path | None = None
+    ) -> tuple[int, str, str]:
         if argv[:3] == ("docker", "buildx", "version"):
             return 0, "", ""
         if argv[:3] == ("docker", "buildx", "build"):

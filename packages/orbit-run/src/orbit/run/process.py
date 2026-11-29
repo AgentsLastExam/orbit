@@ -5,13 +5,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Mapping
+from pathlib import Path
 
 from orbit.core.errors import ProviderStartError
 
-__all__ = ["end", "run"]
+__all__ = ["end", "run", "tail"]
 
 #: How long a session's program has to exit once its input ends, before it is killed.
 END_TIMEOUT_SEC = 5
+
+#: How many of a logged program's last lines, blank ones aside, its result or timeout quotes.
+LOG_TAIL_LINES = 20
 
 
 async def run(
@@ -19,6 +23,7 @@ async def run(
     timeout: float,
     stdin: bytes | None = None,
     env: Mapping[str, str] | None = None,
+    log: Path | None = None,
 ) -> tuple[int, str, str]:
     """Run ``argv``; its exit code, and its stdout and stderr decoded as UTF-8.
 
@@ -26,28 +31,47 @@ async def run(
     killed and reaped, so neither leaves it behind. A timeout raises
     :class:`ProviderStartError`: a Host command that hangs is the environment's failure,
     which an episode must not record as its phase timing out.
+
+    With ``log``, the program writes its stdout and stderr to that file as it runs, so what
+    one that fails or times out printed is kept; the stdout returned is then empty, and the
+    stderr returned, or the timeout's error, names the file and ends with its last lines.
     """
-    process = await asyncio.create_subprocess_exec(
-        *argv,
-        stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=None if env is None else dict(env),
-    )
-    try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(stdin), timeout)
-    except (TimeoutError, asyncio.CancelledError) as error:
-        if process.returncode is None:
-            process.kill()
-        await process.wait()
-        if isinstance(error, TimeoutError):
-            raise ProviderStartError(f"{' '.join(argv[:3])} timed out after {timeout:g}s") from None
-        raise
+    with open(log, "wb") if log is not None else contextlib.nullcontext() as output:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE if output is None else output,
+            stderr=asyncio.subprocess.PIPE if output is None else asyncio.subprocess.STDOUT,
+            env=None if env is None else dict(env),
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(stdin), timeout)
+        except (TimeoutError, asyncio.CancelledError) as error:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+            if isinstance(error, TimeoutError):
+                raise ProviderStartError(
+                    f"{' '.join(argv[:3])} timed out after {timeout:g}s"
+                    + (f"; {tail(log)}" if log is not None else "")
+                ) from None
+            raise
+    if log is not None:
+        return process.returncode or 0, "", tail(log)
     return (
         process.returncode or 0,
         stdout.decode("utf-8", "replace"),
         stderr.decode("utf-8", "replace"),
     )
+
+
+def tail(log: Path) -> str:
+    """Where a program's output is, and its last lines, as an error that names it quotes."""
+    printed = log.read_bytes().decode("utf-8", "replace").splitlines()
+    lines = [line for line in printed if line.strip()][-LOG_TAIL_LINES:]
+    if not lines:
+        return f"it printed nothing to {log}"
+    return "\n".join([f"its output is in {log} and ends:", *lines])
 
 
 async def end(process: asyncio.subprocess.Process) -> None:

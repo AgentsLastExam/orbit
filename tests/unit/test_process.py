@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -37,6 +38,28 @@ async def test_a_hung_program_is_the_environment_s_failure_and_is_reaped(tmp_pat
         await run(*_sleeper(pid_file), timeout=0.5)
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid_file.read_text()), 0)
+
+
+async def test_a_logged_program_keeps_its_output_and_names_it(tmp_path: Path) -> None:
+    log = tmp_path / "build.log"
+    script = "for i in $(seq 1 30); do echo line-$i; echo; done; echo failed >&2; exit 4"
+    code, stdout, stderr = await run("sh", "-c", script, timeout=30, log=log)
+    assert (code, stdout) == (4, "")
+    assert log.read_text().splitlines()[0] == "line-1"
+    assert stderr.splitlines() == [
+        f"its output is in {log} and ends:",
+        *(f"line-{i}" for i in range(12, 31)),
+        "failed",
+    ]
+
+
+async def test_a_hung_logged_program_keeps_what_it_printed(tmp_path: Path) -> None:
+    log = tmp_path / "build.log"
+    expected = rf"after 0\.5s; its output is in {re.escape(str(log))}"
+    with pytest.raises(ProviderStartError, match=expected) as raised:
+        await run("sh", "-c", "echo slow-step; exec sleep 60", timeout=0.5, log=log)
+    assert str(raised.value).endswith("ends:\nslow-step")
+    assert log.read_text() == "slow-step\n"
 
 
 async def test_a_cancelled_caller_leaves_no_program_behind(tmp_path: Path) -> None:

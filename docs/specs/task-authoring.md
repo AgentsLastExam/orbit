@@ -508,7 +508,8 @@ moves it ([Sandbox image](sandbox-image.md#versions)).
 The submitted initial environment must be reproducible from `environment/`; an exploratory
 sandbox snapshot is not Task source. Build-local scripts may implement non-trivial
 installation and configuration. `build_timeout_sec` bounds the Task's own build, which is
-not part of the image's identity, so changing it rebuilds nothing.
+not part of the image's identity, so changing it rebuilds nothing; a build that fails or
+times out names the log of its output and ends its error with the log's last lines.
 
 A container image builds `environment/Dockerfile` with `environment/` as context, `setup/`
 excluded. Build-only large inputs can use read-only BuildKit mounts; runtime data belongs in
