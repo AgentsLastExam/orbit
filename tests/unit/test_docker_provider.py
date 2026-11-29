@@ -7,10 +7,15 @@ import ast
 import asyncio
 import contextvars
 import dataclasses
+import functools
+import io
 import json
+import os
 import re
 import socket
 import subprocess
+import sys
+import tarfile
 import time
 from ipaddress import IPv4Network
 from pathlib import Path
@@ -46,6 +51,7 @@ from orbit.core.sandbox import (
 )
 from orbit.core.taskspec import ContainerFeature, NetworkMode, NetworkPolicy, Resources
 from orbit.run import guestd, iptables
+from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.providers import memory
 from orbit.run.providers import storage as storage_rule
 from orbit.run.providers.docker import (
@@ -232,6 +238,20 @@ def _volumes_of_no_daemon(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(volumes, "run", run)
 
 
+@pytest.fixture(autouse=True)
+def _room_on_the_host(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """The Host's filesystem, which gVisor's overlay of a Sandbox's root is kept on, has
+    room: the paths it was checked at."""
+    checked: list[Path] = []
+
+    async def data_root(_provider: DockerProvider) -> str:
+        return "/home/u/.local/share/docker"
+
+    monkeypatch.setattr(DockerProvider, "_data_root", data_root)
+    monkeypatch.setattr("orbit.run.providers.docker.provider.check_host_room", checked.append)
+    return checked
+
+
 _LAYER = storage.layer
 
 
@@ -399,6 +419,11 @@ async def _in_our_namespace() -> rootless.Namespaces | None:
     return None
 
 
+async def _no_reserve(**_: object) -> int:
+    """A guest that keeps no reserve of Orbit's."""
+    return 0
+
+
 def _sandbox() -> DockerSandbox:
     async def close() -> None:
         pass
@@ -412,12 +437,13 @@ def _sandbox() -> DockerSandbox:
     sandbox.allocation = ResourceAllocation(
         cpus=1,
         memory_mb=1024,
+        storage_mb=16384,
         sudo=False,
         network_mode=NetworkMode.BLOCK,
         provider="docker:runc",
         leaf="docker:runc",
     )
-    sandbox._client = SimpleNamespace(close=close)  # type: ignore[assignment]
+    sandbox._client = SimpleNamespace(release_reserve=_no_reserve, close=close)  # type: ignore[assignment]
     sandbox._file_client = SimpleNamespace(close=close)  # type: ignore[assignment]
     sandbox._sessions = ()  # type: ignore[assignment]
     sandbox._watcher = None
@@ -433,6 +459,9 @@ def _sandbox() -> DockerSandbox:
     sandbox.mounts = ()
     sandbox._kept = frozenset()
     sandbox._meter = None
+    sandbox.disk = None
+    sandbox.overlaid = False
+    sandbox.layer = LAYER
     return sandbox
 
 
@@ -456,7 +485,9 @@ async def test_a_sealed_snapshot_gives_the_account_its_settings_back_first(
         network=NetworkPolicy(mode=NetworkMode.ALLOWLIST, allowed_hosts=("a.b",)),
         proxy_url="http://0.0.0.0:9443",
     )
-    sandbox._client = SimpleNamespace(egress_relay=egress_relay, close=close)  # type: ignore[assignment]
+    sandbox._client = SimpleNamespace(
+        release_reserve=_no_reserve, egress_relay=egress_relay, close=close
+    )  # type: ignore[assignment]
     sandbox._relay = "127.0.0.1:41999"
     await sandbox.snapshot(roles=("solver",), reason="kept")
     assert calls[:2] == [("egress_relay", "None"), ("close",)]
@@ -591,13 +622,14 @@ async def test_a_snapshot_boots_only_for_the_tasks_prepared_image(
 
     monkeypatch.setattr("orbit.run.providers.docker.provider._docker", docker)
     provider = DockerProvider()
-    image, written = await provider._snapshot_image("docker:snapshot:e1-abcdef", request())
+    image, written, upper = await provider._snapshot_image("docker:snapshot:e1-abcdef", request())
     assert (image.observed_identity, image.observed_ref) == ("sha256:" + "5" * 64,) * 2
     assert image.prepared_identity == DIGEST
-    assert written == 0
+    assert (written, upper) == (0, "")
     labels["orbit.written"] = "4096"
-    _, written = await provider._snapshot_image("docker:snapshot:e1-abcdef", request())
-    assert written == 4096
+    labels["orbit.upper"] = "orbit-upper-e1-abcdef"
+    _, written, upper = await provider._snapshot_image("docker:snapshot:e1-abcdef", request())
+    assert (written, upper) == (4096, "orbit-upper-e1-abcdef")
 
     labels["orbit.prepared"] = "sha256:" + "1" * 64
     with pytest.raises(ProviderCapabilityError, match="prepared solver image"):
@@ -637,6 +669,330 @@ async def test_a_snapshot_is_listed_and_destroyed_by_its_handle(
         await provider.destroy_retained("docker:snapshot:e1-abcdef")
     await provider.destroy_retained("docker:snapshot:e1-abcdef")
     assert removed == ["orbit-snapshot:e1-abcdef"] * 2
+
+
+def _upper_tar(written: bytes = b"hello\n") -> bytes:
+    """An upper layer as ``runsc tar rootfs-upper`` exports one: a file and a hard link to
+    it, a whiteout, an opaque directory, a file of three pages and a symbolic link."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tar:
+
+        def add(name: str, kind: bytes, data: bytes = b"", **fields: object) -> None:
+            member = tarfile.TarInfo(name)
+            member.type, member.size = kind, len(data)
+            for key, value in fields.items():
+                setattr(member, key, value)
+            tar.addfile(member, io.BytesIO(data) if data else None)
+
+        add(".", tarfile.DIRTYPE, mode=0o755)
+        add("./root", tarfile.DIRTYPE, mode=0o700)
+        add("./root/a", tarfile.REGTYPE, written, mode=0o644)
+        add("./root/h", tarfile.LNKTYPE, linkname="./root/a")
+        add("./etc", tarfile.DIRTYPE, mode=0o755)
+        add("./etc/issue", tarfile.CHRTYPE, devmajor=0, devminor=0)
+        add("./data", tarfile.DIRTYPE, pax_headers={"SCHILY.xattr.trusted.overlay.opaque": "y"})
+        add("./data/big", tarfile.REGTYPE, b"x" * 8193, mode=0o4755)
+        add("./data/link", tarfile.SYMTYPE, linkname="/etc/passwd")
+    return out.getvalue()
+
+
+#: What the files of :func:`_upper_tar` take in an overlay restored from it: whole pages.
+_UPPER_HELD = 4096 + 3 * 4096
+
+
+def test_an_upper_layer_holds_its_files_data_in_whole_pages_once(tmp_path: Path) -> None:
+    """As ``df`` shows a root overlay restored from it: a hard link, a whiteout, a directory
+    and a symbolic link take nothing there."""
+    archive = tmp_path / "upper.tar"
+    archive.write_bytes(_upper_tar())
+    assert gvisor.overlay_bytes(archive) == _UPPER_HELD
+
+
+#: A stand-in for runsc's ``tar rootfs-upper``: writes the tar beside it to the file it is
+#: given, after a line on its output, as runsc does; fails for the container ``gone``.
+_RUNSC_TAR = """
+import sys
+args = sys.argv[1:]
+assert args[:2] == ["--root", "/state"] and args[2:5] == ["tar", "rootfs-upper", "--file"]
+print("Serializing rootfs upper layer into a tar archive for container:", args[6])
+if args[6] == "gone":
+    sys.exit("TarRootfsUpperLayer failed: container not found")
+with open(args[5], "wb") as out, open(sys.argv[0] + ".tar", "rb") as tar:
+    out.write(tar.read())
+"""
+
+
+async def test_runsc_exports_a_sandboxs_upper_layer_into_a_pipe(tmp_path: Path) -> None:
+    """Through a pipe Orbit's process reads, which runsc's own output never reaches; a
+    failure says what runsc said."""
+    runsc = tmp_path / "runsc"
+    runsc.write_text(f"#!{sys.executable} -I\n{_RUNSC_TAR}")
+    runsc.chmod(0o755)
+    (tmp_path / "runsc.tar").write_bytes(_upper_tar())
+    path = str(runsc)
+
+    def member(name: str) -> functools.partial[bytes | None]:
+        return functools.partial(gvisor.read_member, name)
+
+    assert await gvisor.export_upper(path, "/state", "c1", member("/root/a")) == b"hello\n"
+    assert await gvisor.export_upper(path, "/state", "c1", member("/root/h")) is None
+    with pytest.raises(ProviderStartError, match="container not found"):
+        await gvisor.export_upper(path, "/state", "gone", member("/root/a"))
+
+
+@pytest.mark.parametrize("named", [["--root=/run/user/1/moby"], ["--root", "/run/user/1/moby"]])
+def test_a_gvisor_sandboxs_state_is_where_its_process_says(named: list[str]) -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; print(flush=True); time.sleep(60)", *named],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert process.stdout is not None
+        process.stdout.readline()  # it runs with its own command line now
+        assert gvisor.state_root(process.pid) == "/run/user/1/moby"
+        with pytest.raises(ProviderStartError, match="names no state directory"):
+            gvisor.state_root(os.getpid())
+    finally:
+        process.kill()
+        process.wait()
+
+
+def _overlaid_daemon(
+    monkeypatch: pytest.MonkeyPatch, mountpoint: Path, *, cut_at: str = ""
+) -> list[tuple[str, ...]]:
+    """A rootless daemon whose ``runsc-nested`` runs an overlaid Sandbox, which runsc exports
+    paused; the volume of its upper layer is mounted at ``mountpoint``, and ``cut_at`` is a
+    command the episode's cancellation interrupts."""
+    calls: list[tuple[str, ...]] = []
+    labels = {
+        "orbit.managed": "true",
+        "orbit.episode": "e1",
+        "orbit.gpus": "GPU-1",
+        "orbit.upper": "orbit-upper-e0",
+    }
+
+    async def docker(*argv: str, **_: object) -> tuple[int, str, str]:
+        calls.append(argv)
+        if argv[0] == cut_at:
+            raise asyncio.CancelledError
+        if argv[:2] == ("volume", "inspect"):
+            return 0, f"{mountpoint}\n", ""
+        if argv[:2] == ("info", "--format"):
+            return 0, json.dumps({"runsc-nested": {"path": "/opt/gvisor/runsc"}}), ""
+        if argv[:2] == ("inspect", "--format"):
+            return 0, ("4242\n" if "State.Pid" in argv[2] else json.dumps(labels)), ""
+        return 0, "", ""
+
+    async def export_upper(runsc: str, root: str, container_id: str, consume: Any) -> object:
+        calls.append(("export", runsc, root, container_id))
+        return consume(io.BytesIO(_upper_tar()))
+
+    async def measured(*_: object) -> None:
+        raise AssertionError("nothing measures an overlaid Sandbox's writes")
+
+    async def stacked(container: str) -> int:
+        assert container == "orbit-commit-e1-abcdef"
+        return 4
+
+    monkeypatch.setattr("orbit.run.providers.docker.provider._docker", docker)
+    monkeypatch.setattr(gvisor, "export_upper", export_upper)
+    monkeypatch.setattr(gvisor, "state_root", lambda pid: f"/state/of/{pid}")
+    monkeypatch.setattr(storage.Meter, "start", staticmethod(measured))
+    monkeypatch.setattr("orbit.run.providers.docker.provider._layers", stacked)
+    return calls
+
+
+def _overlaid_sandbox() -> DockerSandbox:
+    """A Sandbox booted from a snapshot that held 5 MiB, on gVisor's overlay."""
+    sandbox = _sandbox()
+    sandbox.overlaid = True
+    sandbox.written = 5 << 20
+    sandbox.allocation = sandbox.allocation.model_copy(update={"runtime": gvisor.NESTED})
+    sandbox.resolved_image = ResolvedImage(
+        kind="container",
+        prepared_identity=DIGEST,
+        observed_identity="sha256:" + "5" * 64,
+        observed_ref="sha256:" + "5" * 64,
+    )
+    sandbox.confinement = SimpleNamespace(remove=AsyncMock())  # type: ignore[assignment]
+    sandbox.state = SandboxState.READY
+    return sandbox
+
+
+@pytest.mark.asyncio
+async def test_an_overlaid_snapshot_keeps_its_upper_layer_and_commits_a_container_never_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Docker sees none of what a Sandbox on gVisor's overlay wrote: shut down as a machine
+    is, its first process stopped and every other ended, then paused, the Sandbox's upper
+    layer goes to a volume of its own, which the image names, the image is committed from a
+    container of the Sandbox's own image with its labels that never starts, and the snapshot
+    holds what the tar's files hold, all it booted from included."""
+    calls = _overlaid_daemon(monkeypatch, tmp_path)
+    retained = await _overlaid_sandbox().snapshot(roles=("solver",), reason="kept")
+    assert (tmp_path / "upper.tar").read_bytes() == _upper_tar()
+    steps = [call[0] for call in calls]
+    assert steps.index("pause") < steps.index("export") < steps.index("unpause")
+    (created,) = [call for call in calls if call[0] == "create"]
+    assert created[-1] == "sha256:" + "5" * 64 and "orbit.gpus=" in created
+    (commit,) = [call for call in calls if call[0] == "commit"]
+    assert commit[-2:] == ("orbit-commit-e1-abcdef", "orbit-snapshot:e1-abcdef")
+    assert "LABEL orbit.upper=orbit-upper-e1-abcdef" in commit
+    assert f"LABEL orbit.written={_UPPER_HELD}" in commit
+    assert calls[-1] == ("rm", "-f", "-v", "orbit-commit-e1-abcdef")
+    assert retained.handle == "docker:snapshot:e1-abcdef"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut_at", ["export", "commit"])
+async def test_an_overlaid_snapshot_cut_short_leaves_no_image_and_no_upper_layer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cut_at: str
+) -> None:
+    """Destroying the Sandbox then removes the container its image is committed from, which
+    fails a commit still in the daemon, the image if the daemon finished it, and the volume
+    of its upper layer; a paused Sandbox is let go on first."""
+    calls = _overlaid_daemon(monkeypatch, tmp_path, cut_at="commit")
+    sandbox = _overlaid_sandbox()
+    if cut_at == "export":
+
+        async def cut(*_: object) -> None:
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(gvisor, "export_upper", cut)
+    with pytest.raises(asyncio.CancelledError):
+        await sandbox.snapshot(roles=("solver",), reason="kept")
+    if cut_at == "export":
+        assert calls[-2:] == [("pause", "orbit-e1-abcdef"), ("unpause", "orbit-e1-abcdef")]
+    calls.clear()
+    await sandbox.destroy()
+    assert calls == [
+        ("rm", "-f", "-v", "orbit-e1-abcdef"),
+        ("rm", "-f", "-v", "orbit-commit-e1-abcdef"),
+        ("rmi", "orbit-snapshot:e1-abcdef"),
+        ("volume", "rm", "orbit-upper-e1-abcdef"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_destroying_an_overlaid_snapshot_removes_its_upper_layer_once_its_image_goes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not while a Sandbox booted from it still uses its image."""
+    calls: list[tuple[str, ...]] = []
+    labels = {
+        "orbit.managed": "true",
+        "orbit.retention": "snapshot",
+        "orbit.upper": "orbit-upper-e1",
+    }
+
+    async def docker(*argv: str, **_: object) -> tuple[int, str, str]:
+        calls.append(argv)
+        if argv[:2] == ("image", "inspect"):
+            return 0, _snapshot_inspect(labels), ""
+        if argv[0] == "rmi" and sum(call[0] == "rmi" for call in calls) == 1:
+            return 1, "", "conflict: image is being used by running container"
+        return 0, "", ""
+
+    monkeypatch.setattr("orbit.run.providers.docker.provider._docker", docker)
+    provider = DockerProvider(runtime="gvisor")
+    with pytest.raises(ProviderStartError, match="being used"):
+        await provider.destroy_retained("docker:snapshot:e1-abcdef")
+    assert not [call for call in calls if call[:2] == ("volume", "rm")]
+    await provider.destroy_retained("docker:snapshot:e1-abcdef")
+    assert calls[-2:] == [("rmi", "orbit-snapshot:e1-abcdef"), ("volume", "rm", "orbit-upper-e1")]
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_booted_from_an_overlaid_snapshot_restores_its_upper_layer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In gVisor's overlay of its whole storage_mb, where the files restored take their
+    room; a leaf that cannot restore them refuses the snapshot before anything starts."""
+    calls: list[tuple[str, ...]] = []
+    labels = {
+        "orbit.managed": "true",
+        "orbit.retention": "snapshot",
+        "orbit.prepared": DIGEST,
+        "orbit.written": str(100 << 20),
+        "orbit.upper": "orbit-upper-e0",
+    }
+    archive = "/home/u/.local/share/docker/volumes/orbit-upper-e0/_data/upper.tar"
+
+    async def docker(*argv: str, **_: object) -> tuple[int, str, str]:
+        calls.append(argv)
+        if argv[:2] == ("image", "inspect") and "--format" in argv:
+            return 0, "null\n", ""  # the paths it declares a VOLUME: none
+        if argv[:2] == ("image", "inspect"):
+            return 0, _snapshot_inspect(labels), ""
+        if argv[:2] == ("volume", "inspect"):
+            assert argv[-1] == "orbit-upper-e0"
+            return 0, archive.removesuffix("/upper.tar") + "\n", ""
+        if argv[0] == "create":
+            return 1, "", "stopped after the flags were read"
+        return _scripted_reply(argv)
+
+    monkeypatch.setattr("orbit.run.providers.docker.provider._docker", docker)
+    booted = request(snapshot="docker:snapshot:e0", resources=Resources(storage_mb=1024))
+    with pytest.raises(ProviderStartError, match="stopped after the flags were read"):
+        await DockerProvider(runtime="gvisor").create(booted)
+    (created,) = [call for call in calls if call[0] == "create"]
+    annotations = [created[index + 1] for index, arg in enumerate(created) if arg == "--annotation"]
+    assert annotations == [gvisor.sized_root(1024 + 64 + RESERVE_MB), gvisor.restored(archive)]
+    assert f"orbit.written={100 << 20}" in created
+    calls.clear()
+    with pytest.raises(ProviderCapabilityError, match="does not restore"):
+        await DockerProvider(runtime="runc").create(booted)
+    assert {call[:2] for call in calls} == {("image", "inspect")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kept", [True, False])
+async def test_an_overlaid_gvisor_sandbox_shows_what_it_writes_in_its_exported_upper_layer(
+    monkeypatch: pytest.MonkeyPatch, kept: bool
+) -> None:
+    """Docker sees nothing of it: the preflight's check finds the Sandbox's write in the
+    upper layer runsc exports, which its snapshots keep."""
+    written: dict[str, bytes] = {}
+
+    async def guest_exec(argv: list[str], **_: object) -> tuple[int, str, str, bool]:
+        return 0, "<6>[   0.000000] Starting gVisor...\n", "", False
+
+    async def write_file(path: str, data: bytes, **_: object) -> None:
+        written[path] = data
+
+    async def docker(*argv: str, **_: object) -> tuple[int, str, str]:
+        if argv[:2] == ("info", "--format"):
+            return 0, _known("runc", arguments=_REGISTERED), ""
+        assert argv == ("inspect", "--format", "{{.State.Pid}}", "orbit-e1-abcdef")
+        return 0, "4242\n", ""
+
+    async def export_upper(runsc: str, root: str, container_id: str, consume: Any) -> object:
+        assert (runsc, root, container_id) == (_RUNSC, "/state", "f" * 64)
+        ((path, data),) = written.items()
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w") as tar:
+            member = tarfile.TarInfo(f".{path}")
+            member.size = len(data) if kept else 0
+            tar.addfile(member, io.BytesIO(data) if kept else None)
+        return consume(io.BytesIO(out.getvalue()))
+
+    _preflight_host(monkeypatch, _known("runc", arguments=_REGISTERED), gpus=False)
+    check = await DockerProvider(runtime="gvisor").preflight()
+    assert check is not None
+    monkeypatch.setattr("orbit.run.providers.docker.provider._docker", docker)
+    monkeypatch.setattr(gvisor, "export_upper", export_upper)
+    monkeypatch.setattr(gvisor, "state_root", lambda pid: "/state")
+    sandbox = _sandbox()
+    sandbox.overlaid = True
+    sandbox.allocation = sandbox.allocation.model_copy(update={"runtime": gvisor.RUNTIME})
+    sandbox._client = SimpleNamespace(
+        release_reserve=_no_reserve, exec=guest_exec, write_file=write_file
+    )  # type: ignore[assignment]
+    if kept:
+        await check(sandbox)
+    else:
+        with pytest.raises(ProviderStartError, match="does not hold what it wrote"):
+            await check(sandbox)
 
 
 async def test_a_provider_without_snapshots_refuses_them_before_anything_starts() -> None:
@@ -939,7 +1295,7 @@ async def test_a_kata_sandbox_opens_and_seals_egress_with_its_tc_filters(
     sandbox.container = "orbit-e1"
     sandbox.confinement = _on_own_bridge(_KataConfinement)
     sandbox._sealed = False
-    sandbox._client = SimpleNamespace(exec=guest_exec)  # type: ignore[assignment]
+    sandbox._client = SimpleNamespace(release_reserve=_no_reserve, exec=guest_exec)  # type: ignore[assignment]
     await sandbox.open_egress()
     opened = _helper_commands(calls[-1])
     assert not [item for item in opened if item.startswith(REPLACE)]
@@ -1115,7 +1471,7 @@ async def test_a_gvisor_sandbox_opens_inside_first_and_seals_outside_first(
     calls.clear()
     sandbox.confinement = confinement
     sandbox._sealed = True
-    sandbox._client = SimpleNamespace(egress_relay=None)  # type: ignore[assignment]
+    sandbox._client = SimpleNamespace(release_reserve=_no_reserve, egress_relay=None)  # type: ignore[assignment]
 
     async def nothing(*_args: object, **_kwargs: object) -> None:
         return None
@@ -1554,7 +1910,9 @@ async def test_an_allowlist_seal_relays_the_agent_once_the_container_is_confined
     )
     sandbox.confinement = _RuncConfinement("orbit-net-e1", "172.18.0.1")
     sandbox._sealed = False
-    sandbox._client = SimpleNamespace(exec=guest_exec, egress_relay=egress_relay)  # type: ignore[assignment]
+    sandbox._client = SimpleNamespace(
+        release_reserve=_no_reserve, exec=guest_exec, egress_relay=egress_relay
+    )  # type: ignore[assignment]
 
     await sandbox.close_egress()
     await sandbox.exec(["true"], identity=Identity.AGENT)
@@ -1657,7 +2015,9 @@ async def test_a_reattached_sandbox_is_sealed_as_its_container_was_left(
 
     async def connect(_provider: DockerProvider, _container: str, *_: object) -> _Session:
         session = _Session([], "orbit-e1", 1024)
-        session.client = SimpleNamespace(exec=guest_exec, close=close, egress_relay=egress_relay)  # type: ignore[assignment]
+        session.client = SimpleNamespace(
+            exec=guest_exec, close=close, egress_relay=egress_relay, release_reserve=_no_reserve
+        )  # type: ignore[assignment]
         return session
 
     async def contract(_provider: DockerProvider, _client: object) -> tuple[str, bool]:
@@ -1681,6 +2041,7 @@ async def test_a_reattached_sandbox_is_sealed_as_its_container_was_left(
     allocation = ResourceAllocation(
         cpus=1,
         memory_mb=1024,
+        storage_mb=16384,
         sudo=False,
         network_mode=mode,
         provider="docker:runc",
@@ -1726,6 +2087,7 @@ async def test_a_container_that_records_no_network_mode_is_not_reattached(
     monkeypatch.setattr("orbit.run.providers.docker.provider._docker", docker)
     allocation = ResourceAllocation(
         cpus=1, memory_mb=1024, sudo=False, network_mode=NetworkMode.BLOCK,
+        storage_mb=16384,
         provider="docker:runc", leaf="docker:runc",
     )  # fmt: skip
     image = ResolvedImage(
@@ -1838,9 +2200,9 @@ async def test_a_leaf_offers_the_gpus_of_this_host_that_it_may_lease(
         assert in_gvisor.gpu_hold is GpuHold.LIMIT
 
 
-@pytest.mark.parametrize("storage_mb", [2048, None])
+@pytest.mark.parametrize("storage_mb", [2048, 16384])
 async def test_every_leaf_holds_a_sandbox_to_storage_mb_but_on_an_engines_volumes(
-    monkeypatch: pytest.MonkeyPatch, storage_mb: int | None
+    monkeypatch: pytest.MonkeyPatch, storage_mb: int
 ) -> None:
     """Each runtime's writes land in the writable layer the storage watch measures, a
     container engine's on volumes it measures too; Docker is asked for no size, which its
@@ -1848,13 +2210,12 @@ async def test_every_leaf_holds_a_sandbox_to_storage_mb_but_on_an_engines_volume
     sized = request(resources=Resources(storage_mb=1024))
     for runtime in RUNTIMES:
         leaf = DockerProvider(runtime=runtime)
-        assert all(profile.storage_limit for profile in await leaf.profiles())
         assert await leaf.unserved(sized.needs, user="user", role=SandboxRole.SHARED) == ()
     calls: list[tuple[str, ...]] = []
 
     async def docker(*argv: str, **_: object) -> tuple[int, str, str]:
         calls.append(argv)
-        if argv[:2] == ("run", "-d"):
+        if argv[0] == "create":
             return 1, "", "stopped after the flags were read"
         return _scripted_reply(argv)
 
@@ -1886,7 +2247,7 @@ async def test_every_leaf_holds_a_sandbox_to_storage_mb_but_on_an_engines_volume
     )
     with pytest.raises(ProviderStartError, match="stopped after the flags were read"):
         await provider.create(asked)
-    (run,) = [call for call in calls if call[:2] == ("run", "-d")]
+    (run,) = [call for call in calls if call[0] == "create"]
     assert "--storage-opt" not in run
 
 
@@ -1901,7 +2262,7 @@ async def test_every_sandbox_counts_its_own_cpus(
 
     async def docker(*argv: str, **_: object) -> tuple[int, str, str]:
         calls.append(argv)
-        if argv[:2] == ("run", "-d"):
+        if argv[0] == "create":
             return 1, "", "stopped after the flags were read"
         return _scripted_reply(argv)
 
@@ -1931,7 +2292,7 @@ async def test_every_sandbox_counts_its_own_cpus(
     asked = request(network=NetworkPolicy(mode=NetworkMode.OPEN), resources=Resources(cpus=3))
     with pytest.raises(ProviderStartError, match="stopped after the flags were read"):
         await provider.create(asked)
-    (run,) = [call for call in calls if call[:2] == ("run", "-d")]
+    (run,) = [call for call in calls if call[0] == "create"]
     variables = [run[index + 1] for index, flag in enumerate(run) if flag == "-e"]
     assert [value for value in variables if value.startswith(cpus.VARIABLES)] == [
         "OMP_NUM_THREADS=3",
@@ -1983,7 +2344,9 @@ async def _until(check: Any, timeout_sec: float = 5.0) -> None:
 
 
 def _sized_sandbox(storage_mb: int = 1024) -> DockerSandbox:
+    """A measured Sandbox whose Task's storage_mb is ``storage_mb``."""
     sandbox = _sandbox()
+    sandbox.request = request(retention="snapshot", resources=Resources(storage_mb=storage_mb))
     sandbox.allocation = sandbox.allocation.model_copy(update={"storage_mb": storage_mb})
     sandbox._meter = storage.Meter(sandbox.sandbox_id, sandbox.container)
     sandbox._sessions = (
@@ -2112,9 +2475,9 @@ async def test_a_sandbox_that_writes_past_its_storage_is_stopped_and_says_so(
 async def test_the_storage_watch_measures_only_while_a_sandbox_is_driven(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A Sandbox that names no storage_mb is not measured; one that does is until Orbit lets
-    go of it, and a measurement that fails, its meter's helper gone included, is warned of
-    once and tried again."""
+    """A Sandbox without a meter is not measured; one with a meter is until Orbit lets go of
+    it, and a measurement that fails, its meter's helper gone included, is warned of once and
+    tried again."""
     calls = _scripted(monkeypatch)
     asked = _measured(monkeypatch, (0, "0\n", ""))
     plain = _sandbox()
@@ -2461,7 +2824,9 @@ async def test_a_gvisor_sandbox_shows_it_runs_on_gvisor_and_writes_where_docker_
     monkeypatch.setattr("orbit.run.providers.docker.provider._docker", docker)
     sandbox = _sandbox()
     sandbox.allocation = sandbox.allocation.model_copy(update={"runtime": gvisor.NET_RAW})
-    sandbox._client = SimpleNamespace(exec=guest_exec, write_file=write_file)  # type: ignore[assignment]
+    sandbox._client = SimpleNamespace(
+        release_reserve=_no_reserve, exec=guest_exec, write_file=write_file
+    )  # type: ignore[assignment]
     if refused is None:
         await check(sandbox)
     else:
@@ -2554,7 +2919,7 @@ async def test_a_sandbox_is_granted_only_the_features_it_asked_for(
 
     async def docker(*argv: str, **_: object) -> tuple[int, str, str]:
         calls.append(argv)
-        if argv[:2] == ("run", "-d"):
+        if argv[0] == "create":
             return 1, "", "stopped after the flags were read"
         return _scripted_reply(argv)
 
@@ -2587,7 +2952,7 @@ async def test_a_sandbox_is_granted_only_the_features_it_asked_for(
     )
     with pytest.raises(ProviderStartError, match="stopped after the flags were read"):
         await provider.create(asked)
-    (run,) = [call for call in calls if call[:2] == ("run", "-d")]
+    (run,) = [call for call in calls if call[0] == "create"]
     assert [run[index + 1] for index, flag in enumerate(run) if flag == "--cap-add"] == granted
     assert [run[index + 1] for index, flag in enumerate(run) if flag == "--pids-limit"] == {
         "runc": ["16384"],
@@ -2639,7 +3004,7 @@ async def test_a_gvisor_sandbox_gets_its_gpus_as_a_runc_one_does(
 
     async def docker(*argv: str, **_: object) -> tuple[int, str, str]:
         calls.append(argv)
-        if argv[:2] == ("run", "-d"):
+        if argv[0] == "create":
             return 1, "", "stopped after the flags were read"
         if argv[0] == "info":
             return 0, "DAEMON-1\n", ""
@@ -2679,7 +3044,7 @@ async def test_a_gvisor_sandbox_gets_its_gpus_as_a_runc_one_does(
     monkeypatch.setattr(provider, "_framed", framed)
     with pytest.raises(ProviderCapabilityError, match="stopped after the flags were read"):
         await provider.create(request(resources=Resources(gpus=2)))
-    (run,) = [call for call in calls if call[:2] == ("run", "-d")]
+    (run,) = [call for call in calls if call[0] == "create"]
     assert run[run.index("--gpus") + 1] == '"device=GPU-0,GPU-1"'
     assert "NVIDIA_DRIVER_CAPABILITIES=all" in run
     assert run[run.index("--runtime") + 1] == "runsc"
@@ -2735,7 +3100,7 @@ async def test_a_sandbox_whose_gpus_cannot_be_leased_leaves_no_network_behind(
     created = [call[-1] for call in calls if call[:2] == ("network", "create")]
     removed = [call[-1] for call in calls if call[:2] == ("network", "rm")]
     assert created == removed
-    assert not [call for call in calls if call[:2] == ("run", "-d")]
+    assert not [call for call in calls if call[0] == "create"]
 
 
 @pytest.mark.asyncio
@@ -2798,7 +3163,7 @@ async def test_a_sandbox_started_under_another_runtime_is_refused_and_removed(
     monkeypatch.setattr(provider, "_framed", framed)
     with pytest.raises(ProviderStartError, match="under runtime 'runsc', not 'runc'"):
         await provider.create(request(network=NetworkPolicy(mode=NetworkMode.OPEN)))
-    (run,) = [call for call in calls if call[0] == "run"]
+    (run,) = [call for call in calls if call[0] == "create"]
     container = run[run.index("--name") + 1]
     assert ("rm", "-f", "-v", container) in calls
 

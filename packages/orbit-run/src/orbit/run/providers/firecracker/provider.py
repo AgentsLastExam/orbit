@@ -43,7 +43,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from orbit.core.capability import Arch, CapabilityProfile, SandboxNeeds
-from orbit.core.errors import ProviderCapabilityError, ProviderStartError, TaskError
+from orbit.core.errors import ProviderCapabilityError, ProviderStartError
 from orbit.core.sandbox import (
     SANDBOX_GATEWAY_PORT,
     DesktopResolution,
@@ -66,6 +66,7 @@ from orbit.core.sandbox import (
 from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem
 from orbit.run import HELPER_RUNTIME, guestd, orbit_image
 from orbit.run.framework import with_framework
+from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.images import acquire_lock, resolve_container_image, resolve_prepared_container_image
 from orbit.run.process import run
 from orbit.run.providers import relay
@@ -81,6 +82,7 @@ from orbit.run.providers.runner import (
     read_guest_token,
     url_port,
 )
+from orbit.run.providers.storage import check_host_room, disk_mb
 from orbit.run.providers.vm_guest import is_blank
 from orbit.run.sources import cache_root
 from orbit.run.transport import GuestClient
@@ -124,11 +126,6 @@ FEATURES = frozenset(
         ContainerFeature.MOUNT,
     }
 )
-#: The writable disk when a Task names no storage. It is sparse, so its size costs nothing
-#: until the guest writes.
-DEFAULT_STORAGE_MB = 32768
-#: ext4's own metadata on the writable disk, so the guest sees at least what was requested.
-STORAGE_OVERHEAD_MB = 512
 #: Read-only layers a sandbox stacks: a snapshot of a sandbox booted from a snapshot adds
 #: one. Firecracker's virtio-mmio devices are few, so the chain is capped.
 MAX_LAYERS = 8
@@ -160,6 +157,13 @@ async def _connect(host_port: int, token: str, console: Console) -> GuestClient:
 
 async def _run(*argv: str, timeout: float = 120) -> tuple[int, str, str]:
     return await run(*argv, timeout=timeout)
+
+
+async def _runner_stopped(container: str, what: str) -> ProviderStartError:
+    """The error of a runner that stopped before its microVM answered, with its last lines,
+    which say why."""
+    _, stdout, stderr = await _run("docker", "logs", "--tail", "20", container, timeout=30)
+    return ProviderStartError(f"{what}: {(stdout + stderr).strip()}")
 
 
 def _sandbox_gateway(url: str | None) -> str | None:
@@ -512,8 +516,10 @@ class FirecrackerSandbox(Sandbox):
                 "a Firecracker sandbox can boot"
             )
         target = self.snapshot_dir / self.sandbox_id
-        # What it holds over its Task's image: what it wrote, over what it booted from.
+        # What it holds over its Task's image: what it wrote, over what it booted from, once
+        # Orbit's reserve, which no layer keeps, is gone.
         try:
+            await self._client.release_reserve()
             _, used, _ = await self._client.disk_usage("/")
         except Exception as exc:
             raise ProviderStartError(
@@ -679,7 +685,6 @@ class FirecrackerProvider(Provider):
                 max_saves=MAX_LAYERS,
                 max_cpus=MAX_CPUS,
                 # Each microVM writes to a disk of its own, sized from storage_mb.
-                storage_limit=True,
                 container_features=FEATURES,
                 volumes=True,
             ),
@@ -716,14 +721,6 @@ class FirecrackerProvider(Provider):
         if request.snapshot is not None:
             resolved_image, layers, written_mb = self._snapshot_image(request.snapshot, request)
             volumes = tuple(self._snapshot_record(request.snapshot).get("volumes") or ())
-            requested = request.resources.storage_mb
-            if requested is not None and written_mb >= requested:
-                # A disk of that size holding the snapshot would be full: the Task asks for too
-                # little, as Docker would find it, ending the Sandbox as soon as it measures it.
-                raise TaskError(
-                    f"{request.snapshot} holds {written_mb} MB written over the Task's image, "
-                    f"which fills the storage_mb of {requested} MB of a Sandbox booted from it"
-                )
         else:
             resolved_image, framed = await self._disk(request)
             layers = ()
@@ -749,6 +746,8 @@ class FirecrackerProvider(Provider):
         storage = self.overlay_dir / sandbox_id
         storage.mkdir(parents=True, exist_ok=True)
         try:
+            # The writable disk goes here, and takes the Host's blocks as the guest writes.
+            check_host_room(storage)
             token = issue_guest_token(storage)
             self._write_config(
                 storage,
@@ -783,9 +782,7 @@ class FirecrackerProvider(Provider):
             client = await self._first_connection(container, host_port, token, console)
             clients.append(client)
             agent_user, agent_home, has_desktop = await self._read_guest_contract(client, request)
-            storage_mb = await self._root_capacity_mb(
-                client, request.resources.storage_mb, written_mb
-            )
+            storage_mb = await self._root_free_mb(client, request.resources.storage_mb, written_mb)
             desktop: DesktopResolution | None = None
             if has_desktop:
                 await self._await_desktop(client)
@@ -986,11 +983,11 @@ class FirecrackerProvider(Provider):
     ) -> None:
         """Start the runner, which makes the writable disk and starts the microVM.
 
-        The disk leaves room for what ``storage_mb`` holds beyond ``written_mb``, what the
-        snapshot it boots from holds, as a disk of that size holding that snapshot would.
+        The disk has room for what ``storage_mb`` holds beyond ``written_mb``, what the
+        snapshot it boots from holds, as a disk of that size holding that snapshot would:
+        none where the snapshot holds it all.
         """
-        requested = request.resources.storage_mb
-        storage_mb = DEFAULT_STORAGE_MB if requested is None else requested - written_mb
+        room = max(0, request.resources.storage_mb - written_mb)
         argv = [
             "docker", "run", "--detach", *HELPER_RUNTIME, "--name", name,
             "--label", f"{MANAGED_LABEL}=true",
@@ -1021,7 +1018,7 @@ class FirecrackerProvider(Provider):
         argv += [
             "--mount", f"type=bind,src={storage.resolve()},dst={RUNNER_STORAGE}",
             "--publish", f"127.0.0.1:{host_port}:{GUEST_PORT}",
-            "--env", f"RW_DISK_MB={storage_mb + STORAGE_OVERHEAD_MB}",
+            "--env", f"RW_DISK_MB={disk_mb(0, room)}",
             self.runner_image,
         ]  # fmt: skip
         code, _, stderr = await _run(*argv, timeout=180)
@@ -1049,9 +1046,8 @@ class FirecrackerProvider(Provider):
         connecting.cancel()
         with contextlib.suppress(BaseException):
             await connecting
-        _, stdout, stderr = await _run("docker", "logs", "--tail", "20", container, timeout=30)
-        raise ProviderStartError(
-            f"the microVM stopped before its guest service answered: {(stdout + stderr).strip()}"
+        raise await _runner_stopped(
+            container, "the microVM stopped before its guest service answered"
         )
 
     async def _wire_network(self, container: str, request: SandboxRequest) -> str:
@@ -1067,7 +1063,11 @@ class FirecrackerProvider(Provider):
         )  # fmt: skip
         host_ip = route.strip()
         if code != 0 or not host_ip:
-            raise ProviderStartError(f"could not find the Host from the runner: {stderr.strip()}")
+            # A runner that stopped at once, short of /dev/kvm or its disk, says why in its log.
+            detail = f" ({stderr.strip()})" if stderr.strip() else ""
+            raise await _runner_stopped(
+                container, f"could not find the Host from the runner{detail}"
+            )
         rules: list[str] = []
         if gateway_port := url_port(request.gateway_url):
             rules += [
@@ -1108,22 +1108,22 @@ class FirecrackerProvider(Provider):
             )
         return user, home, bool(health.get("gui"))
 
-    async def _root_capacity_mb(
-        self, client: GuestClient, requested: int | None, written_mb: int
-    ) -> int:
-        """The storage the microVM has: its writable root's capacity as the guest sees it,
-        over the ``written_mb`` its snapshot holds; at least what was requested."""
+    async def _root_free_mb(self, client: GuestClient, requested: int, written_mb: int) -> int:
+        """What the agent can write in the microVM: the ``requested`` storage less the
+        ``written_mb`` its snapshot holds, exactly, its writable root's free space once
+        Orbit's reserve holds the rest, which the root must have room for."""
+        room = max(0, requested - written_mb)
         try:
-            total, _, _ = await client.disk_usage("/")
+            _, _, free = await client.disk_usage("/")
         except Exception as exc:
             raise ProviderStartError(f"could not observe the root filesystem: {exc}") from exc
-        capacity = written_mb + total // (1024 * 1024)
-        if requested is not None and capacity < requested:
-            held = f", {written_mb} MB of it its snapshot's," if written_mb else ""
-            raise ProviderCapabilityError(
-                f"the microVM's root holds {capacity} MB{held} and the Task requests {requested} MB"
+        if (free_mb := free >> 20) < room + RESERVE_MB:
+            held = f" and its snapshot holds {written_mb} MB" if written_mb else ""
+            raise ProviderStartError(
+                f"the microVM's root has {free_mb} MB free{held}; the Task requests {requested} MB"
+                f" and Orbit keeps {RESERVE_MB} MB"
             )
-        return capacity
+        return await client.reserve(room)
 
     async def _await_desktop(self, client: GuestClient, timeout_sec: float = 180) -> None:
         """Wait until a screenshot shows something drawn.

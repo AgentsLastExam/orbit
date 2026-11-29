@@ -108,13 +108,6 @@ class TestUnmet:
     ) -> None:
         assert unmet(PROFILE, needs(**asked)) == (reason,)
 
-    def test_a_sandbox_that_names_storage_mb_needs_a_profile_that_limits_its_writes(self) -> None:
-        """A limit nothing enforces lets a Sandbox fill the Host's disk unnoticed."""
-        sized = needs(resources=Resources(storage_mb=4096))
-        assert unmet(PROFILE, sized) == ("limits no writable storage (storage_mb 4096)",)
-        assert unmet(PROFILE.model_copy(update={"storage_limit": True}), sized) == ()
-        assert unmet(PROFILE, needs()) == ()
-
     def test_a_profile_without_snapshots_serves_no_sandbox_that_saves_or_boots_one(self) -> None:
         plain = PROFILE.model_copy(update={"snapshot": False})
         assert unmet(plain, needs(snapshot=True)) == ("saves and boots no snapshots",)
@@ -274,9 +267,7 @@ class TestProviders:
         assert "must declare [agent].sudo = true" in control
         assert await orchard.unserved(mac, user=CONTROL_ACCOUNT, role=SandboxRole.VERIFIER) == ()
         storage = mac.model_copy(update={"resources": Resources(storage_mb=1536)})
-        assert await orchard.unserved(storage, user="user", role=SandboxRole.SOLVER) == (
-            "Orchard storage_mb must be a whole GiB",
-        )
+        assert await orchard.unserved(storage, user="user", role=SandboxRole.SOLVER) == ()
 
     async def test_orchard_says_how_to_set_up_restricted_networking_only_for_macos(
         self, monkeypatch: pytest.MonkeyPatch
@@ -307,7 +298,6 @@ class TestProviders:
             arch=Arch.ARM64,
             gui=True,
             network_modes=frozenset({NetworkMode.OPEN}),
-            storage_limit=True,
         )
         nodes = [
             mac_node("mac").model_copy(update={"framework": framework, "profiles": (orchard,)}),
@@ -327,7 +317,6 @@ class TestProviders:
             resources=Resources(storage_mb=1536),
         )
         assert await fleet.unserved(mac, user="root", role=SandboxRole.SOLVER) == (
-            "Orchard storage_mb must be a whole GiB",
             "The agent account must not be root",
         )
         assert (

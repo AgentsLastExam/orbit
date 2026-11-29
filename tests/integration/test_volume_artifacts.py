@@ -1,8 +1,8 @@
 """Volumes end to end on every Provider that mounts them, Docker, Slurm, Firecracker and
 QEMU: the agent's home, an absolute directory artifact, as a volume of its own, kept by
 every round's snapshot and seen by every verifier through a view of its own; on Docker,
-what is written to it counted against storage_mb; and a container engine's storage kept by
-a snapshot as a copy."""
+what is written to it on the Sandbox's disk, which its root shares; and a container engine's
+storage kept by a snapshot as a copy."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from pathlib import Path
 
 import pytest
 
-from orbit.core.errors import StorageExhaustedError
 from orbit.core.sandbox import Identity, ImageRef, Provider, SandboxRequest
 from orbit.core.taskspec import ContainerFeature, NetworkMode, NetworkPolicy, Resources
 from orbit.core.verdict import Status
@@ -323,22 +322,62 @@ async def _request(**overrides: object) -> SandboxRequest:
 async def test_what_a_sandbox_writes_to_its_volume_counts_against_its_storage(
     runtime: str,
 ) -> None:
-    """Measured from outside it, less what the image held there; past storage_mb it is
-    stopped as when it writes past it anywhere else."""
+    """On the Sandbox's disk, which its root shares: past storage_mb a write to either fails
+    as on a full disk, and the Sandbox goes on."""
     _runtime(runtime)
     provider = DockerProvider(runtime=runtime)
+    if await provider._rootless():
+        pytest.skip("a rootless daemon mounts no disk (providers/README.md#writable-storage)")
     request = await _request(
         volumes=("/srv",), resources=Resources(cpus=1, memory_mb=1024, storage_mb=256)
     )
     async with await provider.create(request) as sandbox:
         assert sandbox.volumes == ("/srv",)
-        fill = "head -c 200M /dev/urandom > /srv/a && sleep 12 && echo still"
-        assert (await sandbox.exec(["sh", "-c", fill], timeout_sec=120)).stdout.strip() == "still"
-        with pytest.raises(StorageExhaustedError):
-            await sandbox.exec(
-                ["sh", "-c", "head -c 100M /dev/urandom > /srv/b && sleep 30"], timeout_sec=120
-            )
+        fill = "head -c 200M /dev/urandom > /srv/a && echo wrote"
+        assert (await sandbox.exec(["sh", "-c", fill], timeout_sec=120)).stdout.strip() == "wrote"
+        # Past what it had free when it was ready, less what the volume took.
+        past = f"head -c {sandbox.allocation.storage_mb}M /dev/urandom > /root/b"
+        full = await sandbox.exec(["sh", "-c", past], timeout_sec=120)
+        assert not full.ok and "No space left on device" in full.stderr, full.stderr
+        assert (await sandbox.exec(["rm", "/srv/a", "/root/b"])).ok
+        assert (await sandbox.exec(["sh", "-c", fill], timeout_sec=120)).ok
     assert _orbit_volumes(sandbox.sandbox_id) == []
+    disks = subprocess.run(
+        ["docker", "volume", "ls", "-q", "--filter", f"name=orbit-disk-{sandbox.sandbox_id}"],
+        capture_output=True, text=True, check=True,
+    ).stdout.split()  # fmt: skip
+    assert disks == []
+
+
+@pytest.mark.asyncio
+async def test_a_directory_replaced_in_a_volume_stays_replaced_through_snapshots() -> None:
+    """A Sandbox on a disk of its own, booted from a snapshot, that replaces a directory of a
+    volume and deletes a file of it finds both so in a Sandbox booted from its own snapshot:
+    the upper layer copied off its disk keeps the directory opaque and the file's whiteout."""
+    provider = DockerProvider(runtime="runc")
+    if await provider._rootless():
+        pytest.skip("a rootless daemon mounts no disk (providers/README.md#writable-storage)")
+    request = (await _request(volumes=("/srv",))).model_copy(update={"retention": "snapshot"})
+    saved: list[str] = []
+    try:
+        for step in (
+            "mkdir /srv/d && echo a > /srv/d/a && echo b > /srv/d/b && echo x > /srv/gone",
+            "rm -rf /srv/d /srv/gone && mkdir /srv/d && echo new > /srv/d/new",
+        ):
+            booted = request.model_copy(update={"snapshot": saved[-1] if saved else None})
+            sandbox = await provider.create(booted)
+            try:
+                assert (await sandbox.exec(["sh", "-c", step])).ok
+                saved.append((await sandbox.snapshot(roles=("solver",), reason="round")).handle)
+            finally:
+                await sandbox.destroy()
+        last = request.model_copy(update={"snapshot": saved[-1], "retention": "destroy"})
+        async with await provider.create(last) as sandbox:
+            seen = await sandbox.exec(["sh", "-c", "ls /srv/d; test -e /srv/gone || echo gone"])
+            assert seen.stdout.split() == ["new", "gone"], seen.stdout
+    finally:
+        for handle in reversed(saved):
+            await provider.destroy_retained(handle)
 
 
 ENGINE = """\

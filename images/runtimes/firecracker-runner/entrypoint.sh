@@ -12,6 +12,18 @@ guest=172.30.0.2
 host=172.30.0.1
 guest_port="${ORBIT_GUEST_PORT:-7411}"
 
+# Make the sandbox's writable disk at $1, a sparse ext4 of $2 MiB seeded from the directory
+# $3, which takes the Host's blocks only as the guest writes them. It keeps no blocks for
+# root, which is the agent's root too.
+make_rw_disk() {
+  truncate -s "$2M" "$1"
+  mke2fs -q -F -t ext4 -m 0 -E lazy_itable_init=1,lazy_journal_init=1,root_owner=0:0 \
+    -d "$3" "$1"
+}
+
+# Sourced, as the unit tests do, the script only defines the above.
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
 if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
   echo "the Orbit Firecracker runner requires readable and writable /dev/kvm" >&2
   exit 69
@@ -42,7 +54,7 @@ iptables -w -t nat -A PREROUTING -i eth0 -p tcp --dport "$guest_port" \
   -j DNAT --to-destination "$guest:$guest_port"
 iptables -w -t nat -A POSTROUTING -o tap0 -p tcp -d "$guest" --dport "$guest_port" -j MASQUERADE
 
-# The sandbox's writable disk: a sparse ext4 the guest lays over its read-only root. It
+# The sandbox's writable disk: an ext4 the guest lays over its read-only root. It
 # starts with the sandbox's own settings and this namespace's resolvers, which the guest's
 # init reads before anything else runs.
 if [[ ! -e "$storage/rw.ext4" ]]; then
@@ -50,9 +62,7 @@ if [[ ! -e "$storage/rw.ext4" ]]; then
   mkdir -m 0700 "$seed/orbit"
   cp "$storage/sandbox.json" "$seed/orbit/sandbox.json"
   grep '^nameserver' /etc/resolv.conf > "$seed/orbit/resolv.conf" || true
-  truncate -s "${RW_DISK_MB:?}M" "$storage/rw.ext4"
-  mke2fs -q -F -t ext4 -E lazy_itable_init=1,lazy_journal_init=1,root_owner=0:0 \
-    -d "$seed" "$storage/rw.ext4"
+  make_rw_disk "$storage/rw.ext4" "${RW_DISK_MB:?}" "$seed"
   rm -rf "$seed"
 fi
 

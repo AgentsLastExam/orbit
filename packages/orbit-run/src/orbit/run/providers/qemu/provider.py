@@ -92,7 +92,8 @@ from orbit.run.providers.runner import (
     read_guest_token,
     url_port,
 )
-from orbit.run.providers.vm_guest import VIEW_DISK_NAME, VM_STORAGE_OVERHEAD_MB
+from orbit.run.providers.storage import check_host_room, disk_mb
+from orbit.run.providers.vm_guest import MIB, VIEW_DISK_NAME
 from orbit.run.sources import cache_root
 from orbit.run.transport import GuestClient
 
@@ -110,10 +111,6 @@ GUEST_PORT = guestd.PORT
 #: published under our own namespace so a run does not depend on an image someone else
 #: can move, and differs only in what its entrypoint checks and says.
 RUNNER_IMAGE = os.environ.get("ORBIT_QEMU_RUNNER", orbit_image("orbit-qemu-runner"))
-
-#: Where the runner expects the disk to boot, and the address it presents the host at.
-#: Runner-side forwarding and the rewritten gateway URL both target the latter.
-RUNNER_DISK = "/storage/data.qcow2"
 
 #: Run in the VM builder to discard a Windows layer's free clusters.
 NTFS_DISCARD = Path(__file__).with_name("ntfs_discard.py")
@@ -152,6 +149,7 @@ VOLUMES_CONFIG = "volumes.json"
 VIEW_BUS = "orbitviews"
 #: The runner's QEMU monitor, inside its container.
 MONITOR_PORT = 7100
+
 #: The runner's nat chain that sends the fixed Gateway port to the port the Host serves the
 #: Gateway on; a later run's Gateway replaces its rule.
 GATEWAY_CHAIN = "ORBIT_GATEWAY"
@@ -483,9 +481,12 @@ class QemuSandbox(Sandbox):
         booted from; the clusters it holds that are only free space of the guest's
         filesystems are discarded first. Returns the layer's identity.
         """
+        _, used_mb = await vm_guest.root_held(
+            self._client, self.request.os, self.storage, name=self.container
+        )
         await self._power_off()
         await _discard_free_space(self.storage / "data.qcow2", self.request.os)
-        return await self._keep(destination)
+        return await self._keep(destination, used_mb)
 
     async def snapshot(
         self, *, roles: tuple[Literal["solver", "verifier"], ...], reason: str
@@ -495,21 +496,27 @@ class QemuSandbox(Sandbox):
 
         The overlay is everything the guest wrote, so nothing is copied. When the guest
         booted from a snapshot, its overlay first takes in that snapshot's clusters, so a
-        snapshot never sits on another one.
+        snapshot never sits on another one. Its record says what it holds over the Task's
+        image: what the root filesystem gained since the guest was ready, over what the
+        snapshot it booted from held.
         """
         if self.snapshot_dir is None:
             raise ProviderCapabilityError(f"{self.container} has nowhere to save a snapshot")
         target = self.snapshot_dir / self.sandbox_id
         target.mkdir(parents=True)
         try:
+            written_mb, used_mb = await vm_guest.root_held(
+                self._client, self.request.os, self.storage, name=self.container
+            )
             await self._power_off()
-            await self._keep(target / SNAPSHOT_DISK)
+            await self._keep(target / SNAPSHOT_DISK, used_mb)
             record = {
                 "managed": True,
                 "episode": self.request.episode_id,
                 "role": self.request.role.value,
                 "os": self.request.os.value,
                 "prepared_identity": self.request.prepared_image.prepared_identity,
+                "written_mb": written_mb,
                 # Its volumes, each a layer on the disk named by its path.
                 "volumes": list(self.volumes),
             }
@@ -542,9 +549,10 @@ class QemuSandbox(Sandbox):
                 f"{self.container} did not shut down cleanly: {stderr or output}"
             )
 
-    async def _keep(self, destination: Path) -> str:
+    async def _keep(self, destination: Path, used_mb: int) -> str:
         """Move the stopped VM's overlay to ``destination`` as a layer on the disk it booted
-        from or, when that is a snapshot, on the snapshot's parent; the layer's identity."""
+        from or, when that is a snapshot, on the snapshot's parent, recorded with what its
+        root held; the layer's identity."""
         overlay = self.storage / "data.qcow2"
         parent = Path(self.resolved_image.observed_ref)
         identity = self.resolved_image.observed_identity
@@ -565,7 +573,7 @@ class QemuSandbox(Sandbox):
             parent = below
         shutil.move(overlay, destination)
         await set_parent(destination, parent)
-        return await record_layer(destination, identity)
+        return await record_layer(destination, identity, used_mb=used_mb)
 
     async def destroy(self) -> None:
         """Idempotent: teardown also runs on failure paths, sometimes twice."""
@@ -645,8 +653,6 @@ class QemuProvider(Provider):
                 gui=True,
                 network_modes=frozenset(NetworkMode),
                 snapshot=True,
-                # Each guest writes to an overlay of its own, sized from storage_mb.
-                storage_limit=True,
                 # The models of a VFIO pool are known once a guest sees them.
                 gpus=bool(self.gpu_devices),
                 # A Linux guest mounts them as overlays (guest_volumes.py); a Windows one
@@ -724,10 +730,13 @@ class QemuProvider(Provider):
             resolved_image = await self._framed(resolved_image, request)
         volumes: dict[str, object] = {"volumes": list(request.volumes)}
         viewed: Path | None = None
+        written_mb = 0
         if request.snapshot is not None:
             resolved_image = await self._snapshot_image(request.snapshot, request, resolved_image)
+            record = self._snapshot_record(request.snapshot)
             # Those its snapshot keeps, which every VM booted from it mounts again.
-            volumes["volumes"] = self._snapshot_record(request.snapshot).get("volumes") or []
+            volumes["volumes"] = record.get("volumes") or []
+            written_mb = int(record.get("written_mb") or 0)
         elif request.volumes_from is not None:
             record = self._snapshot_record(request.volumes_from)
             directory = self.snapshot_dir / request.volumes_from.removeprefix(SNAPSHOT_PREFIX)
@@ -737,7 +746,11 @@ class QemuProvider(Provider):
                 "views": {"paths": record.get("volumes") or []},
             }
         base_image = Path(resolved_image.observed_ref)
+        # What it may write over its image, less what its snapshot holds of that.
+        room_mb = max(0, request.resources.storage_mb - written_mb)
 
+        self.overlay_dir.mkdir(parents=True, exist_ok=True)
+        check_host_room(self.overlay_dir)
         sandbox_id = f"{request.episode_id}-{uuid.uuid4().hex[:6]}"
         storage = self.overlay_dir / sandbox_id
         storage.mkdir(parents=True, exist_ok=True)
@@ -747,11 +760,7 @@ class QemuProvider(Provider):
             if viewed is not None and request.os is OperatingSystem.WINDOWS:
                 # A Windows guest writes to the disk it brings online: to a copy of its own.
                 await self._make_overlay(storage / "view.qcow2", viewed)
-            await self._make_overlay(
-                storage / "data.qcow2",
-                base_image,
-                request.resources.storage_mb,
-            )
+            await self._make_overlay(storage / "data.qcow2", base_image, room_mb=room_mb)
             if build_vm:
                 await frame_disk(
                     storage / "data.qcow2",
@@ -800,9 +809,6 @@ class QemuProvider(Provider):
             if viewed is not None:
                 await self._attach_view(container, request.os, viewed)
             mounted = await self._mounted_volumes(client, storage, request.os)
-            effective_storage_mb = await vm_guest.prepare_root_storage(
-                client, request.resources.storage_mb, request.os
-            )
             observed_gpu = await self._guest_gpus(client) if selected else ()
             if selected:
                 _verify_qemu_gpus(request.resources, observed_gpu)
@@ -817,6 +823,8 @@ class QemuProvider(Provider):
                 await vm_guest.verify_windows_privileges(client, agent_user, request)
             else:
                 await set_and_prove_elevation(client, request, agent_user)
+            # Last, once its desktop has written what it writes as it starts.
+            free_mb = await vm_guest.fit_root(client, request.os, room_mb, storage, written_mb)
             file_client = await _connect(host_port, guest_token, console)
             clients.append(file_client)
         except BaseException:
@@ -842,7 +850,7 @@ class QemuProvider(Provider):
             allocation=ResourceAllocation(
                 cpus=request.resources.cpus,
                 memory_mb=request.resources.memory_mb,
-                storage_mb=effective_storage_mb,
+                storage_mb=free_mb,
                 gpu=(
                     GpuAllocation(
                         requested_count=request.resources.gpus,
@@ -876,34 +884,23 @@ class QemuProvider(Provider):
         return sandbox
 
     async def _make_overlay(
-        self,
-        overlay: Path,
-        base_image: Path,
-        requested_storage_mb: int | None = None,
+        self, overlay: Path, base_image: Path, *, room_mb: int | None = None
     ) -> None:
-        """A copy-on-write clone of the golden image; the golden image is never written.
+        """A sparse copy-on-write clone of the golden image, which is never written: of its
+        size in whole MiB, and, for a guest that may write ``room_mb``, of what the image's
+        record says its root holds and that room (``storage.disk_mb``) where that is larger,
+        the guest extending its root over it once it is up. An image with no such record, a
+        base, counts its whole size.
 
         The overlay names its backing disk by Host path, the path the runner mounts every
         layer of the chain at: the overlay itself sits at another path in there, so a
         relative name would lead nowhere.
         """
-        code, output, stderr = await _run(
-            "qemu-img", "info", "--output=json", str(base_image), timeout=60
-        )
-        try:
-            virtual_size = int(json.loads(output)["virtual-size"])
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
-            raise ProviderStartError(
-                f"could not inspect the prepared VM size: {stderr.strip() or error}"
-            ) from error
-        if code != 0 or virtual_size <= 0:
-            raise ProviderStartError(
-                f"could not inspect the prepared VM size: {stderr.strip() or output.strip()}"
-            )
-
-        if requested_storage_mb is not None:
-            requested_size = (requested_storage_mb + VM_STORAGE_OVERHEAD_MB) * 1024 * 1024
-            virtual_size = max(virtual_size, requested_size)
+        size_mb = -(-await _virtual_size(base_image) // MIB)
+        if room_mb is not None:
+            used_mb = (read_layer_record(base_image) or {}).get("used_mb")
+            held_mb = used_mb if isinstance(used_mb, int) else size_mb
+            size_mb = max(size_mb, disk_mb(held_mb, room_mb))
 
         code, _, stderr = await _run(
             "qemu-img", "create", "-u",
@@ -911,7 +908,7 @@ class QemuProvider(Provider):
             "-F", "qcow2",
             "-b", str(base_image.resolve()),
             str(overlay),
-            str(virtual_size),
+            f"{size_mb}M",
             timeout=60,
         )  # fmt: skip
         if code != 0:
@@ -1029,20 +1026,16 @@ class QemuProvider(Provider):
             if operating_system is OperatingSystem.LINUX
             else "file=/storage/view.qcow2"
         )
-        commands = (
-            f"drive_add 0 {drive},if=none,id=orbitview,format=qcow2\n"
-            f"device_add scsi-hd,bus={VIEW_BUS}.0,drive=orbitview,serial={VIEW_DISK_NAME}\n"
-            "info block orbitview\n"
+        out = await _runner_monitor(
+            container,
+            f"drive_add 0 {drive},if=none,id=orbitview,format=qcow2",
+            f"device_add scsi-hd,bus={VIEW_BUS}.0,drive=orbitview,serial={VIEW_DISK_NAME}",
+            "info block orbitview",
         )
-        code, out, err = await _run(
-            "docker", "exec", container, "sh", "-c",
-            f"printf '{commands}' | nc -w 3 localhost {MONITOR_PORT}",
-            timeout=60,
-        )  # fmt: skip
         # A drive that a device took says what it is attached to.
-        if code != 0 or "Attached to:" not in out:
+        if "Attached to:" not in out:
             raise ProviderStartError(
-                f"could not attach the viewed snapshot's disk: {(out + err).strip()[-2000:]}"
+                f"could not attach the viewed snapshot's disk: {out.strip()[-2000:]}"
             )
 
     async def _mounted_volumes(
@@ -1433,6 +1426,40 @@ class QemuProvider(Provider):
                 await asyncio.gather(client.close(), file_client.close(), return_exceptions=True)
                 raise
         return sandbox
+
+
+async def _virtual_size(disk: Path) -> int:
+    """A qcow2's virtual size in bytes."""
+    code, output, stderr = await _run(
+        "qemu-img", "info", "--output=json", str(disk), timeout=60
+    )  # fmt: skip
+    try:
+        size = int(json.loads(output)["virtual-size"])
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        size = 0
+    if code != 0 or size <= 0:
+        raise ProviderStartError(
+            f"could not read the size of {disk}: {stderr.strip() or output.strip()}"
+        )
+    return size
+
+
+async def _runner_monitor(container: str, *commands: str) -> str:
+    """Send commands to the runner's QEMU monitor; what it answered. A command it refused
+    fails here."""
+    lines = "".join(f"{command}\n" for command in commands)
+    code, out, err = await _run(
+        "docker", "exec", container, "sh", "-c",
+        f"printf '{lines}' | nc -w 3 localhost {MONITOR_PORT}",
+        timeout=60,
+    )  # fmt: skip
+    refused = "\n".join(line for line in out.splitlines() if line.lstrip().startswith("Error"))
+    if code != 0 or refused:
+        raise ProviderStartError(
+            f"the runner's QEMU monitor refused {commands[0]!r}: "
+            f"{(refused or err or out).strip()[-2000:]}"
+        )
+    return out
 
 
 async def _runner_sealed(container: str) -> bool:

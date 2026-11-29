@@ -11,19 +11,21 @@ import pytest
 
 from orbit.core.sandbox import Identity, ImageRef, SandboxRequest
 from orbit.core.taskspec import NetworkMode, NetworkPolicy, Resources
-from orbit.run.episode import run_episode
+from orbit.core.verdict import Status
+from orbit.run.episode import EpisodeResult, run_episode
 from orbit.run.gateway.server import Gateway
+from orbit.run.guestd.protocol import READY_MARGIN_MB
 from orbit.run.harnesses.base import CliCommand
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.providers.cluster import provider as slurm_provider
 from orbit.run.providers.cluster.job import Allocation
+from orbit.run.providers.docker.gvisor import ROOT_MARGIN_MB
 from orbit.run.secrets import resolve_task_variables
 from orbit.run.tasksets.manifest import load_tasks
 from tests.integration.scripted_model import ScriptedModel
 from tests.integration.test_validation_rounds import _check as check_rounds
 from tests.integration.test_validation_rounds import _episode as rounds_episode
 from tests.integration.test_validation_rounds import _task as rounds_task
-from tests.integration.test_volume_artifacts import _check as check_volume
 from tests.integration.test_volume_artifacts import _episode as volume_episode
 from tests.support import CONTAINER_BASE, ScriptedCliHarness, provider_in_job, provider_registry
 
@@ -41,6 +43,21 @@ request = urllib.request.Request(
 )
 print(json.load(urllib.request.urlopen(request, timeout=60))["choices"][0]["message"]["content"])
 """
+
+
+def check_copied(result: EpisodeResult, mode: str) -> None:
+    """The volume Task's rounds and verification, done on a Provider that mounts no volumes:
+    a separate verifier got a copy of the artifact, which holds what a view would have."""
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert result.verdict.rewards == {"reward": 1.0}
+    assert [(item.index, item.reward) for item in result.record.validation_rounds] == [
+        (1, 0.33),
+        (2, 0.67),
+    ]
+    verification = json.loads((result.run_dir / "verification.json").read_text())
+    assert verification["seen"] == ([] if mode == "separate" else ["cache", "fifo", "link"])
+    assert verification["leaked"] is False
+    assert all(item.outcome == "destroyed" for item in result.record.sandboxes)
 
 
 class GatewayCliHarness(ScriptedCliHarness):
@@ -84,15 +101,16 @@ async def test_an_agent_improves_over_validation_rounds_in_one_slurm_job(
 @pytest.mark.parametrize(
     ("mode", "validation"), [("separate", None), ("snapshot", None), ("shared", "separate")]
 )
-async def test_an_agent_works_in_a_volume_in_one_slurm_job(
+async def test_an_agent_works_in_a_volume_candidate_in_one_slurm_job(
     tmp_path: Path, mode: str, validation: str | None
 ) -> None:
     """Every turn's solver and every verifier, a separate one of the verifier's image
-    included, runs in the job, viewing its volume in the node's store."""
+    included, runs in the job; the candidate stays on the root, held to its storage_mb, and
+    a separate verifier gets a copy of it."""
     provider = provider_in_job()
     try:
         result = await volume_episode(tmp_path, mode, validation, provider)
-        check_volume(result, mode, validation)
+        check_copied(result, mode)
         assert provider.snapshots == {}
     finally:
         await provider.close()
@@ -167,13 +185,110 @@ async def test_a_save_outlasts_a_guest_session_whose_srun_was_killed() -> None:
         await provider.close()
 
 
+#: The agent's work in its home: data, its sum, a hard and a symbolic link, a FIFO, a
+#: directory of its own mode, and a file with an extended attribute.
+WORK = (
+    "cd && head -c 300M /dev/urandom > data && md5sum data > sum && ln data hard && "
+    "ln -s data soft && mkfifo pipe && mkdir -p d/e && echo x > d/e/f && chmod 750 d && "
+    'python3 -c \'import os; os.setxattr("sum", "user.kept", b"yes")\''
+)
+#: What it finds of that work, and of root's deletions, once booted from the snapshot.
+CHECK = (
+    "cd && md5sum -c --quiet sum && test $(stat -c %i data) = $(stat -c %i hard) && "
+    "test $(readlink soft) = data && test -p pipe && test $(stat -c %a d) = 750 && "
+    'cat d/e/f && python3 -c \'import os; print(os.getxattr("sum", "user.kept").decode())\' && '
+    "! test -e /etc/issue && ! test -e /usr/share/doc && cat /kept"
+)
+
+
+async def _free_mb(sandbox) -> int:  # type: ignore[no-untyped-def]
+    result = await sandbox.exec(["df", "-B1M", "--output=avail", "/"], identity=Identity.AGENT)
+    assert result.ok, result.stderr
+    return int(result.stdout.split()[-1])
+
+
 @pytest.mark.asyncio
-async def test_a_snapshot_slurm_flattens_keeps_the_agents_work_and_volume(
+async def test_a_snapshot_keeps_the_agents_disk_and_counts_it_against_storage() -> None:
+    """What the agent and root wrote and deleted under gVisor's overlay of the root is in the
+    snapshot, written out for a later job and booted from in one; a Sandbox booted from it has
+    what its storage_mb leaves beside it free, and a snapshot of that Sandbox keeps both."""
+    provider = provider_in_job()
+    try:
+        request = SandboxRequest(
+            episode_id="slurm-disk",
+            prepared_image=await provider.prepare_image(
+                ImageRef(kind="container", reference=CONTAINER_BASE)
+            ),
+            resources=Resources(cpus=2, memory_mb=2048, storage_mb=2048),
+            network=NetworkPolicy(mode=NetworkMode.BLOCK),
+            retention="snapshot",
+        )
+        sandbox = await provider.create(request)
+        try:
+            assert sandbox.allocation.storage_mb >= 2048
+            # As it was ready, but for what its desktop has written or removed since.
+            allotted, free = sandbox.allocation.storage_mb, await _free_mb(sandbox)
+            assert abs(free - allotted) < ROOT_MARGIN_MB, (allotted, free)
+            made = await sandbox.exec(["sh", "-c", WORK], identity=Identity.AGENT, timeout_sec=300)
+            assert made.ok, made.stderr
+            removed = await sandbox.exec(
+                ["sh", "-c", "rm /etc/issue && rm -rf /usr/share/doc && echo kept > /kept"]
+            )
+            assert removed.ok, removed.stderr
+            first = await sandbox.snapshot(roles=("solver",), reason="disk")
+        finally:
+            await sandbox.destroy()
+    finally:
+        # Kept by its Run, it was written out as it was saved: a later job boots from that.
+        await provider.close()
+    provider = provider_in_job()
+    second = None
+    try:
+        booted = await provider.create(request.model_copy(update={"snapshot": first.handle}))
+        async with booted:
+            seen = await booted.exec(["sh", "-c", CHECK], identity=Identity.AGENT)
+            assert (seen.ok, seen.stdout.split()) == (True, ["x", "yes", "kept"]), seen.stderr
+            # The 300 MiB the snapshot holds, and the little Orbit wrote besides, count.
+            held = -(-provider.snapshots[first.handle].written[0] >> 20)
+            assert 300 <= held < 300 + 128, held
+            room = 2048 - held + READY_MARGIN_MB
+            assert room <= booted.allocation.storage_mb <= room + 1
+            assert abs(await _free_mb(booted) - booted.allocation.storage_mb) < ROOT_MARGIN_MB
+            changed = await booted.exec(
+                ["sh", "-c", "cd && rm data hard && rm -rf d && head -c 100M /dev/zero > more"],
+                identity=Identity.AGENT,
+            )
+            assert changed.ok, changed.stderr
+            second = await booted.snapshot(roles=("solver",), reason="disk again")
+        again = await provider.create(request.model_copy(update={"snapshot": second.handle}))
+        async with again:
+            left = await again.exec(
+                [
+                    "sh",
+                    "-c",
+                    "cd && test ! -e data && test ! -e hard && test ! -e d && test -L soft && "
+                    "test -p pipe && test -s sum && wc -c < more",
+                ],
+                identity=Identity.AGENT,
+            )
+            assert (left.ok, left.stdout.strip()) == (True, str(100 << 20)), left.stderr
+            # A deletion frees nothing of what the snapshot below holds, as on Docker.
+            both = -(-provider.snapshots[second.handle].written[0] >> 20)
+            assert both >= held + 100
+            assert again.allocation.storage_mb <= 2048 - both + READY_MARGIN_MB + 1
+    finally:
+        for retained in (first, second):
+            if retained is not None:
+                await provider.destroy_retained(retained.handle)
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_a_snapshot_slurm_flattens_keeps_the_agents_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A commit or a volume's stack that would pass the layers measured is flattened to one:
-    here every save is, and each turn and the snapshot verifier go on from what the agent
-    left on its disk and in its volume."""
+    """A commit that would pass the layers measured is flattened to one: here every save is,
+    and each turn and the snapshot verifier go on from what the agent left on its disk."""
     monkeypatch.setattr(slurm_provider, "MAX_LAYERS", 1)
     saved: list[dict[str, object]] = []
     save = Allocation.save
@@ -191,11 +306,6 @@ async def test_a_snapshot_slurm_flattens_keeps_the_agents_work_and_volume(
         result = await volume_episode(tmp_path, "snapshot", None, provider)
     finally:
         await provider.close()
-    check_volume(result, "snapshot", None)
-    # Each round's save and the final one, each one layer; a volume viewed a stack below the
-    # first is a merged layer of its own.
+    check_copied(result, "snapshot")
+    # Each round's save and the final one, each one layer.
     assert [record["layers"] for record in saved] == [1, 1, 1]
-    stacks = [stack for record in saved[1:] for stack in record["stacks"].values()]  # type: ignore[union-attr]
-    assert stacks and all(
-        len(stack["layers"]) == 1 and stack["layers"][0].endswith(".f") for stack in stacks
-    )

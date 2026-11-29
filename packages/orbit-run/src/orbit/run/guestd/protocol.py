@@ -17,10 +17,23 @@ from __future__ import annotations
 import json
 from typing import Any
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 
 MAX_LINE_BYTES = 8 * 1024 * 1024
 CHUNK_BYTES = 4 * 1024 * 1024
+#: Orbit's own room on the Sandbox's disk, a file the agent's ``storage_mb`` does not reach,
+#: by operating system: sized so that the disk shows the agent its ``storage_mb`` free, at
+#: least ``RESERVE_MB`` of it, and freed when Orbit's own files need the room.
+RESERVE = {
+    "linux": "/opt/orbit/reserve",
+    "macos": "/opt/orbit/reserve",
+    "windows": r"C:\ProgramData\Orbit\reserve",
+}
+RESERVE_MB = 256
+#: Left free beside a Sandbox's ``storage_mb`` when Orbit's reserve is sized: what the guest's
+#: own processes and Orbit write in the minutes after the Sandbox is ready, which the agent
+#: would otherwise find gone from its room.
+READY_MARGIN_MB = 64
 
 # Error codes are part of the contract: the host maps them to typed failures.
 ERR_BAD_REQUEST = "bad_request"

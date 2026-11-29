@@ -1,0 +1,34 @@
+"""What Providers share in sizing a Sandbox's disk and in keeping a Host's disk free."""
+
+from __future__ import annotations
+
+import shutil
+from collections import namedtuple
+from pathlib import Path
+
+import pytest
+
+from orbit.core.errors import ProviderStartError
+from orbit.run.guestd.protocol import RESERVE_MB
+from orbit.run.providers import storage
+
+pytestmark = pytest.mark.unit
+
+_Usage = namedtuple("_Usage", "total used free")
+
+
+def test_a_host_short_of_its_reserve_refuses_a_new_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    free = [storage.HOST_RESERVE_MB << 20]
+    monkeypatch.setattr(shutil, "disk_usage", lambda _path: _Usage(0, 0, free[0]))
+    storage.check_host_room(tmp_path)
+    free[0] -= 1 << 20
+    with pytest.raises(ProviderStartError, match=f"has {storage.HOST_RESERVE_MB - 1} MB free"):
+        storage.check_host_room(tmp_path)
+
+
+def test_a_disk_holds_its_image_its_room_the_reserve_and_their_metadata() -> None:
+    assert storage.disk_mb(0, 0) == RESERVE_MB + RESERVE_MB // 32 + storage.MARGIN_MB
+    written = 16384 + RESERVE_MB
+    assert storage.disk_mb(6611, 16384) == 6611 + written + written // 32 + storage.MARGIN_MB

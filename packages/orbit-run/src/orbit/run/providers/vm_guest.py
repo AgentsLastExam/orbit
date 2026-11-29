@@ -1,9 +1,9 @@
 """What a Provider does in a VM's guest through guestd, whatever hosts the VM.
 
 A VM boots an operating system of its own, so each start has to find out what the guest is
-and get it ready before Task code runs: read the account and desktop guestd reports, grow
-the root filesystem to the storage the Task asked for, wait for a desktop that has drawn
-something, and on Windows check both tokens.
+and get it ready before Task code runs: read the account and desktop guestd reports, wait
+for a desktop that has drawn something, on Windows check both tokens, and extend the root
+filesystem over the disk its Provider sized, leaving the agent the storage the Task asks for.
 Each operation here goes through guestd alone, so it is the same on a QEMU runner and on a
 cloud VM; how a VM is booted, reached and stopped stays with its Provider. So are a VM's
 volumes as the guest mounted them, and the views of a snapshot's volumes a separate verifier
@@ -16,31 +16,51 @@ import asyncio
 import json
 import zlib
 from collections.abc import Sequence
+from pathlib import Path
 
 from orbit.core.errors import ProviderCapabilityError, ProviderStartError
 from orbit.core.sandbox import SandboxRequest, SandboxRole
 from orbit.core.taskspec import OperatingSystem
 from orbit.run import guestd
+from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.transport import GuestClient
 
 __all__ = [
+    "STORAGE_RECORD",
     "VIEW_DISK_NAME",
-    "VM_STORAGE_OVERHEAD_MB",
     "await_desktop",
+    "extend_root",
+    "fit_root",
     "is_blank",
     "mount_views",
     "mounted_volumes",
     "power_off",
-    "prepare_root_storage",
     "read_guest_contract",
     "reset_windows_acl",
-    "root_capacity_mb",
+    "root_held",
+    "root_path",
+    "root_usage_mb",
     "verify_windows_privileges",
 ]
 
-#: What a VM's disk holds beyond the storage its Task asks for: a disk is made at least
-#: ``storage_mb`` plus this large.
-VM_STORAGE_OVERHEAD_MB = 1024
+MIB = 1024 * 1024
+#: In a VM Sandbox's directory on the Host: what the snapshot it booted from holds over its
+#: Task's image, and what its root held once it was ready, in MiB, from which a snapshot of it
+#: counts what it holds.
+STORAGE_RECORD = "storage.json"
+#: Extend the Linux root partition and its filesystem to the end of the disk.
+_LINUX_EXTEND = r"""
+set -eu
+systemd-repart --dry-run=no
+/usr/lib/systemd/systemd-growfs /
+"""
+#: Extend C: to the end of the disk.
+_WINDOWS_EXTEND = r"""
+$ErrorActionPreference = 'Stop'
+Update-HostStorageCache
+$max = (Get-PartitionSupportedSize -DriveLetter C).SizeMax
+if ($max -gt (Get-Partition -DriveLetter C).Size) { Resize-Partition -DriveLetter C -Size $max }
+"""
 #: The name by which a guest finds the copy of the disk of the snapshot whose volumes it
 #: views: the disk's serial on QEMU, its device name on GCE.
 VIEW_DISK_NAME = "orbit-view"
@@ -79,57 +99,80 @@ async def read_guest_contract(
     return user, home, bool(health.get("gui"))
 
 
-async def root_capacity_mb(client: GuestClient, operating_system: OperatingSystem) -> int:
-    """The size of the guest's root filesystem, ``C:\\`` on Windows, as the guest sees it."""
-    root = "C:\\" if operating_system is OperatingSystem.WINDOWS else "/"
+def root_path(operating_system: OperatingSystem) -> str:
+    """The guest's root filesystem: ``C:\\`` on Windows, ``/`` elsewhere."""
+    return "C:\\" if operating_system is OperatingSystem.WINDOWS else "/"
+
+
+async def root_usage_mb(client: GuestClient, operating_system: OperatingSystem) -> tuple[int, int]:
+    """What the guest's root filesystem holds and has free for the agent, in MiB."""
     try:
-        total, _, _ = await client.disk_usage(root)
+        _, used, free = await client.disk_usage(root_path(operating_system))
     except Exception as exc:
-        raise ProviderStartError(f"could not observe VM root filesystem capacity: {exc}") from exc
-    return total // (1024 * 1024)
+        raise ProviderStartError(f"could not observe the VM's root filesystem: {exc}") from exc
+    return -(-used // MIB), free // MIB
 
 
-async def prepare_root_storage(
-    client: GuestClient, requested_storage_mb: int | None, operating_system: OperatingSystem
+async def extend_root(client: GuestClient, operating_system: OperatingSystem) -> None:
+    """Extend the guest's root partition and filesystem to the end of its disk."""
+    if operating_system is OperatingSystem.WINDOWS:
+        argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _WINDOWS_EXTEND]
+    else:
+        argv = ["sh", "-c", _LINUX_EXTEND]
+    code, stdout, stderr, _ = await client.exec(argv, timeout_sec=300)
+    if code != 0:
+        raise ProviderStartError(
+            f"could not extend the VM's root filesystem: {stderr.strip() or stdout.strip()}"
+        )
+
+
+async def fit_root(
+    client: GuestClient,
+    operating_system: OperatingSystem,
+    room_mb: int,
+    storage: Path,
+    written_mb: int,
 ) -> int:
-    """Grow the guest's root filesystem over a disk made larger than the one it was
-    installed on, until it holds ``requested_storage_mb``; the capacity it then has."""
-    capacity = await root_capacity_mb(client, operating_system)
-    if requested_storage_mb is None or capacity >= requested_storage_mb:
-        return capacity
+    """Leave the agent ``room_mb`` free on the guest's root, Orbit's reserve holding the
+    rest, and record in ``storage`` what the root holds then and ``written_mb``, what the
+    snapshot it booted from holds; what the agent has free, in MiB.
 
-    commands = (
-        (
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "$s=(Get-PartitionSupportedSize -DriveLetter C); "
-                "Resize-Partition -DriveLetter C -Size $s.SizeMax",
-            ],
+    The reserve of the Sandbox a snapshot was saved from is freed first, as room, and the
+    root is extended over its disk only where it is short of the room and the reserve, as on
+    a fresh disk: extending costs a Windows guest seconds.
+    """
+    await client.release_reserve()
+    used_mb, free_mb = await root_usage_mb(client, operating_system)
+    wanted_mb = room_mb + RESERVE_MB
+    if free_mb < wanted_mb:
+        await extend_root(client, operating_system)
+        used_mb, free_mb = await root_usage_mb(client, operating_system)
+    if free_mb < wanted_mb:
+        raise ProviderStartError(
+            f"the VM's root filesystem has {free_mb} MB free over its disk, and the Sandbox "
+            f"needs {wanted_mb} MB: its root does not reach the disk's end, or its image "
+            "holds more than it is made for"
         )
-        if operating_system is OperatingSystem.WINDOWS
-        else (
-            ["systemd-repart", "--dry-run=no"],
-            ["/usr/lib/systemd/systemd-growfs", "/"],
-        )
+    (storage / STORAGE_RECORD).write_text(
+        json.dumps({"written_mb": written_mb, "used_mb": used_mb})
     )
-    for argv in commands:
-        code, stdout, stderr, _ = await client.exec(argv, timeout_sec=120)
-        if code != 0:
-            raise ProviderStartError(
-                f"could not expand VM root storage with {argv[0]}: "
-                f"{stderr.strip() or stdout.strip()}"
-            )
+    return await client.reserve(room_mb)
 
-    capacity = await root_capacity_mb(client, operating_system)
-    if capacity < requested_storage_mb:
-        raise ProviderCapabilityError(
-            f"VM root filesystem provides {capacity} MB after expansion, "
-            f"task requests {requested_storage_mb} MB"
-        )
-    return capacity
+
+async def root_held(
+    client: GuestClient, operating_system: OperatingSystem, storage: Path, *, name: str
+) -> tuple[int, int]:
+    """What the root of the VM ``name`` holds, in MiB: over its Task's image, what it gained
+    since it was ready and what the snapshot it booted from held, and in all, from which a
+    disk made over it is sized. Orbit's reserve is freed first, as no layer keeps it."""
+    try:
+        ready = json.loads((storage / STORAGE_RECORD).read_text())
+        held_mb, ready_mb = int(ready["written_mb"]), int(ready["used_mb"])
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ProviderStartError(f"{name} has no record of its storage at ready: {exc}") from exc
+    await client.release_reserve()
+    used_mb, _ = await root_usage_mb(client, operating_system)
+    return held_mb + max(0, used_mb - ready_mb), used_mb
 
 
 async def verify_windows_privileges(

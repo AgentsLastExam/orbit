@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import signal
 import stat
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -27,8 +29,8 @@ from orbit.core.sandbox import (
     SandboxState,
 )
 from orbit.core.taskspec import NetworkMode, NetworkPolicy, OperatingSystem, Resources
+from orbit.run.guestd.protocol import READY_MARGIN_MB
 from orbit.run.providers import privileges
-from orbit.run.providers.fleet import FleetProvider
 from orbit.run.providers.orchard import client as orchard_client
 from orbit.run.providers.orchard import framing as orchard_framing
 from orbit.run.providers.orchard import provider as orchard
@@ -38,16 +40,30 @@ from orbit.run.providers.orchard.framing import FramedImage
 pytestmark = pytest.mark.unit
 
 REF = "registry.example/macos@sha256:" + "a" * 64
+GB, MIB = 10**9, 1 << 20
+#: The framed image's disk, as Cirrus Labs' Tahoe base has it.
+IMAGE_DISK = 50 * GB
+#: Where the fake Mac's Tart keeps its disks.
+TART_HOME = Path("/Users/example/.local/share/orbit/macos/tart-home")
 FRAMED = FramedImage(
     name="orbit-framed-" + "f" * 32,
     identity="sha256:" + "f" * 64,
     agent_home="/Users/user",
     agent_uid=501,
+    held_bytes=34 * GB,
 )
+
+
+@pytest.fixture(autouse=True)
+def host_room(monkeypatch):
+    """The Mac has room for its VMs' disks."""
+    monkeypatch.setattr(orchard, "check_host_room", lambda path: None)
 
 
 class FakeOrchard:
     def __init__(self):
+        #: The disk of the framed image VMs boot.
+        self.image_disk = IMAGE_DISK
         self.record = None
         self.deleted = []
         self.closed = False
@@ -75,6 +91,9 @@ class FakeOrchard:
     async def start(self):
         pass
 
+    def disk_bytes(self, name):
+        return self.image_disk
+
     async def close(self):
         self.closed = True
 
@@ -91,6 +110,8 @@ class FakeOrchard:
 
     async def create_vm(self, spec):
         self.created.append(spec)
+        if self.guest is not None:
+            self.guest.booted_on(spec["diskSize"], self.image_disk)
         self.record = dict(spec) | {
             "powerState": "running",
             "generation": 0,
@@ -160,6 +181,24 @@ class FakeGuest:
         self.closes = 0
         #: Every egress relay guestd was asked for: the proxy URL, bypass and desktop flag.
         self.relays = []
+        #: The VM's disk and its APFS container's size, in bytes, and what each boot holds
+        #: of them, the last one repeated: by default what framing measured, and 64 MiB the
+        #: boot wrote.
+        self.disk = self.container = IMAGE_DISK
+        self.helds = [FRAMED.held_bytes + 64 * MIB]
+        self.held = self.helds[0]
+        self.grows = 0
+        #: What diskutil said when it could not grow the container, if it could not.
+        self.grow_error = None
+        #: Orbit's reserve, in bytes: what a snapshot's disk carries of its solver's, then what
+        #: guestd sized it to.
+        self.reserved = 0
+
+    def booted_on(self, disk_gb, image_bytes):
+        """A VM's boot on a disk Tart grew to ``disk_gb`` from its image's ``image_bytes``,
+        whose container still ends where the image's did."""
+        self.disk, self.container = disk_gb * GB, image_bytes
+        self.held = self.helds.pop(0) if len(self.helds) > 1 else self.helds[0]
 
     async def screen_size(self):
         return self.screen
@@ -184,13 +223,35 @@ class FakeGuest:
             return 0, self.boot + "\n", "", False
         if orchard._GATEWAY_RELAY in argv:
             return self.relay
+        if orchard.DISK_SPACE in argv:
+            assert argv[:5] == [orchard.MACOS_PYTHON, "-I", "-S", "-c", orchard.DISK_SPACE]
+            assert kwargs.get("run_as") is None
+            if argv[5:] == ["grow"]:
+                if self.grow_error:
+                    return 1, "", self.grow_error, False
+                self.grows += 1
+                self.container = self.disk
+            return 0, json.dumps({"disk": self.disk, "free": self.free}), "", False
         if argv[:2] == ["sh", "-c"]:
             user = kwargs.get("run_as")
             return 0, ("501 yes" if self.sudo else "501 no") if user else "0 yes", "", False
         return 0, "done", "", False
 
-    async def disk_usage(self, path):
-        return 64 * 1024**3, 0, 64 * 1024**3
+    @property
+    def free(self):
+        return self.container - self.held - self.reserved
+
+    async def reserve(self, free_mb):
+        # As GuestClient.reserve asks guestd: the room, and what the guest writes as it starts.
+        self.reserved = max(0, self.reserved + self.free - (free_mb + READY_MARGIN_MB) * MIB)
+        return self.free // MIB
+
+    async def reserved_mb(self):
+        return -(-self.reserved // MIB)
+
+    async def release_reserve(self, *, until_free=None):
+        released, self.reserved = self.reserved, 0
+        return released
 
     async def close(self):
         self.closes += 1
@@ -217,7 +278,9 @@ class FakeGuest:
 def backend(monkeypatch):
     api = FakeOrchard()
     guest = FakeGuest(None)
-    provider = orchard.OrchardProvider(SimpleNamespace(client=lambda: api))
+    provider = orchard.OrchardProvider(
+        SimpleNamespace(client=lambda: api, disk_bytes=api.disk_bytes, tart_home=TART_HOME)
+    )
     api.guest = guest
     api.framed = FRAMED
     api.frames = []
@@ -267,13 +330,98 @@ async def test_fresh_owned_vm_and_idempotent_teardown(backend):
     assert sandbox.resolved_image.prepared_identity == "sha256:" + "a" * 64
     assert sandbox.resolved_image.observed_identity == FRAMED.identity
     assert sandbox.resolved_image.observed_ref == FRAMED.name
-    assert sandbox.allocation.storage_mb == 65536
+    # 34 GB held, 16 GiB of storage, Orbit's reserve and 8 GiB of margin take 60.0 GB of
+    # Tart's 61; the container is grown to it, and once the boot has written its 64 MiB, the
+    # reserve takes what the agent's 16 GiB leave.
+    assert api.created[0]["diskSize"] == 61 and guest.grows == 1
+    assert sandbox.allocation.storage_mb == 16384 + READY_MARGIN_MB == guest.free // MIB
+    assert guest.reserved == 61 * GB - FRAMED.held_bytes - 64 * MIB - guest.free
+    # What it holds besides the reserve once ready, for a snapshot to count from.
+    assert json.loads(guest.files["/opt/orbit/storage.json"]) == {
+        "written_mb": 0,
+        "used_mb": (FRAMED.held_bytes + 64 * MIB) // MIB,
+    }
     result = await sandbox.exec(["echo", "hi"], identity=Identity.AGENT)
     assert result.ok and guest.commands[-1][1]["run_as"] == "user"
     await sandbox.destroy()
     await sandbox.destroy()
     assert api.deleted == [sandbox.sandbox_id]
     assert api.closed and sandbox.state == SandboxState.DESTROYED
+
+
+@pytest.mark.parametrize(
+    ("held", "storage_mb", "image", "disk"),
+    [
+        # The conformance fixture framed on Cirrus Labs' Tahoe base.
+        (31_985_643_008, 51200, 51 * GB, 95),
+        (31_985_643_008, 16384, 51 * GB, 59),
+        # The base itself, framed.
+        (32_735_171_584, 16384, IMAGE_DISK, 59),
+        # Not in whole GiB: Tart's whole gigabytes round up.
+        (32_735_171_584, 1536, IMAGE_DISK, 50),
+        # Tart only grows a disk, so one its image's own disk leaves room on keeps it.
+        (32_735_171_584, 1024, IMAGE_DISK + 1, 51),
+        (32_735_171_584, 1024, 88 * GB, 88),
+    ],
+)
+def test_a_disk_leaves_storage_mb_free_beyond_what_its_image_holds(held, storage_mb, image, disk):
+    assert orchard.disk_gb(held, storage_mb, image) == disk
+
+
+@pytest.mark.asyncio
+async def test_an_image_whose_disk_leaves_room_keeps_its_disk(backend):
+    provider, api, guest = backend
+    sandbox = await provider.create(await request(provider, resources=Resources(storage_mb=4096)))
+    assert api.created[0]["diskSize"] == 50 and guest.grows == 0
+    # The agent can write what it named; Orbit's reserve holds the rest of what is free.
+    assert sandbox.allocation.storage_mb == 4096 + READY_MARGIN_MB == guest.free // MIB
+    await sandbox.destroy()
+
+
+@pytest.mark.asyncio
+async def test_a_vm_of_the_default_storage_grows_nothing_on_a_framed_disk(backend):
+    """Framing grows the disk and its container for the default storage_mb, so a VM of it
+    starts on that disk as it is."""
+    provider, api, guest = backend
+    api.image_disk = orchard_framing.disk_gb(IMAGE_DISK, 16384, IMAGE_DISK) * GB
+    sandbox = await provider.create(await request(provider))
+    assert api.created[0]["diskSize"] == 77 and guest.grows == 0
+    assert sandbox.allocation.storage_mb == 16384 + READY_MARGIN_MB == guest.free // MIB
+    await sandbox.destroy()
+
+
+@pytest.mark.asyncio
+async def test_a_boot_that_holds_more_than_framing_measured_fits_in_the_margin(backend):
+    """What a boot holds by ready beyond its image, as caches and swap, takes from the margin,
+    not from the agent's storage_mb: one VM, sized once."""
+    provider, api, guest = backend
+    guest.helds = [FRAMED.held_bytes + 3 * GB]
+    sandbox = await provider.create(await request(provider))
+    assert [vm["diskSize"] for vm in api.created] == [61] and not api.deleted
+    assert sandbox.allocation.storage_mb == 16384 + READY_MARGIN_MB == guest.free // MIB
+    await sandbox.destroy()
+
+
+@pytest.mark.asyncio
+async def test_a_vm_its_boot_left_short_of_storage_is_refused(backend):
+    provider, api, guest = backend
+    guest.helds = [FRAMED.held_bytes + 10 * GB]
+    with pytest.raises(
+        ProviderStartError,
+        match=r"61 GB had 16212 MiB free once ready, short of the 16384 MiB it may write and "
+        r"Orbit's 256 MiB: it held 9536 MiB beyond what its image held when framed",
+    ):
+        await provider.create(await request(provider))
+    assert api.deleted == [vm["name"] for vm in api.created] and len(api.created) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_container_that_does_not_grow_deletes_its_vm(backend):
+    provider, api, guest = backend
+    guest.grow_error = "diskutil apfs resizeContainer disk0s2 0 failed: no space after it"
+    with pytest.raises(ProviderStartError, match=r"grow the VM.s APFS container.*no space after"):
+        await provider.create(await request(provider))
+    assert api.deleted == [api.created[0]["name"]]
 
 
 @pytest.mark.asyncio
@@ -463,7 +611,7 @@ async def test_upload_uses_shared_guest_tree_protocol(backend, tmp_path):
     source.mkdir()
     await sandbox.upload_dir(str(source), "/Users/user/task", identity=Identity.AGENT)
     assert guest.uploads == [(str(source), "/Users/user/task", "user")]
-    assert not guest.files
+    assert guest.files.keys() == {orchard._STORAGE_RECORD}
     await sandbox.destroy()
 
 
@@ -706,6 +854,7 @@ async def test_file_contract_and_streamed_upload_with_unprivileged_guestd(
         allocation=ResourceAllocation(
             cpus=1,
             memory_mb=1024,
+            storage_mb=16384,
             sudo=False,
             network_mode=NetworkMode.OPEN,
             provider="orchard",
@@ -995,33 +1144,6 @@ async def test_restricted_modes_are_declared_only_where_softnet_is_the_workers(m
     assert profile.network_modes == set(NetworkMode)
 
 
-async def test_a_solver_is_refused_by_its_snapshot_verifiers_own_rules(monkeypatch) -> None:
-    """The leaf that saves a solver's snapshot boots its snapshot verifier too, so the
-    solver is refused by the rules that would refuse the verifier, as the Fleet refuses it
-    by its leaves': here a verifier's storage in no whole GiB."""
-    monkeypatch.setattr(orchard, "check_softnet", lambda: None)
-    provider = orchard.OrchardProvider(SimpleNamespace())  # type: ignore[arg-type]
-    macos = {"kind": ImageKind.VM, "os": OperatingSystem.MACOS, "arch": Arch.ARM64}
-    verifier = SandboxNeeds(
-        **macos,
-        network_mode=NetworkMode.OPEN,
-        resources=Resources(storage_mb=1536),
-        snapshot=True,
-    )
-    needs = SandboxNeeds(
-        **macos,
-        network_mode=NetworkMode.OPEN,
-        resources=Resources(storage_mb=4096),
-        snapshot=True,
-        verifier=verifier,
-    )
-    refused = ("the verifier booted from its snapshot: Orchard storage_mb must be a whole GiB",)
-    assert await provider.unserved(needs, user="user", role=SandboxRole.SOLVER) == refused
-    fleet = FleetProvider(SimpleNamespace())  # type: ignore[arg-type]
-    fleet._profiles = await provider.profiles()
-    assert await fleet.unserved(needs, user="user", role=SandboxRole.SOLVER) == refused
-
-
 BLOCK = NetworkPolicy(mode=NetworkMode.BLOCK)
 ALLOWLIST = NetworkPolicy(mode=NetworkMode.ALLOWLIST, allowed_hosts=("example.com",))
 BLOCKLIST = NetworkPolicy(mode=NetworkMode.BLOCKLIST, blocked_hosts=("example.com",))
@@ -1299,7 +1421,7 @@ async def test_screenshots_use_bounded_reads_and_always_remove_the_guest_file(
             asyncio.CancelledError if failure == "cancel" else GuestUnreachableError
         ):
             await sandbox.screenshot()
-    assert len(removed) == 1 and not guest.files
+    assert len(removed) == 1 and guest.files.keys() == {orchard._STORAGE_RECORD}
     assert removed[0].startswith("/opt/orbit/screenshot-")
     if failure in ("oversize", "capture"):
         assert not reads
@@ -1563,16 +1685,25 @@ class FakeMac(FakeOrchard):
 
     def __init__(self):
         super().__init__()
+        self.tart_home = TART_HOME
         self.vms = {}
         self.guests = {}
         self.images = {FRAMED.name: {}}
         self.displays = {FRAMED.name: (1024, 768)}
+        self.disks = {FRAMED.name: IMAGE_DISK}
         self.frames = []
         self.tarts = []
         self.events = []
+        #: What a VM booted from each image holds of its disk, where it is not the framed
+        #: image's, and Orbit's reserve on it.
+        self.helds = {}
+        self.reserves = {}
 
     def client(self):
         return self
+
+    def disk_bytes(self, name):
+        return self.disks[name]
 
     async def get_vm(self, name):
         return self.vms.get(name)
@@ -1593,6 +1724,9 @@ class FakeMac(FakeOrchard):
         }
         guest = self.guests[name] = FakeGuest(None)
         guest.files, guest.screen = dict(self.images[image]), self.displays[image]
+        guest.helds = [self.helds.get(image, FRAMED.held_bytes)]
+        guest.booted_on(spec["diskSize"], self.disks[image])
+        guest.reserved = self.reserves.get(image, 0)
         return self.vms[name]
 
     async def update_vm(self, name, spec):
@@ -1626,14 +1760,22 @@ class FakeMac(FakeOrchard):
         if command == "clone":
             self.images[args[1]] = dict(self.images[args[0]])
             self.displays[args[1]] = self.displays[args[0]]
+            self.disks[args[1]] = self.disks[args[0]]
+            if args[0] in self.helds:
+                self.helds[args[1]] = self.helds[args[0]]
+                self.reserves[args[1]] = self.reserves[args[0]]
         elif command == "set":
             width, height = args[2].removesuffix("pt").split("x")
             self.displays[args[0]] = (int(width), int(height))
         elif command == "rename":
             self.images[args[1]] = self.images.pop(args[0])
             self.displays[args[1]] = self.displays.pop(args[0])
+            self.disks[args[1]] = self.disks.pop(args[0])
+            if args[0] in self.helds:
+                self.helds[args[1]] = self.helds.pop(args[0])
+                self.reserves[args[1]] = self.reserves.pop(args[0])
         elif command == "delete":
-            del self.images[args[0]], self.displays[args[0]]
+            del self.images[args[0]], self.displays[args[0]], self.disks[args[0]]
         return ""
 
     async def shut_down(self, client, owned):
@@ -1645,6 +1787,8 @@ class FakeMac(FakeOrchard):
         self.events.append(("save", owned.name, name))
         guest = self.guests[owned.name]
         self.images[name], self.displays[name] = dict(guest.files), guest.screen
+        self.disks[name], self.helds[name] = guest.disk, guest.held
+        self.reserves[name] = guest.reserved
 
 
 @pytest.fixture
@@ -1857,6 +2001,61 @@ async def test_a_snapshot_boots_later_vms_with_its_files(mac):
                 update={"prepared_image": other}
             )
         )
+
+
+@pytest.mark.asyncio
+async def test_what_a_snapshot_holds_over_its_image_counts_against_storage_mb(mac):
+    """A VM booted from a snapshot gets the disk its image's would, and no smaller than the
+    snapshot's; what the solver wrote once it was ready, which the snapshot's disk records, is
+    taken from its storage_mb, and Orbit's reserve is its own."""
+    provider, fake = mac
+    source = await provider.create(await request(provider, retention="snapshot"))
+    # The solver writes 10 GiB.
+    fake.guests[source.sandbox_id].held += 10 * 1024 * MIB
+    saved = await source.snapshot(roles=("solver",), reason="saved")
+    await source.destroy()
+    image = f"orbit-snapshot-{source.sandbox_id.removeprefix('orbit-')}"
+    assert fake.disks[image] == 61 * GB
+    assert fake.reserves[image] == 0  # freed before it was saved
+    fake.reserves[image] = 3 * GB  # a reserve its disk carried would be freed at boot
+    assert json.loads(fake.images[image][orchard._STORAGE_RECORD]) == {"written_mb": 10 * 1024}
+    record = orchard._record(saved.handle)
+    assert record is not None and record.boots.held_bytes == FRAMED.held_bytes
+    booted = await provider.create(await request(provider, snapshot=saved.handle))
+    guest = fake.guests[booted.sandbox_id]
+    assert fake.created[-1]["diskSize"] == 61 and guest.grows == 0
+    assert booted.allocation.storage_mb == 16384 - 10 * 1024 + READY_MARGIN_MB == guest.free // MIB
+    assert json.loads(guest.files[orchard._STORAGE_RECORD]) == {
+        "written_mb": 10 * 1024,
+        "used_mb": (FRAMED.held_bytes + 10 * 1024 * MIB) // MIB,
+    }
+    # A verifier that names more is booted on a larger disk, the container grown to it.
+    larger = await request(
+        provider,
+        snapshot=saved.handle,
+        role=SandboxRole.VERIFIER,
+        resources=Resources(storage_mb=32768),
+    )
+    verifier = await provider.create(larger)
+    assert fake.created[-1]["diskSize"] == 78 and fake.guests[verifier.sandbox_id].grows == 1
+    assert verifier.allocation.storage_mb == 32768 - 10 * 1024 + READY_MARGIN_MB
+    await booted.destroy()
+    await verifier.destroy()
+    await provider.destroy_retained(saved.handle)
+
+
+@pytest.mark.asyncio
+async def test_a_record_this_orbit_cannot_boot_is_not_read(mac):
+    """A record an earlier Orbit wrote, whose image lacks what this one records, is left
+    alone: neither listed nor forgotten."""
+    provider, _fake = mac
+    _source, saved = await saved_snapshot(provider)
+    path = orchard._record_path(saved.handle)
+    earlier = json.loads(path.read_text())
+    del earlier["source"]["held_bytes"]
+    path.write_text(json.dumps(earlier))
+    assert await provider.list_retained() == []
+    assert path.exists()
 
 
 @pytest.mark.asyncio

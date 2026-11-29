@@ -100,9 +100,11 @@ it and kills a process past it; the Run names each Task it watches at its start.
 whose GPUs other users' jobs share, raise the margin to what their jobs grow by after they
 start ([GPU memory](../../packages/orbit-run/src/orbit/run/providers/README.md#gpu-memory)).
 
-A Docker leaf holds a Task's `storage_mb` by measuring what its Sandbox writes and ending
-the Sandbox once that passes the limit, so leave the Host's disk room for what Sandboxes
-write between two measurements, a few GiB at a fast disk's speed
+A rootful Docker daemon's Sandbox takes a sparse disk of its own on the Host's disk, which
+takes the Host's blocks as it is written, so leave the Host room for what its Sandboxes write,
+up to their `storage_mb`; one with less than 10 GiB free refuses a new Sandbox. A rootless
+daemon's `docker:runc` measures what a Sandbox writes instead, which may pass the limit by a
+few GiB between two measurements
 ([Docker writable storage](../../packages/orbit-run/src/orbit/run/providers/README.md#docker-writable-storage)).
 
 | Provider id | Starts |

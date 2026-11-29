@@ -8,7 +8,10 @@ then booted once, without the agent or the Driver, so macOS finishes the image's
 login; the background-item notice it posts then, which Notification Center shows again at
 every login until someone dismisses it, is dismissed before the disk is kept. The stopped
 VM is kept as a local Tart image, and every later VM boots a clone of it at its desktop
-resolution, which on APFS copies no data.
+resolution, which on APFS copies no data. That boot also grows the disk and its APFS
+container to what a Sandbox of the default ``storage_mb`` needs, so such a VM grows nothing
+as it starts, and measures what the image holds of its disk, recorded with it, since only
+the guest reads its APFS container.
 """
 
 from __future__ import annotations
@@ -26,7 +29,9 @@ from pathlib import Path
 from orbit.core.errors import ProviderStartError
 from orbit.core.ids import content_hash
 from orbit.core.sandbox import DesktopResolution, PreparedTaskImage
-from orbit.run.framework import macos_framework_identity, macos_framework_payload
+from orbit.core.taskspec import DEFAULT_STORAGE_MB
+from orbit.run.framework import MACOS_PYTHON, macos_framework_identity, macos_framework_payload
+from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.images import acquire_lock
 from orbit.run.providers.orchard.client import (
     PULL_TIMEOUT_SEC,
@@ -41,14 +46,25 @@ from orbit.run.providers.orchard.client import (
 from orbit.run.sources import cache_root
 
 __all__ = [
+    "DISK_SPACE",
     "FORGET_DISPLAYS",
     "FramedImage",
     "at_resolution",
+    "disk_gb",
+    "disk_space",
     "frame_image",
     "framed_record",
     "remove_locks",
 ]
 
+#: Tart's unit for a disk's size, the decimal gigabyte.
+_GB = 10**9
+_MIB = 1 << 20
+#: Room on a VM's disk beyond what its image holds, its ``storage_mb`` and Orbit's reserve,
+#: for what its boot holds by ready that framing's did not, chiefly the icon cache macOS
+#: rebuilds at every boot: up to 2.8 GB on Cirrus Labs' Tahoe base. Several times that, as
+#: Tart's disk is sparse and the reserve holds whatever is left over.
+_DISK_MARGIN_BYTES = 8192 * _MIB
 #: The first login of a framed disk, from boot until its notices have been posted.
 _SETTLE_TIMEOUT_SEC = 600
 #: macOS posts a first login's background-item notice some seconds after it registers the
@@ -66,6 +82,33 @@ _DISMISS_NOTICES = (
 #: restores it on a display of the same identity whatever size Tart gives that display, so a
 #: VM would otherwise keep that size rather than start at its own.
 FORGET_DISPLAYS = ["/bin/rm", "-f", "/Library/Preferences/com.apple.windowserver.displays.plist"]
+#: Run with the framework's Python: prints, as JSON, the size of the disk that holds the
+#: Data volume's APFS container and the container's free space, in bytes. With ``grow``, as
+#: root, it first grows the container to the end of that disk, live: the partition map is
+#: repaired first, since a disk Tart grew keeps its backup GPT header at its old end, and
+#: ``repairDisk`` asks before it moves it. A container already at its largest is left as it
+#: is, as the base's first boot grows its own and ``resizeContainer`` then fails.
+DISK_SPACE = r"""
+import json, os, plistlib, subprocess, sys
+def diskutil(*args, answer=None):
+    done = subprocess.run(["/usr/sbin/diskutil", *args], input=answer, capture_output=True)
+    if done.returncode:
+        said = (done.stdout + done.stderr).decode(errors="replace").strip()[-2000:]
+        sys.exit(f"diskutil {' '.join(args)} failed: {said}")
+    return done.stdout
+def info(target):
+    return plistlib.loads(diskutil("info", "-plist", target))
+data = "/System/Volumes/Data"
+store = info(data)["APFSPhysicalStores"][0]["APFSPhysicalStore"]
+disk = info(store)["ParentWholeDisk"]
+if sys.argv[1:] == ["grow"]:
+    diskutil("repairDisk", disk, answer=b"y\n")
+    limits = plistlib.loads(diskutil("apfs", "resizeContainer", store, "limits", "-plist"))
+    if limits["CurrentSize"] < limits["MaximumSize"]:
+        diskutil("apfs", "resizeContainer", store, "0")
+space = os.statvfs(data)
+print(json.dumps({"disk": info(disk)["TotalSize"], "free": space.f_bavail * space.f_frsize}))
+"""
 #: The labels of the LaunchAgents every account's session loads.
 _AGENT_LABELS = (
     'for plist in /Library/LaunchAgents/*.plist; do [ -f "$plist" ] || continue; '
@@ -81,6 +124,30 @@ class FramedImage:
     identity: str
     agent_home: str
     agent_uid: int
+    held_bytes: int
+    """What the Task's image holds of its disk: the disk less its APFS container's free space,
+    in the boot that framed it. A snapshot keeps its image's, so what the episodes before it
+    wrote counts against the ``storage_mb`` of a VM booted from it."""
+
+
+def disk_gb(held_bytes: int, storage_mb: int, image_bytes: int) -> int:
+    """The disk, in Tart's decimal gigabytes, that leaves ``storage_mb`` MiB and Orbit's
+    reserve free beyond the ``held_bytes`` an image holds, with room for the boot; never
+    smaller than the image's own disk of ``image_bytes``, since Tart only grows a disk."""
+    wanted = held_bytes + (storage_mb + RESERVE_MB) * _MIB + _DISK_MARGIN_BYTES
+    return max(-(-wanted // _GB), -(-image_bytes // _GB))
+
+
+def disk_space(output: str) -> tuple[int, int]:
+    """The disk size and free space, in bytes, that :data:`DISK_SPACE` printed."""
+    try:
+        space = json.loads(output)
+        disk, free = space["disk"], space["free"]
+    except (ValueError, TypeError, KeyError):
+        raise ProviderStartError(f"the VM did not report its disk: {output.strip()!r}") from None
+    if type(disk) is not int or type(free) is not int or not 0 <= free <= disk:
+        raise ProviderStartError(f"the VM reported an invalid disk: {output.strip()!r}")
+    return disk, free
 
 
 def _identity(image: PreparedTaskImage, *, user: str) -> str:
@@ -88,7 +155,8 @@ def _identity(image: PreparedTaskImage, *, user: str) -> str:
         {
             "image": image.prepared_identity,
             "framework": macos_framework_identity(user=user),
-            "first_login": [_DISMISS_NOTICES, _AGENT_LABELS, FORGET_DISPLAYS],
+            "first_login": [_DISMISS_NOTICES, _AGENT_LABELS, FORGET_DISPLAYS, DISK_SPACE],
+            "room": [DEFAULT_STORAGE_MB, RESERVE_MB, _DISK_MARGIN_BYTES],
         }
     )
 
@@ -198,40 +266,55 @@ async def _frame(
     try:
         payload = await asyncio.to_thread(macos_framework_payload)
         facts = await local.frame_disk(work, user=user, identity=identity, payload=payload)
-        framed = FramedImage(
+        agent_home = str(facts["agent_home"])
+        agent_uid = int(facts["agent_uid"])  # type: ignore[call-overload]
+        # What the image holds is not known before it boots, but is no more than its disk.
+        image_bytes = local.disk_bytes(work)
+        disk = disk_gb(image_bytes, DEFAULT_STORAGE_MB, image_bytes)
+        held = await _first_login(
+            local, work, name, disk=disk, user=user, home=agent_home, uid=agent_uid
+        )
+        return FramedImage(
             name=name,
             identity=identity,
-            agent_home=str(facts["agent_home"]),
-            agent_uid=int(facts["agent_uid"]),  # type: ignore[call-overload]
+            agent_home=agent_home,
+            agent_uid=agent_uid,
+            held_bytes=held,
         )
-        await _first_login(local, work, framed, user=user)
-        return framed
     finally:
         with contextlib.suppress(ProviderStartError):
             await local.tart("delete", work)
 
 
-async def _first_login(local: LocalOrchard, work: str, framed: FramedImage, *, user: str) -> None:
-    """Boot the framed disk once until macOS has settled the account's login, then keep it."""
+async def _first_login(
+    local: LocalOrchard, work: str, name: str, *, disk: int, user: str, home: str, uid: int
+) -> int:
+    """Boot the framed disk once, grown to ``disk`` decimal gigabytes, until macOS has settled
+    the account's login, then keep it as the local image ``name``; what it then holds of its
+    disk, in bytes."""
     client = local.client()
     await client.start()
     owned: OwnedVM | None = None
     try:
-        spec = vm_spec(f"orbit-settle-{uuid.uuid4().hex}", work, cpus=2, memory_mb=4096)
+        spec = vm_spec(
+            f"orbit-settle-{uuid.uuid4().hex}", work, cpus=2, memory_mb=4096, disk_gb=disk
+        )
         owned = await create_owned(client, spec)
         await await_running(client, owned)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _SETTLE_TIMEOUT_SEC
         try:
             async with asyncio.timeout_at(deadline):
-                await _settled(client, owned.name, user, framed, deadline)
+                await _settled(client, owned.name, user, home, uid, deadline)
+                held = await _held(client, owned.name, deadline)
         except TimeoutError:
             raise ProviderStartError(
                 f"the framed macOS image did not finish signing {user} in within "
                 f"{_SETTLE_TIMEOUT_SEC}s"
             ) from None
         await local.shut_down(client, owned)
-        await local.save(owned, framed.name)
+        await local.save(owned, name)
+        return held
     finally:
         try:
             if owned is not None:
@@ -240,8 +323,21 @@ async def _first_login(local: LocalOrchard, work: str, framed: FramedImage, *, u
             await client.close()
 
 
+async def _held(client: OrchardClient, name: str, deadline: float) -> int:
+    """Grow the VM ``name``'s APFS container to its disk, as root; what it then holds of its
+    disk: the disk less the container's free space."""
+    measured = await client.exec(
+        name, ["sudo", "-n", MACOS_PYTHON, "-I", "-S", "-c", DISK_SPACE, "grow"], deadline=deadline
+    )
+    if measured.exit_code:
+        detail = measured.stderr.decode(errors="replace").strip()
+        raise ProviderStartError(f"could not grow or measure the framed image's disk: {detail}")
+    disk, free = disk_space(measured.stdout.decode(errors="replace"))
+    return disk - free
+
+
 async def _settled(
-    client: OrchardClient, name: str, user: str, framed: FramedImage, deadline: float
+    client: OrchardClient, name: str, user: str, home: str, uid: int, deadline: float
 ) -> None:
     while True:
         console = await client.exec(
@@ -256,15 +352,13 @@ async def _settled(
         dump = await client.exec(
             name, ["sudo", "-n", "/usr/bin/sfltool", "dumpbtm"], deadline=deadline
         )
-        if dump.exit_code == 0 and not pending_notices(
-            dump.stdout.decode(), framed.agent_uid, labels
-        ):
+        if dump.exit_code == 0 and not pending_notices(dump.stdout.decode(), uid, labels):
             break
         await asyncio.sleep(2)
     await asyncio.sleep(_NOTICE_GRACE_SEC)
     dismissed = await client.exec(
         name,
-        ["sudo", "-n", "-u", user, "/bin/sh", "-c", _DISMISS_NOTICES, "sh", framed.agent_home],
+        ["sudo", "-n", "-u", user, "/bin/sh", "-c", _DISMISS_NOTICES, "sh", home],
         deadline=deadline,
     )
     if dismissed.exit_code:

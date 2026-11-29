@@ -49,6 +49,7 @@ from orbit.run.framework import MATERIALIZER_IMAGE, QEMU_WINDOWS_PLATFORM, Windo
 from orbit.run.gpu import parse_nvidia_smi
 from orbit.run.images import chain_identity
 from orbit.run.providers import runner
+from orbit.run.providers.qemu import provider as qemu_provider
 from orbit.run.providers.qemu.provider import (
     EPISODE_LABEL,
     GATEWAY_CHAIN,
@@ -68,7 +69,8 @@ from orbit.run.providers.qemu.provider import (
     _VfioGpu,
 )
 from orbit.run.providers.runner import url_port
-from orbit.run.providers.vm_guest import VM_STORAGE_OVERHEAD_MB
+from orbit.run.providers.storage import disk_mb
+from orbit.run.providers.vm_guest import STORAGE_RECORD
 
 pytestmark = pytest.mark.unit
 
@@ -93,6 +95,15 @@ def request(**overrides: object) -> SandboxRequest:
         "proxy_token": "episode-token",
     }
     return SandboxRequest(**(base | overrides))  # type: ignore[arg-type]
+
+
+@pytest.fixture(autouse=True)
+def host_room(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Each directory the Provider checked the Host's room for overlays in, a Host with
+    room for every test's but the one of that check."""
+    checked: list[Path] = []
+    monkeypatch.setattr(qemu_provider, "check_host_room", checked.append)
+    return checked
 
 
 class TestPreflight:
@@ -260,6 +271,12 @@ async def test_a_build_keeps_its_overlay_as_a_layer_after_a_clean_shutdown(
             assert argv == shutdown.pop(0)
             return int(failure == "shutdown" and not shutdown), "", "shutdown result", False
 
+        async def release_reserve(self) -> int:
+            return 0
+
+        async def disk_usage(self, _path: str) -> tuple[int, int, int]:
+            return 1 << 40, 6000 << 20, 1 << 30  # what its root holds once built
+
         async def close(self) -> None:
             self.closed = True
 
@@ -283,6 +300,7 @@ async def test_a_build_keeps_its_overlay_as_a_layer_after_a_clean_shutdown(
     sandbox.storage = tmp_path / "storage"
     base = write_qcow2(tmp_path / "vm-builds/base.qcow2", data=b"windows")
     overlay = write_qcow2(sandbox.storage / "data.qcow2", backing=str(base), data=b"office")
+    (sandbox.storage / STORAGE_RECORD).write_text(json.dumps({"written_mb": 0, "used_mb": 5000}))
     sandbox.resolved_image = ResolvedImage(
         kind="vm", prepared_identity=DIGEST, observed_identity=DIGEST, observed_ref=str(base)
     )
@@ -322,7 +340,9 @@ async def test_a_build_keeps_its_overlay_as_a_layer_after_a_clean_shutdown(
     # The layer is hashed as the discard left it.
     assert destination.read_bytes().endswith(b"office discarded")
     assert identity == chain_identity(DIGEST, _digest(destination))
-    assert json.loads(destination.with_suffix(".json").read_text())["parent"] == DIGEST
+    # Recorded with what its root holds, by which a Sandbox's disk of it is sized.
+    record = json.loads(destination.with_suffix(".json").read_text())
+    assert (record["parent"], record["used_mb"]) == (DIGEST, 6000)
 
 
 @pytest.mark.asyncio
@@ -400,11 +420,20 @@ def _snapshotting(
     *,
     sandbox_id: str = "e1-abcdef",
     booted: ResolvedImage | None = None,
+    held_mb: int = 0,
 ) -> QemuSandbox:
     class Client:
         async def exec(self, argv: list[str], **_kwargs: object) -> tuple[int, str, str, bool]:
             commands.append(tuple(argv))
             return 0, "", "", False
+
+        async def release_reserve(self) -> int:
+            return 0  # it keeps no reserve of Orbit's
+
+        async def disk_usage(self, path: str) -> tuple[int, int, int]:
+            # The root holds 900 MiB and a byte more than it did once the guest was ready.
+            assert path == "/"
+            return 1 << 40, (5100 << 20) + 1, 1 << 30
 
         async def close(self) -> None:
             pass
@@ -425,6 +454,9 @@ def _snapshotting(
     sandbox.container = "orbit-qemu-solver"
     sandbox.storage = tmp_path / sandbox_id
     write_qcow2(sandbox.storage / "data.qcow2", backing=booted.observed_ref, data=b"written")
+    (sandbox.storage / STORAGE_RECORD).write_text(
+        json.dumps({"written_mb": held_mb, "used_mb": 4200})
+    )
     sandbox.snapshot_dir = tmp_path / "cache/qemu-snapshots"
     sandbox.resolved_image = booted
     return sandbox
@@ -471,9 +503,13 @@ async def test_a_snapshot_is_the_overlay_kept_on_its_prepared_disk(
         "role": "shared",
         "os": "linux",
         "prepared_identity": DIGEST,
+        # What the root gained since the guest was ready, rounded up to a whole MiB.
+        "written_mb": 901,
         # Its volumes, which a VM booted from it mounts again and a verifier views.
         "volumes": ["/work"],
     }
+    # Its layer, with what its root holds, by which a disk booted from it is sized.
+    assert json.loads(disk.with_suffix(".json").read_text())["used_mb"] == 5101
 
     provider = QemuProvider(overlay_dir=tmp_path / "overlays", snapshot_dir=sandbox.snapshot_dir)
     prepared = sandbox.resolved_image
@@ -512,7 +548,7 @@ async def test_a_snapshot_of_a_forked_sandbox_sits_on_the_prepared_disk_too(
     booted = await provider._snapshot_image(
         "qemu:snapshot:e1-abcdef", request(), first.resolved_image
     )
-    fork = _snapshotting(tmp_path, commands, sandbox_id="e2-123456", booted=booted)
+    fork = _snapshotting(tmp_path, commands, sandbox_id="e2-123456", booted=booted, held_mb=901)
     commands.clear()
     await fork.snapshot(roles=("solver",), reason="kept")
 
@@ -524,6 +560,8 @@ async def test_a_snapshot_of_a_forked_sandbox_sits_on_the_prepared_disk_too(
     disk = tmp_path / "cache/qemu-snapshots/e2-123456/disk.qcow2"
     assert FakeQemuImg.backing(disk) == "../../vm-builds/base.qcow2"
     assert json.loads(disk.with_suffix(".json").read_text())["parent"] == DIGEST
+    # What it holds over the Task's image counts what the earlier snapshot held too.
+    assert json.loads((disk.parent / "snapshot.json").read_text())["written_mb"] == 1802
 
 
 @pytest.mark.asyncio
@@ -768,6 +806,7 @@ async def test_qemu_retained_solver_can_be_reattached(
     allocation = ResourceAllocation(
         cpus=2,
         memory_mb=2048,
+        storage_mb=16384,
         sudo=False,
         network_mode=NetworkMode.BLOCK,
         provider="qemu",
@@ -872,6 +911,7 @@ class _LeftRunning:
         self.allocation = ResourceAllocation(
             cpus=2,
             memory_mb=2048,
+            storage_mb=16384,
             sudo=False,
             network_mode=NetworkMode.BLOCK,
             provider="qemu",
@@ -943,42 +983,158 @@ async def test_discard_fails_when_docker_cannot_say_the_runner_is_gone(
     assert left.storage.exists()
 
 
-def test_overlay_uses_the_prepared_disks_virtual_size(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+#: A Task image built on the Linux base, as a build VM's disk saves it: 64 GiB of room
+#: over the base, its root holding 6000 MiB once built; and a snapshot of a Sandbox of it
+#: that wrote 3084 MiB.
+_BUILT_MB, _BUILT_USED_MB, _WRITTEN_MB = 75483, 6000, 3084
+
+
+@pytest.mark.parametrize(
+    ("virtual_mb", "used_mb", "room_mb", "size_mb"),
+    [
+        # A view of a snapshot's disk: the disk's size.
+        (40960, None, None, 40960),
+        # A base, with no record of its root: its whole size and the room.
+        (6609, None, 2048, 6609 + 2048 + 256 + 72 + 1024),
+        # A built image, fresh and its snapshot booted: its own disk, which holds the room.
+        (_BUILT_MB, _BUILT_USED_MB, 16384, _BUILT_MB),
+        (_BUILT_MB, _BUILT_USED_MB + _WRITTEN_MB, 16384 - _WRITTEN_MB, _BUILT_MB),
+        # A root that holds more than its disk has room for: what it holds and the room.
+        (10009, 9000, 16384, 9000 + 16384 + 256 + 520 + 1024),
+    ],
+)
+def test_an_overlay_is_sized_by_what_its_image_holds_and_the_room(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    virtual_mb: int,
+    used_mb: int | None,
+    room_mb: int | None,
+    size_mb: int,
 ) -> None:
     commands: list[tuple[str, ...]] = []
 
     async def fake_run(*argv: str, **_kwargs: object) -> tuple[int, str, str]:
         commands.append(argv)
         if argv[:2] == ("qemu-img", "info"):
-            return 0, '{"virtual-size":42949672960}', ""
+            return 0, json.dumps({"virtual-size": virtual_mb << 20}), ""
         return 0, "", ""
 
-    monkeypatch.setattr("orbit.run.providers.qemu.provider._run", fake_run)
-    asyncio.run(QemuProvider()._make_overlay(tmp_path / "overlay.qcow2", tmp_path / "base.qcow2"))
-    assert commands[-1][-1] == "42949672960"
-
-
-def test_overlay_size_is_driven_by_requested_storage(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    commands: list[tuple[str, ...]] = []
-
-    async def fake_run(*argv: str, **_kwargs: object) -> tuple[int, str, str]:
-        commands.append(argv)
-        if argv[:2] == ("qemu-img", "info"):
-            return 0, '{"virtual-size":7516192768}', ""
-        return 0, "", ""
-
+    if used_mb is not None:
+        (tmp_path / "base.json").write_text(json.dumps({"used_mb": used_mb}))
     monkeypatch.setattr("orbit.run.providers.qemu.provider._run", fake_run)
     asyncio.run(
         QemuProvider()._make_overlay(
-            tmp_path / "overlay.qcow2",
-            tmp_path / "base.qcow2",
-            requested_storage_mb=8192,
+            tmp_path / "overlay.qcow2", tmp_path / "base.qcow2", room_mb=room_mb
         )
     )
-    assert commands[-1][-1] == str((8192 + VM_STORAGE_OVERHEAD_MB) * 1024 * 1024)
+    assert commands[-1][:2] == ("qemu-img", "create") and commands[-1][-1] == f"{size_mb}M"
+
+
+@pytest.mark.asyncio
+async def test_a_snapshot_that_fills_storage_mb_boots_as_full_as_it_was_left(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    snapshots = tmp_path / "snapshots"
+    (snapshots / "e1-abcdef").mkdir(parents=True)
+    disk = write_qcow2(snapshots / "e1-abcdef/disk.qcow2")
+    (snapshots / "e1-abcdef/snapshot.json").write_text(
+        json.dumps({"managed": True, "written_mb": 5000, "volumes": []})
+    )
+    booted: list[object] = []
+
+    async def resolved(*_args: object) -> ResolvedImage:
+        return ResolvedImage(
+            kind="vm", prepared_identity=DIGEST, observed_identity=DIGEST, observed_ref=str(disk)
+        )
+
+    async def nothing(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    class Booted(Exception):
+        pass
+
+    async def boot(*_args: object, **_kwargs: object) -> str:
+        booted.append(True)
+        raise Booted
+
+    qemu_img = FakeQemuImg()
+    monkeypatch.setattr("orbit.run.providers.qemu.provider.resolve_prepared_vm_image", resolved)
+    monkeypatch.setattr("orbit.run.providers.qemu.provider._run", qemu_img)
+    monkeypatch.setattr(QemuProvider, "_framed", lambda _self, image, _request: resolved())
+    monkeypatch.setattr(QemuProvider, "_snapshot_image", resolved)
+    monkeypatch.setattr(QemuProvider, "preflight", nothing)
+    monkeypatch.setattr(QemuProvider, "_boot", boot)
+    provider = QemuProvider(overlay_dir=tmp_path / "overlays", snapshot_dir=snapshots)
+    # As a disk of storage_mb holding what the snapshot holds would be: full, which the
+    # agent finds as a machine's full disk, not refused.
+    with pytest.raises(Booted):
+        await provider.create(
+            request(
+                snapshot="qemu:snapshot:e1-abcdef",
+                resources=Resources(cpus=2, memory_mb=2048, storage_mb=4096),
+            )
+        )
+    assert booted == [True]
+    # Its overlay is the snapshot's disk and Orbit's reserve, with the margins, and no room.
+    ((*_, made, size),) = [call for call in qemu_img.calls if call[1] == "create"]
+    assert Path(made).name == "data.qcow2"
+    assert size == f"{disk_mb(FakeQemuImg.VIRTUAL_SIZE >> 20, 0)}M"
+
+
+@pytest.mark.asyncio
+async def test_a_windows_verifiers_copy_of_the_disk_it_views_is_the_disks_size(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    snapshots = tmp_path / "snapshots"
+    (snapshots / "e1-abcdef").mkdir(parents=True)
+    write_qcow2(snapshots / "e1-abcdef/disk.qcow2")
+    (snapshots / "e1-abcdef/snapshot.json").write_text(
+        json.dumps({"managed": True, "written_mb": 5000, "volumes": ["C:\\work"]})
+    )
+    base = write_qcow2(tmp_path / "base.qcow2")
+    made: list[str] = []
+
+    async def resolved(*_args: object) -> ResolvedImage:
+        return ResolvedImage(
+            kind="vm", prepared_identity=DIGEST, observed_identity=DIGEST, observed_ref=str(base)
+        )
+
+    async def nothing(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    class Booted(Exception):
+        pass
+
+    async def boot(
+        _provider: QemuProvider, _request: object, storage: Path, *_: object, **__: object
+    ) -> str:
+        made.extend(sorted(path.name for path in storage.glob("*.qcow2")))
+        raise Booted
+
+    qemu_img = FakeQemuImg()
+    monkeypatch.setattr("orbit.run.providers.qemu.provider.resolve_prepared_vm_image", resolved)
+    monkeypatch.setattr("orbit.run.providers.qemu.provider._run", qemu_img)
+    monkeypatch.setattr(QemuProvider, "_framed", lambda _self, image, _request: resolved())
+    monkeypatch.setattr(QemuProvider, "preflight", nothing)
+    monkeypatch.setattr(QemuProvider, "_boot", boot)
+    provider = QemuProvider(overlay_dir=tmp_path / "overlays", snapshot_dir=snapshots)
+    with pytest.raises(Booted):
+        await provider.create(
+            request(
+                os="windows",
+                role="verifier",
+                volumes_from="qemu:snapshot:e1-abcdef",
+                resources=Resources(cpus=2, memory_mb=2048, storage_mb=4096),
+            )
+        )
+    # Its own disk is made for all it may write, its copy of the viewed one as that disk.
+    assert made == ["data.qcow2", "view.qcow2"]
+    virtual_mb = FakeQemuImg.VIRTUAL_SIZE >> 20
+    made_at = [(Path(call[-2]).name, call[-1]) for call in qemu_img.calls if call[1] == "create"]
+    assert made_at == [
+        ("view.qcow2", f"{virtual_mb}M"),
+        ("data.qcow2", f"{disk_mb(virtual_mb, 4096)}M"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1209,6 +1365,7 @@ def _allocation(*, desktop: bool = False) -> ResourceAllocation:
     return ResourceAllocation(
         cpus=2,
         memory_mb=2048,
+        storage_mb=16384,
         sudo=False,
         network_mode=NetworkMode.ALLOWLIST,
         provider="qemu",

@@ -344,8 +344,7 @@ class _Giving(RoundsProvider):
     [
         (
             {"cpus": 8, "memory_mb": 32768, "storage_mb": 102400, "gpu": _gpus(1)},
-            "Your machine: 8 CPUs, 32 GiB of memory, 100 GiB of disk for everything you "
-            f"write, and 1 GPU (NVIDIA H100 80GB HBM3). {LIMITS}",
+            f"Your machine: 8 CPUs, 32 GiB of memory, and 1 GPU (NVIDIA H100 80GB HBM3). {LIMITS}",
         ),
         ({"memory_mb": 1536}, f"Your machine: 1 CPU and 1.5 GiB of memory. {LIMITS}"),
         (
@@ -366,12 +365,12 @@ class _Giving(RoundsProvider):
                 "gpu": _gpus(6),
                 "nodes": ("gpu-a", "gpu-b", "gpu-c"),
             },
-            "Each of your 3 machines: 16 CPUs, 64 GiB of memory, 50 GiB of disk for everything "
-            f"you write, and 2 GPUs (NVIDIA H100 80GB HBM3). {LIMITS} They are node0, node1 and "
+            "Each of your 3 machines: 16 CPUs, 64 GiB of memory, and 2 GPUs (NVIDIA H100 80GB "
+            f"HBM3). {LIMITS} They are node0, node1 and "
             "node2, and you are on node0. ssh NODE COMMAND runs a command on NODE (node1 or "
             "node2), and scp copies to it. /shared is one directory that every machine "
-            "sees, and what you write there counts toward node0's disk; every other path is "
-            "each machine's own. A file created in /shared can take up to half a minute to "
+            "sees; every other path is each machine's own. A file created in /shared can take "
+            "up to half a minute to "
             "appear on another machine that was already looking for it, and appending to one "
             "file from several machines at once can lose data.",
         ),
@@ -379,9 +378,9 @@ class _Giving(RoundsProvider):
             {"cpus": 4, "memory_mb": 8192, "nodes": ("gpu-a", "gpu-b")},
             f"Each of your 2 machines: 4 CPUs and 8 GiB of memory. {LIMITS} They are node0 and "
             "node1, and you are on node0. ssh node1 COMMAND runs a command on node1, and scp "
-            "copies to it. /shared is one directory that every machine sees, and what "
-            "you write there counts toward node0's disk; every other path is each machine's "
-            "own. A file created in /shared can take up to half a minute to appear on another "
+            "copies to it. /shared is one directory that every machine sees; every other path "
+            "is each machine's own. A file created in /shared can take up to half a minute to "
+            "appear on another "
             "machine that was already looking for it, and appending to one file from several "
             "machines at once can lose data.",
         ),

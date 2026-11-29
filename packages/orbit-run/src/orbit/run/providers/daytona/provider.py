@@ -71,6 +71,7 @@ from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem
 from orbit.run import guestd
 from orbit.run.framework import MARKER, framework_identity, with_framework
 from orbit.run.gpu import parse_nvidia_smi
+from orbit.run.guestd.protocol import READY_MARGIN_MB, RESERVE_MB
 from orbit.run.images import resolve_container_image, resolve_prepared_container_image
 from orbit.run.providers import relay
 from orbit.run.providers.daytona.api import DaytonaApi, DaytonaError
@@ -556,7 +557,6 @@ class DaytonaProvider(Provider):
                 gui=True,  # depends on the image, as for Docker
                 network_modes=frozenset(NetworkMode),
                 gpus=True,
-                storage_limit=True,  # the Sandbox's disk
                 container_features=FEATURES,
             ),
         )
@@ -569,8 +569,6 @@ class DaytonaProvider(Provider):
                 f"memory_mb={resources.memory_mb} is not a whole number of GiB, "
                 "which is the unit Daytona allocates"
             )
-        if resources.storage_mb is not None and resources.storage_mb % 1024:
-            problems.append(f"storage_mb={resources.storage_mb} is not a whole number of GiB")
         gpu_types = resources.gpu_types
         if resources.gpus and gpu_types and not _daytona_gpu_types(gpu_types):
             usable = ", ".join(sorted(set(_GPU_TYPES.values())))
@@ -661,6 +659,9 @@ class DaytonaProvider(Provider):
                         )
                     }
                 )
+            allocation = allocation.model_copy(
+                update={"storage_mb": await _hold_to_storage(client, request.resources.storage_mb)}
+            )
             file_client = await _connect(ssh, request.user, environment, memory)
         except BaseException:
             await asyncio.shield(
@@ -751,8 +752,7 @@ class DaytonaProvider(Provider):
             },
             "labels": _labels(request, retention=request.retention),
         }
-        if resources.storage_mb is not None:
-            body["disk"] = resources.storage_mb // 1024
+        body["disk"] = _disk_gib(resources.storage_mb)
         if resources.gpus:
             # Daytona places a GPU sandbox in its GPU region itself. Never spot: a spot
             # sandbox can be terminated without notice in the middle of an episode.
@@ -991,6 +991,19 @@ async def _size_shared_memory(client: GuestClient, memory_mb: int) -> None:
         raise ProviderStartError(f"could not size /dev/shm: {stderr.strip()}")
 
 
+async def _hold_to_storage(client: GuestClient, storage_mb: int) -> int:
+    """What the agent may write, exactly: ``storage_mb``, which the sandbox's disk must still
+    have free once it is ready, with Orbit's reserve, which then holds the rest of the whole
+    GiB Daytona gave."""
+    _, _, free = await client.disk_usage("/")
+    if (free_mb := free >> 20) < storage_mb + RESERVE_MB:
+        raise ProviderStartError(
+            f"the sandbox's disk had {free_mb} MiB free once ready, short of the {storage_mb} "
+            f"MiB it may write and Orbit's {RESERVE_MB} MiB"
+        )
+    return await client.reserve(storage_mb)
+
+
 async def _await_desktop(client: GuestClient, timeout_sec: float = 120) -> None:
     """Block until the screen can actually be captured, as the Docker Provider does."""
     loop = asyncio.get_running_loop()
@@ -1186,15 +1199,12 @@ def _observed_allocation(request: SandboxRequest, data: dict[str, Any]) -> Resou
     """What Daytona gave, not what was asked; any difference stops the sandbox."""
     resources = request.resources
     got = (int(data["cpu"]), int(data["memory"]) * 1024, int(data["disk"]) * 1024)
-    wanted_storage = resources.storage_mb
-    if (
-        got[0] != resources.cpus
-        or got[1] != resources.memory_mb
-        or (wanted_storage is not None and got[2] != wanted_storage)
-    ):
+    # Its disk at least what was asked, which Orbit's reserve then holds it to.
+    wanted = (resources.cpus, resources.memory_mb, _disk_gib(resources.storage_mb) * 1024)
+    if got[:2] != wanted[:2] or got[2] < wanted[2]:
         raise ProviderStartError(
             f"Daytona gave {got[0]} CPU, {got[1]} MB memory and {got[2]} MB disk, not the "
-            f"{resources.cpus} CPU and {resources.memory_mb} MB requested"
+            f"{wanted[0]} CPU, {wanted[1]} MB and {wanted[2]} MB requested"
         )
     if int(data.get("gpu") or 0) != resources.gpus:
         raise ProviderStartError(
@@ -1220,6 +1230,12 @@ def _labels(request: SandboxRequest, *, retention: str) -> dict[str, str]:
         ROLE_LABEL: request.role.value,
         RETENTION_LABEL: retention,
     }
+
+
+def _disk_gib(storage_mb: int) -> int:
+    """The disk to ask Daytona for, in the whole GiB it allocates: room for ``storage_mb``,
+    Orbit's reserve, and what the sandbox writes before it is ready (``READY_MARGIN_MB``)."""
+    return -(-(storage_mb + RESERVE_MB + READY_MARGIN_MB) // 1024)
 
 
 def _sandbox_name(sandbox_id: str) -> str:

@@ -482,6 +482,7 @@ def _watched_sandbox(
     sandbox.allocation = ResourceAllocation(
         cpus=1,
         memory_mb=1024,
+        storage_mb=16384,
         sudo=False,
         network_mode=NetworkMode.BLOCK,
         provider="docker:runc",
@@ -830,7 +831,7 @@ class Daemon:
             return 0, "[]", ""
         if argv[0] == "ps":
             return 0, self.holders, ""
-        if argv[:2] == ("run", "-d"):
+        if argv[0] == "create":
             if self.starting is not None:
                 await self.starting()
             if not self.starts:
@@ -857,7 +858,7 @@ class Daemon:
 
     def runs(self) -> list[tuple[str, ...]]:
         """Each Sandbox Docker was asked to start."""
-        return [call for call in self.calls if call[:2] == ("run", "-d")]
+        return [call for call in self.calls if call[0] == "create"]
 
 
 @pytest.fixture(autouse=True)
@@ -870,6 +871,20 @@ def _layer(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(storage, "layer", layer)
 
 
+@pytest.fixture(autouse=True)
+def _room_on_the_host(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """The Host's filesystem, which gVisor's overlay of a Sandbox's root is kept on, has
+    room: the paths it was checked at."""
+    checked: list[Path] = []
+
+    async def data_root(_provider: DockerProvider) -> str:
+        return "/home/u/.local/share/docker"
+
+    monkeypatch.setattr(DockerProvider, "_data_root", data_root)
+    monkeypatch.setattr("orbit.run.providers.docker.provider.check_host_room", checked.append)
+    return checked
+
+
 class _Meter:
     async def written(self) -> int:
         return 0
@@ -878,13 +893,32 @@ class _Meter:
         pass
 
 
+async def _reserved(free_mb: int) -> int:
+    return free_mb
+
+
+async def _no_reserve(**_: object) -> int:
+    return 0
+
+
+#: A guest's calls about Orbit's reserve, which leaves the agent what it is asked.
+_RESERVE = {"reserve": _reserved, "release_reserve": _no_reserve}
+
+
+async def _roomy(_path: str) -> tuple[int, int, int]:
+    """A root with room for the default storage, as gVisor's overlay of it shows."""
+    return 32 << 30, 0, 32 << 30
+
+
 def _starts(monkeypatch: pytest.MonkeyPatch, runtime: str) -> None:
     """A Sandbox that Docker started is driven through stand-ins: guestd, its contract, its
     GPUs (G2 as nvproxy shows it), its confinement, its memory watcher and its meter."""
 
     async def connect(_provider: DockerProvider, container: str, *_: object) -> _Session:
         session = _Session([], container, 1024)
-        session.client = SimpleNamespace(close=_nothing, exec=_ran)  # type: ignore[assignment]
+        session.client = SimpleNamespace(  # type: ignore[assignment]
+            close=_nothing, exec=_ran, disk_usage=_roomy, **_RESERVE
+        )
         return session
 
     async def contract(_provider: DockerProvider, _client: object) -> tuple[str, bool]:
@@ -933,7 +967,7 @@ async def test_a_gvisor_sandbox_holds_its_tasks_before_its_agent_is_elevated(
 
     async def connect(_provider: DockerProvider, container: str, *_: object) -> _Session:
         session = _Session([], container, 1024)
-        session.client = SimpleNamespace(close=_nothing, exec=exec)  # type: ignore[assignment]
+        session.client = SimpleNamespace(close=_nothing, exec=exec, disk_usage=_roomy, **_RESERVE)  # type: ignore[assignment]
         return session
 
     async def elevated(*_: object, **__: object) -> None:
@@ -1005,7 +1039,9 @@ async def test_every_sandbox_is_labelled_with_what_it_holds_and_limited_where_it
     assert f"orbit.gpus={G2 if gpus else ''}" in labels
     assert f"orbit.gpu_memory_mb={memory or ''}" in labels
     annotations = [
-        run[index : index + 2] for index, flag in enumerate(run) if flag == "--annotation"
+        run[index : index + 2]
+        for index, flag in enumerate(run)
+        if flag == "--annotation" and "nvproxy" in run[index + 1]
     ]
     assert [list(pair) for pair in annotations] == ([limit] if limit else [])
     # Held while Docker started it, and free again once the attempt failed; its own network
@@ -1157,7 +1193,16 @@ async def test_a_shared_sandbox_records_its_reservation_and_is_watched_while_a_r
     async def layers(container: str) -> int:
         return 3
 
+    async def saved_upper(_sandbox: DockerSandbox) -> tuple[str, int]:
+        return "orbit-upper-snapshotted", 0
+
+    async def committed(_sandbox: DockerSandbox, _tag: str, _changes: object) -> None:
+        pass
+
     monkeypatch.setattr("orbit.run.providers.docker.provider._layers", layers)
+    # gVisor's overlay holds what a rootless daemon's gVisor Sandbox writes.
+    monkeypatch.setattr(DockerSandbox, "_save_upper", saved_upper)
+    monkeypatch.setattr(DockerSandbox, "_commit_unstarted", committed)
     await snapshotted.snapshot(roles=("solver",), reason="kept")
     await destroyed.destroy()
     assert provider._watchdog._watched == {}

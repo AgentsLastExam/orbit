@@ -580,7 +580,6 @@ class ProviderConformance:
         except ProviderCapabilityError:
             return
         try:
-            assert sandbox.allocation.storage_mb is not None
             assert sandbox.allocation.storage_mb >= 512
             assert sandbox.allocation.sudo is True
             elevated = await sandbox.exec(["sudo", "-n", "true"], identity=Identity.AGENT)
@@ -590,28 +589,28 @@ class ProviderConformance:
 
     @pytest.mark.asyncio
     async def test_a_sandbox_is_held_to_its_storage(self) -> None:
-        """A Sandbox that names ``storage_mb`` cannot fill the Host's disk. Either it writes
-        to storage of its own no larger than its allocation records, where a write past the
-        free space fails as on a full disk and the Sandbox goes on; or it sees more room
-        than that, and once it writes past its allocation the Provider ends it within
-        :attr:`storage_sec`, its calls raising :class:`StorageExhaustedError`. A Provider
-        that does neither refuses the Sandbox."""
+        """A Sandbox has its ``storage_mb`` to write over its image and no more, as a machine
+        with a disk of that size does. Either its own storage shows that much free and the
+        64 MiB more the Task authoring spec adds, as its allocation records, a write past the
+        free space fails as on a full disk, and the Sandbox goes on; or, where a Provider
+        measures instead, it sees more room than that, and once it writes past its allocation
+        the Provider ends it within :attr:`storage_sec`, its calls raising
+        :class:`StorageExhaustedError`."""
         resources = Resources(cpus=1, memory_mb=1024, storage_mb=512)
-        try:
-            sandbox = await self.provider.create(await self.request(resources=resources))
-        except ProviderCapabilityError:
-            return
+        sandbox = await self.provider.create(await self.request(resources=resources))
         fill = str(PurePosixPath(sandbox.agent_home) / "fill")
         try:
             allotted = sandbox.allocation.storage_mb
-            assert allotted is not None and allotted >= 512
+            assert allotted >= resources.storage_mb
             free = await sandbox.exec(
                 ["python3", "-c", _FREE, sandbox.agent_home], identity=Identity.AGENT
             )
             assert free.ok, free.stderr
-            own = int(free.stdout) <= allotted
-            if own and int(free.stdout) > 4096:
-                return  # its own disk bounds it; filling that much proves no more
+            assert int(free.stdout) >= resources.storage_mb, f"{free.stdout} MiB free"
+            own = int(free.stdout) <= allotted + 1
+            if own:
+                # What the guest writes after it is ready takes from the 64 MiB, not from more.
+                assert resources.storage_mb + 62 <= allotted <= resources.storage_mb + 66, allotted
             size = int(free.stdout) + 64 if own else allotted + 256
             try:
                 result = await sandbox.exec(
@@ -626,7 +625,15 @@ class ProviderConformance:
             outcome, count = result.stdout.split()
             if own:
                 assert outcome == "full", f"wrote {count} MiB, past what df said was free"
+                # What the guest's system writes meanwhile takes from it, as macOS's caches
+                # took over 100 MiB in the seconds after ready.
+                assert int(count) >= resources.storage_mb - 128, f"full at {count} MiB"
+                assert (await sandbox.exec(["true"])).ok
                 assert (await sandbox.exec(["rm", "-f", fill])).ok
+                again = await sandbox.exec(
+                    ["python3", "-c", _FREE, sandbox.agent_home], identity=Identity.AGENT
+                )
+                assert again.ok and int(again.stdout) >= resources.storage_mb, again.stdout
                 return
             loop = asyncio.get_running_loop()
             deadline = loop.time() + self.storage_sec

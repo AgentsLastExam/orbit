@@ -8,8 +8,15 @@ snapshot serves mounts, of a candidate, an overlay view of that stack under an e
 its own, so that what it writes reaches no other Sandbox, and saving it puts that layer on
 top; of an engine's storage, a copy, as an overlay view hides the whiteouts of the engine's
 own layers and refuses new ones. A stack about to grow past :data:`MAX_LAYERS` is copied into
-one layer instead. A layer goes once no snapshot and no view stacks it. What a Sandbox writes
-to its volumes is measured from outside it, by its meter (storage.py), which mounts them.
+one layer instead. A layer goes once no snapshot and no view stacks it.
+
+A Sandbox with a disk of its own (disk.py) holds what it writes to its volumes on that disk: each
+volume that does is a bind of a directory of the disk, which the disk's helper fills with what
+the image holds at its path, as Docker would, or with the layer of an engine's storage it
+copies, and a view's upper and work directories are two of its directories, which an overlay
+needs on one mount. A snapshot copies such a layer off the disk,
+which goes with the Sandbox, into a volume of its own. What a Sandbox without one writes to its
+volumes is measured from outside it, by its meter (storage.py), which mounts them.
 """
 
 from __future__ import annotations
@@ -19,10 +26,14 @@ import json
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from orbit.core.errors import ProviderCapabilityError, ProviderStartError
 from orbit.run import HELPER_RUNTIME
 from orbit.run.process import run
+
+if TYPE_CHECKING:
+    from orbit.run.providers.docker.disk import Disk
 
 __all__ = [
     "MAX_LAYERS",
@@ -54,7 +65,9 @@ _DIRECTORIES = (
     "if os.path.realpath(p) == p and os.path.isdir(p)]))"
 )
 #: Copies one volume into another as a whole, its root's owner and mode included: reflinked
-#: where the filesystem can, so that it takes no data's time.
+#: where the filesystem can, so that it takes no data's time. An overlay's upper layer keeps
+#: what was deleted as whiteouts and a directory that replaced one below it as opaque, an
+#: attribute (``trusted.overlay.opaque``) only CAP_SYS_ADMIN reads and writes.
 _COPY = "cp -a --reflink=auto /s/. /d/ && chown --reference=/s /d && chmod --reference=/s /d"
 
 
@@ -93,7 +106,8 @@ class Mount:
     copied: bool = False
     """An engine's storage, which a snapshot keeps whole for a copy."""
     restored: bool = False
-    """It holds a snapshot's layer already, which Docker must not fill from the image."""
+    """It holds what it holds already, a snapshot's layer or what a disk's helper copied in:
+    Docker must not fill it from the image."""
 
     @property
     def top(self) -> str:
@@ -115,7 +129,7 @@ class Mount:
     @property
     def scratch(self) -> tuple[str, ...]:
         """What only it uses, which goes with it whatever a snapshot keeps."""
-        return (self.volume, self.work) if self.lowers else ()
+        return tuple(volume for volume in (self.volume, self.work) if volume) if self.lowers else ()
 
 
 def encode(value: object) -> str:
@@ -186,8 +200,12 @@ async def directories(image: str, python: str, paths: Sequence[str]) -> tuple[st
     return tuple(path for path in paths if path in listed)
 
 
-async def _create(owner: str, created: list[str], *options: str) -> str:
-    name = f"orbit-v-{uuid.uuid4().hex[:12]}"
+def _name() -> str:
+    return f"orbit-v-{uuid.uuid4().hex[:12]}"
+
+
+async def _create(owner: str, created: list[str], *options: str, name: str = "") -> str:
+    name = name or _name()
     await _docker(
         "volume", "create", "--label", "orbit.managed=true", "--label", f"{VOLUME_LABEL}={owner}",
         *options, name,
@@ -196,11 +214,30 @@ async def _create(owner: str, created: list[str], *options: str) -> str:
     return name
 
 
+def _bound(disk: Disk, name: str) -> tuple[str, ...]:
+    """The options of a volume that binds its directory on ``disk``."""
+    return ("--driver", "local", "--opt", "type=none", "--opt", "o=bind",
+            "--opt", f"device={disk.directory(name)}")  # fmt: skip
+
+
+async def _writable(
+    owner: str, created: list[str], disk: Disk | None, *, copy: str = "", fill: str = ""
+) -> str:
+    """A volume that holds what the Sandbox writes: on its disk, if it has one, which holds a
+    copy of the volume ``copy`` there, or of what the image holds at ``fill``, where one is
+    named, as Docker would otherwise fill it."""
+    if disk is None:
+        return await _create(owner, created)
+    name = _name()
+    disk.hold(name, copy=copy, fill=fill)
+    return await _create(owner, created, *_bound(disk, name), name=name)
+
+
 async def _copy(source: str, target: str, helper: str) -> None:
     await _docker(
-        "run", "--rm", *HELPER_RUNTIME, "--network", "none", "-v", f"{source}:/s:ro",
-        "-v", f"{target}:/d", "--entrypoint", "sh", helper, "-c", _COPY,
-        timeout=3600,
+        "run", "--rm", *HELPER_RUNTIME, "--network", "none", "--cap-add", "SYS_ADMIN",
+        "-v", f"{source}:/s:ro", "-v", f"{target}:/d", "--entrypoint", "sh", helper,
+        "-c", _COPY, timeout=3600,
     )  # fmt: skip
 
 
@@ -211,10 +248,13 @@ async def mount(
     engines: Sequence[str] = (),
     stacks: Mapping[str, Stack] | None = None,
     helper: str,
+    disk: Disk | None = None,
 ) -> tuple[Mount, ...]:
     """A Sandbox's volumes: of its own at the candidates ``fresh`` and the engine paths
     ``engines``, or, from a snapshot's ``stacks``, a view of each candidate's and a copy of
-    each engine's, an engine path the snapshot lacks being of its own too."""
+    each engine's, an engine path the snapshot lacks being of its own too. What they hold of
+    the Sandbox's writes is on its ``disk``, when it has one, which makes their directories,
+    fills and copies as it is laid."""
     created: list[str] = []
     mounts: list[Mount] = []
     try:
@@ -222,8 +262,9 @@ async def mount(
             if stack.copied:
                 if path not in engines:
                     continue
-                volume = await _create(owner, created)
-                await _copy(stack.layers[0], volume, helper)
+                volume = await _writable(owner, created, disk, copy=stack.layers[0])
+                if disk is None:
+                    await _copy(stack.layers[0], volume, helper)
                 mounts.append(Mount(path, volume, copied=True, restored=True))
                 continue
             if len(stack.layers) >= MAX_LAYERS:
@@ -231,10 +272,17 @@ async def mount(
                     f"the volume at {path} stacks {len(stack.layers)} layers, "
                     "more than a view takes"
                 )
-            upper = await _create(owner, created)
-            work = await _create(owner, created)
-            points = [await _mountpoint(volume) for volume in (*stack.layers, upper, work)]
-            options = f"lowerdir={':'.join(points[:-2])},upperdir={points[-2]},workdir={points[-1]}"
+            lowers = [await _mountpoint(volume) for volume in stack.layers]
+            if disk is None:
+                upper = await _create(owner, created)
+                work = await _create(owner, created)
+                upper_dir, work_dir = await _mountpoint(upper), await _mountpoint(work)
+            else:
+                # Both on the disk's own mount, which the overlay needs them on.
+                upper, work = _name(), ""
+                upper_dir, work_dir = disk.hold(upper), disk.hold(f"{upper}.work")
+                await _create(owner, created, *_bound(disk, upper), name=upper)
+            options = f"lowerdir={':'.join(lowers)},upperdir={upper_dir},workdir={work_dir}"
             view = await _create(
                 owner, created,
                 "--driver", "local", "--opt", "type=overlay", "--opt", "device=overlay",
@@ -242,11 +290,14 @@ async def mount(
             )  # fmt: skip
             mounts.append(Mount(path, view, stack.layers, upper, work, stack.root))
         mounted = {m.path for m in mounts}
+        filled = disk is not None
         for path in fresh if stacks is None else ():
-            mounts.append(Mount(path, await _create(owner, created)))
+            volume = await _writable(owner, created, disk, fill=path)
+            mounts.append(Mount(path, volume, restored=filled))
         for path in engines:
             if path not in mounted:
-                mounts.append(Mount(path, await _create(owner, created), copied=True))
+                volume = await _writable(owner, created, disk, fill=path)
+                mounts.append(Mount(path, volume, copied=True, restored=filled))
     except BaseException:
         await _remove(reversed(created))
         raise
@@ -254,23 +305,37 @@ async def mount(
 
 
 async def freeze(
-    owner: str, mounts: Sequence[Mount], roots: Mapping[str, Root], helper: str
+    owner: str,
+    mounts: Sequence[Mount],
+    roots: Mapping[str, Root],
+    helper: str,
+    *,
+    disk: Disk | None = None,
 ) -> tuple[str, frozenset[str]]:
     """The label of a snapshot of a stopped Sandbox's ``mounts``, and the volumes it keeps:
     each mount's top layer on its stack, or, for a stack that would pass
-    :data:`MAX_LAYERS`, a copy of what its view holds as one layer."""
+    :data:`MAX_LAYERS`, a copy of what its view holds as one layer. A top layer on the
+    Sandbox's ``disk``, which goes with it, is copied into a volume of its own."""
     created: list[str] = []
     stacks: dict[str, Stack] = {}
+
+    async def kept(volume: str) -> str:
+        if disk is None:
+            return volume
+        copy = await _create(owner, created)
+        await _copy(volume, copy, helper)
+        return copy
+
     try:
         for m in mounts:
             if m.copied:
-                stacks[m.path] = Stack((m.top,), roots[m.path], copied=True)
+                stacks[m.path] = Stack((await kept(m.top),), roots[m.path], copied=True)
             elif len(m.stack) >= MAX_LAYERS:
                 merged = await _create(owner, created)
                 await _copy(m.volume, merged, helper)
                 stacks[m.path] = Stack((merged,), roots[m.path])
             else:
-                stacks[m.path] = Stack(m.stack, roots[m.path])
+                stacks[m.path] = Stack((await kept(m.top), *m.lowers), roots[m.path])
     except BaseException:
         await _remove(reversed(created))
         raise

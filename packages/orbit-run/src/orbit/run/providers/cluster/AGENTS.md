@@ -82,7 +82,7 @@ and blocks as it waits, and it alone holds the stores. It gets none of the Host'
 credentials, which reach the job with Orbit, as no process Orbit starts on the cluster does:
 `sbatch` and `srun` hand the environment they are given to the job's processes.
 
-A snapshot written out, the image's `podman save` archive and each volume layer's tar, is
+A snapshot written out, each node's `podman save` archive and its engine layers' tars, is
 not compressed. Measured on a CPU partition (8 CPUs, Podman 4.9.3) with a solver of
 `pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel` and 2 GiB of random data written in it, 15.5
 GB: committing it took 11 to 13 s; `podman save | gzip -1` to the shared home took 378 s for
@@ -122,24 +122,6 @@ directory held nothing else, and its statistics went to the node's `/tmp`, the a
 
 A commit chain of 200, each booted from the one before, worked under rootless Podman 4.9.3
 on Linux 6.8, which is the declared `max_saves`.
-
-A volume must reach the Sandboxes a snapshot serves without a copy, a separate verifier of
-another image included, and a commit keeps no volume. A volume is therefore a layer in the
-allocation's store: a Podman volume, which Podman fills from the image, or a plain
-directory, an overlay's upper layer or a copy of an engine's storage. A view is a kernel
-overlay that the step mounts with `podman unshare` in the allocation's own rootless
-namespace, which every step and container of the job shares: measured on Linux 6.8, an
-unprivileged overlay mounts there with `userxattr`, gVisor's gofer serves it to a
-container as any bound directory, a deletion through it is a whiteout that a later view
-honours, and a container sees the mount because Podman's containers start in that namespace.
-Each layer is named by a short link below the store, `l/<layer>`, and the overlay is mounted
-from the store's root, so its options, which must fit in a page, name a chain of 200 layers;
-Docker's own overlay driver does the same. A container engine's storage is copied, never
-viewed, as on Docker. A snapshot written out for a later job carries each layer as a
-tar that `tar --xattrs --xattrs-include=user.*` writes in the namespace, which keeps owners,
-whiteouts and the overlay's opaque directories; it is not compressed, as a volume's output
-often is already. A later job loads a snapshot's layers with its image, into its stores as
-its worker starts, or, once it runs, by a control command on each node.
 
 A Sandbox's `/dev/shm` is Podman's `--shm-size` of half its Task's memory
 ([`memory.shm_mb`](../memory.py)). Podman makes it a tmpfs on the node and binds it into the
@@ -189,6 +171,26 @@ Docker, Podman's default capability set omits capabilities the inner Docker expe
 The Slurm step carrying the Gateway tunnel needs unbuffered binary I/O. Normal step
 output can wait for a newline in a protocol whose first frame contains none.
 
+## A Sandbox's disk
+
+Decided: each node's root is gVisor's own overlay of the Sandbox's room there and Orbit's
+reserve (`--runtime-flag=overlay2=root:self,size=<N>m`), since rootless Podman gives a
+container no disk of a fixed size (its overlay takes a size only on xfs, the account has no
+loop device, and its overlay takes no FUSE upper directory); each file costs the Sentry about
+1.65 KiB, which the Task's memory holds. Podman's `--annotation` cannot carry the size, as it
+splits at commas.
+
+Decided: a save ends the Sandbox's processes as a shutdown does, as a running Sandbox's
+snapshot kept its programs' locks (the X server's pid file named another process's pid in
+the Sandbox booted from it), then streams `runsc tar rootfs-upper` into a never-started
+container of the image mounted with `podman mount` and commits it, since Podman sees none of
+the overlay's files and a commit makes the snapshot image layers that cost the Sentry nothing.
+
+Decided: no volumes, and `VOLUME` paths stay on the root (`--image-volume=ignore`), since a
+volume would be a directory of the node's outside `storage_mb`. A container engine's storage
+is a Podman volume outside it (`_engines` in `provider.py`), as an engine cannot mount its
+overlays on gVisor's sized root.
+
 ## Sandboxes of several nodes
 
 Decided: a Sandbox of several nodes runs under gVisor, as one of a single node does, with
@@ -220,8 +222,8 @@ its interface to the other nodes still reached only them, the rest refused by th
 The router forwards by policy routing alone, so the nodes need nothing past iproute2 for it,
 and the WireGuard device takes from each peer only that peer's address. The nodes have no
 `wg`, so the worker sets the device's key and peers over generic netlink and derives each
-public key with X25519 itself. Neither the router's private key nor the nodes' ssh keys
-are ever on a command line: other accounts' jobs share a node, and any account reads
+public key with X25519 itself. Neither the router's private key nor the nodes' ssh keys are
+ever on a command line: other accounts' jobs share a node, and any account reads
 `/proc/<pid>/cmdline`. Each node writes its router's key and endpoint below the Sandbox's
 directory, and the others read them after listing the directory, as for every file another
 machine writes there.
@@ -237,8 +239,8 @@ always distinct.
 
 Decided: the nodes' variables (`ORBIT_NODES`, `ORBIT_NODE_RANK`, NCCL's and Gloo's) are
 given to every command, by the Host to node 0's and by each node's sshd to its sessions,
-never set on the container: `podman commit` keeps a container's environment, so a
-Sandbox of one node, or on nodes without InfiniBand, booted from the snapshot would inherit
+never set on the container: `podman commit` keeps a container's environment, so a Sandbox of
+one node, or on nodes without InfiniBand, booted from the snapshot would inherit
 `NCCL_NET=IB` and an interface it lacks.
 
 Decided: an agent starts processes on another node with ssh, through Orbit's own sshd on
@@ -280,11 +282,10 @@ Sandbox that may change it gets a copy rather than the snapshot's own, so a snap
 what every Sandbox booted from it, and a failed move's retry, start from; a verifier gets it
 read-only, so that nothing it writes reaches the agent's next turn.
 
-Decided: a Sandbox that names `storage_mb` is measured by its own step on each node, which
-holds its store and so reads it at the disk's speed, rather than by Orbit's process, which
-reaches the other nodes' stores only through Slurm steps. How often follows the room left
-(`providers/storage.py`), as measuring a Sandbox of many files every 5 s far below a large
-limit costs a walk for nothing.
+Decided: `/shared` is outside every node's `storage_mb`. It is the cluster's network file
+system, of whatever size and quota the site gives it, and `df /shared` shows that file
+system; Orbit neither measures it nor ends a Sandbox for it, as a cluster's own users meet
+its quota and not a disk of their node's.
 
 A hold step removes its node's store once the job is stopped or, when the worker fails,
 released by a file it polls: srun turns a SIGTERM into SIGKILL for its tasks, which would

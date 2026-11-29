@@ -56,6 +56,29 @@ def x86_host_without_gpus(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
     monkeypatch.setattr("orbit.run.providers.docker.provider.DockerProvider._host_gpus", no_gpus)
 
 
+@pytest.fixture(autouse=True)
+def docker_daemon_without_disks(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A unit test's Docker leaf runs on a daemon whose Sandboxes get no disk of their own,
+    as a rootless one, and reaches no real daemon for one; a test of disks says so itself."""
+    if request.node.get_closest_marker("unit") is None:
+        return
+
+    async def no_store(_provider: object) -> None:
+        return None
+
+    async def no_daemon(*args: str, timeout: float = 120) -> tuple[int, str, str]:
+        raise AssertionError(f"a unit test reached a Docker daemon: docker {' '.join(args)}")
+
+    async def rootless(_provider: object) -> bool:
+        return True
+
+    monkeypatch.setattr("orbit.run.providers.docker.provider.DockerProvider._store", no_store)
+    monkeypatch.setattr("orbit.run.providers.docker.provider.DockerProvider._rootless", rootless)
+    monkeypatch.setattr("orbit.run.providers.docker.disk._docker", no_daemon)
+
+
 @pytest.fixture
 def orbit_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "orbit"

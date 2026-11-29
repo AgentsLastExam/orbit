@@ -254,7 +254,12 @@ class Api:
 
     async def insert_image(self, name: str, **kwargs: Any) -> None:
         self.changes.append(("insert_image", name, kwargs["zone"], kwargs["disk"]))
-        self.images[name] = {"id": "77", "status": "READY", "description": kwargs["description"]}
+        self.images[name] = {
+            "id": "77",
+            "status": "READY",
+            "description": kwargs["description"],
+            "labels": dict(kwargs["labels"]),
+        }
 
     async def get_image(self, name: str) -> dict[str, Any] | None:
         return self.images.get(name)
@@ -331,6 +336,10 @@ class Guest:
         self.canary_lost = False
         #: What the next handshakes say, whatever the network is.
         self.flaps: list[str] = []
+        #: What its root holds as it boots, what it wrote since, and Orbit's reserve, in MiB.
+        self.used_mb = 3000
+        self.written_mb = 0
+        self.reserve_mb = 0
 
     def _open(self) -> bool:
         return any(
@@ -348,7 +357,24 @@ class Guest:
         return path not in self.missing
 
     async def disk_usage(self, path: str) -> tuple[int, int, int]:
-        return 200_000 * 1024 * 1024, 0, 0
+        """The root of the instance made last, which fills its boot disk, holding
+        ``used_mb`` and ``written_mb`` more."""
+        assert path == ("C:\\" if self.os is OperatingSystem.WINDOWS else "/")
+        zone, name = list(self.api.instances)[-1]
+        total = int(self.api.disks[(zone, name)]["sizeGb"]) << 30
+        used = (self.used_mb + self.written_mb + self.reserve_mb) << 20
+        return total, used, total - used
+
+    async def reserve(self, free_mb: int) -> int:
+        """As guestd sizes Orbit's reserve: the agent keeps ``free_mb`` free."""
+        root = "C:\\" if self.os is OperatingSystem.WINDOWS else "/"
+        _, _, free = await self.disk_usage(root)
+        self.reserve_mb = max(0, self.reserve_mb + (free >> 20) - free_mb)
+        return (await self.disk_usage(root))[2] >> 20
+
+    async def release_reserve(self) -> int:
+        released, self.reserve_mb = self.reserve_mb, 0
+        return released << 20
 
     async def screenshot(self) -> bytes:
         return b"not a flat image"
@@ -614,11 +640,40 @@ def test_a_series_that_needs_gvnic_gets_it_and_a_linux_gpu_vm_keeps_its_display(
     assert "guestAccelerators" not in body
 
 
-def test_a_boot_disk_holds_the_image_and_the_storage_asked_for() -> None:
-    assert gce._disk_gb(64, None) == 64
-    assert gce._disk_gb(64, 10_000) == 64
-    assert gce._disk_gb(64, 100_000) == 99  # (100000 + 1024) / 1024, up
-    assert gce._disk_gb(64, 64 * 1024 - 1024) == 64
+def _boot(image_gb: int, used_mb: int | None = None) -> gce._Boot:
+    """What a Sandbox boots from: an image, or a snapshot's disk, of ``image_gb``, whose root
+    held ``used_mb`` as it was saved."""
+    return gce._Boot(resolved=None, image=IMAGE, image_gb=image_gb, snapshot=None, used_mb=used_mb)  # type: ignore[arg-type]
+
+
+#: Windows base 0.1.5 with Google's display driver, a 20 GiB image whose root held 17370 MiB
+#: as it was built; a snapshot of a 20480 MiB Sandbox of it that wrote 3084 MiB, on the 39 GiB
+#: disk it got; a Linux Task image built with 64 GiB of room on the Linux base, 75 GiB, its
+#: root 6000 MiB; and a snapshot of a 16384 MiB Sandbox of it that wrote 3084 MiB.
+_WINDOWS, _WINDOWS_SNAPSHOT = _boot(20, 17370), _boot(39, 17370 + 3084)
+_BUILT, _BUILT_SNAPSHOT = _boot(75, 6000), _boot(75, 6000 + 3084)
+
+
+@pytest.mark.parametrize(
+    ("boot", "room_mb", "disk_type", "size_gb"),
+    [
+        # An image Orbit imported, with no record of its root: its size and the room.
+        (_boot(7), 20480, "pd-balanced", 29),
+        (_boot(1), 0, "hyperdisk-balanced", 4),  # GCE's smallest of the type
+        # What the root holds and the room, no smaller than the image or the snapshot's disk.
+        (_WINDOWS, 20480, "pd-balanced", 39),
+        (_WINDOWS_SNAPSHOT, 20480 - 3084, "pd-balanced", 39),
+        (_WINDOWS_SNAPSHOT, 28672 - 3084, "pd-balanced", 48),
+        (_WINDOWS_SNAPSHOT, 0, "pd-balanced", 39),  # 1024 MiB, which the snapshot fills
+        # A built image's room is its disk's: neither boot adds another.
+        (_BUILT, 16384, "pd-balanced", 75),
+        (_BUILT_SNAPSHOT, 16384 - 3084, "pd-balanced", 75),
+    ],
+)
+def test_a_boot_disk_is_made_for_what_its_source_holds_and_the_room(
+    boot: gce._Boot, room_mb: int, disk_type: str, size_gb: int
+) -> None:
+    assert gce._disk_gb(boot, room_mb, disk_type) == size_gb
 
 
 # --- placement ---------------------------------------------------------------------
@@ -723,13 +778,30 @@ async def test_a_linux_sandbox_starts_ready_for_its_task(
         assert named < guest.commands.index(["elevation", "user", "False"])
         xrandr = next(command for command in guest.commands if "xrandr" in " ".join(command))
         assert xrandr[-2:] == ["1024", "768"]
-        token = (provider.cache_dir / "sandboxes" / "us-central1-a" / sandbox.name).iterdir()
-        assert [path.name for path in token] == ["guestd-token"]
+        kept = (provider.cache_dir / "sandboxes" / "us-central1-a" / sandbox.name).iterdir()
+        assert sorted(path.name for path in kept) == ["guestd-token", "storage.json"]
+        # Its disk was made for its 64 GiB image and the 100,000 MB it may write.
+        assert api.disks[("us-central1-a", sandbox.name)]["sizeGb"] == "166"
+        # Exactly what it may write: Orbit's reserve holds the rest.
+        assert sandbox.allocation.storage_mb == 100_000
+        assert guest.reserve_mb == 166 * 1024 - 3000 - 100_000
     finally:
         await sandbox.destroy()
         await sandbox.destroy()  # idempotent
     assert not api.instances
     assert not (provider.cache_dir / "sandboxes" / "us-central1-a" / sandbox.name).exists()
+
+
+async def test_a_sandbox_of_a_built_image_is_sized_by_what_its_root_held(
+    provider: GceProvider, api: Api, guest: Guest
+) -> None:
+    api.images["orbit-task-1"].update(diskSizeGb="75", labels={gce.USED_LABEL: "6000"})
+    sandbox = await provider.create(request())
+    try:
+        # Its root's 6000 MiB and the 100,000 MB it may write, over the image's 75 GiB.
+        assert api.disks[("us-central1-a", sandbox.name)]["sizeGb"] == "108"
+    finally:
+        await sandbox.destroy()
 
 
 async def test_a_windows_gpu_sandbox_records_its_gpus_and_warns_of_a_larger_machine(
@@ -1128,6 +1200,32 @@ async def test_a_snapshot_keeps_the_boot_disk_and_boots_clones_of_it(
         provider.snapshot_record(saved.handle)
 
 
+async def test_a_snapshot_records_what_it_holds_and_a_vm_booted_from_it_has_the_rest(
+    provider: GceProvider, api: Api, guest: Guest
+) -> None:
+    solver = await started(provider)
+    guest.written_mb = 5000
+    saved = await solver.snapshot(roles=("solver",), reason="for its verifier")
+    await solver.destroy()
+    assert provider.snapshot_record(saved.handle)["written_mb"] == 5000
+
+    def booted(storage_mb: int) -> SandboxRequest:
+        resources = Resources(cpus=2, memory_mb=4096, storage_mb=storage_mb)
+        return request(snapshot=saved.handle, role=SandboxRole.VERIFIER, resources=resources)
+
+    # What its root holds, by which a disk booted from it is sized: 3000 MiB and 5000 more.
+    assert provider.snapshot_record(saved.handle)["used_mb"] == 8000
+    # Each boots from a copy of the snapshot's 166 GiB disk, which has room enough for what
+    # it may write over what the snapshot holds, and the agent has exactly that.
+    for storage_mb, room_mb in ((100_000, 95_000), (110_000, 105_000), (4096, 0)):
+        verifier = await provider.create(booted(storage_mb))
+        try:
+            assert api.disks[(verifier.zone, verifier.name)]["sizeGb"] == "166"
+            assert verifier.allocation.storage_mb == room_mb
+        finally:
+            await verifier.destroy()
+
+
 async def test_a_snapshot_boots_elsewhere_from_a_standard_snapshot_when_its_zone_is_full(
     provider: GceProvider, api: Api, guest: Guest
 ) -> None:
@@ -1316,7 +1414,8 @@ async def test_save_image_powers_off_and_makes_an_image_of_the_boot_disk(
     )
     image = await builder.save_image("orbit-task-2", labels={"a": "b"}, description="{}")
     await builder.destroy()
-    assert image["id"] == "77"
+    # Labelled with what its root holds, by which a Sandbox's disk of it is sized.
+    assert image["id"] == "77" and image["labels"] == {"a": "b", gce.USED_LABEL: "3000"}
     assert ("insert_image", "orbit-task-2", builder.zone, builder.name) in api.changes
     assert ["systemctl", "poweroff", "--no-block"] in guest.commands
     assert not api.instances and not api.disks
@@ -1337,6 +1436,7 @@ async def test_a_kept_sandbox_is_listed_attached_and_destroyed_by_its_handle(
     allocation = ResourceAllocation(
         cpus=2,
         memory_mb=4096,
+        storage_mb=sandbox.allocation.storage_mb,
         sudo=False,
         network_mode=NetworkMode.BLOCK,
         provider="gce",
@@ -1398,7 +1498,7 @@ async def test_without_a_project_only_this_hosts_snapshots_are_listed(tmp_path: 
 async def test_profiles_offer_windows_only_the_gpus_it_draws_on(provider: GceProvider) -> None:
     linux, windows = await provider.profiles()
     assert linux.os is OperatingSystem.LINUX and windows.os is OperatingSystem.WINDOWS
-    assert linux.snapshot and linux.volumes and linux.storage_limit and linux.max_saves is None
+    assert linux.snapshot and linux.volumes and linux.max_saves is None
     assert frozenset(NetworkMode) == linux.network_modes == windows.network_modes
     assert [model.name for model in windows.gpu_models] == ["Tesla T4", "NVIDIA L4"]
     assert len(linux.gpu_models) > len(windows.gpu_models)

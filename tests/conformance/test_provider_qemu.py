@@ -27,6 +27,7 @@ from orbit.core.sandbox import Identity, ImageRef, Sandbox, SandboxRequest
 from orbit.core.taskspec import NetworkMode, NetworkPolicy, Resources
 from orbit.core.testkit import ProviderConformance
 from orbit.run.framework import framework_identity
+from orbit.run.guestd.protocol import READY_MARGIN_MB
 from orbit.run.images import resolve_vm_image
 from orbit.run.providers.docker import DockerProvider
 from orbit.run.providers.qemu import QemuProvider
@@ -98,6 +99,25 @@ class TestQemuProvider(ProviderConformance):
         async with await self.provider.create(request) as fresh:
             assert time.monotonic() - started < 60
             assert not (await fresh.exec(["test", "-e", "/home/user/overlay-marker"])).ok
+
+    @pytest.mark.asyncio
+    async def test_the_agent_has_its_storage_free_on_a_disk_made_for_it(self) -> None:
+        """The overlay is made once for the image and the room, the guest's root extended over
+        it, and the agent has the room and the margin for what the guest writes as it starts
+        free, Orbit's reserve holding the rest."""
+        resources = Resources(cpus=2, memory_mb=4096, storage_mb=4096)
+        async with await self.provider.create(await self.request(resources=resources)) as vm:
+            assert 4096 + READY_MARGIN_MB <= vm.allocation.storage_mb <= 4096 + READY_MARGIN_MB + 1
+            fill = (
+                "cd /home/user && avail=$(df -B1M --output=avail / | tail -1) && "
+                "fallocate -l $((avail - 64))M fill.a && "
+                "dd if=/dev/zero of=fill.b bs=1M 2>&1 | grep -o 'No space left on device'; "
+                "du -cm fill.a fill.b | tail -1"
+            )
+            result = await vm.exec(["sh", "-c", fill], identity=Identity.AGENT)
+            assert "No space left on device" in result.stdout, result.stdout
+            assert int(result.stdout.split()[-2]) >= 4096 - 16, result.stdout
+            assert (await vm.exec(["rm", "-f", "/home/user/fill.a", "/home/user/fill.b"])).ok
 
     @pytest.mark.asyncio
     async def test_retained_vm_stays_running_until_explicit_destroy(self) -> None:

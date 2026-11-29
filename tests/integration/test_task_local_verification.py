@@ -128,7 +128,7 @@ async def test_separate_verifier_reuses_solver_prepared_kind(
                     "resources": {
                         "cpus": 1,
                         "memory_mb": 512,
-                        "storage_mb": None,
+                        "storage_mb": 16384,
                         "gpus": 0,
                     },
                 }
@@ -158,7 +158,7 @@ async def test_external_separate_verifier_uses_matching_provider(
                     "resources": {
                         "cpus": 1,
                         "memory_mb": 512,
-                        "storage_mb": None,
+                        "storage_mb": 16384,
                         "gpus": 0,
                     },
                 }
@@ -187,7 +187,7 @@ async def test_local_separate_verifier_builds_a_container(
                     "resources": {
                         "cpus": 1,
                         "memory_mb": 512,
-                        "storage_mb": None,
+                        "storage_mb": 16384,
                         "gpus": 0,
                     },
                 }

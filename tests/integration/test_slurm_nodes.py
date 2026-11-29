@@ -417,19 +417,14 @@ $launch
 wait "$peer"
 """
 VERIFY = """\
-import json, os
+import json
 from orbit_verify import write
 
+# The agent's output, the artifact the verifier got a copy of.
 metrics = json.load(open("/workspace/out/metrics.json"))
 ok = metrics["nodes"] == 2 and metrics["last"] < metrics["first"] / 2
 ok = ok and metrics["nccl_net"] == "IB"
-# The agent's shared directory, as it left it, which the verifier only reads.
-try:
-    open("/shared/verifier-was-here", "w")
-    shared = "writable"
-except OSError:
-    shared = "read-only" if os.path.exists("/shared/train.py") else "missing"
-write({"reward": 1.0 if ok and shared == "read-only" else 0.0, "shared": shared, **metrics})
+write({"reward": 1.0 if ok else 0.0, **metrics})
 """
 DOCKERFILE = """\
 FROM docker.io/pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime
@@ -450,7 +445,7 @@ async def test_a_task_trains_on_two_nodes_and_a_separate_verifier_checks_its_wor
 ) -> None:
     """`torchrun` on two nodes of every GPU each, over InfiniBand, which the nodes must have,
     started by the agent alone with the agent's network sealed, and checked by a separate
-    verifier of one node that sees the agent's output."""
+    verifier of one node, which gets a copy of the agent's output."""
     part = _partition(provider, gpus=True)
     root = scaffold_task(tmp_path / "train-two-nodes")
     (root / "environment" / "Dockerfile").write_text(DOCKERFILE)

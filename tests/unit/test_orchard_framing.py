@@ -10,7 +10,7 @@ import pytest
 
 from orbit.core.errors import ProviderStartError
 from orbit.core.sandbox import DesktopResolution, ImageKind, PreparedTaskImage
-from orbit.run.framework import MACOS_FRAMER
+from orbit.run.framework import MACOS_FRAMER, MACOS_PYTHON
 from orbit.run.providers.orchard import client as orchard_client
 from orbit.run.providers.orchard import framing as orchard_framing
 from orbit.run.providers.orchard.client import LocalOrchard, OrchardExecResult, OwnedVM
@@ -47,10 +47,13 @@ SETTLED = PENDING.replace(
 
 
 class Controller:
-    """The local Orchard while the framed disk boots once: who is signed in, and BTM."""
+    """The local Orchard while the framed disk boots once: who is signed in, BTM, and what
+    its disk holds."""
 
-    def __init__(self, *, consoles=("admin",), dumps=(SETTLED,)):
+    def __init__(self, *, consoles=("admin",), dumps=(SETTLED,), disk=b""):
         self.consoles, self.dumps = list(consoles), list(dumps)
+        #: What the disk measurement prints: a 50 GB disk with 16 GB free by default.
+        self.disk = disk or json.dumps({"disk": 50 * 10**9, "free": 16 * 10**9}).encode()
         self.vm: dict | None = None
         self.created: list[dict] = []
         self.deleted: list[str] = []
@@ -93,6 +96,19 @@ class Controller:
             return OrchardExecResult(0, LABEL.encode() + b"\n", b"")
         if orchard_framing._DISMISS_NOTICES in argv or argv[2:] == orchard_framing.FORGET_DISPLAYS:
             return OrchardExecResult(0, b"", b"")
+        if orchard_framing.DISK_SPACE in argv:
+            # Grown to its disk first, as root.
+            assert argv == [
+                "sudo",
+                "-n",
+                MACOS_PYTHON,
+                "-I",
+                "-S",
+                "-c",
+                orchard_framing.DISK_SPACE,
+                "grow",
+            ]
+            return OrchardExecResult(0, self.disk, b"")
         assert argv == ["sudo", "-n", "/usr/bin/sfltool", "dumpbtm"]
         dump = self.dumps.pop(0) if len(self.dumps) > 1 else self.dumps[0]
         return OrchardExecResult(0, dump.encode(), b"")
@@ -109,6 +125,9 @@ class Local:
 
     def client(self) -> Controller:
         return self.controller
+
+    def disk_bytes(self, name: str) -> int:
+        return 50 * 10**9  # Cirrus Labs' Tahoe base
 
     async def tart(self, *args, timeout_sec=600):
         self.tarts.append(args)
@@ -160,11 +179,17 @@ async def test_an_image_is_framed_offline_booted_once_and_then_reused():
     assert local.framed == [(clone[3], "admin", framed.identity)]
     (vm,) = controller.created
     assert vm["image"] == clone[3]
+    # Grown for a Sandbox of the default storage_mb on whatever the image holds of its 50 GB:
+    # 50 GB, 16 GiB, the reserve and 8 GiB take 76.0 GB of Tart's 77.
+    assert vm["diskSize"] == 77
     assert local.saved == [(vm["name"], framed.name)]
+    # What its disk then holds is measured last, as the guest reads its APFS container.
+    assert orchard_framing.DISK_SPACE in controller.execs[-1]
+    assert framed.held_bytes == 34 * 10**9
     # The display mode the first login saved is forgotten, so each VM starts at its own.
-    assert controller.execs[-1] == ["sudo", "-n", *orchard_framing.FORGET_DISPLAYS]
+    assert controller.execs[-2] == ["sudo", "-n", *orchard_framing.FORGET_DISPLAYS]
     # What the first login delivered to Notification Center is dismissed, as the account.
-    assert controller.execs[-2] == [
+    assert controller.execs[-3] == [
         "sudo",
         "-n",
         "-u",
@@ -224,7 +249,9 @@ async def test_a_clone_whose_display_cannot_be_set_is_deleted():
             return ""
 
     local = Refusing(Controller())
-    framed = orchard_framing.FramedImage("orbit-framed-x", "sha256:" + "0" * 64, "/Users/a", 501)
+    framed = orchard_framing.FramedImage(
+        "orbit-framed-x", "sha256:" + "0" * 64, "/Users/a", 501, 34 * 10**9
+    )
     with pytest.raises(ProviderStartError, match="tart set failed"):
         await orchard_framing.at_resolution(local, framed, DesktopResolution())
     assert local.tarts[-1] == ("delete", local.tarts[0][2])
@@ -286,6 +313,22 @@ async def test_a_first_login_that_never_settles_keeps_nothing(monkeypatch):
     assert controller.deleted and not local.saved and local.tarts[-1][0] == "delete"
 
 
+@pytest.mark.parametrize(
+    ("printed", "detail"),
+    [
+        (b"", "did not report its disk"),
+        (b'{"disk": 50000000000}', "did not report its disk"),
+        (b'{"disk": 50000000000, "free": 60000000000}', "invalid disk"),
+    ],
+)
+async def test_a_first_login_whose_disk_cannot_be_read_keeps_nothing(printed, detail):
+    controller = Controller(disk=printed or b"no plist")
+    local = Local(controller)
+    with pytest.raises(ProviderStartError, match=detail):
+        await orchard_framing.frame_image(local, IMAGE, user="admin")
+    assert controller.deleted and not local.saved
+
+
 async def test_a_failed_framer_deletes_the_clone_and_keeps_nothing():
     local = Local(Controller(), frame_error=ProviderStartError("Orbit: no Data volume"))
     with pytest.raises(ProviderStartError, match="no Data volume"):
@@ -309,6 +352,17 @@ async def test_a_failed_framer_deletes_the_clone_and_keeps_nothing():
 )
 def test_pending_notices_reads_the_accounts_records(dump, labels, pending):
     assert orchard_framing.pending_notices(dump, 501, labels) is pending
+
+
+def test_an_images_disk_is_read_from_its_tart_vm(tmp_path):
+    local = LocalOrchard("https://localhost:1", "secret", tmp_path, tmp_path / "tart", tmp_path)
+    disk = tmp_path / "vms" / "orbit-framed-x" / "disk.img"
+    disk.parent.mkdir(parents=True)
+    with disk.open("wb") as sparse:
+        sparse.truncate(51 * 10**9)
+    assert local.disk_bytes("orbit-framed-x") == 51 * 10**9
+    with pytest.raises(ProviderStartError, match="cannot read the disk of the local image"):
+        local.disk_bytes("orbit-framed-gone")
 
 
 async def test_a_stopped_vm_is_saved_by_cloning_its_tart_vm(tmp_path):

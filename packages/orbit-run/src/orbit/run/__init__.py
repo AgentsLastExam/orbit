@@ -7,7 +7,7 @@ ledger and the command line interface.
 
 __all__ = ["HELPER_RUNTIME", "IMAGE_REGISTRY", "__version__", "orbit_image"]
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 #: Where Orbit publishes its images, each version once and never overwritten, but the gVisor
 #: runtime, which is published again as its build id changes.

@@ -39,6 +39,7 @@ from orbit.run.sources import cache_root
 __all__ = [
     "BUILD_VM_CPUS",
     "BUILD_VM_MEMORY_MB",
+    "BUILD_VM_STORAGE_MB",
     "acquire_lock",
     "base_layer",
     "chain_identity",
@@ -65,10 +66,12 @@ __all__ = [
     "valid_qcow2",
 ]
 
-#: The machine a Task's VM image is built in, whatever Provider boots it; its disk follows
-#: the Task's storage.
+#: The machine a Task's VM image is built in, whatever Provider boots it, and what its build
+#: may write: the room a build needs, whatever the Task's storage_mb, which sizes a Sandbox's
+#: disk as it starts instead.
 BUILD_VM_CPUS = 2
 BUILD_VM_MEMORY_MB = 4096
+BUILD_VM_STORAGE_MB = 65536
 #: A VM disk in a registry is an OCI artifact of this type. Its layers are the standalone
 #: qcow2 file cut into consecutive chunks, each compressed alone with zstd, so no layer
 #: nears a registry's layer limit, a pull reads several chunks at once and resumes chunk
@@ -558,11 +561,16 @@ def chain_identity(parent: str, digest: str) -> str:
     return "sha256:" + hashlib.sha256(f"{parent} {digest}".encode()).hexdigest()
 
 
-async def record_layer(disk: Path, parent: str) -> str:
-    """Record ``disk`` as a layer on the one whose identity is ``parent``; its identity."""
+async def record_layer(disk: Path, parent: str, *, used_mb: int | None = None) -> str:
+    """Record ``disk`` as a layer on the one whose identity is ``parent``, and, of a layer a
+    VM saved, ``used_mb``, what its root held, by which a disk made over it is sized; its
+    identity."""
     digest = await asyncio.to_thread(_local_disk_identity, disk)
     identity = chain_identity(parent, digest)
-    _write_record(disk, {"parent": parent, "digest": digest, "identity": identity})
+    record: dict[str, object] = {"parent": parent, "digest": digest, "identity": identity}
+    if used_mb is not None:
+        record["used_mb"] = used_mb
+    _write_record(disk, record)
     return identity
 
 

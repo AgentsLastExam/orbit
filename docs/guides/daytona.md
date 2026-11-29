@@ -105,8 +105,8 @@ is refused before a sandbox is made.
 ## Limits to know
 
 - **Resources are whole GiB.** A Task with `memory_mb = 1536` is not rounded: Daytona does
-  not serve it. Without `storage_mb`, Daytona gives its default disk: 3 GiB, or 512 GiB
-  with a GPU.
+  not serve it. Its disk is `storage_mb`, Orbit's 256 MiB and 64 MiB rounded up to whole
+  GiB, at most 500 GiB.
 - **Quotas.** A create Daytona rate-limits waits for up to five minutes; a quota or
   capacity refusal fails the episode with Daytona's message.
 - **Cold start.** The first episode of an image pushes it to Daytona, which is minutes for

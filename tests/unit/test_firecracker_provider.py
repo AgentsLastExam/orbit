@@ -11,6 +11,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
+import subprocess
 import tarfile
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -18,7 +20,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from orbit.core.capability import Arch
-from orbit.core.errors import ProviderCapabilityError, TaskError
+from orbit.core.errors import ProviderCapabilityError, ProviderStartError
 from orbit.core.sandbox import (
     SANDBOX_GATEWAY_PORT,
     DesktopResolution,
@@ -29,6 +31,7 @@ from orbit.core.sandbox import (
     SandboxRequest,
 )
 from orbit.core.taskspec import (
+    DEFAULT_STORAGE_MB,
     ContainerFeature,
     ImageKind,
     NetworkMode,
@@ -36,15 +39,14 @@ from orbit.core.taskspec import (
     OperatingSystem,
     Resources,
 )
+from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.providers.firecracker import guest_init
 from orbit.run.providers.firecracker.provider import (
-    DEFAULT_STORAGE_MB,
     GUEST_TAP,
     HOST_IP,
     MAX_LAYERS,
     SNAPSHOT_PREFIX,
     SNAPSHOT_RECORD,
-    STORAGE_OVERHEAD_MB,
     WRITTEN_LABEL,
     FirecrackerProvider,
     FirecrackerSandbox,
@@ -53,10 +55,19 @@ from orbit.run.providers.firecracker.provider import (
     _sparse_digest,
     _vm_config,
 )
+from orbit.run.providers.storage import disk_mb
 
 pytestmark = pytest.mark.unit
 
 DIGEST = "sha256:" + "1" * 64
+RUNNER_ENTRYPOINT = (
+    Path(__file__).resolve().parents[2] / "images/runtimes/firecracker-runner/entrypoint.sh"
+)
+#: e2fsprogs lives in sbin, which an account's PATH may leave out.
+E2FS_PATH = os.pathsep.join([os.environ.get("PATH", ""), "/usr/sbin", "/sbin"])
+needs_e2fsprogs = pytest.mark.skipif(
+    shutil.which("mke2fs", path=E2FS_PATH) is None, reason="needs e2fsprogs"
+)
 
 
 def request(**overrides: object) -> SandboxRequest:
@@ -129,6 +140,7 @@ def sandbox(
         allocation=ResourceAllocation(
             cpus=2,
             memory_mb=2048,
+            storage_mb=16384,
             sudo=False,
             network_mode=req.network.mode,
             provider="firecracker",
@@ -442,71 +454,118 @@ async def test_a_sandbox_that_would_save_past_the_layer_limit_is_refused_up_fron
     assert recorder.calls == []
 
 
+def _disk_mb(call: tuple[str, ...]) -> int:
+    return int(next(arg for arg in call if arg.startswith("RW_DISK_MB=")).split("=")[1])
+
+
 @pytest.mark.asyncio
 async def test_a_snapshot_boot_has_room_for_its_storage_beyond_what_the_snapshot_holds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Its writable disk leaves storage_mb less what the snapshot holds, as a disk of
-    storage_mb holding the snapshot would; without storage_mb, the usual default."""
+    """Its writable disk has room for storage_mb less what the snapshot holds, as a disk of
+    storage_mb holding the snapshot would, and for Orbit's reserve; without storage_mb, the
+    default every Provider gives. One the snapshot fills has room for the reserve alone."""
     recorder = _Recorder()
     monkeypatch.setattr("orbit.run.providers.firecracker.provider._run", recorder)
     provider = FirecrackerProvider(snapshot_dir=tmp_path / "snapshots")
     sized = request(resources=Resources(cpus=2, memory_mb=2048, storage_mb=4096))
-    for req, written in ((sized, 700), (sized, 0), (request(), 700)):
+    for req, written in ((sized, 700), (sized, 0), (request(), 700), (sized, 5000)):
         await provider._boot(
             "orbit-fc-x", req, tmp_path, tmp_path / "rootfs.ext4", (), 4100, written_mb=written
         )
-    disks = [next(arg for arg in call if arg.startswith("RW_DISK_MB=")) for call in recorder.calls]
-    assert disks == [
-        f"RW_DISK_MB={4096 - 700 + STORAGE_OVERHEAD_MB}",
-        f"RW_DISK_MB={4096 + STORAGE_OVERHEAD_MB}",
-        f"RW_DISK_MB={DEFAULT_STORAGE_MB + STORAGE_OVERHEAD_MB}",
-    ]
+    rooms = [4096 - 700, 4096, DEFAULT_STORAGE_MB - 700, 0]
+    assert [_disk_mb(call) for call in recorder.calls] == [disk_mb(0, room) for room in rooms]
+    assert not any(arg.startswith("RW_FREE_MB=") for call in recorder.calls for arg in call)
     # The runner carries what its snapshot holds, for a later Run that drives it again.
     labels = [next(arg for arg in call if arg.startswith(WRITTEN_LABEL)) for call in recorder.calls]
-    assert labels == [f"{WRITTEN_LABEL}=700", f"{WRITTEN_LABEL}=0", f"{WRITTEN_LABEL}=700"]
+    assert labels == [f"{WRITTEN_LABEL}={mb}" for mb in (700, 0, 700, 5000)]
+
+
+@needs_e2fsprogs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room", [0, 200, 1536, DEFAULT_STORAGE_MB, 1 << 18, 1 << 20])
+async def test_the_runners_sparse_disk_holds_the_room_and_orbits_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, room: int
+) -> None:
+    """The disk the runner makes at the size the Provider passes has the room and Orbit's
+    reserve free as `df` will show it, with more to spare for what Orbit writes as it starts,
+    keeps no blocks for root, and takes almost nothing of the Host until the guest writes:
+    from a snapshot that fills its storage_mb to 1 TiB."""
+    recorder = _Recorder()
+    monkeypatch.setattr("orbit.run.providers.firecracker.provider._run", recorder)
+    sized = request(resources=Resources(cpus=2, memory_mb=2048, storage_mb=max(room, 1)))
+    await FirecrackerProvider()._boot(
+        "orbit-fc-x", sized, tmp_path, tmp_path / "rootfs.ext4", (), 4100,
+        written_mb=max(room, 1) - room,
+    )  # fmt: skip
+    (call,) = recorder.calls
+    seed = tmp_path / "seed"
+    (seed / "orbit").mkdir(parents=True)
+    (seed / "orbit/sandbox.json").write_text("{}")
+    disk = tmp_path / "rw.ext4"
+    try:
+        made = subprocess.run(
+            ["bash", "-c", 'source "$1"; shift; make_rw_disk "$@"', "bash",
+             str(RUNNER_ENTRYPOINT), str(disk), str(_disk_mb(call)), str(seed)],
+            env={**os.environ, "PATH": E2FS_PATH}, capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        assert made.returncode == 0, made.stderr
+        listing = subprocess.run(
+            ["tune2fs", "-l", str(disk)],
+            env={**os.environ, "PATH": E2FS_PATH}, capture_output=True, text=True, check=True,
+        ).stdout  # fmt: skip
+        ext4 = {
+            key.strip(): value.strip()
+            for key, value in (line.split(":", 1) for line in listing.splitlines() if ":" in line)
+        }
+        assert int(ext4["Reserved block count"]) == 0
+        block, blocks = int(ext4["Block size"]), int(ext4["Block count"])
+        # Linux's ext4 holds 2 % of the blocks, 4096 at most, back from every writer.
+        free = (int(ext4["Free blocks"]) - min(blocks // 50, 4096)) * block
+        assert free >= (room + RESERVE_MB + 128) << 20
+        assert disk.stat().st_blocks * 512 < 32 << 20
+    finally:
+        disk.unlink(missing_ok=True)
 
 
 @pytest.mark.asyncio
-async def test_a_snapshot_that_fills_the_storage_asked_for_is_refused_before_it_boots(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_a_runner_that_stopped_before_its_network_is_wired_says_why(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A disk of storage_mb holding the snapshot would be full: the Task asks for too little,
-    which is the Task's error, as Docker's watch finds it, before anything starts."""
-    _snapshot(tmp_path)
-    recorder = _Recorder()
-    monkeypatch.setattr("orbit.run.providers.firecracker.provider._run", recorder)
-    provider = FirecrackerProvider(snapshot_dir=tmp_path / "snapshots")
+    """One that could not make its writable disk stops at once; its log says why."""
+    log = "mke2fs: Could not allocate block in ext2 filesystem while populating file system"
 
-    async def nothing(*_: object, **__: object) -> None:
-        return None
+    async def fake(*argv: str, timeout: float = 120) -> tuple[int, str, str]:
+        return (0, "", log) if argv[:2] == ("docker", "logs") else (1, "", "")
 
-    monkeypatch.setattr(provider, "accepts", nothing)
-    monkeypatch.setattr(provider, "preflight", nothing)
-    full = request(
-        snapshot=f"{SNAPSHOT_PREFIX}e1-abc",
-        resources=Resources(cpus=2, memory_mb=2048, storage_mb=700),
-    )
-    with pytest.raises(TaskError, match=r"holds 700 MB .* storage_mb of 700 MB"):
-        await provider.create(full)
-    assert recorder.calls == []
+    monkeypatch.setattr("orbit.run.providers.firecracker.provider._run", fake)
+    with pytest.raises(ProviderStartError, match=f"could not find the Host from the runner: {log}"):
+        await FirecrackerProvider()._wire_network("orbit-fc-x", request())
 
 
 @pytest.mark.asyncio
 async def test_the_storage_a_microvm_has_counts_what_its_snapshot_holds() -> None:
-    """Its root's capacity over what the snapshot holds; one short of what the Task asks for
-    names both."""
+    """What the agent can write is what the Task asks for less what the snapshot holds,
+    exactly: its root must have room for that and Orbit's reserve, which holds the rest; one
+    short names both."""
 
     class Root:
+        def __init__(self) -> None:
+            self.reserved: list[int] = []
+
         async def disk_usage(self, path: str) -> tuple[int, int, int]:
-            return 3000 << 20, 0, 3000 << 20
+            return 3100 << 20, 100 << 20, 3000 << 20
+
+        async def reserve(self, free_mb: int) -> int:
+            self.reserved.append(free_mb)
+            return free_mb
 
     provider = FirecrackerProvider()
-    assert await provider._root_capacity_mb(Root(), 3700, 700) == 3700  # type: ignore[arg-type]
-    with pytest.raises(
-        ProviderCapabilityError, match="holds 3700 MB, 700 MB of it its snapshot's,"
-    ):
-        await provider._root_capacity_mb(Root(), 4096, 700)  # type: ignore[arg-type]
+    root = Root()
+    assert await provider._root_free_mb(root, 3400, 700) == 2700  # type: ignore[arg-type]
+    assert root.reserved == [2700]
+    with pytest.raises(ProviderStartError, match="has 3000 MB free and its snapshot holds 700 MB"):
+        await provider._root_free_mb(root, 3700, 700)  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio

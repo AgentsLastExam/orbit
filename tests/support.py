@@ -667,6 +667,7 @@ class MemorySandbox(Sandbox):
             allocation=ResourceAllocation(
                 cpus=request.resources.cpus,
                 memory_mb=request.resources.memory_mb,
+                storage_mb=request.resources.storage_mb,
                 sudo=request.sudo,
                 network_mode=request.network.mode,
                 provider=provider.id,

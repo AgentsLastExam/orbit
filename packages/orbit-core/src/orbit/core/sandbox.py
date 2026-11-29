@@ -452,7 +452,11 @@ class ResourceAllocation(BaseModel):
 
     cpus: int = Field(ge=1)
     memory_mb: int = Field(ge=1)
-    storage_mb: int | None = Field(default=None, ge=1)
+    storage_mb: int = Field(ge=0)
+    """What the agent can write in the Sandbox over its image, in MiB, as it found it ready:
+    its disk's free space, none on one booted from a snapshot that filled it, or, where a
+    Provider measures rather than limits, what its ``storage_mb`` leaves beside what the
+    snapshot it booted from holds."""
     gpu: GpuAllocation | None = None
     sudo: bool
     network_mode: NetworkMode

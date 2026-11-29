@@ -30,11 +30,15 @@ class _FakeDocker:
         self.counted = 0
 
     def copies(self) -> list[tuple[str, str]]:
-        return [
-            (call[call.index("-v") + 1].split(":")[0], call[call.index("-v", 8) + 1].split(":")[0])
-            for call in self.calls
-            if call[:2] == ("run", "--rm") and "sh" in call
-        ]
+        """Each copy's source and target volume, in order."""
+        found = []
+        for call in self.calls:
+            if call[:2] == ("run", "--rm") and "sh" in call:
+                source, target = (
+                    call[i + 1].split(":")[0] for i, a in enumerate(call) if a == "-v"
+                )
+                found.append((source, target))
+        return found
 
     async def __call__(self, *argv: str, timeout: float = 0) -> tuple[int, str, str]:
         assert argv[0] == "docker"

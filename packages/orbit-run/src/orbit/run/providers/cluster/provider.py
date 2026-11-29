@@ -2,8 +2,8 @@
 node shares Orbit's cache with every compute node.
 
 On the login node the Provider sizes an episode's job (:meth:`ClusterProvider.episode_job`)
-for its solver and, one at a time, every verifier booted from its snapshots or viewing its
-volumes, and prepares the episode's images on the cluster ([`images`](images.py)). In the
+for its solver and, one at a time, every verifier booted from its snapshots and a separate
+one, and prepares the episode's images on the cluster ([`images`](images.py)). In the
 job, Orbit runs the episode whole, and the Provider holds the job itself as the allocation
 of every one of its Sandboxes (:class:`~orbit.run.providers.cluster.job.CurrentAllocation`):
 each starts in the job from its nodes' own stores, so a snapshot is never copied
@@ -11,12 +11,20 @@ for its episode. A snapshot the job would not last a Sandbox booted from it is w
 below the cache, and the episode goes on in its next job, which boots from that
 (:class:`~orbit.core.errors.SandboxHandOff`).
 
+Each node's root is gVisor's own overlay of the size its Task's ``storage_mb`` leaves it,
+less what the snapshot it boots from holds there: the Sandbox finds that much free, and a
+write past it fails with ENOSPC. Its volume candidates stay on that root, as the Provider
+mounts no volumes, so a separate verifier gets a copy of each artifact. A container engine's
+storage alone is beside it, outside ``storage_mb``, as gVisor mounts no overlay of an
+engine's over its own: a Podman volume of the node's store, which a snapshot keeps as a
+layer and a Sandbox booted from it gets a copy of.
+
 A Sandbox that spans several nodes runs on the job's first nodes, one container on each:
 node 0 is where commands and files go, and every node gets the same network, its Gateway
 and egress relay, the others on a network of their own, which ssh reaches, and a shared
-directory of the cluster's file system at ``/shared``. A snapshot keeps every node's disk
-and the shared directory: node ``k`` of a Sandbox booted from it starts from its node ``k``,
-and node ``k`` of one viewing its volumes views its node ``k``'s; a verifier sees the shared
+directory of the cluster's file system at ``/shared``, which no node's ``storage_mb``
+holds. A snapshot keeps every node's disk and the shared directory: node ``k`` of a Sandbox
+booted from it starts from its node ``k``; a verifier booted from it sees the shared
 directory as it was, read-only, and any other Sandbox a copy of its own.
 """
 
@@ -67,7 +75,8 @@ from orbit.core.sandbox import (
 from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem, Resources
 from orbit.run import guestd
 from orbit.run.guestd import nodes as ssh
-from orbit.run.providers import memory, relay, storage
+from orbit.run.guestd.protocol import RESERVE_MB
+from orbit.run.providers import memory, relay
 from orbit.run.providers.cluster import images, managers, worker
 from orbit.run.providers.cluster.images import Recipe
 from orbit.run.providers.cluster.job import (
@@ -97,8 +106,8 @@ ENGINE_OVERHEAD_MB = 2048
 ENGINE_CPUS = 1
 #: What a Sandbox's own step holds beside its container: the step's process and conmon.
 STEP_OVERHEAD_MB = 32
-#: Measured: a chain of 200 commits, each booted from the one before, over a one-layer image,
-#: and views of 200 layers. A snapshot whose image or volume stacks more is flattened to one.
+#: Measured: a chain of 200 commits, each booted from the one before, over a one-layer image.
+#: A snapshot whose image stacks more is flattened to one.
 MAX_LAYERS = 200
 #: How long a Sandbox's step may take to start once the job's worker runs.
 START_TIMEOUT_SEC = 900
@@ -146,8 +155,9 @@ def _profiles(
             max_memory_mb=_largest_memory_mb(partition),
             max_nodes=partition.max_nodes,
             container_features=frozenset(common | {feature}),
-            volumes=True,
-            storage_limit=True,
+            # A volume would be a directory of the node's beside gVisor's overlay of the root,
+            # outside what holds the Sandbox to its storage_mb.
+            volumes=False,
             # A job's wall time, less what it keeps to drain.
             max_duration_sec=(config.walltime_minutes - config.drain_minutes) * 60,
         )
@@ -165,7 +175,13 @@ def _runtime(features: Sequence[ContainerFeature]) -> tuple[str, list[str]]:
     else:
         runtime = gvisor.RUNTIME
         caps = ()
-    args = ["--runtime-flag=" + flag.removeprefix("--") for flag in gvisor.ARGUMENTS[runtime]]
+    # Each node's root is gVisor's own overlay of its size, which the worker gives it, rather
+    # than the registered --overlay2=none.
+    args = [
+        "--runtime-flag=" + flag.removeprefix("--")
+        for flag in gvisor.ARGUMENTS[runtime]
+        if not flag.startswith("--overlay2=")
+    ]
     args.extend("--cap-add=" + cap for cap in caps)
     if ContainerFeature.MOUNT in features and "SYS_ADMIN" not in caps:
         args.append("--cap-add=SYS_ADMIN")
@@ -173,28 +189,12 @@ def _runtime(features: Sequence[ContainerFeature]) -> tuple[str, list[str]]:
 
 
 def _engines(resources: Resources) -> tuple[str, ...]:
-    """A Sandbox's container engine's storage, which is volumes of its own."""
+    """Where a Sandbox's container engine keeps its storage, which is beside its root, each
+    path a Podman volume of its own, outside its ``storage_mb``: gVisor mounts no overlay over
+    its own sized one, which Docker's containerd image store needs (AGENTS.md)."""
     if ContainerFeature.NESTED_CONTAINERS in resources.container_features:
         return gvisor.ENGINE_STORAGE
     return ()
-
-
-def _volume_specs(
-    stacks: dict[str, dict[str, object]], engines: Sequence[str], *, viewing: bool
-) -> list[dict[str, object]]:
-    """The volumes of a Sandbox booted from a snapshot with ``stacks``, or ``viewing`` its
-    volumes from a Sandbox of another image: a view of each volume, and a copy of each of
-    ``engines`` the snapshot holds, never a view, as an engine's own layers need their
-    whiteouts; an engine path the snapshot lacks gets a volume of its own."""
-    specs: list[dict[str, object]] = []
-    for path, stack in stacks.items():
-        if not stack["copied"]:
-            specs.append(dict(path=path, kind="view", layers=stack["layers"], root=stack["root"]))
-        elif path in engines and not viewing:
-            specs.append(dict(path=path, kind="copy", layers=stack["layers"], copied=True))
-    held = {str(spec["path"]) for spec in specs}
-    specs.extend(dict(path=path, kind="fresh", copied=True) for path in engines if path not in held)
-    return specs
 
 
 def _size(resources: Resources) -> tuple[int, int, int]:
@@ -204,8 +204,8 @@ def _size(resources: Resources) -> tuple[int, int, int]:
 
 def _capacity(needs: SandboxNeeds, separate: Resources | None = None) -> tuple[int, int, int, int]:
     """The allocation that holds a Sandbox and, one at a time, each verifier booted from its
-    snapshot and the ``separate`` verifier that mounts views of its volumes: each node's
-    CPUs, step memory and GPUs, and its nodes."""
+    snapshot and the ``separate`` verifier: each node's CPUs, step memory and GPUs, and its
+    nodes."""
     sizes = [(*_size(needs.resources), needs.resources.nodes)]
     verifier = needs.verifier
     while verifier is not None:
@@ -261,25 +261,25 @@ class _Snapshot:
     episode_id: str
     roles: tuple[Literal["solver", "verifier"], ...]
     reason: str
-    stacks: tuple[dict[str, dict[str, object]], ...] = ()
-    """For each node, each volume's layers in its store, topmost first, its root's owner and
-    mode, and whether it is an engine's storage, by path."""
+    engines: tuple[dict[str, str], ...] = ()
+    """For each node, the layer of the node's store that holds its container engine's
+    storage, by path."""
     archives: tuple[str, ...] = ()
     """Below the cache, each node's, once it was written out for a later job to boot from."""
     written: tuple[int, ...] = ()
-    """What each node held over its image as it was saved, in bytes, its volumes' too, which
-    the ``storage_mb`` of a Sandbox booted from it counts."""
+    """What each node held over the Task's image as it was saved, in bytes, as its disk
+    showed it, over what the snapshot it booted from held there: what the ``storage_mb`` of a
+    Sandbox booted from it counts there."""
     shared: str | None = None
     """The Sandbox's shared directory, below the cache, which no one changes any more."""
 
     def layers_of(self, rank: int) -> set[str]:
-        """The layers of node ``rank``'s volumes, which its node's store holds."""
-        stacks = self.stacks[rank] if rank < len(self.stacks) else {}
-        return {str(layer) for stack in stacks.values() for layer in stack["layers"]}
+        """The layers of node ``rank``'s container engine, which its node's store holds."""
+        return set(self.engines[rank].values()) if rank < len(self.engines) else set()
 
     @property
     def layers(self) -> set[str]:
-        return {layer for rank in range(len(self.stacks)) for layer in self.layers_of(rank)}
+        return {layer for rank in range(len(self.engines)) for layer in self.layers_of(rank)}
 
 
 @dataclass(eq=False)
@@ -300,8 +300,6 @@ class _Chain:
     images: set[str] = field(default_factory=set)
     """The images loaded since on every node, a separate verifier's, by the ID Podman gives
     them."""
-    viewing: dict[str, set[str]] = field(default_factory=dict)
-    """The layers each running Sandbox's views stack, which stay while it runs."""
     deadline: datetime | None = None
     """When Orbit must begin to save what runs here, before the job's wall time ends it,
     which leaves the drain to save it and write it out."""
@@ -444,7 +442,7 @@ class ClusterSandbox(TunneledSandbox):
         allocation: ResourceAllocation,
         home: str,
         gateway: str | None,
-        volumes: tuple[str, ...],
+        carried: Sequence[int] = (),
         variables: Sequence[dict[str, str]] = (),
     ) -> None:
         super().__init__(
@@ -475,7 +473,8 @@ class ClusterSandbox(TunneledSandbox):
         self._node_variables = tuple(variables)
         if variables:
             self._variables = variables[0]
-        self.volumes = volumes
+        #: What the snapshot it booted from held over the Task's image on each node, in bytes.
+        self.carried = tuple(carried) + (0,) * (len(nodes) - len(carried))
         #: The nodes' ssh keys (``guestd/nodes.py``), new for each Sandbox of several.
         self.keys: dict[str, list[str]] = {}
         #: Its shared directory, below the cache.
@@ -547,9 +546,16 @@ class ClusterSandbox(TunneledSandbox):
         self, *, roles: tuple[Literal["solver", "verifier"], ...], reason: str
     ) -> RetainedSandbox:
         """Stop the Sandbox and commit each node's disk to its node's store, which keeps it for
-        the Sandboxes its episode boots from it, with its volumes' layers. A snapshot its Run
-        keeps after the episode is written to the cluster's shared file system too, as the
-        job ends then."""
+        the Sandboxes its episode boots from it. A snapshot its Run keeps after the episode is
+        written to the cluster's shared file system too, as the job ends then."""
+        # What each node holds over the Task's image: what its disk shows used, over what the
+        # snapshot it booted from held there, once Orbit's reserve, which no layer keeps, is
+        # gone.
+        written = []
+        for client, carried in zip(self._clients, self.carried, strict=True):
+            await client.release_reserve()
+            _, used, _ = await client.disk_usage("/")
+            written.append(carried + used)
         # The relay and the guest's sessions end before the container stops.
         for client in self._clients:
             await relay.stop(client, self.request)
@@ -558,13 +564,13 @@ class ClusterSandbox(TunneledSandbox):
         saved = await self.chain.job.save(self.steps.index, nodes=len(self.nodes))
         snapshot = _Snapshot(
             index=self.steps.index,
-            images=tuple(image for image, _, _ in saved),
+            images=tuple(image for image, _ in saved),
+            engines=tuple(engines for _, engines in saved),
             prepared_identity=self.request.prepared_image.prepared_identity,
             episode_id=self.request.episode_id,
             roles=roles,
             reason=reason,
-            stacks=tuple(stacks for _, stacks, _ in saved),
-            written=tuple(written for _, _, written in saved),
+            written=tuple(written),
             shared=self.shared,
         )
         handle = _handle(self.chain.job, self.steps.index)
@@ -674,8 +680,8 @@ class ClusterProvider(Provider):
         """The job an episode runs in: on the first queue that serves it, of as many nodes as
         the most its solver or a verifier spans, each with room for the largest of them, one
         at a time, the solver, every verifier booted from its snapshots and the ``separate``
-        verifier that views its volumes, beside the worker and Orbit's own process; None
-        where no queue serves it."""
+        verifier, beside the worker and Orbit's own process; None where no queue serves
+        it."""
         part = self._partition(needs, separate=separate)
         if part is None:
             return None
@@ -757,19 +763,20 @@ class ClusterProvider(Provider):
                 "which runs one episode whole: Orbit submits them from the login node"
             )
         await self.accepts(request)
+        if request.volumes_from is not None:
+            raise ProviderCapabilityError(f"{self.name} mounts no volumes, nor views of them")
         if self.chain is not None:
             self.chain.job.ensure_running()
         engines = _engines(request.resources)
         count = request.resources.nodes
         # A solver names no duration: it is saved as the deadline comes.
         lasting = request.duration_sec or MIN_LEFT_SEC
-        candidates: tuple[str, ...] = ()
         shared: str | None = None
         written: tuple[int, ...] = ()
-        if request.snapshot is None and request.volumes_from is None:
+        if request.snapshot is None:
             resolved = _resolved(self.config, request.prepared_image, request.user)
             chain = await self._chain(
-                [_seed(request.prepared_image.runtime_ref, resolved.observed_identity, {})]
+                [_seed(request.prepared_image.runtime_ref, resolved.observed_identity)]
             )
             if not chain.lasts(lasting):
                 raise ProviderCapabilityError(self._too_late(chain, lasting))
@@ -779,22 +786,16 @@ class ClusterProvider(Provider):
             except BaseException:
                 chain.running.pop(index, None)
                 raise
-            # A candidate is a volume where the image has a directory, which the step finds.
-            candidates = request.volumes
-            specs = [[dict(path=path, kind="fresh", copied=True) for path in engines]] * count
+            specs = [[dict(path=path) for path in engines]] * count
         else:
-            shared, written = self._snapshot_state(request.snapshot or request.volumes_from)
-            if request.snapshot is None:
-                written = ()
+            shared, written = self._snapshot_state(request.snapshot)
             chain, index, resolved, loaded, specs = await self._boot(request, engines, lasting)
         readonly = shared is not None
         try:
             if shared is None and count > 1:
                 shared, readonly = f"{SHARED}/{chain.job.name}-{index}", False
                 (cache(self.config) / shared).mkdir(mode=0o700, parents=True)
-            elif shared is not None and (
-                request.volumes_from is None and request.role is not SandboxRole.VERIFIER
-            ):
+            elif shared is not None and request.role is not SandboxRole.VERIFIER:
                 # The snapshot's stays as it is, for whatever else boots from it.
                 source, shared, readonly = shared, f"{SHARED}/{chain.job.name}-{index}", False
                 await chain.job.control(
@@ -807,7 +808,6 @@ class ClusterProvider(Provider):
                 resolved,
                 loaded,
                 specs,
-                candidates=candidates,
                 shared=(shared, readonly) if shared is not None else None,
                 written=written,
             )
@@ -845,49 +845,36 @@ class ClusterProvider(Provider):
 
     async def _boot(
         self, request: SandboxRequest, engines: Sequence[str], lasting: float
-    ) -> tuple[_Chain, str, ResolvedImage, list[str], list[list[dict[str, object]]]]:
-        """Where a Sandbox booted from a snapshot, or one of another image that mounts views
-        of a snapshot's volumes, runs: in the job, from the snapshot its stores hold, saved
-        here or loaded from what an earlier job wrote out, loading the Sandbox's image there
-        if it is another's. Node ``k`` boots from the snapshot's node ``k``, or views its
-        volumes; a viewing node the snapshot lacks views none. A snapshot saved here that
-        the job would not last the Sandbox ``lasting`` seconds is written out instead, for
-        the episode's next job (:class:`SandboxHandOff`)."""
-        handle = request.snapshot or request.volumes_from
+    ) -> tuple[_Chain, str, ResolvedImage, list[str], list[list[dict[str, str]]]]:
+        """Where a Sandbox booted from a snapshot runs: in the job, from the snapshot its stores
+        hold, saved here or loaded from what an earlier job wrote out. Node ``k`` boots from
+        the snapshot's node ``k``, and its container engine's storage at each of ``engines``
+        is a copy of what that node's snapshot kept there, if it kept any. A snapshot saved
+        here that the job would not last the Sandbox ``lasting`` seconds is written out
+        instead, for the episode's next job (:class:`SandboxHandOff`)."""
+        handle = request.snapshot
         assert handle is not None
         name, index = _parse(handle, self.name)
         snapshot = self.snapshots.get(handle)
         held = snapshot is not None
         if snapshot is None:
             snapshot = self._written_out(handle, name, index)
-        viewing = request.volumes_from is not None
         count = request.resources.nodes
-        if not viewing and count > len(snapshot.images):
+        if count > len(snapshot.images):
             raise ProviderCapabilityError(
                 f"{handle!r} keeps {len(snapshot.images)} node(s), fewer than the {count} the "
                 "Sandbox booted from it spans"
             )
-        if viewing:
-            resolved = _resolved(self.config, request.prepared_image, request.user)
-        else:
-            if snapshot.prepared_identity != request.prepared_image.prepared_identity:
-                raise ProviderCapabilityError(
-                    f"{handle!r} was not taken from the Task's prepared solver image"
-                )
-            resolved = ResolvedImage(
-                kind=ImageKind.CONTAINER,
-                prepared_identity=snapshot.prepared_identity,
-                observed_identity=snapshot.images[0],
-                observed_ref=snapshot.images[0],
+        if snapshot.prepared_identity != request.prepared_image.prepared_identity:
+            raise ProviderCapabilityError(
+                f"{handle!r} was not taken from the Task's prepared solver image"
             )
-        stacks = snapshot.stacks
-        specs = [
-            _volume_specs(stacks[rank] if rank < len(stacks) else {}, engines, viewing=viewing)
-            for rank in range(count)
-        ]
-        needed = [
-            {str(layer) for spec in each for layer in spec.get("layers", ())} for each in specs
-        ]
+        resolved = ResolvedImage(
+            kind=ImageKind.CONTAINER,
+            prepared_identity=snapshot.prepared_identity,
+            observed_identity=snapshot.images[0],
+            observed_ref=snapshot.images[0],
+        )
         if held:
             chain = self.chain
             assert chain is not None, "the job's stores hold every snapshot booted here"
@@ -901,24 +888,23 @@ class ClusterProvider(Provider):
                 # The job's stores were opened for another Sandbox.
                 await self._import(chain, handle, snapshot)
         if not chain.lasts(lasting):
-            if held and request.snapshot is not None and name == chain.job.name:
+            if held and name == chain.job.name:
                 if not snapshot.archives:
                     await self.write_out(chain, snapshot)
                 raise SandboxHandOff(handle)
             # One an earlier job wrote out would not last a later one either.
             raise ProviderCapabilityError(self._too_late(chain, lasting))
         booted = self._reserve(chain, request.resources)
-        try:
-            loaded = (
-                [await self._load(chain, request.prepared_image)] * count
-                if viewing
-                else list(snapshot.images[:count])
+        specs = []
+        for rank in range(count):
+            kept = snapshot.engines[rank] if rank < len(snapshot.engines) else {}
+            specs.append(
+                [
+                    dict(path=path, **({"copy": kept[path]} if path in kept else {}))
+                    for path in engines
+                ]
             )
-        except BaseException:
-            chain.running.pop(booted, None)
-            raise
-        chain.viewing[booted] = set().union(*needed)
-        return chain, booted, resolved, loaded, specs
+        return chain, booted, resolved, list(snapshot.images[:count]), specs
 
     def _written_out(self, handle: str, name: str, index: str) -> _Snapshot:
         """The snapshot ``handle`` names, as the record an earlier job wrote out says."""
@@ -940,7 +926,7 @@ class ClusterProvider(Provider):
                 episode_id=str(saved["episode"]),
                 roles=tuple(saved["roles"]),
                 reason=str(saved["reason"]),
-                stacks=tuple(dict(each) for each in saved["stacks"]),
+                engines=tuple(dict(each) for each in saved.get("engines") or ()),
                 archives=tuple(_archive(name, index, rank) for rank in range(len(images))),
                 written=tuple(int(each) for each in saved.get("written") or ()),
                 shared=saved.get("shared"),
@@ -952,7 +938,7 @@ class ClusterProvider(Provider):
 
     async def _import(self, chain: _Chain, handle: str, snapshot: _Snapshot) -> None:
         """Load a snapshot an earlier job wrote out into the job's running stores: each node's
-        image and volume layers into the store of the job's node of its number, at once."""
+        image and engine layers into the store of the job's node of its number, at once."""
         ranks = range(min(len(snapshot.images), len(chain.nodes)))
         loaded = await asyncio.gather(
             *(
@@ -998,7 +984,7 @@ class ClusterProvider(Provider):
     ) -> _Chain:
         """The job's allocation, which its first Sandbox opens, each of whose nodes is seeded
         with an image from its archive below the cache: an image prepared for the cluster,
-        or a node of a written-out ``snapshot``, with that node's volume layers; the job's
+        or a node of a written-out ``snapshot``, with that node's engine layers; the job's
         nodes past ``seeds`` take the first's image alone."""
         async with self._opening:
             if self.chain is None:
@@ -1079,20 +1065,20 @@ class ClusterProvider(Provider):
         request: SandboxRequest,
         resolved: ResolvedImage,
         loaded: Sequence[str],
-        volumes: Sequence[list[dict[str, object]]],
+        engines: Sequence[list[dict[str, str]]],
         *,
-        candidates: Sequence[str] = (),
         shared: tuple[str, bool] | None = None,
         written: Sequence[int] = (),
     ) -> ClusterSandbox:
         """Start a Sandbox in ``chain`` on its first nodes, node ``k`` from the image Podman
-        holds there as ``loaded[k]``, with ``volumes[k]`` made in its store, one of its own at
-        each of the volume ``candidates`` that is a directory in the image, the ``shared``
-        directory below the cache, read-only or not, and what the snapshot it boots from held
-        on each node, ``written[k]``."""
+        holds there as ``loaded[k]``, with its container ``engines[k]``'s storage, the
+        ``shared`` directory below the cache, read-only or not, and a root of what its
+        ``storage_mb`` leaves beside what the snapshot it boots from held on that node,
+        ``written[k]``."""
         gateway, listeners, targets = tunnel_plan(request)
         resources = request.resources
         count = resources.nodes
+        rooms = _rooms(resources, written)
         env = dict(request.env)
         env[CONTAINER_VARIABLE] = str(request.desktop_resolution)
         if gateway:
@@ -1104,8 +1090,8 @@ class ClusterProvider(Provider):
             nodes=[
                 dict(
                     image=loaded[rank].removeprefix("sha256:"),
-                    volumes=volumes[rank],
-                    written=written[rank] if rank < len(written) else 0,
+                    root_mb=rooms[rank] + gvisor.ROOT_MARGIN_MB + RESERVE_MB,
+                    engines=engines[rank],
                 )
                 for rank in range(count)
             ],
@@ -1116,20 +1102,13 @@ class ClusterProvider(Provider):
             shm_mb=memory.shm_mb(resources.memory_mb),
             env=env,
             sealed=sealed,
-            candidates=list(candidates),
             max_layers=MAX_LAYERS,
+            # What ends its processes as it is saved, as a Docker leaf's do.
+            python=guestd.PYTHON["linux"],
+            end_processes=gvisor.END_PROCESSES,
         )
         if shared is not None:
-            # A Sandbox that views another's volumes holds none of the shared directory it
-            # sees, as it holds none of theirs.
-            spec["shared"] = dict(
-                path=shared[0],
-                readonly=shared[1],
-                account=request.user,
-                counted=request.volumes_from is None,
-            )
-        if resources.storage_mb is not None:
-            spec["storage"] = storage.measure_schedule(resources.storage_mb, writers=count)
+            spec["shared"] = dict(path=shared[0], readonly=shared[1], account=request.user)
         stack = AsyncExitStack()
         try:
             readies = await chain.job.start(index, spec, nodes=count, timeout=START_TIMEOUT_SEC)
@@ -1182,6 +1161,17 @@ class ClusterProvider(Provider):
                 desktop = await require_resolution(
                     clients[0], request.desktop_resolution, container=True
                 )
+            # Ready, each node's root has at least what the Sandbox may write there free.
+            # What each node's agent may write, exactly: Orbit's reserve holds the rest.
+            free = []
+            for rank, client in enumerate(clients):
+                _, _, available = await client.disk_usage("/")
+                if available >> 20 < rooms[rank] + RESERVE_MB:
+                    raise ProviderStartError(
+                        f"gVisor's overlay of node {rank}'s root has {available >> 20} MiB free, "
+                        f"short of {rooms[rank] + RESERVE_MB} MiB"
+                    )
+                free.append(await client.reserve(rooms[rank]))
             variables = _group_variables(readies)
             if listeners:
                 # Every node reaches the Gateway and the egress proxy, as node 0 does.
@@ -1201,7 +1191,7 @@ class ClusterProvider(Provider):
                 allocation=ResourceAllocation(
                     cpus=resources.cpus,
                     memory_mb=resources.memory_mb,
-                    storage_mb=resources.storage_mb,
+                    storage_mb=min(free),
                     gpu=gpu,
                     sudo=request.sudo,
                     network_mode=request.network.mode,
@@ -1214,10 +1204,7 @@ class ClusterProvider(Provider):
                 ),
                 home=home,
                 gateway=gateway,
-                volumes=(
-                    *readies[0].volumes,
-                    *(str(v["path"]) for v in volumes[0] if not v.get("copied")),
-                ),
+                carried=written,
                 variables=variables,
             )
             sandbox.deadline = chain.deadline
@@ -1242,7 +1229,6 @@ class ClusterProvider(Provider):
             await chain.job.end(index)
         finally:
             chain.running.pop(index, None)
-            chain.viewing.pop(index, None)
 
     async def write_out(self, chain: _Chain, snapshot: _Snapshot) -> tuple[str, ...]:
         """Write a snapshot to the cluster's shared file system, each node's from that node at
@@ -1276,7 +1262,7 @@ class ClusterProvider(Provider):
             episode=snapshot.episode_id,
             roles=list(snapshot.roles),
             reason=snapshot.reason,
-            stacks=list(snapshot.stacks),
+            engines=list(snapshot.engines),
             written=list(snapshot.written),
             shared=snapshot.shared,
         )
@@ -1316,16 +1302,15 @@ class ClusterProvider(Provider):
                 await chain.job.control(
                     "rmi", snapshot.index, nodes=chain.nodes[: len(snapshot.images)]
                 )
-            # Its volumes' layers that no other snapshot and no running view stacks, from
-            # the node that holds each.
+            # Its engine layers that no other snapshot keeps, from the node that holds each:
+            # a Sandbox booted from it has a copy of its own.
             kept = {
                 layer
                 for other, held in self.snapshots.items()
                 if other != handle
                 for layer in held.layers
             }
-            kept.update(layer for viewed in chain.viewing.values() for layer in viewed)
-            for rank in range(min(len(snapshot.stacks), len(chain.nodes))):
+            for rank in range(min(len(snapshot.engines), len(chain.nodes))):
                 if dropped := sorted(snapshot.layers_of(rank) - kept):
                     await chain.job.control(
                         "drop", *dropped, nodes=(chain.nodes[rank],), timeout=600
@@ -1382,20 +1367,31 @@ def _group_variables(readies: Sequence[StepReady]) -> list[dict[str, str]]:
     return [common | {"ORBIT_NODE_RANK": str(rank)} for rank in range(len(readies))]
 
 
-def _seed(archive: str, image: str, layers: dict[str, str]) -> dict[str, object]:
+def _seed(archive: str, image: str, layers: dict[str, str] | None = None) -> dict[str, object]:
     """What a node of the job loads as its worker starts: an image's archive below the cache,
-    the ID Podman gives the image, and volume layers' archives, by layer."""
-    return dict(archive=archive, image=image.removeprefix("sha256:"), layers=layers)
+    the ID Podman gives the image, and engine layers' archives, by layer."""
+    return dict(archive=archive, image=image.removeprefix("sha256:"), layers=layers or {})
 
 
 def _layer_archives(snapshot: _Snapshot, rank: int) -> dict[str, str]:
-    """Where node ``rank`` of a written-out snapshot's volume layers are, below the cache, by
+    """Where node ``rank`` of a written-out snapshot's engine layers are, below the cache, by
     layer."""
     image = Path(snapshot.archives[rank]).name
     return {
         layer: f"{SNAPSHOTS}/{worker.layer_archive(image, layer)}"
         for layer in sorted(snapshot.layers_of(rank))
     }
+
+
+def _rooms(resources: Resources, written: Sequence[int]) -> list[int]:
+    """What a Sandbox of ``resources`` may write on each of its nodes, in MiB: its
+    ``storage_mb``, less what the snapshot it boots from held there, ``written``, in bytes:
+    nothing where that holds it all, as on the disk the snapshot filled."""
+    rooms = []
+    for rank in range(resources.nodes):
+        held = -(-(written[rank] if rank < len(written) else 0) >> 20)
+        rooms.append(max(0, resources.storage_mb - held))
+    return rooms
 
 
 def _archive(name: str, index: str, rank: int) -> str:

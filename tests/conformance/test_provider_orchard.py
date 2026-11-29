@@ -82,6 +82,25 @@ class TestOrchardProvider(ProviderConformance):
         )
 
     @pytest.mark.asyncio
+    async def test_the_agent_finds_its_storage_free_on_a_grown_disk(self) -> None:
+        """A VM whose disk is grown for its ``storage_mb`` has its APFS container grown into
+        it, so the agent finds that much free in its home, as its allocation records, and
+        Orbit's reserve holds the rest, give or take what macOS writes and trims meanwhile;
+        102,400 MiB is more than the fixture's image leaves free: built on a 64 GiB build disk
+        and framed for the default storage_mb, it has about 97 GiB free."""
+        resources = Resources(cpus=2, memory_mb=4096, storage_mb=102400)
+        async with await self.provider.create(await self.request(resources=resources)) as sandbox:
+            free = await sandbox.exec(
+                [MACOS_PYTHON, "-I", "-c", _FREE, sandbox.agent_home], identity=Identity.AGENT
+            )
+            listed = await sandbox.exec(["/usr/sbin/diskutil", "list", "disk0"])
+        assert free.ok, free.stderr
+        assert sandbox.allocation.storage_mb >= 102400
+        assert 102400 - 64 <= int(free.stdout) <= 102400 + 1024, (free.stdout, sandbox.allocation)
+        # Nothing of the grown disk is left outside the container.
+        assert listed.ok and "(free space)" not in listed.stdout, listed.stdout
+
+    @pytest.mark.asyncio
     async def test_large_replies_arrive_whatever_python_the_image_configures(self) -> None:
         """Without the image's PYTHON* variables: Orchard refuses any from a request."""
         async with await self.provider.create(await self.request()) as sandbox:
@@ -166,6 +185,9 @@ def _in_effect(proxies: str) -> list[str]:
         if not re.search(r"HTTPS?(Proxy|Port) :|HTTPS?Enable : 0", line)
     ]
 
+
+#: The MiB free to the agent on the filesystem that holds ``$1``.
+_FREE = "import shutil, sys; print(shutil.disk_usage(sys.argv[1]).free >> 20)"
 
 #: The agent's commands carry the relay in their proxy variables; without any of them,
 #: ``NO_PROXY`` included, Python's urllib takes the system proxy, as a browser does.

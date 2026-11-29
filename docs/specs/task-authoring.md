@@ -96,7 +96,7 @@ os = "linux"                                # linux | windows | macos; default l
 build_timeout_sec = 3600                    # seconds the Task's own build may run; default 3600
 cpus = 2                                    # whole CPUs; default 2
 memory_mb = 8192                            # default 8192
-storage_mb = 8192                           # writable storage; default the Provider's
+storage_mb = 16384                          # disk over the image; default 16384 (16 GiB)
 gpus = 0                                    # GPU count, not indices; default 0
 # gpu_types = ["RTX-PRO-6000", "L40S"]      # models any of which will do; default any
 # gpu_memory_mb = 8192                      # Orbit; MiB needed on each GPU; default whole GPUs
@@ -136,7 +136,7 @@ env = { REFERENCE_DB = "${REFERENCE_DB}" }  # the verifier only
 build_timeout_sec = 3600                    # separate only; default 3600
 cpus = 1                                    # default [environment].cpus
 memory_mb = 4096                            # default [environment].memory_mb
-storage_mb = 8192                           # default the Provider's
+storage_mb = 16384                          # default [environment].storage_mb
 gpus = 0                                    # default 0
 # gpu_types = ["H100"]                      # default any
 # gpu_memory_mb = 4096                      # Orbit; default whole GPUs
@@ -299,25 +299,29 @@ agent's network is `public` or `blocklist`.
 
 `[environment]` resources are the whole Sandbox's allocation. The image's own processes, such
 as the GUI base images' desktop, share it with the agent and every program the agent starts,
-so a GUI Task leaves an agent CLI room above the desktop. `storage_mb` bounds all that is
-written over the image, by the image's own processes, setup, the Harness's installation,
-the agent and the verifier alike, as a disk of that size holds it, so that a Task has the
-same room wherever it runs. A Sandbox booted from a snapshot, a snapshot verifier or a
-continuation, counts what the snapshot holds over the image too, as a disk of that size
-holding the snapshot would, so a snapshot verifier's `storage_mb` covers what its solver
-wrote. A Provider holds a Sandbox to it by giving it writable storage of that size at
-least, where a write past it fails as on a full disk, or by measuring what it has written
-and ending it once that passes `storage_mb`; one that can do neither does not serve the
-Task, so such a Task never fills the Host's disk. `memory_mb` holds files in memory, such
-as a tmpfs, too, and, with shared verification, the verifier beside what the agent left. A
-Sandbox lost to either ends its Episode
-([Episode protocol](episode-protocol.md#agent-or-oracle)). The Host's swap never adds to
-`memory_mb`, so that a Task gets the same memory on every Host; a guest system that pages to
-its own disk, as Windows and macOS do, keeps its paging. A Linux Sandbox's `/dev/shm` holds
-half its `memory_mb`, as on a Linux machine of that memory, so that processes that share
-memory through it, such as PyTorch's DataLoader workers, get the same room on every
-Provider, and a semaphore one process creates there and another opens by name is one
-semaphore, as Python's multiprocessing needs
+so a GUI Task leaves an agent CLI room above the desktop.
+
+**Every Sandbox has a disk of 16 GiB over its image unless its Task says otherwise.**
+`storage_mb` is what can be written over the image, by its own processes, setup, the
+Harness's installation, the agent and the verifier alike, 16384 MiB when a Task names none.
+The Sandbox finds it free on a disk of its own, and 64 MiB more for what its system and
+Orbit write as it starts; `df` shows it, and a write past it fails with "No space left on
+device", as on a machine whose disk is full: the Episode goes on. What the guest's system
+writes later, such as its swap, caches and logs, takes from it, as on a machine. A Sandbox
+booted from a snapshot counts what the snapshot holds, so a snapshot verifier's `storage_mb`
+covers what its solver wrote. A Provider that cannot give a Sandbox a disk measures what it
+writes instead and ends it past `storage_mb`
+([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#writable-storage)).
+`memory_mb` holds files in memory, such as a tmpfs, too, and, with shared verification, the
+verifier beside what the agent left. A Sandbox lost to its memory, or ended for its storage
+where its Provider measures, ends its Episode ([Episode
+protocol](episode-protocol.md#agent-or-oracle)). The Host's swap never adds to `memory_mb`,
+so that a Task gets the same memory on every Host; a guest system that pages to its own
+disk, as Windows and macOS do, keeps its paging. A Linux Sandbox's `/dev/shm` holds half its
+`memory_mb`, as on a Linux machine of that memory, so that processes that share memory
+through it, such as PyTorch's DataLoader workers, get the same room on every Provider, and a
+semaphore one process creates there and another opens by name is one semaphore, as Python's
+multiprocessing needs
 ([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#memory)). Every
 container Sandbox but Kata's, the verifier's as well as the agent's, holds about 16,384
 tasks, its processes and their threads together, so that a runaway fork in code the agent
@@ -388,7 +392,7 @@ torchrun --nnodes=2 --nproc-per-node=8 --rdzv-backend=c10d \
 
 What one node writes to `/shared` the others see, but a file another node is already waiting
 for can take up to half a minute to appear, and appends from several nodes to one file can
-be lost. What is written there counts against node 0's `storage_mb`.
+be lost. `storage_mb` is each node's own disk; `/shared` has the room the site gives it.
 
 A verifier's `nodes` is its own, one unless its table names more; a verifier without a table
 spans the agent's. A snapshot verifier boots each of its nodes from the agent's node of the
@@ -569,13 +573,14 @@ executable, whatever their mode in the folder, as every upload's are not
 interpreter, `bash install.sh` rather than `./install.sh`. It then removes the directory and
 keeps the VM's disk as the Task's layer on the base. A Linux or Windows base must already
 have the `[agent].user` account, because Orbit installs the framework for it before the
-script runs. Scripts may use the system's package managers or local unattended installers;
-pin package versions where supported and check native command exit codes. Scripts must
-finish within `build_timeout_sec`; nonzero exits fail the build. Suppress installer reboots;
-builds requiring a mid-script restart are unsupported. Orbit owns shutdown. Copy required
-files out of the build directory to their final locations, and set the owner of what the
-script writes for the agent. Only that context is staged, and the whole build is cached by
-base, builder, and every file in it.
+script runs, and its root filesystem in the last partition of its disk, which Orbit extends
+over a Sandbox's disk. Scripts may use the system's package managers or local unattended
+installers; pin package versions where supported and check native command exit codes.
+Scripts must finish within `build_timeout_sec`; nonzero exits fail the build. Suppress
+installer reboots; builds requiring a mid-script restart are unsupported. Orbit owns
+shutdown. Copy required files out of the build directory to their final locations, and set
+the owner of what the script writes for the agent. Only that context is staged, and the
+whole build is cached by base, builder, and every file in it.
 
 A macOS Task (`os = "macos"`) builds the same way on a Tart image named by `image`, with
 `environment/build.sh`. `orbit prepare TASK` boots the base with Orbit's framework installed
