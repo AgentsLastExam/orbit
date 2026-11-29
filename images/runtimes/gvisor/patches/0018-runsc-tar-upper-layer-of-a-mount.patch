@@ -1,0 +1,162 @@
+runsc: tar the upper layer of any overlay mount, not only the root's
+
+What: runsc tar rootfs-upper --mount PATH writes the upper layer of the
+overlay mounted at PATH in the container, as it writes the root's without
+--mount: the same tar of the overlay's upper tmpfs, whiteouts, opaque
+directories, hard links, owners, modes and xattrs included. PATH is resolved
+in the container's mount namespace with root credentials and must be the root
+of a mount that is an overlay, as --overlay2=all makes a bind mount; otherwise
+it fails.
+
+Why: Orbit overlays a Sandbox's volumes with gVisor's own overlay, its file
+store on the Sandbox's disk, and a snapshot of the Sandbox keeps what it wrote
+to each volume as one more layer of that volume. The control RPC behind runsc
+tar took only the root mount of the container's mount namespace, though the
+serializer works for any overlay.
+
+Verified with runsc in a user namespace on Linux 6.12, /work a bind mount
+overlaid with --overlay2=all:dir= (patch 0019), its source a read-only kernel
+overlay of two layers: after the container deleted a file of a lower layer,
+replaced a directory of it, appended to a file, made a hard link, a file of
+uid 1000, a setuid file and a FIFO, --mount /work wrote a tar of a 0:0
+character device for the deletion, the directory with trusted.overlay.opaque,
+the hard link as a link, the owner, the mode with setuid and the FIFO. That
+tar, extracted as a third layer (trusted.overlay.* as user.overlay.*), booted
+in a new container under a fresh overlay with all of them as written. --mount
+of a plain bind failed ("/plain is not an overlayfs"), and of a directory
+inside the overlay ("is not a mount point"). runsc tar rootfs-upper without
+--mount is unchanged. //runsc/config, //runsc/specutils, //pkg/sentry/pgalloc
+and //pkg/sentry/fsimpl/tmpfs tests pass.
+diff --git a/pkg/sentry/control/controlapi/fs.go b/pkg/sentry/control/controlapi/fs.go
+index 359ca23..dd978c3 100644
+--- a/pkg/sentry/control/controlapi/fs.go
++++ b/pkg/sentry/control/controlapi/fs.go
+@@ -23,6 +23,9 @@ type TarRootfsUpperLayerOpts struct {
+ 	// ContainerID identifies which container's rootfs upper layer should be
+ 	// serialized.
+ 	ContainerID string
++	// Mount, if not empty, is the path in the container of the overlay
++	// mount whose upper layer is serialized instead of the rootfs's.
++	Mount string
+ 	// FilePayload contains the destination for output.
+ 	urpc.FilePayload
+ }
+diff --git a/pkg/sentry/control/fs.go b/pkg/sentry/control/fs.go
+index efb3a12..92f8afd 100644
+--- a/pkg/sentry/control/fs.go
++++ b/pkg/sentry/control/fs.go
+@@ -15,6 +15,7 @@
+ package control
+ 
+ import (
++	"cmp"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -73,9 +74,26 @@ func (f *Fs) TarRootfsUpperLayer(o *controlapi.TarRootfsUpperLayerOpts, _ *struc
+ 
+ 	root := mntns.Root(ctx)
+ 	defer root.DecRef(ctx)
+-	ts, ok := root.Mount().Filesystem().Impl().(vfs.TarSerializer)
++	target := root
++	if o.Mount != "" {
++		creds := auth.NewRootCredentials(f.Kernel.RootUserNamespace())
++		vd, err := f.Kernel.VFS().GetDentryAt(ctx, creds, &vfs.PathOperation{
++			Root:  root,
++			Start: root,
++			Path:  fspath.Parse(o.Mount),
++		}, &vfs.GetDentryOptions{})
++		if err != nil {
++			return fmt.Errorf("failed to resolve %q: %w", o.Mount, err)
++		}
++		defer vd.DecRef(ctx)
++		if vd.Dentry() != vd.Mount().Root() {
++			return fmt.Errorf("%q is not a mount point", o.Mount)
++		}
++		target = vd
++	}
++	ts, ok := target.Mount().Filesystem().Impl().(vfs.TarSerializer)
+ 	if !ok {
+-		return fmt.Errorf("rootfs is not an overlayfs")
++		return fmt.Errorf("%s is not an overlayfs", cmp.Or(o.Mount, "rootfs"))
+ 	}
+ 	if err := ts.TarUpperLayer(ctx, outFD); err != nil {
+ 		return fmt.Errorf("failed to serialize rootfs upper layer to tar: %v", err)
+diff --git a/runsc/cmd/tar.go b/runsc/cmd/tar.go
+index 28fdd7a..7453fa8 100644
+--- a/runsc/cmd/tar.go
++++ b/runsc/cmd/tar.go
+@@ -81,7 +81,8 @@ func createCommander(f *flag.FlagSet) *subcommands.Commander {
+ 
+ // RootfsUpper implements subcommands.Command for the "tar rootfs-upper" command.
+ type RootfsUpper struct {
+-	file string
++	file  string
++	mount string
+ }
+ 
+ // Name implements subcommands.Command.
+@@ -102,6 +103,7 @@ func (*RootfsUpper) Usage() string {
+ // SetFlags implements subcommands.Command.
+ func (r *RootfsUpper) SetFlags(f *flag.FlagSet) {
+ 	f.StringVar(&r.file, "file", "", "output file path, if empty, output to stdout")
++	f.StringVar(&r.mount, "mount", "", "path in the container of an overlay mount whose upper layer to extract instead")
+ }
+ 
+ func openOutputTarFile(path string) (*os.File, error) {
+@@ -137,7 +139,7 @@ func (r *RootfsUpper) Execute(ctx context.Context, f *flag.FlagSet, args ...any)
+ 		defer out.Close()
+ 	}
+ 
+-	if err := c.TarRootfsUpperLayer(out); err != nil {
++	if err := c.TarUpperLayer(r.mount, out); err != nil {
+ 		util.Fatalf("TarRootfsUpperLayer failed: %v", err)
+ 	}
+ 	return subcommands.ExitSuccess
+diff --git a/runsc/container/container.go b/runsc/container/container.go
+index 20baa20..00a8520 100644
+--- a/runsc/container/container.go
++++ b/runsc/container/container.go
+@@ -956,11 +956,17 @@ func (c *Container) WaitFSRestore() error {
+ // the rootfs is not an overlayfs, it returns an error. It writes the tar file
+ // to outFD.
+ func (c *Container) TarRootfsUpperLayer(outFD *os.File) error {
+-	log.Debugf("TarRootfsUpperLayer, cid: %s", c.ID)
++	return c.TarUpperLayer("", outFD)
++}
++
++// TarUpperLayer is TarRootfsUpperLayer for the overlay mount at mount, or the
++// rootfs if mount is empty.
++func (c *Container) TarUpperLayer(mount string, outFD *os.File) error {
++	log.Debugf("TarUpperLayer, cid: %s, mount: %q", c.ID, mount)
+ 	if err := c.CheckSandboxRunning(); err != nil {
+ 		return err
+ 	}
+-	return c.Sandbox.TarRootfsUpperLayer(c.ID, outFD)
++	return c.Sandbox.TarRootfsUpperLayer(c.ID, mount, outFD)
+ }
+ 
+ // SignalContainer sends the signal to the container. If all is true and signal
+diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
+index d5c180d..1076a4e 100644
+--- a/runsc/sandbox/sandbox.go
++++ b/runsc/sandbox/sandbox.go
+@@ -3474,12 +3474,14 @@ func (s *Sandbox) ContainerRuntimeState(cid string) (sentryapi.ContainerRuntimeS
+ }
+ 
+ // TarRootfsUpperLayer serializes the rootfs upper layer of a given
+-// container to a tar file. When the rootfs is not an overlayfs, it
+-// returns an error. It writes the tar file to outFD.
+-func (s *Sandbox) TarRootfsUpperLayer(containerID string, outFD *os.File) error {
+-	log.Debugf("TarRootfsUpperLayer, sandbox: %q, container: %q", s.ID, containerID)
++// container, or the upper layer of its overlay mount at mount, to a tar file.
++// When that is not an overlayfs, it returns an error. It writes the tar file
++// to outFD.
++func (s *Sandbox) TarRootfsUpperLayer(containerID, mount string, outFD *os.File) error {
++	log.Debugf("TarRootfsUpperLayer, sandbox: %q, container: %q, mount: %q", s.ID, containerID, mount)
+ 	opts := controlapi.TarRootfsUpperLayerOpts{
+ 		ContainerID: containerID,
++		Mount:       mount,
+ 		FilePayload: urpc.FilePayload{Files: []*os.File{outFD}},
+ 	}
+ 	if err := s.call(sentryapi.FsTarRootfsUpperLayer, &opts, nil); err != nil {

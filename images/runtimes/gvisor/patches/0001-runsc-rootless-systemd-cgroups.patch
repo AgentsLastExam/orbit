@@ -5,11 +5,19 @@ owns, as under rootless Docker with the systemd cgroup driver, it asks that
 user's own systemd manager for the container's scope, over the session bus at
 $DBUS_SESSION_BUS_ADDRESS, else $XDG_RUNTIME_DIR/bus, else /run/user/<uid>/bus.
 It places the scope under that manager's cgroup and enables only the
-controllers the system delegated to it.
+controllers the system delegated to it. When loading the BPF device filter that
+runsc attaches to a cgroup v2 fails with EPERM there, runsc goes on without it.
 
 Why: stock runsc asks the system manager, which refuses a rootless caller
 ("Interactive authentication required"). The only way out is --ignore-cgroups,
 which drops --memory and --cpus. runc already uses the user's own manager.
+Loading a BPF program takes CAP_SYS_ADMIN or CAP_BPF in the host's initial
+user namespace, which a rootless user never has, so runsc's device filter,
+new in this release, made every container fail to start under rootless Docker
+("configuring device cgroup: loading device filter: operation not
+permitted"), with --memory or without. runc ignores device cgroup errors when
+rootless; the host's permissions still apply to every device the sandbox
+opens.
 
 Verified: under rootless Docker 29.9.3 (systemd cgroup driver, cgroup v2,
 kernel 5.15), stock runsc of this release fails to create a container with
@@ -24,6 +32,45 @@ when that is a socket, which it tries first. Under rootful Docker 29.1.3
 (cgroup v2, kernel 7.0) containers still start in system.slice with their
 limits.
 
+Under rootless Docker 26.1.5 (systemd cgroup driver, cgroup v2, Linux 6.12,
+systemd 257), this release with the patch's earlier version, which did not
+skip the device filter, fails to create any container with "configuring
+device cgroup: loading device filter: operation not permitted", with
+--memory 512m and without it. With this one, a container run with --memory
+512m --memory-swap 512m --cpus 1.5 starts and gets the scope
+user@<uid>.service/user.slice/docker-<id>.scope with memory.max 536870912,
+memory.swap.max 0 and cpu.max "150000 100000". Under rootful Docker 26.1.5
+the filter is still attached: the scope's trusted.gvisor.devices records
+its rules and its program's id.
+
+diff --git a/runsc/cgroup/devices.go b/runsc/cgroup/devices.go
+index 3a6c0a0..450e8fa 100644
+--- a/runsc/cgroup/devices.go
++++ b/runsc/cgroup/devices.go
+@@ -25,6 +25,7 @@ import (
+ 	"strings"
+ 
+ 	"golang.org/x/sys/unix"
++	"gvisor.dev/gvisor/pkg/log"
+ )
+ 
+ // DeviceAny matches any device major or minor number in a DeviceRule.
+@@ -132,6 +133,15 @@ func (c *cgroupV2) AllowDevices(rules []DeviceRule) error {
+ 	}
+ 	prog, err := bpfProgLoad(insns)
+ 	if err != nil {
++		if _, rootless := hostUIDOfRoot(); rootless && errors.Is(err, unix.EPERM) {
++			// As root of a user namespace that an unprivileged host user
++			// owns, as under rootless Docker, runsc cannot load a BPF
++			// program; runc ignores device cgroup errors there too. The
++			// host's permissions still apply to every device the sandbox
++			// opens.
++			log.Warningf("Skipping the device filter of rootless cgroup %q: %v", c.MakePath(""), err)
++			return nil
++		}
+ 		return fmt.Errorf("loading device filter: %w", err)
+ 	}
+ 	defer unix.Close(prog)
 diff --git a/runsc/cgroup/systemd.go b/runsc/cgroup/systemd.go
 index 2e66b98..8e669bb 100644
 --- a/runsc/cgroup/systemd.go

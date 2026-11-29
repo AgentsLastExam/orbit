@@ -1164,20 +1164,16 @@ def test_gvisor_is_registered_as_its_readme_shows() -> None:
     and nf_tables without raw sockets."""
     readme = (Path(orbit.run.__file__).parents[5] / "images/runtimes/gvisor/README.md").read_text()
     shown = json.loads(readme.split("```json\n", 1)[1].split("```", 1)[0])["runtimes"]
+    common = (
+        "--overlay2=none",
+        "--allow-suid",
+        "--nvproxy-allowed-driver-capabilities=all",
+        "--allow-rootfs-tar-annotation",
+    )
     assert {name: tuple(entry["runtimeArgs"]) for name, entry in shown.items()} == {
-        "runsc": ("--overlay2=none", "--allow-suid", "--nvproxy-allowed-driver-capabilities=all"),
-        "runsc-net-raw": (
-            "--overlay2=none",
-            "--allow-suid",
-            "--nvproxy-allowed-driver-capabilities=all",
-            "--net-raw",
-        ),
-        "runsc-nested": (
-            "--overlay2=none",
-            "--allow-suid",
-            "--nvproxy-allowed-driver-capabilities=all",
-            "--TESTONLY-nftables",
-        ),
+        "runsc": common,
+        "runsc-net-raw": (*common, "--net-raw"),
+        "runsc-nested": (*common, "--TESTONLY-nftables"),
     }
     assert {name: tuple(args) for name, args in gvisor.ARGUMENTS.items()} == {
         name: tuple(entry["runtimeArgs"]) for name, entry in shown.items()

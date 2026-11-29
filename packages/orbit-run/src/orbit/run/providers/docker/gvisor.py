@@ -62,21 +62,30 @@ NESTED = "runsc-nested"
 #: The ``runtimeArgs`` each is registered with (images/runtimes/gvisor/README.md), no more:
 #: ``--overlay2=none`` keeps the sandbox's writes where Docker sees them, as snapshots need,
 #: and ``--allow-suid`` honours setuid programs, ``sudo`` among them, as runc does.
+#: ``--allow-rootfs-tar-annotation`` lets a Sandbox booted from a snapshot of gVisor's own
+#: root overlay restore what it holds, which runsc otherwise refuses.
 #: ``--TESTONLY-nftables`` gives netstack the nf_tables a distribution's iptables and
 #: container engines set their rules through; without ``--net-raw``, since a dockerd that
 #: can open a packet socket but not write one fails to start a container.
 ARGUMENTS = {
-    RUNTIME: ("--overlay2=none", "--allow-suid", "--nvproxy-allowed-driver-capabilities=all"),
+    RUNTIME: (
+        "--overlay2=none",
+        "--allow-suid",
+        "--nvproxy-allowed-driver-capabilities=all",
+        "--allow-rootfs-tar-annotation",
+    ),
     NET_RAW: (
         "--overlay2=none",
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
+        "--allow-rootfs-tar-annotation",
         "--net-raw",
     ),
     NESTED: (
         "--overlay2=none",
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
+        "--allow-rootfs-tar-annotation",
         "--TESTONLY-nftables",
     ),
 }
@@ -93,7 +102,7 @@ ENGINE_STORAGE = ("/var/lib/docker", "/var/lib/containerd", "/var/lib/containers
 #: images/runtimes/gvisor/build.sh; the id of that build, which ``build.sh --id`` prints and
 #: which tells the builds of one version apart; and what ``runsc --version`` reports of it.
 VERSION = "0.1.0"
-BUILD_ID = "93effe41b277"
+BUILD_ID = "835e51d6f20b"
 BUILD = f"+orbit.{VERSION}.{BUILD_ID}"
 #: The ``runsc`` command that lists the NVIDIA driver versions nvproxy supports.
 DRIVERS = ("nvproxy", "list-supported-drivers")

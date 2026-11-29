@@ -1,0 +1,94 @@
+runsc: overlay only the mounts an annotation lists
+
+What: with the annotation dev.gvisor.overlay2.mounts, a colon-separated list of
+mount destinations, --overlay2=all overlays only the mounts it lists and leaves
+the others plain binds; without it, every writable mount as before. A mount it
+lists whose spec says ro is overlaid too, and writable through the overlay.
+
+Why: Orbit overlays a Sandbox's volumes with gVisor's own overlay, its file
+store in a directory on the Sandbox's own disk, but leaves an inner container
+engine's storage and binds the Host must see, such as a cluster's shared
+directory, as they are. --overlay2=all took every writable mount, and none
+whose spec says ro, as rootless Docker says of a bind of a read-only source,
+such as Orbit's view of a volume's snapshot layers. Colons separate the list
+because Podman's --annotation splits its value at commas and its -v refuses
+paths with colons.
+
+Verified with runsc in a user namespace on Linux 6.12, its flags --overlay2=none
+--allow-flag-override and the annotations dev.gvisor.flag.overlay2=all:dir=<a
+directory on a quota FUSE mount> and dev.gvisor.overlay2.mounts=/view:/work:
+/work, a writable bind, was an overlay whose df showed the quota mount and
+whose writes stayed out of its source, while /plain, not listed, stayed a
+plain bind (9p) whose writes reached the host. /view, an ro bind of a
+read-only bind mount, was a writable overlay: a new file, an append and
+10 MiB written there took room on the quota mount and left the source as it
+was, while /ro2, an ro bind not listed, stayed read-only (EROFS). The room
+returned when the container was deleted. Without --allow-flag-override,
+runsc refused the dir= annotation.
+diff --git a/runsc/boot/vfs.go b/runsc/boot/vfs.go
+index 71064b6..5478471 100644
+--- a/runsc/boot/vfs.go
++++ b/runsc/boot/vfs.go
+@@ -996,6 +996,11 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec,
+ 
+ 	if submount.goferMountConf.ShouldUseOverlayfs() {
+ 		log.Infof("Adding overlay on top of mount %q", submount.mount.Destination)
++		// A mount AnnotationOverlayMounts lists is writable through its
++		// overlay, even where its spec says "ro"; its lower stays read-only.
++		if listed, _ := specutils.OverlaidMount(spec, submount.mount.Destination); listed {
++			opts.ReadOnly = false
++		}
+ 		var cleanup func()
+ 		opts, cleanup, err = c.configureOverlay(ctx, conf, creds, opts, fsName, submount.filestoreFD, submount.goferMountConf, submount.mount.Destination, nil)
+ 		if err != nil {
+diff --git a/runsc/container/container.go b/runsc/container/container.go
+index 00a8520..01faa2b 100644
+--- a/runsc/container/container.go
++++ b/runsc/container/container.go
+@@ -1348,7 +1348,7 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
+ 
+ 		overlayMedium := ovlConf.SubMountOverlayMedium()
+ 		overlaySize := ovlConf.SubMountOverlaySize()
+-		if specutils.IsReadonlyMount(c.Spec.Mounts[i].Options) {
++		if listed, annotated := specutils.OverlaidMount(c.Spec, c.Spec.Mounts[i].Destination); !listed && (annotated || specutils.IsReadonlyMount(c.Spec.Mounts[i].Options)) {
+ 			overlayMedium = config.NoOverlay
+ 		}
+ 		if hint := mountHints.FindMount(c.Spec.Mounts[i].Source); hint != nil && hint.IsSandboxLocal() {
+diff --git a/runsc/specutils/specutils.go b/runsc/specutils/specutils.go
+index 8d66a18..33ae1f8 100644
+--- a/runsc/specutils/specutils.go
++++ b/runsc/specutils/specutils.go
+@@ -73,6 +73,14 @@ const (
+ 	//	"dev.gvisor.tar.rootfs.upper.<container-name>": "<path>"
+ 	AnnotationRootfsUpperTar = "dev.gvisor.tar.rootfs.upper"
+ 
++	// AnnotationOverlayMounts lists, separated by colons, the destinations of
++	// the mounts that --overlay2=all overlays, read-only ones included, which
++	// the overlay makes writable; without it, it overlays every writable mount.
++	//
++	// Usage:
++	//	"dev.gvisor.overlay2.mounts": "/work:/srv"
++	AnnotationOverlayMounts = "dev.gvisor.overlay2.mounts"
++
+ 	// annotationSeccomp indicates what seccomp rules was set to a given container.
+ 	//
+ 	// Usage:
+@@ -600,6 +608,18 @@ func capsFromNames(names []string, skipSet map[linux.Capability]struct{}) (auth.
+ 	return auth.CapabilitySetOfMany(caps), nil
+ }
+ 
++// OverlaidMount reports whether AnnotationOverlayMounts lists the mount at dst,
++// and whether the annotation is present.
++func OverlaidMount(spec *specs.Spec, dst string) (listed, annotated bool) {
++	list, annotated := spec.Annotations[AnnotationOverlayMounts]
++	for _, d := range strings.Split(list, ":") {
++		if d != "" && filepath.Clean(d) == filepath.Clean(dst) {
++			return true, true
++		}
++	}
++	return false, annotated
++}
++
+ // IsGoferMount returns true if the given mount can be mounted as an external
+ // gofer.
+ func IsGoferMount(m specs.Mount) bool {
