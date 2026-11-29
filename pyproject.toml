@@ -7,7 +7,7 @@ dependencies = ["orbit-core", "orbit-fleet", "orbit-run", "orbit-verify"]
 
 [dependency-groups]
 dev = [
-    "pytest>=8.3",
+    "pytest>=8.4",
     "pytest-asyncio>=0.24",
     "pytest-xdist>=3.6",
     "pytest-timeout>=2.3",

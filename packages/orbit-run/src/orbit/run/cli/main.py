@@ -182,14 +182,23 @@ def calibrate(
     config: Annotated[Path | None, typer.Option("--config", help="Run configuration TOML")] = None,
     overrides: Annotated[list[str] | None, typer.Option("--set", help="key.path=value")] = None,
     runs_dir: Annotated[Path, typer.Option("--runs-dir")] = Path("runs"),
+    concurrency: Annotated[
+        int,
+        typer.Option(
+            "--concurrency",
+            min=1,
+            help="How many cases to run at once; bounded by what the host can hold",
+        ),
+    ] = 1,
 ) -> None:
     """Score every calibration case of every task and check it against its expectation.
 
     The reference solution, solution/, and each further case under calibration/ run as
-    fresh episodes. Verification uses the same run-level judge configuration as
-    an ordinary episode.
+    fresh episodes, up to ``--concurrency`` at once. Verification uses the same run-level
+    judge configuration as an ordinary episode.
     """
-    settings = _config(config, overrides, agent="oracle", model="")
+    flags = [*(overrides or []), f"concurrency={concurrency}"]
+    settings = _config(config, flags, agent="oracle", model="")
     exit_code = run_async(_calibrate(reference, settings, runs_dir))
     raise typer.Exit(exit_code)
 

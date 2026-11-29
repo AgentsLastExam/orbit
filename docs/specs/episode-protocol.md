@@ -477,8 +477,12 @@ is still allowed when the retry configuration is nonzero.
 ## Calibration
 
 `orbit calibrate` runs every [calibration case](task-authoring.md#calibration) of a Task
-through this same protocol as the oracle, each a complete episode in fresh Sandboxes:
-`solution` first, then the other cases in the order `task.toml` lists them. When the Task
+through this same protocol as the oracle, each a complete episode in fresh Sandboxes. They
+start, and `calibration.json` lists them, in one order: `solution` first, then the other
+cases in the order `task.toml` lists them. As in `orbit run`, the `--concurrency` flag
+alone, never a run configuration's `concurrency`, sets how many run at once across the
+Tasks it calibrates: one by default, since a VM guest is measured in gigabytes and several
+at once are an operator's deliberate choice. When the Task
 has `validation/`, or `[agent].validation_rounds` above 0 without it, each case also runs a
 validation check: the stage that validates, `validation/` or else `tests/`, once on the
 case's final state, before `tests/` scores it, in a verifier placed as a round's is, with no
