@@ -26,7 +26,7 @@ sandbox's listings, so Python could not import it: the sentry kept the
 directory's entries as an exclusive mount does, and even uncached, listed it
 through an FD it kept open, which the NFS client answers from its cache.
 
-Verified on OpenRSI's H100 Slurm nodes (Linux 6.8, an NFSv3 home, rootless
+Verified on a Slurm cluster's H100 nodes (Linux 6.8, an NFSv3 home, rootless
 Podman 4.9.3), a directory of the home mounted at /shared with
 --shared-mount=/shared=1000:1000 in containers on two machines:
 - As uid 1000 and as root: creating files, hard links, symlinks, a unix

@@ -16,9 +16,9 @@ host bound into the container, as rootless Podman's --shm-size and Docker's
 --ipc=shareable make it, a spawned child's release never woke its parent, and
 SGLang-Omni's server never became ready.
 
-Verified on OpenRSI's H100 nodes (Linux 6.8, rootless Podman 4.9.3) and on a
-Docker host (Linux 7.0, rootful Docker), /dev/shm a tmpfs on the host bound
-into the container by Podman's --shm-size or Docker's --ipc=shareable:
+Verified on a Slurm cluster's H100 nodes (Linux 6.8, rootless Podman 4.9.3)
+and on a Docker host (Linux 7.0, rootful Docker), /dev/shm a tmpfs on the host
+bound into the container by Podman's --shm-size or Docker's --ipc=shareable:
 - A process that mapped a file under its name woke, through a futex, one that
   had mapped it under a temporary name since linked to it, in 1.1 s; without
   the patch the waiter was not woken within 5 s, though each saw the other's
