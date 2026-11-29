@@ -9,7 +9,9 @@ Claude Code sends the model every image, an MCP tool's included: it has no notio
 model without image input, and no setting for one.
 
 The parser follows the native session, which holds the prompts, and places the
-stream-only `result` events after the record that preceded them. A subagent session
+stream-only `result` events after the record that preceded them. Compacting a
+conversation can write earlier records into the session file again under the same `uuid`;
+the parser keeps the first. A subagent session
 `agent-<id>.jsonl` names the call that spawned it in the `toolUseId` of the
 `agent-<id>.meta.json` beside it.
 

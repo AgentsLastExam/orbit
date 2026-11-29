@@ -75,7 +75,7 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
     events = _with_prompts(recorded, turns)
     usage: dict[str, AtifMetrics] = {}
     if len(roots) == 1:
-        native, native_issues = native_events(context, roots[0])
+        native, native_issues = _session_records(context, roots[0])
         consumed.add(roots[0])
         issues.extend(native_issues)
         observed = _event_session(native)
@@ -92,7 +92,7 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
             sidechains: list[dict[str, Any]] = []
             covered: set[str] = set()
             for child_path in sorted(roots[0].with_suffix("").rglob("*.jsonl")):
-                children, child_issues = native_events(context, child_path)
+                children, child_issues = _session_records(context, child_path)
                 consumed.add(child_path)
                 issues.extend(child_issues)
                 meta = child_path.with_suffix(".meta.json")
@@ -125,6 +125,27 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
     sessions = {path for path in files if path.suffix == ".jsonl"}
     issues.extend(unconverted(context, sessions - consumed))
     return _parse_events(context, events, issues, usage, instruction=None)
+
+
+def _session_records(
+    context: TrajectoryParseContext, path: Path
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """A session file's records, each once.
+
+    Compacting a conversation can write earlier records into the file again, under the
+    same ``uuid``; the first copy stands where the conversation had it.
+    """
+    events, issues = native_events(context, path)
+    seen: set[str] = set()
+    unique = []
+    for event in events:
+        record = event.get("uuid")
+        if isinstance(record, str) and record:
+            if record in seen:
+                continue
+            seen.add(record)
+        unique.append(event)
+    return unique, issues
 
 
 def _with_prompts(
