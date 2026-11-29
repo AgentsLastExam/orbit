@@ -212,6 +212,54 @@ class TestRunLock:
         with pytest.raises(ValidationError, match="decided kind"):
             ImageProvenance.model_validate(undecided)
 
+    @pytest.mark.parametrize(
+        ("mode", "on"), [("block", False), ("allowlist", False), ("open", True)]
+    )
+    def test_the_provider_web_tools_follow_the_task_network_not_the_settings(
+        self, mode: str, on: bool
+    ) -> None:
+        """A closed network turns web search off whatever the Run's settings asked for."""
+        existing = make_lock()
+        assert existing.resources is not None
+        asked = existing.agent.model_copy(update={"settings": {"web_search": True}})
+        network: dict[str, object] = {"mode": mode}
+        if mode == "allowlist":
+            network["allowed_hosts"] = ["pypi.org"]
+        lock = build_lock(
+            ProvenanceInputs(
+                source=existing.task.source,
+                agent=asked,
+                gateway=existing.gateway,
+                config_hash=DIGEST,
+                framework=existing.framework,
+            ),
+            TaskSpec(
+                name="agentslastexam/network",
+                image={"kind": "container", "ref": "ghcr.io/acme/tool:1"},
+                instruction="Complete the task.",
+                network=network,
+            ),
+            resolved_image=ResolvedImage(
+                kind="container",
+                prepared_identity=DIGEST,
+                observed_identity=DIGEST,
+                observed_ref="orbit-task:fixture",
+            ),
+            allocation=existing.resources.effective,
+            task_digest=DIGEST,
+            prepared_image=PreparedTaskImage(
+                kind="container",
+                source="solver-local",
+                input_identity=DIGEST,
+                image_source_identity=DIGEST,
+                runtime_ref="orbit-task:fixture",
+                prepared_identity=DIGEST,
+            ),
+        )
+        restored = RunLock.model_validate_json(lock.model_dump_json())
+        assert restored.agent.settings == {"web_search": True}
+        assert restored.agent.provider_web_tools is on
+
     def test_the_provider_and_leaf_of_each_sandbox_are_recorded(self) -> None:
         """The solver's and a separate verifier's: their isolation, which a result's
         comparability rests on, depends on both."""

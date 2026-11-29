@@ -46,7 +46,7 @@ from orbit.core.lock import (
 )
 from orbit.core.result import SandboxOutcome
 from orbit.core.sandbox import PreparedTaskImage, ResolvedImage, ResourceAllocation
-from orbit.core.taskspec import ImageSpec, TaskSpec, VerifySpec
+from orbit.core.taskspec import ImageSpec, NetworkMode, TaskSpec, VerifySpec
 from orbit.run import __version__
 from orbit_verify import JudgeInvocation
 
@@ -272,7 +272,10 @@ def build_lock(
         ),
         image=_image_provenance(spec.image, resolved_image, allocation, prepared_image),
         resources=ResourceProvenance(requested=spec.resources, effective=allocation),
-        agent=inputs.agent,
+        # The Harness and the Gateway turn them off unless the Task's network is open.
+        agent=inputs.agent.model_copy(
+            update={"provider_web_tools": spec.network.mode is NetworkMode.OPEN}
+        ),
         framework=inputs.framework,
         gateway=inputs.gateway,
         sandbox=sandbox,

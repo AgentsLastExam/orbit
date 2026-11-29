@@ -215,6 +215,11 @@ class AgentProvenance(BaseModel):
     model: str
     preset: HarnessPresetProvenance | None = None
     settings: dict[str, Any] = Field(default_factory=dict)
+    """The settings the Run asked for."""
+    provider_web_tools: bool = False
+    """Whether the model provider's own network tools, such as hosted web search, were
+    allowed: only in a Task whose network is ``open``. ``settings`` says whether the program
+    was asked to use them."""
     native_limits: dict[str, int | float | str] = Field(default_factory=dict)
     resources: tuple[AgentResourceProvenance, ...] = ()
     resources_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
