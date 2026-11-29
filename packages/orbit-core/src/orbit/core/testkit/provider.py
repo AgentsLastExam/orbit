@@ -287,6 +287,11 @@ class ProviderConformance:
     suite depends on no engine package, so a backend's suite supplies the value; ``None``
     skips the check."""
 
+    resolution: DesktopResolution = DesktopResolution(width=1366, height=768)
+    """A desktop size besides the default, which the assertions that a Sandbox takes the
+    Run's resolution ask for: one the backend's desktops offer, as a display may offer only
+    some sizes, and refuse others."""
+
     storage_sec: float = 60.0
     """How long after it wrote past its ``storage_mb`` a Sandbox that a Provider holds to it by
     measuring what it writes may go on before it ends."""
@@ -773,14 +778,14 @@ class ProviderConformance:
                 await self.request(
                     snapshot=retained.handle,
                     sudo=False,
-                    desktop_resolution=DesktopResolution(width=1366, height=768),
+                    desktop_resolution=self.resolution,
                 ),
                 await self.request(
                     snapshot=retained.handle,
                     role=SandboxRole.VERIFIER,
                     resources=larger,
                     network=NetworkPolicy(mode=NetworkMode.OPEN),
-                    desktop_resolution=DesktopResolution(width=1366, height=768),
+                    desktop_resolution=self.resolution,
                 ),
             ]
             # The agents' two at once, then the verifier's: a Mac runs no more than two macOS
@@ -1035,7 +1040,7 @@ class ProviderConformance:
         if not (self.gui_image and any(profile.gui for profile in await self.provider.profiles())):
             pytest.skip("no desktop image configured for this backend")
 
-        resolution = DesktopResolution(width=1366, height=768)
+        resolution = self.resolution
         request = await self.request(image=self.gui_image, desktop_resolution=resolution)
         async with await self.provider.create(request) as sandbox:
             assert sandbox.allocation.desktop_resolution == resolution

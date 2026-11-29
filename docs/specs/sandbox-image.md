@@ -132,8 +132,8 @@ desktop starts at its display's preferred mode. How each Provider sets them is i
 - `container-ubuntu22-base` provides an Ubuntu 22.04 GNOME desktop container and the
   `user` account.
 - `vm-ubuntu24-base` is a published VM disk of Ubuntu 24.04 with systemd, full GNOME/GDM and
-  the `user` account, for QEMU. It has no firewall of its own: network policy is enforced by
-  the QEMU runner outside the guest
+  the `user` account, for QEMU and GCE. It has no firewall of its own: network policy is
+  enforced outside the guest, by the QEMU runner or GCE's network
   ([security.md](security.md#1-a-sandbox-has-only-declared-ways-out)).
 - The Windows 10 base provides a logged-in desktop, system Python, WinGet, Chocolatey, and
   the runtimes required by autonomous agents.
@@ -306,17 +306,21 @@ installation. The script has `build_timeout_sec`, one hour by default, for insta
 integrity checks and extraction; Host-to-VM staging happens before that timer starts. Orbit
 removes the build materials, shuts down the VM, and keeps its disk as the Task's layer on
 the base. Linux and Windows share this one path, its cache and its layers, and a Task never
-assembles boot or a disk itself. Reuse covers the whole build and is keyed by base,
-framework, builder, and every file staged; there is no per-command cache or new recipe
-language. Authoring details belong to [Task authoring](task-authoring.md#environment).
+assembles boot or a disk itself. A Provider that keeps no layers, as GCE boots only whole
+images of its own, runs the same build in a VM of the base's image and keeps that VM's whole
+disk as the Task's image
+([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#gce-images)). Reuse
+covers the whole build and is keyed by base, framework, builder, and every file staged;
+there is no per-command cache or new recipe language. Authoring details belong to
+[Task authoring](task-authoring.md#environment).
 
 Windows 10 has no public ISO build path in Orbit. The current Windows base starts from the
 GCP image `agenthle-win10-base-0210`; the maintained `images/base/vm-windows10/prepare.ps1`
 recipe installs and pins Orbit's cross-platform components, and `compact.sh` checks the
-resulting qcow2 and rewrites it uncompressed. Episodes always cold-boot a fresh overlay,
-over a retention snapshot when they continue one. Orbit creates no ready snapshot or warm
-pool; the [Fleet](fleet.md) places Sandboxes on other machines but starts none before a
-request.
+resulting qcow2 and rewrites it uncompressed. Episodes always cold-boot a fresh overlay or
+disk of their image, or of a retention snapshot when they continue one. Orbit creates no
+ready snapshot or warm pool; the [Fleet](fleet.md) places Sandboxes on other machines but
+starts none before a request.
 
 A macOS Task image builds the same way on the local Orchard: `build.sh` runs as root in a
 VM of the base framed for `admin`, and the stopped VM is kept as a local Tart image on the
@@ -377,11 +381,12 @@ the solver, so it has the solver's image too. Separate verification uses one of:
    requires separate verification and fails a Windows or macOS Task;
 3. otherwise the very image the solver runs, checked by the verifier's Provider when that
    is not the solver's, so the two never resolve a tag apart. Where either is the Fleet,
-   which prepares images on its Nodes, the verifier's Provider prepares it again from the
-   solver's declaration: a named image at the digest the solver's resolved to, unless the
-   solver is on the Fleet, whose Node resolves the tag only after the Run has prepared its
-   images, so the verifier resolves it again; a built image is built again, so a build that
-   is not reproducible can give the verifier another image.
+   which prepares images on its Nodes, or GCE, which boots only images it made itself, the
+   verifier's Provider prepares it again from the solver's declaration: a named image at the
+   digest the solver's resolved to, unless the solver is on the Fleet, whose Node resolves
+   the tag only after the Run has prepared its images, so the verifier resolves it again; a
+   built image is built again, so a build that is not reproducible can give the verifier
+   another image.
 
 Naming an image beside `tests/Dockerfile` fails, as the Dockerfile names its base in `FROM`,
 and a verifier never builds on a base. The local verifier context is fixed at `tests/`; its
@@ -401,8 +406,8 @@ Any verifier image must satisfy the same guest contract and permit Orbit to stag
 Each Sandbox owns two fixed guest connections: one for commands and one for file
 discovery and reads. A long-running command must not block periodic log collection.
 Docker uses two stdio guest sessions, Daytona two over SSH, Orchard two over its exec
-WebSocket; QEMU and Firecracker use two authenticated connections to the same guest server
-and port.
+WebSocket; QEMU, Firecracker and GCE use two authenticated connections to the same guest
+server and port.
 Providers close both on startup failure, retention, destruction, and image save.
 
 `Sandbox.list_files(path)` returns the regular files at or below an absolute path, sorted,
@@ -439,8 +444,9 @@ episode qcow2 overlay mounted into it. `keep` leaves both alive and discoverable
 its Task's disk. Provider-qualified QEMU handles prevent the runner from being mistaken
 for a container sandbox.
 
-QEMU and Firecracker enforce Task egress in the runner network namespace, outside the
-guest. The guest does not need an OS-specific firewall implementation for Orbit policy.
+QEMU and Firecracker enforce Task egress in the runner network namespace, and GCE in
+Google's network, outside the guest. The guest does not need an OS-specific firewall
+implementation for Orbit policy.
 
 The Firecracker Provider runs a container Task's prepared image as a microVM with its own
 kernel, under the same contract as the Docker Provider; how is in
@@ -453,10 +459,18 @@ differences reach other modules: the RunLock's observed image is the digest push
 Daytona's registry, and memory and writable storage must be whole GiB, refused rather
 than rounded.
 
+The GCE Provider runs Linux and Windows VM images, with or without GPUs, on Google Compute
+Engine under the same contract; how is in
+[Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#gce). Two of its
+differences reach other modules: the RunLock's observed image is an image the Provider made
+in GCE, named by what it was made from, since GCE gives no digest of a disk; and a machine
+may give more CPUs and memory than the Task declares, which the allocation records.
+
 Retained handles are always provider-qualified: `docker:<runtime-id>` for containers,
 `qemu:<runtime-id>` for QEMU VMs, `firecracker:<runtime-id>` for Firecracker microVMs,
-`daytona:<sandbox-id>` for Daytona, `orchard:<vm>:<uid>` for Orchard VMs and `fleet:<sandbox>`
-for a Sandbox kept on the [Fleet](fleet.md#lifecycle), whichever leaf its Node used.
+`daytona:<sandbox-id>` for Daytona, `gce:<zone>/<instance>` for GCE VMs,
+`orchard:<vm>:<uid>` for Orchard VMs and `fleet:<sandbox>` for a Sandbox kept on the
+[Fleet](fleet.md#lifecycle), whichever leaf its Node used.
 Unqualified handles are rejected. Listing, destroying and attaching are Provider
 operations, routed by the Provider a handle or RunLock names, so a new backend needs no CLI
 change, apart from the Fleet, which `orbit sandbox` reaches at `$ORBIT_FLEET_URL` and
@@ -474,7 +488,8 @@ On every Provider a GPU sandbox gets the Host's whole NVIDIA driver, as far as t
 has each part (CUDA, Vulkan, EGL, the video codecs), registered with the sandbox's linker,
 so a Task finds the same driver whichever backend runs it. The Provider, not the image,
 decides which Host driver files enter the sandbox, because an image would otherwise choose
-what of the Host reaches it. How each Provider does it is in
+what of the Host reaches it. A Provider whose VMs have no Host driver installs NVIDIA's into
+the image a GPU Sandbox boots. How each Provider does it is in
 [Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#gpu-driver-capabilities).
 
 ### GPU memory

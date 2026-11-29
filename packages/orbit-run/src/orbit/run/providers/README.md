@@ -9,6 +9,7 @@ Providers turn prepared Task images into Sandboxes. Orbit ships the following ba
 | `qemu/` | QEMU/KVM guest runner | qcow2 disk, or a chain of [layers](#disk-layers) on one |
 | `firecracker/` | Linux microVM on Firecracker/KVM | immutable OCI image identity, converted once to an ext4 disk |
 | `daytona/` | Daytona cloud container | immutable OCI image identity, pushed by digest |
+| `gce/` | Linux or Windows VM on Google Compute Engine ([GCE](#gce)) | a GCE image of its own, made whole from a qcow2 disk and any build on it ([GCE images](#gce-images)) |
 | `orchard/` | macOS VM on Orchard/Tart | digest-pinned OCI image, or a local image `build.sh` built |
 | `fleet/` | a Sandbox of any of these on a Fleet Node ([Fleet](../../../../../../docs/specs/fleet.md)) | what the Node's leaf takes; each Node prepares its own images |
 
@@ -21,28 +22,31 @@ what a Docker Sandbox writes ([Docker writable storage](#docker-writable-storage
 `docker/rootless.py` relays a Sandbox's connections to the Host's ports under rootless
 Docker;
 `daytona/api.py` is Daytona's REST client and `daytona/image.py` adapts and publishes
-images; `orchard/client.py` drives Orchard and Tart, `orchard/framing.py` frames images
+images; `gce/api.py` is Compute Engine's REST client, `gce/iap.py` runs a Sandbox's IAP
+tunnel through gcloud, `gce/machines.py` chooses its machine, `gce/images.py` makes the GCE
+images Sandboxes boot, and `gce/setup.py` makes and checks what `orbit gce setup` makes in
+a project; `orchard/client.py` drives Orchard and Tart, `orchard/framing.py` frames images
 and `orchard/desktop.py` waits for the desktop; `fleet/tunnel.py` carries a Run's Gateway
 to its Sandboxes on a Node, both ends of it, and the node agent itself is the `orbit-fleet`
 package. Three files run elsewhere and import nothing from the engine:
 `firecracker/guest_init.py` is the init every microVM boots, `qemu/ntfs_discard.py` runs in
 the VM builder, and `guest_volumes.py` mounts a Linux VM's volumes as it boots
 ([Volumes in a VM](#volumes-in-a-vm)). `desktop.py` and `privileges.py` serve several
-Providers, and `runner.py` holds what QEMU and Firecracker share, as each boots its guest in
-a runner container: the guest service's token and connection, the proxy's variables and the
-guest's console that shows its OOM kills. `vm_guest.py` holds what a Provider does in a VM's
-guest through guestd alone, whatever hosts the VM: it reads the guest's account and desktop,
-grows its root filesystem, waits for a desktop that has drawn something, checks a Windows
-guest's tokens, resets the ACLs of a Windows upload, asks the guest to power off, finds the
-volumes the guest mounted (`mounted_volumes`), and mounts a verifier's views of a snapshot's
-volumes (`mount_views`). `tunnel.py` carries the Gateway and the egress proxy onto the
-loopback of a Sandbox that cannot reach the Host: its pipe is an SSH session that runs
-`guestd/tunnel.py`, or one of guestd's own TCP connections that guestd's `tunnel` operation
-turns into that pipe, for a VM whose guestd the Host reaches only through a forwarded port.
-It also holds `handshakes`, which tells whether such a Sandbox's network reaches the
-internet, and with which Daytona waits until a change to it has taken effect. `memory.py`
-counts the OOM kills in a gVisor, Kata or Daytona sandbox from inside it
-([Memory](#memory)).
+Providers, and `runner.py` holds what QEMU and Firecracker share, as each boots its guest
+in a runner container: the guest service's token and connection, the proxy's variables and
+the guest's console that shows its OOM kills, of which GCE uses the token, the connection
+and a console it reads from GCE. `vm_guest.py` holds what a Provider does in a VM's guest
+through guestd alone, whatever hosts the VM: it reads the guest's account and desktop, grows
+its root filesystem, waits for a desktop that has drawn something, checks a Windows guest's
+tokens, resets the ACLs of a Windows upload, asks the guest to power off, finds the volumes
+the guest mounted (`mounted_volumes`), and mounts a verifier's views of a snapshot's volumes
+(`mount_views`). `tunnel.py` carries the Gateway and the egress proxy onto the loopback of a
+Sandbox that cannot reach the Host: its pipe is an SSH session that runs `guestd/tunnel.py`,
+or one of guestd's own TCP connections that guestd's `tunnel` operation turns into that
+pipe, for a VM whose guestd the Host reaches only through a forwarded port. It also holds
+`handshakes`, which tells whether such a Sandbox's network reaches the internet, and with
+which Daytona and GCE wait until a change to it has taken effect. `memory.py` counts the OOM
+kills in a gVisor, Kata or Daytona sandbox from inside it ([Memory](#memory)).
 
 They implement the `orbit.core.sandbox.Provider` and `Sandbox` contracts: capability
 profiles, preflight, image verification, lifecycle, command/file transport, egress changes,
@@ -73,6 +77,7 @@ leaves its profiles name:
 | `slurm` | Linux x86-64 containers on configured partitions, a Sandbox on up to a partition's `max_nodes` nodes ([Slurm nodes](#slurm-nodes)) | whole GPUs of the configured partition model, on each node | yes | as the two gVisor profiles above | a solver that, with the verifier booted from its snapshot, needs more than a partition supplies |
 | `firecracker` | Linux containers on x86-64, up to 32 CPUs | none | eight in a row | `perf`, `bpf`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | — |
 | `qemu` | Linux and Windows VMs on x86-64 | those of its VFIO pool, whole, when it is given one; no Run or Node setting gives it one | yes | none: a VM takes none | — |
+| `gce` | Linux and Windows VMs on x86-64, on Google Compute Engine | GCE's T4, L4, A100 40GB and 80GB, RTX PRO 6000 and H100, whole, by the models and memory its table states; a Windows VM T4 or L4 only ([GCE machines](#gce-machines)) | yes | none: a VM takes none | CPUs, memory or a GPU count that no on-demand GCE machine holds |
 | `orchard` | macOS VMs on arm64 | none | yes | none: a VM takes none | storage that is not whole GiB; an agent account that is root, or `admin` for an agent without `[agent].sudo` |
 | `daytona` (scheduler) | Linux containers on x86-64 | Daytona's, whole | no | `nested_containers`, `fuse`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | memory or storage that is not whole GiB; `gpu_types` naming no Daytona GPU type |
 | `fleet` (scheduler) | what the leaves lent by its registered Nodes that run this engine's framework start, online or not, read once per Run | as those leaves | as those leaves | as those leaves | as those leaves |
@@ -84,12 +89,12 @@ for that names the setup that installs it. A Linux Task's container is x86-64, s
 leaf on an arm64 machine serves none. A Docker leaf reads its GPUs' models and memory once,
 from nvidia-smi, so a GPU Task goes to the next listed Provider on a Host whose GPUs it does
 not accept or have the memory it needs on each. A Sandbox that names `storage_mb` goes only
-to a leaf that holds it to that: under QEMU, Firecracker, Orchard and Daytona by a disk of
-its own, at least that size, as each one's section says, and under Docker and Slurm by
+to a leaf that holds it to that: under QEMU, Firecracker, GCE, Orchard and Daytona by a disk
+of its own, at least that size, as each one's section says, and under Docker and Slurm by
 measuring what it writes and ending it past the limit ([Docker writable
 storage](#docker-writable-storage), [Slurm](#clusters)). A Node's profiles are its leaves',
 each limited to the CPUs and memory the Node lends in all. A Node lends Docker under any of
-its runtimes, QEMU and Orchard, but not Firecracker.
+its runtimes, QEMU and Orchard, but neither Firecracker nor GCE.
 
 `docker:runc` shares the Host's kernel with its Sandboxes, so a kernel exploit in one
 reaches the Host. `docker:kata` and `firecracker` give each Sandbox a VM's kernel and attach
@@ -111,6 +116,7 @@ serves it on.
 | QEMU | The runner's `ORBIT_GATEWAY` nat chain sends `172.30.0.1:7412` from the guest bridge to the Host at the Gateway's port, and a reattaching run refills it |
 | Firecracker | As QEMU, from the guest's tap device in the runner |
 | Daytona | `guestd/tunnel.py` listens at 7412 on the sandbox's loopback |
+| GCE | The same listener, on the VM's loopback, which guestd's `tunnel` operation starts on a guestd connection of its own that the Host opens through the Sandbox's IAP tunnel ([GCE](#gce)) |
 | Orchard | A relay the Provider starts as root at boot listens at `127.0.0.1:7412` in the VM and connects to the Gateway's port at the Mac, the VM's default IPv4 route; it lives until the VM is deleted, or until a later episode that continues in a retained VM stops it (through `lsof` on the port) and starts its own |
 | Fleet | The Node's Provider's own route, to the port where the node agent listens for the Run; the agent carries each connection over the Run's tunnel to its Gateway |
 
@@ -130,8 +136,8 @@ The egress proxy knows an episode by its egress session's token, which many prog
 present: Chrome, Edge, Firefox and PowerShell 5.1's `Invoke-WebRequest` send proxy
 credentials only in answer to a challenge, and the proxy's 407 carries none (Chrome reports
 `ERR_PROXY_AUTH_UNSUPPORTED`); Chromium also drops those in the proxy variables. So once
-Docker, QEMU, Firecracker, Daytona, Orchard or Slurm has sealed an `allowlist` or `blocklist`
-Sandbox, `relay.py`
+Docker, QEMU, Firecracker, GCE, Daytona, Orchard or Slurm has sealed an `allowlist` or
+`blocklist` Sandbox, `relay.py`
 has guestd (`guestd/egress.py`) listen on an ephemeral loopback port, add the token to the
 request that opens each tunnel, and forward it to the proxy. While the Sandbox is sealed,
 the proxy variables of every command, the agent's and a verifier's, name that port, with no
@@ -172,6 +178,7 @@ check, which goes over plain HTTP the proxy does not carry, unless it runs with
 |---|---|
 | Docker | `docker stop`, then `docker commit` to `orbit-snapshot:<sandbox id>`. The image keeps the container's command and labels, with `orbit.retention=snapshot`, `orbit.prepared` naming the prepared image, and no GPU label. A container boots from its image ID; `docker rmi` destroys it and fails while a container still uses it |
 | QEMU | The guest shuts down: Windows with `shutdown.exe /s`, Linux with `sync` and then `systemctl poweroff`, since its own power-off leaves files written just before it empty. The overlay itself becomes `qemu-snapshots/<sandbox id>/disk.qcow2` in the Orbit cache, a [layer](#disk-layers) on the disk it booted from, beside `snapshot.json` with its episode, role, OS and prepared image; nothing is copied. When a guest booted from a snapshot is saved as one, its overlay first takes in that snapshot's clusters (`qemu-img rebase` onto the snapshot's parent, which reads only what the snapshot holds), so a snapshot never sits on another one. A VM boots from it through a fresh overlay, once the disk below it is the one it was taken on. It needs every disk below it, so snapshots are destroyed before `vm-builds` is cleared. Destroying it fails while a runner mounts it |
+| GCE | The guest shuts down from inside, as on QEMU, and once GCE shows the instance `TERMINATED` its boot disk is kept, labelled `orbit-run-retention=snapshot`, and the instance deleted. `snapshots/<zone>/<disk>.json` under `gce/` in the Orbit cache records the disk with its episode, role, OS, prepared image and volumes; the handle is `gce:snapshot:<zone>/<disk>`. A VM boots from a clone of the disk made in the disk's zone, which it tries first; GCE makes one clone of a disk, or of any clone of it, every 30 s, so VMs booted from it at once take turns; in another zone, from a standard snapshot of the disk, `<disk>-portable`, made the first time one is needed. Destroying it deletes that snapshot and the disk, and fails while an instance uses the disk |
 | Firecracker | The Provider has the guest's init (PID 1) stop every process and unmount the writable disk, so the disk needs no journal replay, and waits for the runner to exit. The writable disk then becomes one more read-only layer: `firecracker-snapshots/<sandbox id>/` in the Orbit cache holds the root disk, any layers under it and a sparse copy of the new one, hard-linked where the filesystem allows, so it outlives the disk cache without copying it, beside `snapshot.json` with its episode, role, OS, prepared image and digest. A microVM boots from it with the layers stacked under a fresh writable disk, eight at most, since Firecracker's devices are few. Destroying it fails while a runner mounts it |
 | Daytona | None: snapshots count against an organization quota shared with other tools, so its profile saves none |
 | Slurm | `podman stop`, then `podman commit` to `localhost/orbit-snapshot:<index>` in the store of the job the episode runs in, on its node, which keeps the snapshot for the episode; a Sandbox booted from it starts in a step of the job, from the node's store, so nothing is copied. A solver the job would not last is booted from it by the episode's next job, which loads the snapshot written out with `podman save` to `snapshots` in the cache; a snapshot the Run keeps is written there as it is saved, since the job's stores end with the episode. Destroying it removes the image, then the file, and fails while a Sandbox still runs on it ([Clusters](#clusters)) |
@@ -185,6 +192,7 @@ How each counts what a snapshot holds against the `storage_mb` of a Sandbox boot
 |---|---|
 | Docker | A commit labels the image `orbit.written` with the bytes written over the Task's image, the container's `SizeRw` measured once it has stopped plus what the snapshot it booted from held. A container booted from it carries that label, and the [storage watch](#docker-writable-storage) adds it to every measurement. Each commit stacks one more layer, and Docker's layer store chains 125 at most under any graph driver: a commit that a Sandbox booted from it would stack past that is flattened instead, the stopped container exported and imported as one layer with its configuration (environment, command, account, directory, ports, volumes, labels, stop signal and health check), so a chain saves any number in a row |
 | QEMU | The overlay is the larger of the snapshot's virtual size and `storage_mb` plus its overhead, and the guest's root filesystem already holds what the solver wrote |
+| GCE | The same, for the copy of the snapshot's disk |
 | Firecracker | `snapshot.json` records `written_mb`, the writable disk's use as the guest's `df /` showed it before shutdown plus what the snapshot it booted from held; a microVM booted from it gets a writable disk of `storage_mb` less that, plus the overhead, and one whose `storage_mb` that already fills is refused before it boots, as the Task's error. Each save stacks one more layer, of eight at most, so the profile saves eight in a row (`max_saves`), and a Sandbox whose snapshot's layers and [planned saves](../../../../../../docs/specs/sandbox-image.md#provider-selection) together would exceed eight is refused before it boots. Each microVM says how many more it can save (`saves_left`), where unlimited validation rounds end |
 | Orchard | The clone is the snapshot's disk, at least `storage_mb`, with the solver's files on it |
 | Slurm | Each node's step measures, once the container has stopped, what the node holds over the image, its writable layer and its volumes' layers, plus what the snapshot it booted from held there, and the snapshot records it, written out too; a Sandbox booted from it counts that on each node, and on node 0 its `/shared` copy whole, a verifier booted from it the snapshot's own `/shared` |
@@ -204,6 +212,8 @@ of every artifact, as of any other.
 | Firecracker | an overlay of the image's directory and of each layer's, under a layer on the writable disk | the writable disk, with the root | the snapshot's disks attached read-only, and the same overlay under a layer of its own | counted with the writable disk |
 | QEMU, Linux | an overlay of the disk's own directory under `/opt/orbit/volumes/<hash>` on the disk | the disk | the snapshot's disk attached read-only once the guest is up, and an overlay of what it holds there under a layer of its own | counted with the disk |
 | QEMU, Windows | the directory on the disk, which stays one | the disk | a junction to it on a copy-on-write overlay of the snapshot's disk, attached once the guest is up | counted with the disk |
+| GCE, Linux | as under QEMU, of the candidates the instance's metadata names | the disk | a copy of the snapshot's disk attached once the guest is up and mounted read-only, and an overlay of what it holds there as under QEMU ([Volumes in a VM](#volumes-in-a-vm)) | counted with the disk |
+| GCE, Windows | as under QEMU | the disk | a junction to it on a copy of the snapshot's disk, attached once the guest is up | counted with the disk |
 | Fleet | as on the Node's leaf | as on the Node's leaf | on the Node and leaf that keep the snapshot ([Placement](../../../../../../docs/specs/fleet.md#placement)) | as on the Node's leaf |
 
 ### Docker volumes
@@ -373,7 +383,7 @@ same machine, such as a restarted Fleet node agent, drives it again or destroys 
 | Docker | `docker:<container>`: `docker inspect` finds the container, whose labels must name it Orbit's, and it must be running the recorded image. Reattaching confines it by the network mode its `orbit.network` label records, which it was started with, whatever the reattaching run asks, re-applies the [Gateway route](#gateway-address) as a reattaching run does and reads the seal back from the container: a runc one is sealed when it is off the default bridge, a Kata one when the seal's drop filter is on `tap0_kata`, a gVisor one when it is on `eth0`'s egress, whose netstack chains are then written again to match. `discard` removes the container and its network; one that is already gone needs nothing |
 | QEMU | `qemu:<runner>`: the same for the runner container, whose labels must name it Orbit's and whose overlay must sit on the recorded disk. Reattaching refills the runner's `ORBIT_GATEWAY` chain and reads the seal back from its `FORWARD` drop rule. `discard` removes the runner and its overlay |
 | Orchard | `orchard:<name>:<uid>`: the VM by its name, which must still have that UID and run the image that framing, a snapshot, or a kept VM's record names on this Mac. Reattaching opens new guest sessions; the Gateway relay started at boot outlives the old ones. `discard` deletes the VM unless Orchard replaced it |
-| Daytona, Firecracker, Fleet | None: their Sandboxes have no handle, and `reattach` refuses |
+| Daytona, Firecracker, GCE, Fleet | None: their Sandboxes have no handle, and `reattach` refuses |
 
 ## GPU models
 
@@ -385,6 +395,7 @@ models it got with `orbit.core.capability.accepts_model`, which applies that rul
 |---|---|
 | Docker | Reads the Host's GPUs with `nvidia-smi` and leases only those among `sandbox.docker.gpus`, or among all when it is unset, of an accepted model, whole or by memory ([GPU memory](#gpu-memory)). Too few refuses the Sandbox before it starts, and the container must then show exactly the leased UUIDs. `docker:kata` attaches none: `--gpus` does not reach the microVM; `docker:gvisor` attaches them as runc does ([gVisor](#docker-on-gvisor)). The allocation records each GPU as the Host's `nvidia-smi` reports it |
 | QEMU | A device bound to `vfio-pci` has no Host driver to name its model, so the guest's `nvidia-smi` is read once it boots; a model the Task does not accept destroys the Sandbox before any Task code runs. The pool is leased without regard to model, so a pool of several models can refuse a Task while an accepted GPU is free |
+| GCE | Knows each model GCE attaches by the name `nvidia-smi` gives it (`machines.GPUS`), and asks for the models the Task's names accept, in the order of its names, or, when it names none, every model, cheapest first; a Windows Sandbox only T4 and L4, as virtual workstations. Each model comes on the machine series that carries it ([GCE machines](#gce-machines)), in the first zone of `sandbox.gce.zones` that offers it and has room. The guest's `nvidia-smi` is read once it boots: another count, or a model the Task does not accept, destroys the Sandbox before any Task code runs. The allocation records the accelerator type and each GPU as the guest reports it |
 | Daytona | Maps the names to Daytona's GPU types as Harbor does: `h100` and `nvidia-h100-80gb` to `H100`, `h200` and `nvidia-h200-141gb` to `H200`, `rtx-pro-6000` and `nvidia-rtx-pro-6000` to `RTX-PRO-6000`, `rtx-4090` and `rtx-5090` to themselves, ignoring case. It asks for them in the Task's order, which Daytona tries in turn, and leaves out names with no type; a Task left with none is refused before anything is created. The models attached are then checked against the Task's own names, as on every Provider. `MI355X` is never asked for, as `nvidia-smi` cannot see it to record it. A Task naming no model sends no type, so Daytona chooses |
 | Firecracker | Attaches none: Firecracker passes no GPU through |
 | Orchard | Attaches none |
@@ -398,7 +409,9 @@ an H100 with driver 570, so a Task of two PyTorch processes needs 1216 MiB befor
 tensor. `docker:runc` and `docker:gvisor` share a GPU among Sandboxes that name it; QEMU's
 VFIO pool and Daytona give whole GPUs, and know no model's memory before they attach it (a
 GPU bound to `vfio-pci` has no Host driver to report it, and Daytona's GPU types state
-none), so they refuse no such Sandbox for its memory. A Docker profile gives, as each
+none), so they refuse no such Sandbox for its memory. GCE gives whole GPUs too, but knows
+each model's memory, `memory.total` as `nvidia-smi` reports it, from its table, and offers a
+Sandbox only models with at least its `gpu_memory_mb`. A Docker profile gives, as each
 model's memory, the most it admits a shared Sandbox with on an empty GPU of it:
 `memory.total` less `memory.reserved` less the margin (76993 MiB of an H100 with driver 570
 and the default margin), so that a Sandbox that needs more on every model it accepts goes to
@@ -513,7 +526,8 @@ whose message gives what showed the kill.
 | `docker:kata` | the microVM's memory | killed alone | a mounted tmpfs written full; many processes are killed one by one | `oom_kill` or `oom` in the container's `memory.events` in the guest, which a watcher there writes to a `docker exec` session: Docker records no OOM kill in the guest |
 | `firecracker` | the microVM's memory | killed alone | a tmpfs written full; many processes are killed one by one, guestd at times among them | the kernel's OOM-killer lines on the guest's serial console since it booted, the runner's log ([QEMU](qemu/AGENTS.md#a-vm-that-runs-out-of-its-memory)) |
 | `qemu`, Linux | the VM's memory | killed alone | a tmpfs written full; many processes are killed one by one | the same |
-| `qemu`, Windows | the VM's memory and its page file | its allocation fails | nothing measured | none: Windows has no OOM killer, and a lost guestd is an environment error |
+| `gce`, Linux | the VM's memory, which may be more than `memory_mb` ([GCE machines](#gce-machines)) | as under `qemu` | as under `qemu` | the kernel's OOM-killer lines on the VM's first serial port since it booted, which the Provider reads through GCE's API (`getSerialPortOutput`) |
+| `qemu`, `gce`, Windows | the VM's memory and its page file | its allocation fails | nothing measured | none: Windows has no OOM killer, and a lost guestd is an environment error |
 | `daytona` | the sandbox's cgroup, inside it | killed alone | many processes, or a mounted tmpfs written full; Daytona then destroys the sandbox itself | `oom_kill` or `oom` in its `memory.events`, which a watcher writes to an SSH session of its own ([Daytona](daytona/AGENTS.md#a-sandbox-that-runs-out-of-its-memory)) |
 | `orchard` | the VM's memory, and the swap macOS keeps on its disk | killed by macOS once swap has nearly filled the disk | processes past memory and free disk freeze the guest | none: the frozen guest answers nothing, and a loss is an environment error ([Orchard](orchard/AGENTS.md#a-macos-vm-that-runs-out-of-its-memory)) |
 | `fleet` | its Node's leaf | as on that leaf | as on that leaf | the Node's leaf; the error crosses to the Run by name |
@@ -540,9 +554,9 @@ fails as on a full disk, and a process past what is left is killed alone.
 | `docker:gvisor` | `--shm-size` with `--ipc=shareable`, a tmpfs on the Host that runsc reaches through its gofer, charged to the container's cgroup ([Docker](docker/AGENTS.md#the-size-of-devshm)) |
 | `docker:kata` | half the microVM, its guest's own: Kata ignores `--shm-size` ([Docker](docker/AGENTS.md#the-size-of-devshm)) |
 | `slurm` | Podman's `--shm-size`, a tmpfs on the node that runsc reaches through its gofer, charged to the step's cgroup ([Clusters](cluster/AGENTS.md)) |
-| `firecracker`, `qemu`, Linux | half the guest's memory, its kernel's default |
+| `firecracker`, `qemu`, `gce`, Linux | half the guest's memory, its kernel's default |
 | `daytona` | a tmpfs that root mounts over Daytona's 64 MiB one at start, charged to the sandbox's cgroup ([Daytona](daytona/AGENTS.md#devshm-is-64-mib)) |
-| `qemu`, Windows; `orchard` | none: Windows and macOS have no `/dev/shm` |
+| `qemu`, `gce`, Windows; `orchard` | none: Windows and macOS have no `/dev/shm` |
 | `fleet` | as on its Node's leaf |
 
 A POSIX semaphore one process creates in it and another opens by name, as Python's
@@ -566,7 +580,7 @@ A Task's `container_features` name the kernel features its container needs
 ([Container features](../../../../../../docs/specs/task-authoring.md#container-features)).
 Each container profile lists those its Provider gives. A Provider adds a grant, such as a
 flag, only to a Sandbox that names the feature; what it gives without one, every Sandbox it
-starts has anyway. QEMU and Orchard start VMs, which take none.
+starts has anyway. QEMU, GCE and Orchard start VMs, which take none.
 
 [`capprobe.py`](../capprobe.py) shows them: run as root on the framework's Python, it makes,
 for each feature named, the syscalls that need it (`perf_event_open`; a BPF array map;
@@ -605,6 +619,7 @@ Each Provider starts a desktop at the request's `desktop_resolution` and then ch
 | Daytona | The same variable, in the environment the Provider starts the image's command with and runs guestd in |
 | Firecracker | The same variable, in the environment the guest's init starts the image's command with. A microVM has no display device, so its desktop is the image's own X server, as in a container |
 | QEMU | Every guest gets QEMU's standard VGA (`VGA=std`), whose EDID names the size as the display's preferred mode (`-global VGA.xres=… -global VGA.yres=…`). OVMF sets that mode at boot, Linux's `bochs` driver and GNOME start at it, and Windows' Microsoft Basic Display Adapter keeps the mode the firmware set; it ignores the size virtio-vga, the runner's own default, announces. The display has 64 MB of video memory, since Linux's driver keeps two frames of the screen. OVMF sets no mode above 3200x1800 and falls back to 1280x800, which is why `DesktopResolution` stops there |
+| GCE | The desktop starts at a size of its display's own, and the Provider changes it from inside the guest, refusing a size the display does not offer with those it does. Windows without GPUs draws on GCE's display device through Google's GGA driver, which the base gets as it is imported ([GCE images](#gce-images)), offering 25 modes up to 1920x1440; with GPUs the display device is off and Windows draws on them, whose virtual workstation driver offers 29 up to 7680x4320. The Provider sets the mode with `ChangeDisplaySettingsExW` on the primary display in the agent's session (`_set_windows_resolution` in [`gce/provider.py`](gce/provider.py)). Linux draws on GCE's display device with or without GPUs, bound to the `bochs` driver as the guest boots, which offers 11 modes from 640x480 to 1360x768: the driver keeps two frames of the screen in the display's 8 MiB, which hold no larger ones. The Provider sets the mode with `xrandr`, as the agent, in its X session |
 | Orchard | Tart keeps a VM's display size in the VM's configuration, which a clone copies and Orchard cannot set, so each resolution boots its own clone of the framed image, `orbit-framed-<key>-<WIDTHxHEIGHT>`, made on first use with `tart set --display WIDTHxHEIGHTpt` and deleted when the image is framed again. The size is in points, Tart's default for macOS: a 1024x768 desktop is 2048x1536 pixels, and Cua Driver returns its captures scaled down (1366x1025 for 1024x768). macOS keeps a display narrower than 1024 points at 1024x768, which is why `DesktopResolution` starts there |
 
 ## Agent elevation on Linux and macOS
@@ -612,12 +627,12 @@ Each Provider starts a desktop at the request's `desktop_resolution` and then ch
 The Linux framework layer installs `sudo` with the image's package manager when the image
 lacks it, and grants nothing. Every Linux and macOS Provider calls
 `privileges.set_elevation` through the root guestd, then `privileges.verify_identities`,
-before any Task code runs: Docker once `docker exec` has started guestd, QEMU and
-Firecracker once the booted guest answers, Daytona before it starts the image's own
+before any Task code runs: Docker once `docker exec` has started guestd, QEMU, Firecracker
+and GCE once the booted guest answers, Daytona before it starts the image's own
 command, Orchard once guestd answers. A verifier runs no agent, and verification runs as
 root, so in a verifier's Sandbox none sets or checks the account's elevation, which stays as
-the disk has it; the Linux Providers still prove the framework root there, and QEMU a
-Windows framework's Administrator token. The script runs on the framework's Python:
+the disk has it; the Linux Providers still prove the framework root there, and QEMU and GCE
+a Windows framework's Administrator token. The script runs on the framework's Python:
 
 - It replaces the last two lines of `/etc/sudoers`, a marker comment and one rule:
   `<user> ALL=(ALL:ALL) NOPASSWD: ALL` to grant, `<user> ALL=(ALL:ALL) !ALL` to revoke.
@@ -679,6 +694,13 @@ and the Vulkan ICD load, do not exist: neither loads for the agent, and `vkCreat
 fails with `VK_ERROR_INCOMPATIBLE_DRIVER`, as on Docker's hook path without `graphics`.
 Afterwards EGL initializes the GPU and Vulkan lists the H100. The other sonames,
 `libcuda.so.1` among them, exist either way, which is why CUDA worked without it.
+
+A GCE VM has no Host driver to be given. Its driver is the guest's own, which the Provider
+installs into a GPU Sandbox's image before the Task's build runs
+([GCE images](#gce-images)): on Windows NVIDIA's whole GRID driver; on Linux the kernel
+modules, `nvidia-smi`, and the compute, graphics and video codec libraries
+(`libnvidia-compute`, `libnvidia-gl`, `libnvidia-decode`, `libnvidia-encode`,
+`libnvidia-fbc1`), registered by their packages.
 
 ## Docker runtimes
 
@@ -1470,7 +1492,151 @@ replaying its journal, an overlay of each volume's layer and directory under a l
 own, and unmounts the rest of the disk. A Windows guest gets a copy-on-write overlay of
 it, which it brings online, giving it a signature of its own, mounts its largest
 partition, the solver's system drive, under `C:\ProgramData\Orbit\viewed`, and makes each
-viewed path a junction there in place of its own.
+viewed path a junction there in place of its own. A GCE verifier gets, in place of the
+snapshot's disk or an overlay of it, a copy of that disk in its own zone, made as for a VM
+booted from the snapshot ([Snapshots](#snapshots)), which GCE's API attaches under the
+device name `orbit-view` once guestd answers. It is attached read-write so it goes with the
+instance; a Linux guest mounts it read-only, and the guest then does the same as on QEMU.
+
+## GCE
+
+`GceProvider` runs Linux and Windows VM Tasks on Google Compute Engine, in the Google Cloud
+project `sandbox.gce.project`: VMs of the disks QEMU boots, framed with the same guestd,
+which the Host reaches, as it reaches Daytona's sandboxes, only by connections it opens
+itself. Operating it is in [`docs/guides/gce.md`](../../../../../../docs/guides/gce.md); the
+problems peculiar to it, what was measured of them and the decisions taken are in
+[`gce/AGENTS.md`](gce/AGENTS.md). Rows were measured in one project in November 2026, from
+a Host in Google Cloud unless they say otherwise.
+
+| GCE | What the Provider does |
+|---|---|
+| Boots only images of its own format, whole: it keeps no layers of a disk, and nothing edits a disk before it boots | Makes the disk a Task names, and each build on it, a GCE image of Orbit's own ([GCE images](#gce-images)). A Sandbox's boot disk is made from the image, `pd-balanced` (`hyperdisk-balanced` on G4), as large as the image or as `storage_mb` and 1024 MB together, in whole GB, and the guest grows its root filesystem to fill it |
+| Lets a VM without an external address take connections from outside Google Cloud only through IAP, Google's Identity-Aware Proxy, which connects from `35.235.240.0/20` | guestd listens on its port, 7411, which the network's firewall opens to IAP's range alone, as does a Windows guest's own firewall. For each Sandbox the Host runs `gcloud compute start-iap-tunnel` to that port from a free port on its loopback ([`gce/iap.py`](gce/iap.py)), and starts it again whenever it exits while in use. Every connection presents the Sandbox's token, which the first one claims and the Host keeps in the Orbit cache, `gce/sandboxes/<zone>/<instance>`. Right after a create IAP may not know the instance yet (close code 4047), and cannot connect before guestd listens (4003); gcloud is started again on either, for up to 15 minutes |
+| Lets no connection from a VM reach the Host | A guestd connection of its own, through the same IAP tunnel, carries the Gateway onto the guest's loopback at 7412 and, under `allowlist` or `blocklist`, the egress proxy at 7413: guestd's `tunnel` operation makes it the pipe of `guestd/tunnel.py` ([`tunnel.py`](tunnel.py)). It works sealed. When the pipe drops the Host opens another, and the Gateway answered again about 2 s later |
+| Applies a firewall rule to the instances that carry its network tag, which a running instance may gain or lose; a change stops new connections only | `orbit gce setup` makes the network `sandbox.gce.vpc_network`, whose rules deny every Sandbox all egress and let out one tagged `orbit-egress-open`, which also needs an external address to leave by ([`gce/setup.py`](gce/setup.py)). Opening gives the instance both, and waits until every one of eight TLS handshakes with `1.1.1.1:443`, made at once from the guest, has completed, round after round, for 10 s: GCE drops some new connections for seconds after it first lets one through. Sealing starts a canary, a TLS connection the guest keeps using, takes the tag and the address away, and waits, at most 90 s, until the canary's connection has broken and, twice in a row, none of eight handshakes completes; it then empties the guest's cache of names (`resolvectl flush-caches`, `Clear-DnsClientCache`). A canary GCE refuses a connection is started again, three times in all, and then the seal fails, as it does when the canary ends before its connection breaks: without it the wait proves nothing. An instance whose address is left without the tag, or whose seal was cut short, is opened again first, so that its canary can connect. A Sandbox created sealed has neither tag nor address |
+| Answers every VM at its metadata server, `169.254.169.254`, whatever the firewall: DNS, the instance's metadata, and tokens of its service account | The network's DNS server policy, `<network>-no-metadata-dns`, forwards every query the metadata server takes to an address that answers none, and to that alone, as setup and every run's preflight check. The guest resolves names through `8.8.8.8` and `1.1.1.1` over its own egress, so only while it is open: a Linux image is given them as it is adapted to GCE, and the Provider sets a Windows guest's at every start (`Set-DnsClientServerAddress`). No instance has a service account, so the server gives no token, and its metadata holds only what the guest may read: whether the agent may elevate (`orbit-sudo`, which the Windows boot service reads at each boot, [Disk layers](#disk-layers)) and the volumes to mount (`orbit-volumes`, [Volumes in a VM](#volumes-in-a-vm)) |
+| Names a Linux guest, over DHCP, by a name only the metadata server resolves | At every start the Provider maps the hostname and its first label to `127.0.1.1` in `/etc/hosts`, so that `sudo` and other programs that look up their own host need no DNS |
+| Has capacity per zone, and may report a shortage only after the instance appeared | Creates in the first zone of `sandbox.gce.zones`, in their order, that offers the machine's accelerator, and waits for the create's result. A capacity or quota error moves on to the next zone, once the instance and any disk of its name are shown gone, and then to the next machine the Task accepts ([GCE machines](#gce-machines)); when every zone fails, `ProviderCapacityError` names each zone's reason. A Sandbox that boots from a snapshot, or views one's volumes, tries the snapshot's zone first |
+| Runs an instance until it is deleted, and may stop it for host maintenance | Every instance has a `maxRunDuration` of `sandbox.gce.lifetime_hours`, or of `retained_lifetime_hours` for a kept one, after which GCE deletes it, so a Host that dies leaks nothing for long. One that host maintenance stops is not restarted (`onHostMaintenance: TERMINATE`, `automaticRestart: false`) |
+| Holds every tool's resources in a project | Instances, disks, snapshots and images are labelled `orbit-run-managed=true`, and instances and their disks also with the episode, role and retention (`orbit-run-episode`, `orbit-run-role`, `orbit-run-retention`); listing and destroying act only on those, and destroying a snapshot deletes its disk, and the standard snapshot made of it, only while they are of the disk its record names. A create of an instance or a disk carries a `requestId`, and one that is cancelled or loses its answer is looked up by its name and deleted |
+| Keeps what a VM writes to its first serial port | A Linux Sandbox whose guestd is lost is explained by the kernel's OOM-killer lines there ([Memory](#memory)) |
+
+A kept instance's handle is `gce:<zone>/<instance>`. A later Run on the Host that kept it
+drives it again through a new IAP tunnel with the token in its cache; whether it is sealed
+is read from the instance, which has no external address while it is. `orbit sandbox list`
+lists the kept instances of the project its configuration names, and the snapshots this
+Host recorded.
+
+What it costs:
+
+| | Measured |
+|---|---|
+| `create` of a Linux Sandbox, until it was ready | 59 to 94 s |
+| `create` of a Windows Sandbox, until it was ready | 83 s; from the create call until guestd answered, 62 to 143 s, of which the create took 38 to 66 s |
+| Opening, until steady | 36 to 86 s |
+| Sealing | 18 to 20 s; the canary's connection broke 4 to 5 s after the address was deleted |
+| Saving a snapshot; booting a Sandbox from it, until it was ready | Linux 70 to 77 s, 65 to 70 s; Windows 96 s, 52 s |
+| Deleting a running instance, which `destroy` does not wait for | 45 to 80 s |
+| A guestd round trip | 4 ms; 42 to 66 ms from a Host outside Google Cloud |
+| Files from the Host to the VM | 22 to 25 MB/s; 15 to 17.6 MB/s from outside |
+| Files from the VM to the Host | 46 to 49 MB/s; 16 to 23 MB/s from outside |
+
+Every byte between them crosses the IAP tunnel, whose gcloud runs on Orbit's own
+interpreter (`CLOUDSDK_PYTHON`, with `CLOUDSDK_PYTHON_SITEPACKAGES=1`) and so masks its
+WebSocket frames with NumPy, a dependency of `orbit-run`
+([`gce/AGENTS.md`](gce/AGENTS.md#gclouds-interpreter-and-numpy)).
+
+### GCE images
+
+A GCE image is named by the hash of what it is made from, `orbit-<kind>-<40 hex>`, labelled
+`orbit-run-managed=true` and `orbit-run-image=<kind>`, and its description lists, as JSON,
+the hash and what it covers. GCE gives no digest of a disk, so that hash is the image's
+prepared identity, which the RunLock records as its observed identity too, beside the
+image's id. An image of the name that is `READY` is used as it is, and one that `FAILED` is
+deleted and made again. A Host makes each under a lock in the Orbit cache
+(`gce-images/<name>.lock`), and waits, up to an hour, for one whose name another Host took
+first (`alreadyExists`). `task_images.py` prepares a Task's images through
+[`gce/images.py`](gce/images.py), as it does on the other Providers that prepare their own:
+
+- **Base**, `orbit-base-…`, per disk, operating system, framework, VM builder and
+  adaptation. The disk is resolved and framed as for QEMU, a registry disk pulled only when
+  the image is missing, but for GCE: a Windows disk's boot service opens guestd's port to
+  IAP's range and reads the grant of elevation from the instance's metadata ([Disk
+  layers](#disk-layers)). A Linux disk then gets, in a layer the VM builder's
+  `virt-customize` writes offline, DHCP in place of the QEMU runner's static address
+  (`/etc/systemd/network/20-wired.network`), the public resolvers
+  (`/etc/systemd/resolved.conf.d/orbit-gce.conf`), and `orbit-gce-display.service`, which
+  binds the `bochs` driver to GCE's display before the display manager starts. The chain is
+  flattened to a raw disk of whole GiB, packed as GCE imports one (`disk.raw` in a sparse
+  old-GNU tar, gzipped, by pigz where the Host has it), uploaded to
+  `sandbox.gce.image_staging_bucket` with `gcloud storage cp`, and made an image that
+  declares `UEFI_COMPATIBLE` and `GVNIC`; the upload is then deleted. A Windows disk is
+  imported the same way, as `orbit-import-…`, and boots once in a build VM that installs
+  Google's display driver, GGA 1.1.9@23, checked against its SHA-256; that VM's disk is the
+  base, and the import is deleted.
+- **Task**, `orbit-task-…`, per base, build context, builder and resources: the Task's
+  `build.sh` or `build.ps1` runs in a build VM of the base, by the same build as on QEMU
+  ([VM preparation](../../../../../../docs/specs/sandbox-image.md#vm-preparation)). The VM's
+  disk is sized by the Task's `storage_mb`; once the build is done the guest powers off from
+  inside, and its disk is the image.
+- **GPU driver.** A Sandbox with GPUs boots an image with NVIDIA's driver, which its build
+  VM installs before anything else, on GPUs of the first model GCE offers the Sandbox that
+  a zone has room for, as the Sandbox itself is placed: one, or as few as that model's
+  machines hold, eight for H100s. A solver without GPUs whose verifier boots its image, or
+  its snapshot, with GPUs gets the driver on a GPU that verifier accepts, as the verifier
+  has no driver but the image's. One driver serves every model, so the image is keyed by
+  the models accepted and the storage, and a GPU image built on a T4 ran on an L4. An image
+  a Task uses directly gets only the driver, as `orbit-gpu-…`. Windows gets NVIDIA's GRID
+  21.1 (621.40) from Google's bucket, checked against its SHA-256 and installed silently
+  (`-s -noreboot -clean`). Linux gets Ubuntu's prebuilt, signed modules for the base's
+  kernel (`linux-modules-nvidia-595-server-<kernel>`) and the matching 595.91.07 userspace
+  (`nvidia-utils-595-server` and the `libnvidia-{compute,gl,decode,encode}-595-server` and
+  `libnvidia-fbc1-595-server` libraries), pinned for kernel `6.8.0-151-generic` alone; a
+  base on another kernel is refused. The install links the kernel's image into `/boot` and
+  indexes the modules itself (`depmod -a`), the VM reboots, since nouveau holds the GPU
+  until then, and `nvidia-smi` must then show 595.91.07. That build VM's disk is at least
+  4096 MB larger than the image's.
+
+A build VM has 2 vCPUs and 4096 MB, as QEMU's, or with GPUs the machine they need, which
+may be larger; its network is open and the agent elevated, and its GPUs and desktop are not
+checked.
+
+| Image | Made in |
+|---|---|
+| The Linux VM base | 174 to 210 s in all: flattened and packed in 17 s, a 2.5 GB archive of its 7 GB disk; uploaded in 6 s; made an image in 99 to 134 s |
+| The Windows base | 755 to 937 s in all: flattened and packed in 39 to 41 s, a 10.6 GB archive of its 64 GB disk; uploaded in 10 to 11 s; made an image in 303 to 451 s; GGA's build VM and the base made of its disk, the rest |
+| A Linux GPU image, on a T4 | 400 to 412 s |
+| A Windows GPU image, on a T4 virtual workstation | 698 s |
+| A Linux Task's build | about 200 s; found again in 0.6 s |
+
+### GCE machines
+
+[`gce/machines.py`](gce/machines.py) chooses a Sandbox's machine from its resources and
+operating system, on demand only, never Spot or Flex-start:
+
+| Sandbox | Machine |
+|---|---|
+| Without GPUs | An N2 custom machine of its CPUs, rounded up to an even count (36 to 80 in steps of 4), and its memory, rounded up to 256 MB steps and to at least 0.5 GB a vCPU, extended past 8 GB a vCPU; at most 80 vCPUs and 864 GB |
+| T4 (`nvidia-tesla-t4`) | An N1 custom machine with 1, 2 or 4 of them, of its CPUs, one or an even count, and its memory, in 256 MB steps and at least 0.9 GB a vCPU (1 GB with one or two); at most 48 vCPUs and 312 GB with one or two T4s, 96 and 624 GB with four |
+| L4 (`nvidia-l4`) | G2: `g2-standard-4` to `-96`, with 1, 2, 4 or 8 |
+| A100 40GB (`nvidia-tesla-a100`) | A2 Standard: `a2-highgpu-1g` to `-8g`, and `a2-megagpu-16g` |
+| RTX PRO 6000 (`nvidia-rtx-pro-6000`) | G4: `g4-standard-48` to `-384`, with 1, 2, 4 or 8; a `hyperdisk-balanced` boot disk and a gVNIC network interface |
+| A100 80GB (`nvidia-a100-80gb`) | A2 Ultra: `a2-ultragpu-1g` to `-8g` |
+| H100 (`nvidia-h100-80gb`) | A3 High: `a3-highgpu-8g` alone, as the smaller ones are Spot or Flex-start only; a gVNIC network interface |
+
+On a series of predefined machines the Sandbox gets the smallest with exactly its GPU count
+and at least its CPUs and memory. A machine that gives more than the Task declares, as a
+predefined one may and rounding may, is used: the Provider logs a warning naming what it
+gives (`g2-standard-4 gives 4 vCPUs for 2 and 16384 MB of memory for 8192`), and the
+allocation records what it gives, with the zone and the machine type it asked for, which
+GCE lists under a predefined name when one matches (`n2-custom-2-8192` as `n2-standard-2`).
+A Windows Sandbox's GPUs are the virtual workstation (vWS) accelerators,
+`nvidia-tesla-t4-vws` or `nvidia-l4-vws`, since with the plain ones Windows offers no mode
+above 1366x768, and its instance has GCE's display device off; a model without one, or on a
+series Windows 10 does not run on, is not offered to Windows. The Run's preflight refuses a
+GPU Sandbox whose machines no zone of `sandbox.gce.zones` offers. A build VM that installs a
+GPU driver gets, of each model it may be built on, the machine with the fewest of it
+(`build_machines`).
 
 ## Firecracker
 

@@ -42,7 +42,7 @@ __all__ = [
 #: ``storage_mb`` plus this large.
 VM_STORAGE_OVERHEAD_MB = 1024
 #: The name by which a guest finds the copy of the disk of the snapshot whose volumes it
-#: views: the disk's serial on QEMU.
+#: views: the disk's serial on QEMU, its device name on GCE.
 VIEW_DISK_NAME = "orbit-view"
 
 
@@ -318,12 +318,17 @@ _WINDOWS_DIRECTORIES = (
 #: In a Windows verifier: bring online the copy of the snapshot's disk attached as
 #: ``VIEW_DISK_NAME``, which it shows as its serial, mount its largest partition, the
 #: solver's system drive, out of the way, and make each viewed path a junction to that path
-#: on it, in place of the verifier's own.
+#: on it, in place of the verifier's own. A disk whose serial is not its name, as a cloud's
+#: NVMe disk may be, is found as the one disk that is neither the boot disk nor the system's.
 _WINDOWS_VIEWS = rf"""
 $ErrorActionPreference = 'Stop'
 $disk = $null
 for ($i = 0; $i -lt 60 -and -not $disk; $i++) {{
     $disk = Get-Disk | Where-Object {{ "$($_.SerialNumber)".Trim() -eq '{VIEW_DISK_NAME}' }}
+    if (-not $disk -and $i -ge 20) {{
+        $others = @(Get-Disk | Where-Object {{ -not $_.IsBoot -and -not $_.IsSystem }})
+        if ($others.Count -eq 1) {{ $disk = $others[0] }}
+    }}
     if (-not $disk) {{ Start-Sleep -Seconds 1 }}
 }}
 if (-not $disk) {{ throw 'no disk with the serial {VIEW_DISK_NAME} appeared' }}

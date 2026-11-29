@@ -55,6 +55,11 @@ sandbox_app = typer.Typer(
     help="Inspect and remove retained sandboxes and snapshots.", no_args_is_help=True
 )
 app.add_typer(sandbox_app, name="sandbox")
+gce_app = typer.Typer(
+    help="Prepare the Google Cloud project the gce Provider runs Sandboxes in.",
+    no_args_is_help=True,
+)
+app.add_typer(gce_app, name="gce")
 
 EXIT_PROVIDER = 4
 
@@ -386,9 +391,37 @@ def _print_asset_sync(results: Sequence[AssetSyncResult]) -> None:
             typer.echo(f"  {task.task_path} {'dirty' if task.dirty else 'clean'}")
 
 
-#: Where Slurm's cache is, which a Run configuration names.
+@gce_app.command("setup")
+def gce_setup(
+    config: Annotated[Path | None, typer.Option("--config", help="Run configuration TOML")] = None,
+    overrides: Annotated[list[str] | None, typer.Option("--set", help="key.path=value")] = None,
+) -> None:
+    """Make what the gce Provider needs in sandbox.gce.project.
+
+    That is the network, its firewall rules and DNS policy, and the image staging bucket;
+    what exists already is left as it is.
+    """
+    from orbit.run.providers.gce.api import GceApi
+    from orbit.run.providers.gce.setup import set_up
+
+    settings = _config(config, overrides, agent="oracle", model="").sandbox.gce
+    if settings.project is None or not settings.zones:
+        typer.echo("set sandbox.gce.project and sandbox.gce.zones", err=True)
+        raise typer.Exit(EXIT_BAD_REFERENCE)
+    try:
+        run_async(set_up(GceApi(settings.project), settings, said=typer.echo))
+    except OrbitError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(EXIT_PROVIDER) from error
+    typer.echo(f"ok    {settings.project} is ready for the gce Provider")
+
+
+#: Where Slurm's cache is and which GCE project holds kept VMs, which a Run configuration
+#: names.
 _RETAINED_CONFIG = typer.Option(
-    "--config", help="Run configuration TOML, for the cluster cache holding the snapshots"
+    "--config",
+    help="Run configuration TOML, for the cluster cache holding the snapshots and the GCE "
+    "project holding the kept VMs",
 )
 
 

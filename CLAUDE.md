@@ -60,8 +60,8 @@ this file. `AGENTS.md` is a symlink to this file so every coding agent sees one 
 - `packages/orbit-run/AGENTS.md` — runtime ownership and the episode path
 - `packages/orbit-run/src/orbit/run/harnesses/AGENTS.md` — native agent adapters
 - `packages/orbit-run/src/orbit/run/gateway/AGENTS.md` — model transport and credentials
-- `packages/orbit-run/src/orbit/run/providers/AGENTS.md` — Docker, QEMU, Daytona and Orchard
-  backends
+- `packages/orbit-run/src/orbit/run/providers/AGENTS.md` — Docker, QEMU, GCE, Daytona and
+  Orchard backends
 - `packages/orbit-verify/AGENTS.md` — sandbox-local public verification API
 - `tests/AGENTS.md` — test taxonomy and infrastructure markers
 - `docs/AGENTS.md` — specifications and guides
@@ -78,8 +78,11 @@ just lint
 
 Also run `just test-harnesses` after changing a Harness, a Gateway dialect or a CLI pin,
 and `just test-vm` after changing VM or Windows behavior. After changing macOS behavior, run
-the Orchard suites the [macOS guide](docs/guides/macos-orchard.md) names on a Mac.
+the Orchard suites the [macOS guide](docs/guides/macos-orchard.md) names on a Mac, and after
+changing GCE behavior the `needs_gce` suites, which create billable VMs, against a project
+the [GCE guide](docs/guides/gce.md#checking-a-project) prepares: `-m "needs_gce and not
+needs_gpu"` without GPU quota, `-m needs_gce` with it.
 
-Mark infrastructure tests with `needs_docker`, `needs_kvm`, `needs_orchard`, `needs_gui`,
-`needs_llm`, `needs_cli_install` or the appropriate Hugging Face marker so they can be
-selected deliberately.
+Mark infrastructure tests with `needs_docker`, `needs_kvm`, `needs_orchard`, `needs_gce`,
+`needs_gui`, `needs_llm`, `needs_cli_install` or the appropriate Hugging Face marker so they
+can be selected deliberately.

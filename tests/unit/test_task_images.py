@@ -1239,3 +1239,204 @@ async def test_slurm_pins_a_named_image_by_its_registry_before_preparing_it(  # 
         "reference-resolution",
         "slurm-preparation",
     ]
+
+
+# --- on GCE: base images and images built in a VM of them ---------------------------------
+
+
+class _GceImages:
+    """The GCE Provider's images, recording what Task preparation asks of them."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, object]]] = []
+        self.sandbox = AsyncMock()
+        self.sandbox.agent_home = "/home/user"
+        self.sandbox.exec.return_value = ExecResult(exit_code=0)
+
+    @staticmethod
+    def _image(name: str, base: PreparedTaskImage | None = None) -> PreparedTaskImage:
+        digest = content_hash({"image": name})
+        values: dict[str, object] = {
+            "kind": ImageKind.VM,
+            "runtime_ref": f"projects/orbit-evals/global/images/orbit-{name}",
+            "prepared_identity": digest,
+        }
+        if base is None:
+            return PreparedTaskImage.model_validate(
+                {
+                    **values,
+                    "source": "external-ref",
+                    "input_identity": "sha256:" + "1" * 64,
+                    "resolved_reference": "ghcr.io/acme/vm-base@sha256:" + "1" * 64,
+                }
+            )
+        return base.model_copy(update=values)
+
+    async def base_image(self, image: ImageRef, **kwargs: object) -> tuple:
+        self.calls.append(("base", {"image": image, **kwargs}))
+        return self._image("base"), True
+
+    async def gpu_image(self, base: PreparedTaskImage, **kwargs: object) -> tuple:
+        self.calls.append(("gpu", {"base": base, **kwargs}))
+        return self._image("gpu", base), False
+
+    async def task_image(self, base: PreparedTaskImage, build: object, **kwargs: object) -> tuple:
+        self.calls.append(("task", {"base": base, "build": build, **kwargs}))
+        await build.run(self.sandbox)  # type: ignore[attr-defined]
+        image = PreparedTaskImage(
+            kind=ImageKind.VM,
+            source="solver-local",
+            input_identity=content_hash("task"),
+            image_source_identity=build.image_source_identity,  # type: ignore[attr-defined]
+            runtime_ref="projects/orbit-evals/global/images/orbit-task-1",
+            prepared_identity=content_hash("task"),
+            base_materials=(base.input_identity, base.prepared_identity),
+            builder_identity=content_hash("builder"),
+        )
+        return image, False
+
+
+@pytest.fixture
+def gce(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):  # type: ignore[no-untyped-def]
+    from orbit.core.config import GceProviderConfig
+    from orbit.run.providers.gce.provider import GceProvider
+
+    provider = GceProvider(
+        GceProviderConfig(project="orbit-evals", zones=("us-central1-a",)), api=AsyncMock()
+    )
+    images = _GceImages()
+    monkeypatch.setattr(GceProvider, "images", property(lambda self: images))
+    monkeypatch.setattr("orbit.run.task_images.cache_root", lambda: tmp_path / "cache")
+    return provider, images
+
+
+@pytest.mark.asyncio
+async def test_on_gce_a_vm_build_runs_in_a_vm_of_the_gce_base(  # type: ignore[no-untyped-def]
+    linux_vm_task: Task, gce
+) -> None:
+    from orbit.run.task_images import LINUX_BUILD_CONTRACT
+
+    provider, images = gce
+    result = await prepare_task_image_result(linux_vm_task, provider)
+    assert [step.name for step in result.steps] == [
+        "lint",
+        "base-resolution",
+        "gce-base-image",
+        "linux-build",
+    ]
+    assert [step.outcome for step in result.steps[2:]] == ["reused", "executed"]
+    (base_call, task_call) = images.calls
+    assert base_call[1] == {
+        "image": ImageRef(kind=ImageKind.VM, reference="ghcr.io/acme/vm-base:1"),
+        "operating_system": OperatingSystem.LINUX,
+        "user": "user",
+    }
+    build = task_call[1]["build"]
+    assert build.contract == LINUX_BUILD_CONTRACT  # type: ignore[attr-defined]
+    assert build.image_source_identity == linux_vm_task.image_source_digest  # type: ignore[attr-defined]
+    assert task_call[1]["gpus"] == ()
+    # The very build QEMU runs: as root in a copy of environment/, which it removes.
+    sandbox = images.sandbox
+    assert sandbox.upload_dir.await_args.args[1] == "/opt/orbit/environment"
+    build_call, cleanup = sandbox.exec.await_args_list
+    assert build_call.args[0] == ["bash", "build.sh"]
+    assert build_call.kwargs["env"] == {"ORBIT_HOME": "/home/user"}
+    assert cleanup.args[0] == ["rm", "-rf", "/opt/orbit/environment"]
+    assert result.image.runtime_ref == "projects/orbit-evals/global/images/orbit-task-1"
+
+
+@pytest.mark.asyncio
+async def test_on_gce_an_image_used_directly_by_a_gpu_task_gets_the_driver(  # type: ignore[no-untyped-def]
+    write_task_repo, gce
+) -> None:
+    provider, images = gce
+    repository = write_task_repo(
+        config={
+            "environment": {
+                "os": "windows",
+                "image": "/images/windows.qcow2",
+                "gpus": 1,
+                "gpu_types": ["L4"],
+                "storage_mb": 81920,
+            }
+        },
+        dockerfile=None,
+    )
+    folder = repository / "tasks/demo"
+    (folder / "tests/test.sh").rename(folder / "tests/test.ps1")
+    (folder / "solution/solve.sh").rename(folder / "solution/solve.ps1")
+    task = load_tasks(folder)[0]
+    result = await prepare_task_image_result(task, provider)
+    assert [step.name for step in result.steps] == [
+        "lint",
+        "reference-resolution",
+        "gce-base-image",
+        "gpu-driver",
+    ]
+    (_, gpu_call) = images.calls
+    assert [gpu.model for gpu in gpu_call[1]["gpus"]] == ["NVIDIA L4"]  # type: ignore[union-attr]
+    assert (gpu_call[1]["operating_system"], gpu_call[1]["storage_mb"]) == (
+        OperatingSystem.WINDOWS,
+        81920,
+    )
+    assert result.image.runtime_ref.endswith("/orbit-gpu")
+    assert result.image.source == "external-ref"
+
+
+@pytest.mark.asyncio
+async def test_on_gce_a_container_image_is_refused(write_task_repo, gce) -> None:  # type: ignore[no-untyped-def]
+    provider, images = gce
+    task = _classified(_task(write_task_repo), ImageKind.CONTAINER)
+    with pytest.raises(TaskDefinitionError, match="gce runs Linux and Windows VM images only"):
+        await prepare_task_image_result(task, provider)
+    assert images.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_verifier_on_gce_prepares_the_solvers_image_for_gce(  # type: ignore[no-untyped-def]
+    linux_vm_task: Task, gce
+) -> None:
+    provider, images = gce
+    linux_vm_task.spec = linux_vm_task.spec.model_copy(
+        update={
+            "verify": VerifySpec.model_validate(
+                {
+                    "environment_mode": "separate",
+                    "resources": {"cpus": 2, "memory_mb": 4096, "storage_mb": None, "gpus": 0},
+                }
+            )
+        }
+    )
+    linux_vm_task.prepared_image = _prepared(ImageKind.VM)
+    linux_vm_task.provider, linux_vm_task.verifier_provider = "qemu", "gce"
+    result = await prepare_verifier_image_result(linux_vm_task, provider)
+    assert result is not None and result.role == "verifier"
+    assert [step.name for step in result.steps][-1] == "linux-build"
+    assert [call for call, _ in images.calls] == ["base", "task"]
+
+
+@pytest.mark.asyncio
+async def test_on_gce_a_cpu_solvers_image_gets_the_driver_its_gpu_verifiers_boot(  # type: ignore[no-untyped-def]
+    linux_vm_task: Task, gce
+) -> None:
+    """A verifier booted from the solver's snapshot, or one that runs the solver's image on
+    the solver's Provider, has no driver but the image's: the solver's image gets one, built
+    on a GPU that verifier accepts, though the solver has none."""
+    provider, images = gce
+    gpus = {"cpus": 4, "memory_mb": 16384, "storage_mb": None, "gpus": 1, "gpu_types": ["T4"]}
+    for mode, verifier_provider, models in (
+        ("snapshot", "gce", ["Tesla T4"]),
+        ("separate", "gce", ["Tesla T4"]),
+        # Elsewhere, a separate verifier gets an image of its own there.
+        ("separate", "qemu", []),
+    ):
+        linux_vm_task.spec = linux_vm_task.spec.model_copy(
+            update={
+                "verify": VerifySpec.model_validate({"environment_mode": mode, "resources": gpus})
+            }
+        )
+        linux_vm_task.provider, linux_vm_task.verifier_provider = "gce", verifier_provider
+        images.calls.clear()
+        await prepare_task_image_result(linux_vm_task, provider)
+        (_, task_call) = images.calls
+        assert [gpu.model for gpu in task_call[1]["gpus"]] == models, (mode, verifier_provider)

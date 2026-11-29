@@ -78,6 +78,11 @@ the sandbox to the Host, so the Host carries the Gateway, and an allowlist's pro
 SSH, and the sandbox can name only those, never an address. A list's hosts are reached through
 that proxy, as on every other Provider.
 
+GCE seals a VM outside the guest too, in Google's network, and closes what that network
+leaves open: connections made while open, and the metadata server's DNS and tokens. The
+Host carries the Gateway, and a list's proxy, in through IAP
+([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#gce)).
+
 Orchard seals a macOS VM outside the guest as well, with a packet filter on its Mac
 between the VM and the Mac's network, which admits only the episode's ports on the Mac's
 address and the control channel the Mac opens into the VM. Its rules change while the VM
@@ -105,8 +110,8 @@ address and by server name, by the QEMU Provider unit tests for the runner rules
 by `tests/integration/test_allowlist_relay.py` for the relay and a desktop's system proxy
 under either list, by `tests/integration/test_verifier_network.py` for a verifier's own
 policy in the agent's Sandbox, by `tests/unit/test_egress_proxy.py` for the egress session
-and the proxy's decisions, by the Daytona, Firecracker, Orchard, Slurm and Fleet conformance
-suites, and by the `demo-netprobe` task, which attempts
+and the proxy's decisions, by the Daytona, Firecracker, GCE, Orchard, Slurm and Fleet
+conformance suites, and by the `demo-netprobe` task, which attempts
 DNS resolution and a raw TCP connection from inside a sandbox and fails admission if either
 succeeds.
 
@@ -303,13 +308,14 @@ rather than assumed — writing a sudoers rule succeeds in an image with no `sud
 and recorded in provenance, because an episode run that way was less isolated and the two
 should not be compared without that being visible.
 
-A QEMU VM's guest service listens on TCP, which the agent can reach over loopback and every
-Host account can reach through the forwarded port. Each connection must therefore first
-present the sandbox's token, which the framework's first connection to the freshly booted
-guest claims; anything else is refused before an operation runs. The claim is sound because
-nothing but trusted image services runs in a cold-booted guest before that connection. Linux
-keeps the claimed token in root-only `/run/orbit/guestd-token`, so a restarted guest service
-stays claimed while a reboot or a saved disk carries none; Windows keeps it in memory.
+A QEMU or GCE VM's guest service listens on TCP, which the agent can reach over loopback and
+every Host account through the port the Host forwards to it. Each connection must therefore
+first present the sandbox's token, which the framework's first connection to the freshly
+booted guest claims; anything else is refused before an operation runs. The claim is sound
+because nothing but trusted image services runs in a cold-booted guest before that
+connection. Linux keeps the claimed token in root-only `/run/orbit/guestd-token`, so a
+restarted guest service stays claimed while a reboot or a saved disk carries none; Windows
+keeps it in memory.
 Container guest services are `docker exec` sessions with no listener, and a macOS VM's are
 `--stdio` sessions over Orchard's authenticated exec, which listen on nothing.
 
@@ -491,12 +497,12 @@ A later episode may hand the solver to another evaluated agent, which must not f
 verification there. Subscription credentials stay in the
 checkout-local Host profile and therefore require no retained-Sandbox cleanup.
 
-Every Docker sandbox, QEMU runner and Daytona sandbox is labeled with Orbit ownership,
-episode, role and requested retention (Docker and QEMU also with allocated GPU identity).
-Daytona's organization may be shared, so listing and destroying act only on sandboxes that
-carry Orbit's labels, and every snapshot records the same. Retained sandboxes and snapshots
-remain discoverable through `orbit sandbox list` and removable only through an Orbit-managed
-handle, which Orbit checks before it acts.
+Every Docker sandbox, QEMU runner, GCE instance and Daytona sandbox is labeled with Orbit
+ownership, episode, role and requested retention (Docker and QEMU also with allocated GPU
+identity). Daytona's organization and a GCE project may be shared, so listing and destroying
+act only on sandboxes that carry Orbit's labels, and every snapshot records the same.
+Retained sandboxes and snapshots remain discoverable through `orbit sandbox list` and
+removable only through an Orbit-managed handle, which Orbit checks before it acts.
 Live labels also prevent a retained GPU from being assigned to another Orbit sandbox.
 Retention does not change rewards or verification records.
 
@@ -525,7 +531,8 @@ Which leaf gives which kernel, and how a GPU reaches each, is in
 Each [container feature](task-authoring.md#container-features) a Task names exposes more of
 the kernel its Sandbox runs on; no Provider widens a Sandbox for a feature it did not
 name. On Daytona, Daytona itself sees everything in the sandbox and in the image pushed
-to its registry.
+to its registry, and on GCE, Google everything in the VM and in the images Orbit makes in
+the project.
 
 **Traffic analysis, or what is said over an admitted tunnel.** Once `CONNECT`
 succeeds the tunnel is opaque by design, past a blocklist's look at the server name — the

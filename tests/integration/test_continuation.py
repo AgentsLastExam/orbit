@@ -1,7 +1,7 @@
 """A real CLI agent continues, episode after episode, in the solver an earlier episode kept
 or in Sandboxes booted from its snapshot.
 
-The chains run in a Docker container, a QEMU Linux VM and a QEMU Windows VM. pi runs
+The chains run in a Docker container, and in a Linux VM and a Windows VM on QEMU and on GCE. pi runs
 through a real Gateway of each episode's own, as separate runs would, against a scripted
 model, so each turn calls the shell once and then finishes. Each turn appends a line to a
 file in the agent's home, and the Task's verification scores a quarter per line: the score
@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -25,7 +24,7 @@ import pytest
 from orbit.core.config import RunConfig, SandboxRetentionConfig
 from orbit.core.harness import Harness
 from orbit.core.lock import RunLock, TaskSource
-from orbit.core.sandbox import SandboxRequest, SandboxRole
+from orbit.core.sandbox import Provider, SandboxRequest, SandboxRole
 from orbit.core.taskspec import OperatingSystem
 from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import Status
@@ -37,11 +36,16 @@ from orbit.run.protocol.episode_protocol import EpisodeProtocol, Resume
 from orbit.run.provenance import ProvenanceInputs, agent_provenance, gateway_provenance
 from orbit.run.providers import ProviderRegistry
 from orbit.run.providers.docker import DockerProvider
-from orbit.run.providers.qemu import QemuProvider
 from orbit.run.scaffold import scaffold_task
 from orbit.run.tasksets.manifest import ManifestTask, load_tasks
 from tests.integration.scripted_model import ScriptedModel
-from tests.support import VM_BASE, edit_task_config, provider_registry, write_task
+from tests.support import (
+    VM_PROVIDERS,
+    edit_task_config,
+    provider_registry,
+    vm_provider,
+    write_task,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.needs_docker]
 
@@ -65,19 +69,14 @@ def _inputs(task: ManifestTask, harness: Harness, model: str) -> ProvenanceInput
     )
 
 
-def _task(tmp_path: Path, kind: str) -> ManifestTask:
+def _task(tmp_path: Path, kind: str, image: str) -> ManifestTask:
     root = tmp_path / "continued"
     if kind == "windows":
         write_task(
             root,
             name="agentslastexam/continued",
             config={
-                "environment": {
-                    "os": "windows",
-                    "image": "local/windows-base",
-                    "cpus": 2,
-                    "memory_mb": 8192,
-                },
+                "environment": {"os": "windows", "image": image, "cpus": 2, "memory_mb": 8192},
                 "agent": {"timeout_sec": 1200},
                 "verifier": {"timeout_sec": 300},
             },
@@ -97,7 +96,7 @@ def _task(tmp_path: Path, kind: str) -> ManifestTask:
         scaffold_task(root)
     if kind == "vm":
         # The scaffold's Dockerfile, as a build on the VM base.
-        edit_task_config(root, {"environment": {"cpus": 2, "image": VM_BASE}})
+        edit_task_config(root, {"environment": {"cpus": 2, "image": image}})
         (root / "environment/Dockerfile").unlink()
         (root / "environment/build.sh").write_text(
             'mkdir -p "$ORBIT_HOME/output" && chown -R user:user "$ORBIT_HOME/output"\n'
@@ -155,7 +154,7 @@ class _Chain:
 
     kind: str
     tmp_path: Path
-    provider: DockerProvider | QemuProvider
+    provider: Provider
     registry: ProviderRegistry
     task: ManifestTask
     model: ScriptedModel
@@ -199,30 +198,29 @@ class _Chain:
 
 @asynccontextmanager
 async def _chain(
-    kind: str, tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+    kind: str,
+    backend: str | None,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[_Chain]:
     if kind == "vm":
         request.getfixturevalue("docker_buildx")
+    if backend == "qemu":
         request.getfixturevalue("kvm_host")
     registry = ProviderRegistry(RunConfig())
-    provider: DockerProvider | QemuProvider = DockerProvider()
-    if kind == "vm":
-        provider = QemuProvider(overlay_dir=tmp_path / "qemu", snapshot_dir=tmp_path / "snapshots")
+    provider: Provider = DockerProvider()
+    image = ""
+    if backend is not None:
+        provider, image = vm_provider(backend, tmp_path, windows=kind == "windows")
         registry = provider_registry(provider)
     if kind == "windows":
-        image = Path(os.environ.get("ORBIT_TEST_WINDOWS_IMAGE", ""))
-        if not image.is_file():
-            pytest.skip("set ORBIT_TEST_WINDOWS_IMAGE to the Windows base qcow2")
         monkeypatch.setattr("orbit.run.task_images.cache_root", lambda: tmp_path / "cache")
-        provider = QemuProvider(
-            image=image, overlay_dir=tmp_path / "qemu", snapshot_dir=tmp_path / "snapshots"
-        )
-        registry = provider_registry(provider)
     turns = f"{OUTPUT[kind]}/turns.txt"
     model = ScriptedModel(
         command=f"mkdir -p {OUTPUT[kind]} && echo turn >> {turns} && wc -l < {turns}"
     )
-    chain = _Chain(kind, tmp_path, provider, registry, _task(tmp_path, kind), model, "")
+    chain = _Chain(kind, tmp_path, provider, registry, _task(tmp_path, kind, image), model, "")
     chain.upstream = await model.start()
     try:
         yield chain
@@ -239,18 +237,25 @@ def _trajectory(result: EpisodeResult) -> AtifTrajectory:
 
 
 KINDS = [
-    "container",
-    pytest.param("vm", marks=pytest.mark.needs_kvm),
-    pytest.param("windows", marks=pytest.mark.needs_kvm),
+    pytest.param("container", None, id="container"),
+    *(
+        pytest.param(kind, backend.values[0], marks=backend.marks, id=f"{kind}-{backend.values[0]}")
+        for kind in ("vm", "windows")
+        for backend in VM_PROVIDERS
+    ),
 ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(("kind", "backend"), KINDS)
 async def test_kept_episodes_continue_and_a_superseded_one_is_refused(
-    tmp_path: Path, kind: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    kind: str,
+    backend: str | None,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async with _chain(kind, tmp_path, request, monkeypatch) as chain:
+    async with _chain(kind, backend, tmp_path, request, monkeypatch) as chain:
         first = await chain.episode("first", resume=None, retention="keep")
         assert first.verdict.status is Status.COMPLETED, first.verdict.failure
         assert first.verdict.rewards == {"reward": 0.25}
@@ -297,11 +302,15 @@ async def test_kept_episodes_continue_and_a_superseded_one_is_refused(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(("kind", "backend"), KINDS)
 async def test_a_snapshot_is_continued_by_concurrent_forks(
-    tmp_path: Path, kind: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    kind: str,
+    backend: str | None,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async with _chain(kind, tmp_path, request, monkeypatch) as chain:
+    async with _chain(kind, backend, tmp_path, request, monkeypatch) as chain:
         first = await chain.episode("first", resume=None, retention="snapshot")
         assert first.verdict.status is Status.COMPLETED, first.verdict.failure
         assert first.verdict.rewards == {"reward": 0.25}

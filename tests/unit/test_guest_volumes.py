@@ -113,3 +113,50 @@ def test_a_boot_mounts_each_named_directory_and_records_it(
     assert os.path.realpath(data) == str(data)
     assert mounted == [(str(data), [str(data)], layer)]
     assert json.loads((guest / "run" / "volumes.json").read_text()) == [str(data)]
+
+
+def test_a_viewed_disk_without_its_serial_is_the_unmounted_one_that_holds_the_volumes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cloud's NVMe disk may not name its device name as its serial: once the serial has
+    not appeared, the disk that holds no mounted file system and holds the volumes is it."""
+
+    class Listing:
+        stdout = json.dumps(
+            {
+                "blockdevices": [
+                    {
+                        "name": "/dev/nvme0n1",
+                        "type": "disk",
+                        "mountpoint": None,
+                        "children": [{"name": "/dev/nvme0n1p1", "mountpoint": "/"}],
+                    },
+                    {"name": "/dev/nvme0n2", "type": "disk", "mountpoint": None},
+                    {"name": "/dev/nvme0n3", "type": "disk", "mountpoint": None},
+                    {"name": "/dev/sr0", "type": "rom", "mountpoint": None},
+                ]
+            }
+        )
+
+    monkeypatch.setattr(guest_volumes.subprocess, "run", lambda *args, **kwargs: Listing())
+    assert guest_volumes._unmounted_disks() == ["/dev/nvme0n2", "/dev/nvme0n3"]
+
+    tried: list[str] = []
+
+    def root(disk: str) -> str | None:
+        tried.append(disk)
+        return "/opt/orbit/viewed/root" if disk == "/dev/nvme0n3" else None
+
+    class NoLinks:
+        def __init__(self, *_: object) -> None:
+            pass
+
+        def glob(self, _pattern: str) -> list[Path]:
+            return []
+
+    monkeypatch.setattr(guest_volumes, "Path", NoLinks)
+    monkeypatch.setattr(guest_volumes, "SERIAL_WAIT_SEC", -1)
+    monkeypatch.setattr(guest_volumes, "_mounted_volumes_root", root)
+    monkeypatch.setattr(guest_volumes.time, "sleep", lambda seconds: None)
+    assert guest_volumes._viewed_root("orbit-view") == "/opt/orbit/viewed/root"
+    assert tried == ["/dev/nvme0n2", "/dev/nvme0n3"]

@@ -299,9 +299,11 @@ async def test_a_linux_verifier_mounts_views_from_the_disk_named_for_them() -> N
     assert argv[-3:] == ["views", vm_guest.VIEW_DISK_NAME, '["/work"]']
 
 
-async def test_a_windows_verifier_finds_its_view_disk_by_name() -> None:
-    """QEMU's disk shows its name as its serial. The script runs in PowerShell, which the
-    Host lacks, so its lookup is read here."""
+async def test_a_windows_verifier_finds_its_view_disk_by_name_or_as_the_one_other_disk() -> None:
+    """QEMU's disk shows its serial, and GCE's SCSI disk its device name; a cloud's NVMe disk
+    may show neither, so after 20 s without it the one disk that is neither the boot disk
+    nor the system's is taken. The script runs in PowerShell, which the Host lacks, so its
+    lookup is read here."""
     client = _ExecClient()
     path = r"C:\Users\o'brien\out"
     assert await vm_guest.mount_views(client, OperatingSystem.WINDOWS, [path]) == (path,)  # type: ignore[arg-type]
@@ -309,7 +311,10 @@ async def test_a_windows_verifier_finds_its_view_disk_by_name() -> None:
     script = argv[-1]
     assert script.startswith("$paths = ConvertFrom-Json '[\"C:\\\\Users\\\\o''brien")
     lookup = script[script.index("for ($i") : script.index("if (-not $disk) { throw")]
-    assert f"\"$($_.SerialNumber)\".Trim() -eq '{vm_guest.VIEW_DISK_NAME}'" in lookup
+    by_name, fallback = lookup.split("if (-not $disk -and $i -ge 20)")
+    assert f"\"$($_.SerialNumber)\".Trim() -eq '{vm_guest.VIEW_DISK_NAME}'" in by_name
+    assert "Where-Object { -not $_.IsBoot -and -not $_.IsSystem }" in fallback
+    assert "if ($others.Count -eq 1) { $disk = $others[0] }" in fallback
     assert "$i -lt 60" in lookup
     failing = _ExecClient((1, "", "no disk with the serial orbit-view appeared", False))
     with pytest.raises(ProviderStartError, match="could not mount views"):

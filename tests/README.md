@@ -39,9 +39,9 @@ installs and runs every CLI in a macOS VM instead of a container: one of an imag
 pinned Tahoe base, built once.
 
 Tests that require infrastructure must carry the matching marker (`needs_docker`,
-`needs_kvm`, `needs_orchard`, `needs_gui`, `needs_llm`, `needs_cli_install`, or a Hugging
-Face marker) so local and CI runs can select them deliberately. Prefer testing the public
-contract; use private helpers only when the helper itself is the behavior under test.
+`needs_kvm`, `needs_orchard`, `needs_gce`, `needs_gui`, `needs_llm`, `needs_cli_install`, or
+a Hugging Face marker) so local and CI runs can select them deliberately. Prefer testing the
+public contract; use private helpers only when the helper itself is the behavior under test.
 
 Live acceptance tests make billed model calls, so CI runs none of them: a change to what
 one covers runs it locally before merging. Most run only with

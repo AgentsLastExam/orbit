@@ -11,10 +11,11 @@ like guestd it is standard-library only.
   a VM booted from it mounts again. What it mounted it writes to
   ``/run/orbit/volumes.json``.
 * Once the guest is up, guestd runs it with ``views``, the paths of another Sandbox's
-  snapshot to view and the serial of that snapshot's disk, which the Provider has just
-  attached read-only: each becomes an overlay of what that disk holds there, its directory
-  and its layer, under a layer of this disk's own, and the rest of that disk is unmounted,
-  out of sight. It prints the paths it mounted.
+  snapshot to view and the name of that snapshot's disk, which the Provider has just
+  attached: read-only on QEMU, read-write on GCE, which deletes only such a disk with its
+  instance. It mounts the disk read-only either way; each path becomes an overlay of what
+  that disk holds there, its directory and its layer, under a layer of this disk's own, and
+  the rest of that disk is unmounted, out of sight. It prints the paths it mounted.
 """
 
 from __future__ import annotations
@@ -45,6 +46,8 @@ VIEWED = "/opt/orbit/viewed"
 MOUNTED = Path("/run/orbit/volumes.json")
 #: How long udev may take to name the viewed disk.
 DISK_WAIT_SEC = 60
+#: How long the viewed disk's serial is looked for before any unmounted disk is tried.
+SERIAL_WAIT_SEC = 10
 
 
 def volume_name(path: str) -> str:
@@ -70,17 +73,55 @@ def _overlay(path: str, lowers: list[str], layer: str) -> None:
 
 
 def _viewed_root(serial: str) -> str:
-    """Mount read-only the file system of the disk QEMU attached with ``serial`` that holds
-    the snapshot's volumes; return where."""
-    deadline = time.monotonic() + DISK_WAIT_SEC
+    """Mount read-only the file system of the disk attached with ``serial`` that holds the
+    snapshot's volumes; return where.
+
+    QEMU's disk names its serial, and so does a cloud's SCSI disk, by its device name. A
+    cloud's NVMe disk may not, so once the serial has not appeared for ``SERIAL_WAIT_SEC``,
+    every disk that holds no mounted file system is a candidate, and the one that holds the
+    volumes is it.
+    """
+    started = time.monotonic()
     while True:
         links = sorted(Path("/dev/disk/by-id").glob(f"*{serial}"))
+        waited = time.monotonic() - started
         if links:
-            break
-        if time.monotonic() > deadline:
+            disks = [os.path.realpath(links[0])]
+        else:
+            disks = _unmounted_disks() if waited > SERIAL_WAIT_SEC else []
+        for disk in disks:
+            if root := _mounted_volumes_root(disk):
+                return root
+        if links:
+            raise RuntimeError(f"the disk {disks[0]} holds no file system with {VOLUMES}")
+        if waited > DISK_WAIT_SEC:
             raise RuntimeError(f"no disk with the serial {serial} appeared")
         time.sleep(0.5)
-    disk = os.path.realpath(links[0])
+
+
+def _unmounted_disks() -> list[str]:
+    """Every disk that neither holds a mounted file system nor has a partition that does."""
+    listed = json.loads(
+        subprocess.run(
+            ["lsblk", "-Jpo", "NAME,TYPE,MOUNTPOINT"], capture_output=True, text=True, check=True
+        ).stdout
+    )
+
+    def mounted(device: dict) -> bool:
+        return bool(device.get("mountpoint")) or any(
+            mounted(child) for child in device.get("children") or ()
+        )
+
+    return [
+        device["name"]
+        for device in listed.get("blockdevices") or ()
+        if device.get("type") == "disk" and not mounted(device)
+    ]
+
+
+def _mounted_volumes_root(disk: str) -> str | None:
+    """Where the file system of ``disk`` that holds the snapshot's volumes is mounted
+    read-only, its partitions tried first; None when none holds them."""
     listed = subprocess.run(
         ["lsblk", "-lnpo", "NAME", disk], capture_output=True, text=True, check=True
     ).stdout.split()
@@ -96,7 +137,7 @@ def _viewed_root(serial: str) -> str:
         if os.path.isdir(target + VOLUMES):
             return target
         subprocess.run(["umount", target], check=True)
-    raise RuntimeError(f"the disk {disk} holds no file system with {VOLUMES}")
+    return None
 
 
 def _config() -> dict:

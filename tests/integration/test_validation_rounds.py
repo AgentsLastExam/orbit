@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import uuid
 from dataclasses import replace
@@ -19,16 +18,16 @@ from orbit.run.episode import run_episode
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.providers.docker import DockerProvider
 from orbit.run.providers.firecracker import FirecrackerProvider
-from orbit.run.providers.qemu import QemuProvider
 from orbit.run.scaffold import scaffold_task
 from orbit.run.secrets import resolve_task_variables
 from orbit.run.tasksets.manifest import load_tasks
 from tests.support import (
-    VM_BASE,
+    VM_PROVIDERS,
     VM_RESOURCES,
     ScriptedCliHarness,
     edit_task_config,
     provider_registry,
+    vm_provider,
     write_task,
 )
 
@@ -347,31 +346,32 @@ async def test_an_agent_improves_over_validation_rounds_in_a_microvm(
     assert await provider.list_retained() == []
 
 
-@pytest.mark.needs_kvm
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", VM_PROVIDERS)
 async def test_an_agent_improves_over_validation_rounds_in_a_vm(
-    tmp_path: Path, request: pytest.FixtureRequest
+    tmp_path: Path, request: pytest.FixtureRequest, backend: str
 ) -> None:
     request.getfixturevalue("docker_buildx")
-    request.getfixturevalue("kvm_host")
-    root = _task(tmp_path / "rounds-vm", "shared", environment={"image": VM_BASE, **VM_RESOURCES})
+    if backend == "qemu":
+        request.getfixturevalue("kvm_host")
+    provider, image = vm_provider(backend, tmp_path)
+    root = _task(tmp_path / "rounds-vm", "shared", environment={"image": image, **VM_RESOURCES})
     (root / "environment/Dockerfile").unlink()
     (root / "environment/build.sh").write_text("true\n")
-    provider = QemuProvider(overlay_dir=tmp_path / "qemu", snapshot_dir=tmp_path / "snapshots")
     result = await _episode(tmp_path, root, provider)
     _check(result)
-    assert await provider.list_retained() == []
+    # Its listing is of the Host, where other episodes may keep Sandboxes of their own.
+    assert not [i for i in await provider.list_retained() if i["episode"] == result.episode_id]
 
 
-@pytest.mark.needs_kvm
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", VM_PROVIDERS)
 async def test_an_agent_improves_over_a_validation_round_in_a_windows_vm(
-    tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
-    request.getfixturevalue("kvm_host")
-    image = Path(os.environ.get("ORBIT_TEST_WINDOWS_IMAGE", ""))
-    if not image.is_file():
-        pytest.skip("set ORBIT_TEST_WINDOWS_IMAGE to the Windows base qcow2")
+    if backend == "qemu":
+        request.getfixturevalue("kvm_host")
+    provider, image = vm_provider(backend, tmp_path, windows=True)
     monkeypatch.setattr("orbit.run.task_images.cache_root", lambda: tmp_path / "cache")
     root = tmp_path / "rounds-windows"
     write_task(
@@ -379,12 +379,7 @@ async def test_an_agent_improves_over_a_validation_round_in_a_windows_vm(
         name="agentslastexam/rounds-windows",
         config={
             "artifacts": [],
-            "environment": {
-                "os": "windows",
-                "image": "local/windows-base",
-                "cpus": 2,
-                "memory_mb": 4096,
-            },
+            "environment": {"os": "windows", "image": image, "cpus": 2, "memory_mb": 4096},
             "agent": {"timeout_sec": 600, "validation_rounds": 1},
             "verifier": {"timeout_sec": 600},
         },
@@ -399,12 +394,10 @@ async def test_an_agent_improves_over_a_validation_round_in_a_windows_vm(
     (root / "solution").mkdir(parents=True)
     (root / "solution/solve.ps1").write_text("exit 0\n")
     _stages(root, TEST_PS1, "test.ps1")
-    provider = QemuProvider(
-        image=image, overlay_dir=tmp_path / "qemu", snapshot_dir=tmp_path / "snapshots"
-    )
     result = await _episode(tmp_path, root, provider)
     _check(result, rounds=1)
-    assert await provider.list_retained() == []
+    # Its listing is of the Host, where other episodes may keep Sandboxes of their own.
+    assert not [i for i in await provider.list_retained() if i["episode"] == result.episode_id]
 
 
 @pytest.mark.asyncio

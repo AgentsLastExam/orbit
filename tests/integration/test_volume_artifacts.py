@@ -7,7 +7,6 @@ a snapshot as a copy."""
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from pathlib import Path
 
@@ -23,13 +22,13 @@ from orbit.run.providers.cluster import ClusterProvider
 from orbit.run.providers.docker import DockerProvider
 from orbit.run.providers.docker import volumes as docker_volumes
 from orbit.run.providers.firecracker import FirecrackerProvider
-from orbit.run.providers.qemu import QemuProvider
 from orbit.run.scaffold import scaffold_task
 from orbit.run.task_images import prepare_task_image
 from orbit.run.tasksets.manifest import load_tasks
 from tests.support import (
     CONTAINER_BASE,
     VM_BASE,
+    VM_PROVIDERS,
     VM_RESOURCES,
     ScriptedCliHarness,
     edit_task_config,
@@ -37,6 +36,7 @@ from tests.support import (
     provider_registry,
     skip_without_gvisor,
     skip_without_kata,
+    vm_provider,
     write_task,
 )
 
@@ -153,20 +153,21 @@ async def test_an_agent_works_in_a_volume_of_a_microvm(
     assert await provider.list_retained() == []
 
 
-@pytest.mark.needs_kvm
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", VM_PROVIDERS)
 @pytest.mark.parametrize(
     ("mode", "validation"), [("separate", None), ("snapshot", None), ("shared", "separate")]
 )
 async def test_an_agent_works_in_a_volume_of_a_linux_vm(
-    tmp_path: Path, request: pytest.FixtureRequest, mode: str, validation: str | None
+    tmp_path: Path, request: pytest.FixtureRequest, backend: str, mode: str, validation: str | None
 ) -> None:
     """The volume is an overlay the guest mounts as it boots, on its own disk, which each
     snapshot keeps; a separate verifier's guest mounts the snapshot's disk read-only under
     a layer of its own."""
     request.getfixturevalue("docker_buildx")
-    request.getfixturevalue("kvm_host")
-    provider = QemuProvider(overlay_dir=tmp_path / "qemu", snapshot_dir=tmp_path / "snapshots")
+    if backend == "qemu":
+        request.getfixturevalue("kvm_host")
+    provider, _ = vm_provider(backend, tmp_path)
     result = await _episode(tmp_path, mode, validation, provider, vm=True)
     _check(result, mode, validation)
     assert not await _kept(provider, result)
@@ -191,28 +192,28 @@ write({"reward": reward, "turns": turns, "leaked": leaked}, feedback=f"{len(turn
 WINDOWS_TEST = "& $env:ORBIT_VERIFY_PYTHON .\\verify.py\nexit $LASTEXITCODE\n"
 
 
-@pytest.mark.needs_kvm
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", VM_PROVIDERS)
 @pytest.mark.parametrize(("mode", "validation"), [("separate", None), ("shared", "separate")])
 async def test_an_agent_works_in_a_volume_of_a_windows_vm(
     tmp_path: Path,
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
+    backend: str,
     mode: str,
     validation: str | None,
 ) -> None:
     """The volume stays a directory of the disk, which each snapshot keeps; a separate
     verifier's guest brings a copy of the snapshot's disk online and finds it through a
     junction in place of its own."""
-    request.getfixturevalue("kvm_host")
-    image = Path(os.environ.get("ORBIT_TEST_WINDOWS_IMAGE", ""))
-    if not image.is_file():
-        pytest.skip("set ORBIT_TEST_WINDOWS_IMAGE to the Windows base qcow2")
+    if backend == "qemu":
+        request.getfixturevalue("kvm_host")
+    provider, image = vm_provider(backend, tmp_path, windows=True)
     monkeypatch.setattr("orbit.run.task_images.cache_root", lambda: tmp_path / "cache")
     size = {"cpus": 2, "memory_mb": 4096}
     config: dict[str, object] = {
         "artifacts": [WINDOWS_VOLUME],
-        "environment": {"os": "windows", "image": "local/windows-base", **size},
+        "environment": {"os": "windows", "image": image, **size},
         "agent": {"timeout_sec": 900, "validation_rounds": 2},
         "verifier": {"environment_mode": mode, "timeout_sec": 900}
         | ({"environment": size} if mode != "shared" else {})
@@ -240,9 +241,6 @@ async def test_an_agent_works_in_a_volume_of_a_windows_vm(
         (root / stage).mkdir(exist_ok=True)
         (root / stage / "test.ps1").write_text(WINDOWS_TEST)
         (root / stage / "verify.py").write_text(WINDOWS_VERIFY)
-    provider = QemuProvider(
-        image=image, overlay_dir=tmp_path / "qemu", snapshot_dir=tmp_path / "snapshots"
-    )
     task = load_tasks(root)[0]
     result = await run_episode(
         task,
