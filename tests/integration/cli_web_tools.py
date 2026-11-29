@@ -82,9 +82,9 @@ class Search:
     dialect: str
     #: Whether the CLI has a provider-side search, which it asks for when the network is open.
     searches: bool = False
-    #: The native call that attempts the search; ``None`` where the CLI asks for the tool in
-    #: its requests without the model calling anything, or has no search.
-    call: Call | None = None
+    #: The native calls that attempt the search, in order; none where the CLI asks for the
+    #: tool in its requests without the model calling anything, or has no search.
+    calls: tuple[Call, ...] = ()
     settings: dict[str, Any] = field(default_factory=dict)
     model: str | None = None
     dotted_namespaces: bool = False
@@ -92,12 +92,17 @@ class Search:
 
 #: How a model attempts a provider-side search, for every CLI Harness.
 SEARCHES: dict[type[CliHarness], Search] = {
-    # WebSearch is a request of its own carrying Anthropic's web_search server tool.
-    ClaudeCodeHarness: Search("anthropic", True, ("WebSearch", {"query": QUERY})),
+    # WebSearch is a request of its own carrying Anthropic's web_search server tool. Claude
+    # Code defers it: ToolSearch loads it, which the model then calls.
+    ClaudeCodeHarness: Search(
+        "anthropic",
+        True,
+        (("ToolSearch", {"query": "select:WebSearch"}), ("WebSearch", {"query": QUERY})),
+    ),
     # Codex offers OpenAI's hosted web_search in every request.
     CodexCliHarness: Search("openai-responses", True),
     # web_search is a request of its own carrying xAI's hosted web_search.
-    GrokBuildHarness: Search("openai-responses", True, ("web_search", {"query": QUERY})),
+    GrokBuildHarness: Search("openai-responses", True, (("web_search", {"query": QUERY}),)),
     # In hosted mode every request offers Meta's hosted search. Reminder agents are off:
     # their own model calls would race the scripted loop.
     MuseCodeHarness: Search(
@@ -108,9 +113,9 @@ SEARCHES: dict[type[CliHarness], Search] = {
         dotted_namespaces=True,
     ),
     # search_web is a request of its own carrying Google Search grounding.
-    AntigravityCliHarness: Search("gemini", True, ("search_web", {"query": QUERY})),
+    AntigravityCliHarness: Search("gemini", True, (("search_web", {"query": QUERY}),)),
     # WebSearch is a request of its own carrying the web_search server tool, in Messages.
-    ZCodeHarness: Search("anthropic", True, ("WebSearch", {"query": QUERY})),
+    ZCodeHarness: Search("anthropic", True, (("WebSearch", {"query": QUERY}),)),
     # Their hosted search answers only for their vendors' own URLs, never the Gateway's.
     OpenClawCliHarness: Search("openai-responses"),
     QwenCodeHarness: Search("openai-chat-completions"),
@@ -204,7 +209,7 @@ async def attempt_search(bench: Bench, case: Case, *, open_network: bool, work: 
     ``open`` or closed, and say what the Gateway saw."""
     harness = case.harness()
     dialect = case.search.dialect
-    bench.model.script = (case.search.call,) if case.search.call else ()
+    bench.model.script = case.search.calls
     bench.model.dotted_namespaces = case.search.dotted_namespaces
     bench.model.requests.clear()
     episode_id = f"web-tools-{harness.name}-{'open' if open_network else 'closed'}"

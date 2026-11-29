@@ -28,7 +28,7 @@ from orbit.run.tools import CUA_DESKTOP_NAME, stage_cua_desktop
 from . import trajectory
 from .settings import ClaudeCodeSettings
 
-DEFAULT_CLI_VERSION = "2.1.227"
+DEFAULT_CLI_VERSION = "2.1.326"
 UPSTREAM_IDLE_TIMEOUT_SEC = 600
 #: Error signatures worth naming, so a failure is attributed rather than lumped into
 #: "the agent exited non-zero". A model provider's failures are the Gateway's to name.

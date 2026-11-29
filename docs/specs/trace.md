@@ -32,7 +32,7 @@ against that schema before atomic replacement:
   "trajectory_id": "trajectory-...",
   "agent": {
     "name": "claude-code",
-    "version": "2.1.227",
+    "version": "2.1.326",
     "model_name": "claude-opus-4-8"
   },
   "steps": [

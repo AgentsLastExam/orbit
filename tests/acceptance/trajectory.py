@@ -133,7 +133,7 @@ def audit_episode(
     *,
     model: str = MODELS["anthropic"],
     harness: str = "claude-code",
-    version: str = "2.1.227",
+    version: str = "2.1.326",
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],

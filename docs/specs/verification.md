@@ -118,7 +118,7 @@ reasoning_effort = "medium"
 [verification.agent]
 provider = "anthropic"
 adapter = "claude-code"  # or codex-cli
-version = "2.1.227"
+version = "2.1.326"
 model = "claude-sonnet-5"
 reasoning_effort = "high"
 ```

@@ -778,7 +778,7 @@ def delegated_run(tmp_path: Path) -> TrajectoryParseContext:
 
 
 def test_native_subagent_is_linked_through_its_meta_file(tmp_path: Path) -> None:
-    """2.1.227 names the spawning call in ``agent-<id>.meta.json``, not on the events."""
+    """Claude Code names the spawning call in ``agent-<id>.meta.json``, not on the events."""
     trajectory = ClaudeCodeHarness().parse_trajectory(delegated_run(tmp_path))
     (subagent,) = trajectory.subagent_trajectories
     refs = {

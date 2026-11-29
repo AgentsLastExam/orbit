@@ -2,7 +2,7 @@
 name = "claude-code"
 model = "claude-sonnet-5"
 authentication = "auto"
-version = "2.1.227"
+version = "2.1.326"
 skills = []
 mcp_servers = []
 
