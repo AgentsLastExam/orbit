@@ -702,45 +702,43 @@ under rootless Docker and off xfs mounted with `pquota`, so there such a Sandbox
   `pquota`, and under rootless Docker 29.1.3 on xfs with `pquota`. Moby's containerd image
   service creates a snapshot without the container's storage options
   (`daemon/containerd/image_snapshot.go`, v29.1.3).
-- `SizeRw` of `docker container inspect --size` is the blocks of the container's writable
-  layer, as containerd's snapshotter (or the classic driver) walks it on the Host. It counts
-  what runc, gVisor registered with `--overlay2=none` and Kata (virtio-fs, `cache=auto`)
-  write alike, by the next read, under rootful Docker 29.1.3 and rootless 29.9.3 alike; not
-  a volume, a tmpfs, the holes of a sparse file, nor a file deleted while still open. The
-  README has the table, and the costs: a walk takes about 1 s of the daemons' CPU per
-  100,000 files, rootful or rootless, and a Sandbox wrote at up to 0.95 GB/s to an NVMe
-  disk.
+- The blocks of the container's writable layer, its upper directory on the Host, count what
+  runc, gVisor registered with `--overlay2=none` and Kata (virtio-fs, `cache=auto`) write
+  alike, by the next read, under rootful Docker 29.1.3 and rootless 29.9.3 alike; not a
+  volume, a tmpfs, the holes of a sparse file, nor a file deleted while still open (measured
+  as `SizeRw` under the containerd image store, which counts exactly those blocks). The
+  README has the table, and the costs; a Sandbox wrote at up to 0.95 GB/s to an NVMe disk.
 - A ready Sandbox of the container base holds 3.4 MiB in its layer, and 16 MiB 30 s later.
 
 **Solution.** Every Docker leaf holds a Sandbox that names `storage_mb` to it by measuring:
-[`storage.py`](storage.py) reads its `SizeRw` while this process drives it, as often as the
-room it has left asks (`providers/storage.py`), and
+[`storage.py`](storage.py) has its meter count its layer's and its volumes' blocks while this
+process drives it, as often as the room it has left asks (`providers/storage.py`), and
 past `storage_mb` MiB the Sandbox kills the container, logs the stop to the execution trace
 as the GPU watchdog logs a kill, and has its sessions raise `StorageExhaustedError`, which
-the episode records as `storage_exhausted`. A Sandbox's volumes count too, measured by a
-helper ([Volumes](#volumes)). What measuring leaves to the agent is
+the episode records as `storage_exhausted`. A Sandbox's volumes count too
+([Volumes](#volumes)). What measuring leaves to the agent is
 [issue #152](https://github.com/AgentsLastExam/orbit/issues/152).
 
 **Decisions.**
-- Measure, as Kubernetes measures `ephemeral-storage`, rather than limit: it works the same
-  on every daemon, rootful or rootless, either store, and under every runtime, with
-  nothing asked of the Host.
-- From outside the Sandbox, by the daemon's count, never by asking the Sandbox, whose root
-  the agent may hold.
+- Measure, as Kubernetes measures `ephemeral-storage`, rather than limit: it works on every
+  daemon, rootful or rootless, either store, and under every runtime, with nothing asked of
+  the Host, though under a driver that keeps no upper directory the layer's count is
+  Docker's own.
+- From outside the Sandbox, by a helper that mounts its layer and its volumes read-only,
+  never by asking the Sandbox, whose root the agent may hold
+  ([A Sandbox's layer took a minute to measure](#a-sandboxs-layer-took-a-minute-to-measure-under-fuse-overlayfs)).
 - Everything over the image counts, from the start, what Orbit and the image write included,
   as on a disk of that size: a baseline taken when the Sandbox is ready would leave out
   3.4 MiB, and what the framework and the desktop write after it would count anyway.
 - Near its limit, every 5 s, not Kubernetes' 10 s: a Sandbox writing at the disk's
   0.95 GB/s overshoots by about 5 GiB rather than 10. Far below it, when it could first
-  reach it writing 2 GiB a second, up to every 5 minutes: each measurement costs about 1 s
-  of the daemons' CPU per 100,000 files, which at 5 s for everything was 1 core for 50
-  Sandboxes of 10,000 files each.
+  reach it writing 2 GiB a second, up to every 5 minutes: a walk of 100,000 files took about
+  1 s of CPU, which at 5 s for everything was 1 core for 50 Sandboxes of 10,000 files each.
 - One task per Sandbox, so that a layer of many files, slow to walk, delays no other
-  Sandbox's measurement; and `inspect` per container, which ran 51 of them in 0.6 s where
-  one `inspect` naming all 51 took 3.1 s and `docker ps --size` 1.3 s.
+  Sandbox's measurement.
 - Kill the container, as the GPU watchdog stops a gVisor Sandbox, rather than stop it
   gracefully: a Sandbox past its limit should write nothing more.
-- Volumes by a helper of the Sandbox's own, not by the daemon: `docker system df -v`,
+- Volumes by the same helper, not by the daemon: `docker system df -v`,
   Docker's only report of a volume's size, sizes every volume and layer of the daemon (4 to
   6 s with 80 volumes) and failed when a container went meanwhile.
 - Alternatives measured and not taken:
@@ -763,17 +761,47 @@ it had more room than a disk of that size holding the snapshot (November 2026, f
 comparing Providers for snapshot verification: QEMU's and Orchard's disks hold the
 snapshot's files).
 
-**Context.** The storage watch measures `SizeRw`, the container's writable layer, which for
-a container booted from a committed image holds only what it wrote since. The commit's own
+**Context.** The storage watch measures the container's writable layer, which for a
+container booted from a committed image holds only what it wrote since. The commit's own
 layer is not in it, and an image's `Size` covers every layer below it.
 
-**Solution.** A commit measures the stopped container's `SizeRw` and labels the image
-`orbit.written` with that plus what the snapshot the container booted from held; a container
-booted from a snapshot carries the label, which a reattaching run reads back, and the watch
-adds it to each measurement (`storage.Watch(base=...)`).
+**Solution.** A commit has the stopped container's meter count it, one started for the
+commit where the Sandbox has none, and labels the image `orbit.written` with that plus what
+the snapshot the container booted from held; a container booted from a snapshot carries the
+label, which a reattaching run reads back, and the watch adds it to each measurement
+(`storage.Watch(base=...)`).
 
-**Decision.** A label rather than measuring the image: `SizeRw` at commit is exactly the
-layer the commit adds, and costs one measurement the watch already makes.
+**Decision.** A label rather than measuring the image: the layer's count at commit is
+exactly the layer the commit adds, and costs one measurement the watch already makes.
+
+## A Sandbox's layer took a minute to measure under fuse-overlayfs
+
+**Problem.** Every snapshot under rootless Docker with fuse-overlayfs ended
+`retention-failed` (`docker container inspect timed out after 60s`), so no episode could be
+continued from one, and the storage watch of a Sandbox that named `storage_mb` there never
+measured at all (November 2026, #199).
+
+**Context.** Measured on rootless Docker 29.1.3 with fuse-overlayfs, its data root on ZFS:
+`docker container inspect --size` of a fresh container of the 1.83 GB container base took
+74 s and then 48 s, the same `inspect` without `--size` 0.02 s. The fuse-overlayfs driver
+counts a layer by comparing its whole merged tree with the image's. Under the classic
+`overlay2` driver `SizeRw` is the files' sizes (102 MB for 100,000 files of 1 KiB, whose
+blocks take 412 MB) and under the containerd image store their blocks, for which Docker 29
+leaves `GraphDriver` out of `inspect`.
+
+**Solution.** A Sandbox's meter, `orbit-meter-<sandbox id>`, mounts the directory of its
+writable layer and its volumes read-only and counts their blocks with `du`, for the watch
+and for a commit alike. The directory (`storage.layer`) is the `UpperDir` a classic graph
+driver names, else the `upperdir` of the overlay mounted as the container's root in the
+mount table of the process answering on the daemon's socket, systemd for a socket it
+activates. The README has the costs.
+
+**Decision.** One count, the layer's blocks, as a disk of that size holds them, rather than
+Docker's, which differs by driver and walks the image under one; where a driver keeps no
+upper directory, as zfs, btrfs, vfs and the containerd store's native snapshotter do, the
+layer is Docker's count, so that such a daemon serves as before. The layer is looked up only
+for a meter: as one starts, for a Sandbox that names `storage_mb` or has volumes, and before
+the commit of any other stops it.
 
 ## A commit cut short could leave a snapshot no record names
 

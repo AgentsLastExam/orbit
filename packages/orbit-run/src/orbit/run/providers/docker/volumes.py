@@ -9,7 +9,7 @@ its own, so that what it writes reaches no other Sandbox, and saving it puts tha
 top; of an engine's storage, a copy, as an overlay view hides the whiteouts of the engine's
 own layers and refuses new ones. A stack about to grow past :data:`MAX_LAYERS` is copied into
 one layer instead. A layer goes once no snapshot and no view stacks it. What a Sandbox writes
-to its volumes is measured from outside it, by a helper that mounts them.
+to its volumes is measured from outside it, by its meter (storage.py), which mounts them.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from orbit.run.process import run
 
 __all__ = [
     "MAX_LAYERS",
-    "Meter",
     "Mount",
     "Root",
     "Stack",
@@ -336,47 +335,3 @@ async def collect(layers: Iterable[str]) -> None:
     left = await _remove(layer for layer in dict.fromkeys(layers) if layer not in used)
     if left:
         raise ProviderStartError(f"could not remove volume layers: {'; '.join(left)}")
-
-
-class Meter:
-    """Measures what a Sandbox has written to its volumes, from outside it: a helper that
-    mounts the volume holding each one's writes read-only, whose blocks it counts as Docker
-    counts a writable layer's, less what they held as it started, which it records itself, so that
-    a run that drives the Sandbox again measures alike."""
-
-    def __init__(self, owner: str) -> None:
-        self.name = f"orbit-meter-{owner}"
-
-    @classmethod
-    async def start(cls, owner: str, mounts: Sequence[Mount], helper: str) -> Meter:
-        meter = cls(owner)
-        binds = [f"-v={m.top}:/m/{index}:ro" for index, m in enumerate(mounts)]
-        await _docker(
-            "run", "-d", "--rm", "--name", meter.name, *HELPER_RUNTIME, "--network", "none",
-            "--label", "orbit.managed=true", "--label", f"{VOLUME_LABEL}={owner}",
-            *binds, "--entrypoint", "sh", helper, "-c",
-            "du -sB1 /m | cut -f1 > /baseline.tmp && mv /baseline.tmp /baseline "
-            "&& exec sleep infinity",
-        )  # fmt: skip
-        try:
-            await meter.written()
-        except BaseException:
-            await meter.stop()
-            raise
-        return meter
-
-    async def written(self) -> int:
-        """The bytes the Sandbox has written to its volumes since it started."""
-        out = await _docker(
-            "exec", self.name, "sh", "-c",
-            "until test -f /baseline; do sleep 0.1; done; cat /baseline; du -sB1 /m | cut -f1",
-            timeout=600,
-        )  # fmt: skip
-        baseline, total = (int(line) for line in out.split())
-        return max(0, total - baseline)
-
-    async def stop(self) -> None:
-        """Remove it, if it still runs."""
-        code, _, err = await run("docker", "rm", "-f", self.name, timeout=120)
-        if code != 0 and "no such container" not in err.lower():
-            raise ProviderStartError(f"could not remove {self.name}: {err.strip()}")

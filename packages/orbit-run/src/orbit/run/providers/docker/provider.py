@@ -1192,7 +1192,7 @@ class DockerSandbox(Sandbox):
         guest_kernel: bool = False,
         written: int = 0,
         mounts: tuple[volumes.Mount, ...] = (),
-        meter: volumes.Meter | None = None,
+        meter: storage.Meter | None = None,
     ) -> None:
         super().__init__(
             sandbox_id=sandbox_id,
@@ -1229,7 +1229,7 @@ class DockerSandbox(Sandbox):
         #: the daemon, and destroying the Sandbox then removes the image it left.
         self._committing = False
         #: Its volumes, the layers of them its snapshot keeps once it is saved, and what
-        #: measures what it writes to them.
+        #: measures what it writes, when it names ``storage_mb`` or has volumes.
         self.mounts = mounts
         self._kept: frozenset[str] = frozenset()
         self._meter = meter
@@ -1398,12 +1398,13 @@ class DockerSandbox(Sandbox):
                 gpu_sharing.Watched(self.container_id, gpu.memory_mb, self.overran)
             )
         if self.allocation.storage_mb is not None:
+            assert self._meter is not None, "a Sandbox that names storage_mb has a meter"
             self._storage = storage.Watch(
                 self.container_id,
                 self.allocation.storage_mb,
                 self.wrote_past,
+                measure=self._meter.written,
                 base=self.written,
-                volumes=self._meter.written if self._meter is not None else None,
             )
 
     def _unwatch(self) -> None:
@@ -1587,21 +1588,27 @@ class DockerSandbox(Sandbox):
         await relay.stop(self._client, self.request)
         self._relay = None
         await self._release()
+        # A Sandbox measured by no meter gets one for the commit, on its layer as the daemon
+        # names it while it runs.
+        layer = await storage.layer(self.container) if self._meter is None else None
         code, _, stderr = await _docker("stop", "--time", "30", self.container, timeout=120)
         if code != 0:
             raise ProviderStartError(f"could not stop {self.container}: {stderr.strip()}")
         # What it holds over its Task's image: what it wrote, over what it booted from.
-        layer = await storage.written(self.container)
-        if layer is None:
-            raise ProviderStartError(f"{self.container} is gone; its disk cannot be saved")
-        if self._meter is not None:
-            layer += await self._meter.written()
+        meter = self._meter or await storage.Meter.start(
+            self.sandbox_id, self.container, layer, (), NETFILTER_IMAGE
+        )
+        try:
+            written = await meter.written()
+        finally:
+            if meter is not self._meter:
+                await meter.stop()
         changes = [
             f"LABEL {RETENTION_LABEL}=snapshot",
             f'LABEL {GPU_LABEL}=""',
             f'LABEL {GPU_MEMORY_LABEL}=""',
             f"LABEL {PREPARED_LABEL}={self.request.prepared_image.prepared_identity}",
-            f"LABEL {WRITTEN_LABEL}={self.written + layer}",
+            f"LABEL {WRITTEN_LABEL}={self.written + written}",
         ]
         if self.mounts:
             label, self._kept = await volumes.freeze(
@@ -2021,7 +2028,7 @@ class DockerProvider(Provider):
         mounts = await volumes.mount(
             sandbox_id, fresh=fresh, engines=grant.volumes, stacks=stacks, helper=NETFILTER_IMAGE
         )
-        meter: volumes.Meter | None = None
+        meter: storage.Meter | None = None
         # No swap: Docker's default lets a container swap as much again, as far as the Host's
         # swap reaches, so the memory a Task gets would vary from Host to Host.
         memory_limit = f"{runtime.memory_mb(resources.memory_mb)}m"
@@ -2156,8 +2163,10 @@ class DockerProvider(Provider):
                     )  # fmt: skip
                     if code:
                         raise ProviderStartError(f"could not restore {mount.path}: {err.strip()}")
-            if mounts:
-                meter = await volumes.Meter.start(sandbox_id, mounts, NETFILTER_IMAGE)
+            if mounts or resources.storage_mb is not None:
+                meter = await storage.Meter.start(
+                    sandbox_id, container, await storage.layer(container), mounts, NETFILTER_IMAGE
+                )
             await set_and_prove_elevation(client, request, agent_user)
             observed_gpu: tuple[GpuDevice, ...] = ()
             if admitted:
@@ -2574,7 +2583,7 @@ class DockerProvider(Provider):
         code, _, stderr = await _docker("rm", "-f", "-v", container, timeout=_REMOVE_SEC)
         if code != 0:
             raise ProviderStartError(f"could not destroy {handle}: {stderr.strip()}")
-        await volumes.Meter(container.removeprefix("orbit-")).stop()
+        await storage.Meter(container.removeprefix("orbit-"), container).stop()
         await volumes.remove(volumes.from_label(labels.get(volumes.MOUNTS_LABEL)))
         for network in networks:
             await _remove_network(network)
@@ -2681,7 +2690,9 @@ class DockerProvider(Provider):
             guest_kernel=runtime.guest_kernel,
             written=int(labels.get(WRITTEN_LABEL) or 0),
             mounts=(found := volumes.from_label(labels.get(volumes.MOUNTS_LABEL))),
-            meter=volumes.Meter(container.removeprefix("orbit-")) if found else None,
+            meter=storage.Meter(container.removeprefix("orbit-"), container)
+            if found or allocation.storage_mb is not None
+            else None,
         )
         sandbox.shown = labels.get(SHOWN_LABEL) == "true"
         if sealed:

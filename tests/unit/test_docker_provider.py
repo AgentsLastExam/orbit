@@ -231,6 +231,24 @@ def _volumes_of_no_daemon(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(volumes, "run", run)
 
 
+_LAYER = storage.layer
+
+
+def _true_layer() -> Any:
+    """The real ``storage.layer``, which the fixture below stands in for."""
+    return _LAYER
+
+
+@pytest.fixture(autouse=True)
+def _layer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every Sandbox's writable layer, as Docker names it."""
+
+    async def layer(container: str) -> str:
+        return "/var/lib/docker/overlay2/c1/diff"
+
+    monkeypatch.setattr(storage, "layer", layer)
+
+
 def _scripted_reply(argv: tuple[str, ...]) -> tuple[int, str, str]:
     """What the scripted docker CLI answers about networks, addresses, routes and
     resolv.conf."""
@@ -258,18 +276,30 @@ def _scripted(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
     return calls
 
 
-#: What a scripted container has written over its image, in bytes, as a commit measures it.
+#: What a scripted container has written over its image, in bytes, as a commit measures it,
+#: and the directory of its writable layer.
 WRITTEN = 3 << 20
+LAYER = "/var/lib/docker/overlay2/c1/diff"
+
+
+class _Meter:
+    """A meter that has measured ``WRITTEN``."""
+
+    async def written(self) -> int:
+        return WRITTEN
+
+    async def stop(self) -> None:
+        pass
 
 
 def _measured_at_commit(monkeypatch: pytest.MonkeyPatch, *, layers: int = 3) -> None:
-    async def written(container: str) -> int:
-        return WRITTEN
+    async def start(*_: object) -> _Meter:
+        return _Meter()
 
     async def stacked(container: str) -> int:
         return layers
 
-    monkeypatch.setattr("orbit.run.providers.docker.provider.storage.written", written)
+    monkeypatch.setattr(storage.Meter, "start", staticmethod(start))
     monkeypatch.setattr("orbit.run.providers.docker.provider._layers", stacked)
 
 
@@ -474,6 +504,32 @@ async def test_a_snapshot_of_a_snapshot_holds_what_both_wrote(
     sandbox.written = 5 << 20
     await sandbox.snapshot(roles=("solver",), reason="kept")
     assert f"LABEL orbit.written={(5 << 20) + WRITTEN}" in calls[1]
+
+
+@pytest.mark.asyncio
+async def test_a_snapshot_measures_its_layer_with_a_meter_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Sandbox with no meter gets one for the commit, on its writable layer, and loses it
+    after; Docker's own count, which walks every layer of the image under fuse-overlayfs, is
+    never asked (#199)."""
+    calls = _scripted(monkeypatch)
+    asked: list[tuple[str, ...]] = []
+
+    async def run(*argv: str, **_: object) -> tuple[int, str, str]:
+        asked.append(argv)
+        return 0, (f"0\n0\n{WRITTEN}\n" if argv[1] == "exec" else ""), ""
+
+    async def stacked(container: str) -> int:
+        return 3
+
+    monkeypatch.setattr(storage, "run", run)
+    monkeypatch.setattr("orbit.run.providers.docker.provider._layers", stacked)
+    await _sandbox().snapshot(roles=("solver",), reason="kept")
+    assert f"LABEL orbit.written={WRITTEN}" in calls[1]
+    assert f"-v={LAYER}:/layer:ro" in next(call for call in asked if call[1:3] == ("run", "-d"))
+    assert asked[-1] == ("docker", "rm", "-f", "orbit-meter-e1-abcdef")
+    assert not any("--size" in call for call in (*asked, *calls))
 
 
 @pytest.mark.asyncio
@@ -1841,9 +1897,10 @@ def _measured(
     monkeypatch: pytest.MonkeyPatch, *replies: tuple[int, str, str]
 ) -> list[tuple[str, ...]]:
     """What the storage watch asks of a scripted docker CLI, which gives ``replies`` in turn
-    and then the last forever, with no wait between measurements."""
+    and then the last forever, with no wait between measurements. A reply that succeeds
+    gives the bytes the meter's helper finds in the Sandbox's writable layer."""
     asked: list[tuple[str, ...]] = []
-    left = list(replies)
+    left = [(code, f"0\n0\n{out}" if code == 0 else out, err) for code, out, err in replies]
 
     async def run(*argv: str, **_: object) -> tuple[int, str, str]:
         asked.append(argv)
@@ -1865,11 +1922,55 @@ async def _until(check: Any, timeout_sec: float = 5.0) -> None:
 def _sized_sandbox(storage_mb: int = 1024) -> DockerSandbox:
     sandbox = _sandbox()
     sandbox.allocation = sandbox.allocation.model_copy(update={"storage_mb": storage_mb})
+    sandbox._meter = storage.Meter(sandbox.sandbox_id, sandbox.container)
     sandbox._sessions = (
         _Session([], sandbox.container, 1024),
         _Session([], sandbox.container, 1024),
     )
     return sandbox
+
+
+@pytest.mark.parametrize(
+    ("graph_driver", "found"),
+    [
+        ({"UpperDir": "/home/u/.local/share/docker/fuse-overlayfs/c1/diff"}, "graph driver"),
+        (None, "containerd"),
+    ],
+)
+async def test_a_sandboxs_layer_is_where_docker_or_the_daemons_mounts_name_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, graph_driver: object, found: str
+) -> None:
+    """A classic graph driver names a container's upper directory; under the containerd
+    image store it is the upperdir of the overlay mounted as the container's root, which the
+    daemon's mount table shows; a daemon whose driver keeps none has none."""
+    identity = "c" * 64
+    snapshot = "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/7/fs"
+    table = tmp_path / "mountinfo"
+    table.write_text(
+        "25 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n"
+        f"917 25 0:91 / /var/lib/docker/rootfs/overlayfs/{identity} rw,relatime shared:6 - "
+        "overlay overlay rw,lowerdir=/var/lib/containerd/io.containerd.snapshotter.v1."
+        f"overlayfs/snapshots/6/fs,upperdir={snapshot},workdir=/w\n"
+    )
+
+    async def run(*argv: str, **_: object) -> tuple[int, str, str]:
+        if argv[1:3] == ("container", "inspect"):
+            record = {"Id": identity} | (
+                {"GraphDriver": {"Data": graph_driver}} if graph_driver else {}
+            )
+            return 0, json.dumps(record) + "\n", ""
+        assert argv[1:3] == ("context", "inspect")
+        return 0, "unix:///var/run/docker.sock\n", ""
+
+    monkeypatch.setattr(storage, "run", run)
+    monkeypatch.setattr(rootless, "answering", lambda endpoint: 1)
+    monkeypatch.setattr(storage, "_MOUNTS", str(table))
+    expected = snapshot if found == "containerd" else graph_driver["UpperDir"]  # type: ignore[index]
+    assert await _true_layer()("orbit-e1") == expected
+    # A driver that keeps no upper directory, as zfs, btrfs or vfs: Docker's own count.
+    table.write_text("25 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n")
+    if found == "containerd":
+        assert await _true_layer()("orbit-e1") is None
 
 
 async def test_a_sandbox_booted_from_a_snapshot_counts_what_the_snapshot_holds(
@@ -1922,11 +2023,7 @@ async def test_a_sandbox_that_writes_past_its_storage_is_stopped_and_says_so(
     await _until(lambda: ("kill", sandbox.container) in calls)
     await asyncio.sleep(0.05)
     assert logged_at_kill == [1]
-    assert (
-        asked
-        == [("docker", "container", "inspect", "--size", "--format", "{{json .SizeRw}}", "f" * 64)]
-        * 3
-    )
+    assert [call[:3] for call in asked] == [("docker", "exec", "orbit-meter-e1-abcdef")] * 3
     assert calls == [("kill", sandbox.container)]
     stopped = (
         "Orbit stopped the sandbox: it wrote 1025 MiB over its image, past the 1024 MiB its "
@@ -1953,7 +2050,8 @@ async def test_the_storage_watch_measures_only_while_a_sandbox_is_driven(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A Sandbox that names no storage_mb is not measured; one that does is until Orbit lets
-    go of it or it is gone, and a measurement that fails is warned of once and tried again."""
+    go of it, and a measurement that fails, its meter's helper gone included, is warned of
+    once and tried again."""
     calls = _scripted(monkeypatch)
     asked = _measured(monkeypatch, (0, "0\n", ""))
     plain = _sandbox()
@@ -1970,21 +2068,20 @@ async def test_the_storage_watch_measures_only_while_a_sandbox_is_driven(
     asked = _measured(
         monkeypatch,
         (1, "", "Cannot connect to the Docker daemon"),
-        (1, "", "Cannot connect to the Docker daemon"),
+        (1, "", "Error response from daemon: No such container: orbit-meter-e1-abcdef"),
         (0, "0\n", ""),
-        (1, "", "Error response from daemon: No such container: " + "f" * 64),
     )
     sandbox = _sized_sandbox()
     with caplog.at_level("WARNING", logger="orbit.run.providers.docker.storage"):
         sandbox.watch()
-        await _until(lambda: sandbox._storage is not None and sandbox._storage._task.done())
-    assert len(asked) == 4
+        await _until(lambda: len(asked) >= 4)
+    await sandbox._release()
     assert [record.getMessage() for record in caplog.records] == [
         f"cannot measure what {'f' * 64} wrote; goes on trying",
         f"measures what {'f' * 64} wrote again",
     ]
+    assert "orbit-meter-e1-abcdef" in str(caplog.records[0].exc_info[1])  # type: ignore[index]
     assert ("kill", sandbox.container) not in calls
-    await sandbox._release()
 
 
 async def test_the_storage_watch_measures_as_often_as_the_room_left_asks(
@@ -2008,7 +2105,9 @@ async def test_the_storage_watch_measures_as_often_as_the_room_left_asks(
     async def act(size: int) -> None:
         acted.append(size)
 
-    watch = storage.Watch("c", 100 * 1024, act, base=10 * gib)
+    watch = storage.Watch(
+        "c", 100 * 1024, act, measure=storage.Meter("c", "c").written, base=10 * gib
+    )
     await _until(lambda: watch._task.done())
     assert headrooms == [90 * gib, 60 * gib, gib]
     assert acted == [105 * gib]

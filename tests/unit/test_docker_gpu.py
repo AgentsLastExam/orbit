@@ -39,7 +39,7 @@ from orbit.core.sandbox import (
     SandboxState,
 )
 from orbit.core.taskspec import NetworkMode, NetworkPolicy, Resources
-from orbit.run.providers.docker import gpu_sharing, gvisor, subnets
+from orbit.run.providers.docker import gpu_sharing, gvisor, storage, subnets
 from orbit.run.providers.docker.gpu_sharing import GpuProcess, Holder, Overrun
 from orbit.run.providers.docker.provider import (
     DockerProvider,
@@ -860,9 +860,27 @@ class Daemon:
         return [call for call in self.calls if call[:2] == ("run", "-d")]
 
 
+@pytest.fixture(autouse=True)
+def _layer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every Sandbox's writable layer, as Docker names it."""
+
+    async def layer(container: str) -> str:
+        return "/var/lib/docker/overlay2/c1/diff"
+
+    monkeypatch.setattr(storage, "layer", layer)
+
+
+class _Meter:
+    async def written(self) -> int:
+        return 0
+
+    async def stop(self) -> None:
+        pass
+
+
 def _starts(monkeypatch: pytest.MonkeyPatch, runtime: str) -> None:
     """A Sandbox that Docker started is driven through stand-ins: guestd, its contract, its
-    GPUs (G2 as nvproxy shows it), its confinement and its memory watcher."""
+    GPUs (G2 as nvproxy shows it), its confinement, its memory watcher and its meter."""
 
     async def connect(_provider: DockerProvider, container: str, *_: object) -> _Session:
         session = _Session([], container, 1024)
@@ -881,7 +899,12 @@ def _starts(monkeypatch: pytest.MonkeyPatch, runtime: str) -> None:
     async def no_watcher(*_: object) -> None:
         """gVisor's memory watcher, which runs in the sandbox."""
 
+    async def meter(*_: object) -> _Meter:
+        """The helper that measures what a Sandbox writes, which would run in Docker."""
+        return _Meter()
+
     monkeypatch.setattr(DockerProvider, "_connect", connect)
+    monkeypatch.setattr(storage.Meter, "start", staticmethod(meter))
     monkeypatch.setattr(DockerProvider, "_guest_contract", contract)
     monkeypatch.setattr(DockerProvider, "_container_gpus", container_gpus)
     monkeypatch.setattr("orbit.run.providers.docker.provider.set_and_prove_elevation", nothing)
@@ -1131,13 +1154,9 @@ async def test_a_shared_sandbox_records_its_reservation_and_is_watched_while_a_r
     kept, snapshotted, destroyed = sandboxes
     await kept.retain(roles=("solver",), reason="kept")
 
-    async def written(container: str) -> int:
-        return 0
-
     async def layers(container: str) -> int:
         return 3
 
-    monkeypatch.setattr("orbit.run.providers.docker.provider.storage.written", written)
     monkeypatch.setattr("orbit.run.providers.docker.provider._layers", layers)
     await snapshotted.snapshot(roles=("solver",), reason="kept")
     await destroyed.destroy()
