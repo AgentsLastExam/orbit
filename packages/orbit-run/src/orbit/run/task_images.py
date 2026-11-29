@@ -62,9 +62,10 @@ from orbit.run.images import (
     BUILD_VM_MEMORY_MB,
     acquire_lock,
     classify_image,
+    daemon_builder,
     finished_layer,
     remove_disk,
-    resolve_loaded_image,
+    resolve_built_image,
 )
 from orbit.run.process import run, tail
 from orbit.run.providers.cluster import ClusterProvider
@@ -1395,7 +1396,8 @@ async def _build_oci(
             "docker",
             "buildx",
             "build",
-            "--load",
+            "--builder",
+            await daemon_builder(run=_run),
             "--provenance=false",
             "--sbom=false",
             "--tag",
@@ -1414,7 +1416,7 @@ async def _build_oci(
         except (OSError, json.JSONDecodeError) as exc:
             raise ProviderStartError(f"Buildx wrote invalid metadata: {exc}") from exc
 
-    image_id = await resolve_loaded_image(metadata, run=_run)
+    image_id = await resolve_built_image(metadata, run=_run)
     return _OciBuild(
         input_identity=input_identity,
         image_source_identity=source_digest,
@@ -1442,9 +1444,7 @@ def _solver_image_verifiers(task: Task) -> list[Resources]:
 
 
 def _input_identity(source: str, source_digest: str) -> str:
-    return content_hash(
-        {"source": source, "source_identity": source_digest, "build": {"load": True}}
-    )
+    return content_hash({"source": source, "source_identity": source_digest})
 
 
 async def _docker_image_identity(reference: str) -> str:

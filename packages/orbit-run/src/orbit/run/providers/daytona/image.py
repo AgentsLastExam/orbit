@@ -32,7 +32,7 @@ from pathlib import Path
 
 from orbit.core.errors import ProviderCapabilityError, ProviderStartError
 from orbit.core.ids import content_hash
-from orbit.run.images import acquire_lock, resolve_loaded_image
+from orbit.run.images import acquire_lock, daemon_builder, resolve_built_image
 from orbit.run.process import run
 from orbit.run.providers.daytona.api import DaytonaApi
 from orbit.run.sources import cache_root
@@ -172,7 +172,8 @@ class ImagePublisher:
             )
             metadata_file = context / "metadata.json"
             code, _, stderr = await _docker(
-                "buildx", "build", "--load", "--provenance=false", "--sbom=false",
+                "buildx", "build", "--builder", await daemon_builder(run=_run),
+                "--provenance=false", "--sbom=false",
                 "--tag", f"orbit-daytona:{key.removeprefix('sha256:')[:16]}",
                 "--metadata-file", str(metadata_file), str(context),
                 timeout=1800,
@@ -186,7 +187,7 @@ class ImagePublisher:
                     + (" ".join(explained) if explained else stderr.strip()[-2000:])
                 )
             metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
-        return await resolve_loaded_image(metadata, run=_run)
+        return await resolve_built_image(metadata, run=_run)
 
     # --- registry --------------------------------------------------------------
 
@@ -292,7 +293,7 @@ async def _logged_in(access: dict[str, str]) -> AsyncIterator[dict[str, str]]:
 
 
 async def _run(*argv: str, timeout: float = 300) -> tuple[int, str, str]:
-    """``argv`` with its leading ``docker``, the shape ``resolve_loaded_image`` calls."""
+    """``argv`` with its leading ``docker``, the shape ``resolve_built_image`` calls."""
     return await _docker(*argv[1:], timeout=timeout)
 
 

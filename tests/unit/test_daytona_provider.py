@@ -534,6 +534,7 @@ class FakeDocker:
         self.calls: list[tuple[str, ...]] = []
         self.environments: list[dict[str, str] | None] = []
         self.dockerfile = ""
+        self.builder = ""
         self.tmp_path = tmp_path
         self.pushes = 0
         self.local_images = {DIGEST}
@@ -548,7 +549,10 @@ class FakeDocker:
         self.calls.append(argv)
         self.environments.append(environment)
         verb = argv[0]
+        if argv[:2] == ("context", "show"):
+            return 0, "rootless\n", ""
         if verb == "buildx":
+            self.builder = argv[argv.index("--builder") + 1]
             context = Path(argv[-1])
             self.dockerfile = (context / "Dockerfile").read_text()
             Path(argv[argv.index("--metadata-file") + 1]).write_text(
@@ -623,6 +627,8 @@ async def test_the_image_is_adapted_pushed_by_digest_and_registered(docker: Fake
     assert published.adapted_id == "sha256:" + "b" * 64
     # The layer that lets Daytona's root-run daemon serve the framework, and nothing else.
     assert "USER root" in docker.dockerfile and "iptables" in docker.dockerfile
+    # Built on the framed image the daemon holds, so by the daemon's own builder.
+    assert docker.builder == "rootless"
     assert api.created[0]["name"] == "orbit-transient" and api.created[0]["project"] == "transient"
     login = next(call for call in docker.calls if call[0] == "login")
     assert "registry-secret" not in " ".join(login)  # the secret goes in on stdin

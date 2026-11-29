@@ -598,12 +598,16 @@ async def test_buildx_uses_fixed_context_and_observes_container_identity(
     async def fake_run(
         *argv: str, timeout: float = 1800, log: Path | None = None
     ) -> tuple[int, str, str]:
+        if argv[:3] == ("docker", "context", "show"):
+            return 0, "rootless\n", ""
         commands.append(argv)
         if argv[:3] == ("docker", "buildx", "version"):
             return 0, "buildx", ""
         if argv[:3] == ("docker", "buildx", "build"):
             assert timeout == task.spec.image.build_timeout_sec
             assert log is not None and log.parent == cache_root() / "images"
+            # On the daemon's own builder, which leaves the image in the daemon.
+            assert argv[argv.index("--builder") + 1] == "rootless" and "--load" not in argv
             dockerfile = Path(argv[argv.index("--file") + 1])
             assert dockerfile.read_text() == f"FROM {CONTAINER_BASE}\n"
             ignored.extend(dockerfile.with_name("Dockerfile.dockerignore").read_text().split())
@@ -645,6 +649,8 @@ async def test_a_containerd_image_store_is_found_by_its_manifest_digest(
     async def fake_run(
         *argv: str, timeout: float = 1800, log: Path | None = None
     ) -> tuple[int, str, str]:
+        if argv[:3] == ("docker", "context", "show"):
+            return 0, "rootless\n", ""
         if argv[:3] == ("docker", "buildx", "version"):
             return 0, "buildx", ""
         if argv[:3] == ("docker", "buildx", "build"):
@@ -680,6 +686,8 @@ async def test_unchanged_task_uses_its_prepared_image_without_building(
     async def fake_run(
         *argv: str, timeout: float = 1800, log: Path | None = None
     ) -> tuple[int, str, str]:
+        if argv[:3] == ("docker", "context", "show"):
+            return 0, "rootless\n", ""
         if argv[:3] == ("docker", "buildx", "version"):
             return 0, "", ""
         if argv[:3] == ("docker", "buildx", "build"):
@@ -749,6 +757,8 @@ async def test_build_failure_never_falls_back(
     async def fake_run(
         *argv: str, timeout: float = 1800, log: Path | None = None
     ) -> tuple[int, str, str]:
+        if argv[:3] == ("docker", "context", "show"):
+            return 0, "rootless\n", ""
         if argv[:3] == ("docker", "buildx", "version"):
             return 0, "", ""
         return 1, "", "Dockerfile line 3 failed"
@@ -835,6 +845,8 @@ async def test_image_assets_do_not_change_the_local_source_identity(
     async def fake_run(
         *argv: str, timeout: float = 1800, log: Path | None = None
     ) -> tuple[int, str, str]:
+        if argv[:3] == ("docker", "context", "show"):
+            return 0, "rootless\n", ""
         if argv[:3] == ("docker", "buildx", "version"):
             return 0, "", ""
         if argv[:3] == ("docker", "buildx", "build"):
@@ -867,6 +879,8 @@ async def test_bytecode_changes_no_identity_and_no_prepared_image(
     async def fake_run(
         *argv: str, timeout: float = 1800, log: Path | None = None
     ) -> tuple[int, str, str]:
+        if argv[:3] == ("docker", "context", "show"):
+            return 0, "rootless\n", ""
         if argv[:3] == ("docker", "buildx", "build"):
             builds.append(argv)
             image = f"sha256:{len(builds):064x}"

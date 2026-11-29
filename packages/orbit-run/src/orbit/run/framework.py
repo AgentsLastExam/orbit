@@ -80,6 +80,7 @@ from orbit.run.images import (
     acquire_lock,
     base_layer,
     chain_mounts,
+    daemon_builder,
     finished_layer,
     record_layer,
     remove_disk,
@@ -704,7 +705,8 @@ async def _build(base: dict, tag: str, *, user: str, keep_alive: bool, multinode
         lines = [f"FROM {base_tag}", *body, *restored, *tail]
         (context / "Dockerfile").write_text("\n".join(lines) + "\n")
         code, _, stderr = await _run(
-            "docker", "buildx", "build", "--load", "--provenance=false", "--sbom=false",
+            "docker", "buildx", "build", "--builder", await daemon_builder(run=_run),
+            "--provenance=false", "--sbom=false",
             "--build-context", f"python={python}",
             "--tag", tag, str(context), timeout=1800,
         )  # fmt: skip

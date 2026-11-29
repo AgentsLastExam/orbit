@@ -44,6 +44,7 @@ __all__ = [
     "chain_identity",
     "chain_mounts",
     "classify_image",
+    "daemon_builder",
     "finished_layer",
     "layer_identity",
     "layer_parent",
@@ -52,9 +53,9 @@ __all__ = [
     "read_layer_record",
     "record_layer",
     "remove_disk",
+    "resolve_built_image",
     "resolve_container_image",
     "resolve_container_reference",
-    "resolve_loaded_image",
     "resolve_local_vm_fixture",
     "resolve_prepared_container_image",
     "resolve_prepared_vm_image",
@@ -140,12 +141,28 @@ async def _run(*argv: str, timeout: float = 300) -> tuple[int, str, str]:
     return await run(*argv, timeout=timeout)
 
 
-async def resolve_loaded_image(
+async def daemon_builder(
+    *, run: Callable[..., Awaitable[tuple[int, str, str]]] | None = None
+) -> str:
+    """The builder of every image build Orbit runs: the Docker daemon's own, whichever
+    builder ``BUILDX_BUILDER`` or ``docker buildx use`` selects. It builds from the images
+    the daemon holds and leaves what it builds there, where Providers run it.
+
+    Buildx names it after the Docker context, ``default`` where ``DOCKER_HOST`` picks the
+    daemon.
+    """
+    code, context, stderr = await (run or _run)("docker", "context", "show", timeout=30)
+    if code != 0 or not context.strip():
+        raise ProviderStartError(f"could not name the Docker context: {stderr.strip()}")
+    return context.strip()
+
+
+async def resolve_built_image(
     metadata: Mapping[str, object],
     *,
     run: Callable[..., Awaitable[tuple[int, str, str]]] | None = None,
 ) -> str:
-    """The local image ID of the image a Buildx ``--load`` build just produced.
+    """The local image ID of the image a build on the daemon's builder just produced.
 
     Docker's classic image store names an image by its config digest and the containerd
     store (the default on new Docker installs) by its manifest digest. Buildx reports
@@ -170,7 +187,7 @@ async def resolve_loaded_image(
         if code == 0 and image_id.startswith("sha256:"):
             return image_id
     raise ProviderStartError(
-        f"Docker did not load the built Task image: {stderr.strip() or image_id}"
+        f"Docker holds no image under the digests the build reported: {stderr.strip() or image_id}"
     )
 
 

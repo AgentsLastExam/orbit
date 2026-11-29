@@ -31,8 +31,12 @@ KEEP_ALIVE = 'CMD ["sleep", "infinity"]\n'
 def _built(context: Path, dockerfile: str, tag: str) -> PreparedTaskImage:
     """A local image as Task preparation would hand it on, by its ID."""
     (context / "Dockerfile").write_text(dockerfile + KEEP_ALIVE)
+    # On the daemon's own builder, as Orbit builds, so the image is in the daemon.
+    builder = subprocess.run(
+        ["docker", "context", "show"], capture_output=True, text=True, check=True
+    ).stdout.strip()
     subprocess.run(
-        ["docker", "buildx", "build", "--load", "-q", "-t", tag, str(context)],
+        ["docker", "buildx", "build", "--builder", builder, "-q", "-t", tag, str(context)],
         capture_output=True,
         check=True,
     )
