@@ -530,10 +530,12 @@ are framework-chosen paths and resolve normally.
 
 Solver and oracle use the image's agent account. Windows guestd runs elevated in that
 account's interactive session and launches agent commands with the desktop's limited
-token, unless the Host supplies the existing SMBIOS `orbit-sudo` grant. UAC and a limited
-desktop session are required; the Provider checks both framework and agent privileges
-before Task execution. A Windows Task image is rebuilt when the framework changes, and a
-disk named directly by `[environment].image` is framed like any other.
+token, unless the Host grants elevation for that boot through a value of the VM's platform
+that nothing in the guest can change
+([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#disk-layers)). UAC
+and a limited desktop session are required; the Provider checks both framework and agent
+privileges before Task execution. A Windows Task image is rebuilt when the framework
+changes, and a disk named directly by `[environment].image` is framed like any other.
 
 Elevation is never part of an image. On every system the Provider sets it as every sandbox
 the agent works in starts, before Task code runs, so one prepared image serves a Task with

@@ -278,10 +278,13 @@ experiment.
 The agent runs as the account the image declares, and so does the oracle that stands in for
 it during calibration. Framework work runs as root on Linux and macOS and Administrator on
 Windows. Windows guestd stays in the interactive session but launches agent commands with
-the desktop's limited token. Only the Host's SMBIOS `orbit-sudo` marker, supplied for
-`request.sudo`, permits elevated agent commands. The Provider verifies both tokens before
-Task code runs; image builds request elevation explicitly. Material visibility still follows
-phase ordering. See [Permissions](sandbox-image.md#permissions).
+the desktop's limited token. Only the Host's grant for that boot, supplied for
+`request.sudo` through a value of the VM's platform that nothing in the guest can change,
+permits elevated agent commands
+([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#disk-layers)). The
+Provider verifies both tokens before Task code runs; image builds request elevation
+explicitly. Material visibility still follows phase ordering. See
+[Permissions](sandbox-image.md#permissions).
 
 This is what stops an agent rewriting the network policy that isolates it, the clock its
 timeouts are measured against, or the guest service driving its own sandbox. None of that

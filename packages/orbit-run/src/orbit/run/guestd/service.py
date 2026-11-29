@@ -3,10 +3,11 @@
 The framework is installed into a disk offline, and a logon task can only be registered by
 a running Windows, so this service starts the framework instead. Windows starts it at boot
 as LocalSystem, on the framework's own Python: ``python.exe -I -S service.py <agent account>
-<runner address>``. It waits for the agent to sign in, then starts guestd, on the same
-Python, and Cua Driver on the agent's desktop with the account's elevated token, and starts
-them again when they exit. Agent commands are launched unelevated by guestd itself
-(``windows.py``).
+<guestd clients> <sudo grant source>``, the last two as framing names them for the platform
+the VM runs on. It waits for the agent to sign in, then starts guestd, on the same Python,
+and Cua Driver on the agent's desktop with the account's elevated token, and starts them
+again when they exit. Agent commands are launched unelevated by guestd itself
+(``windows.py``), unless this boot grants the agent Administrator access.
 
 An offline write leaves the files it makes readable and writable by everyone, so the
 service first limits the framework's files to SYSTEM and Administrators, leaving Cua Driver
@@ -16,18 +17,30 @@ and the framework's Python runnable by every account.
 from __future__ import annotations
 
 import ctypes
+import http.client
 import os
 import subprocess
 import sys
 import threading
+import time
+import urllib.error
+import urllib.request
 from ctypes import wintypes as w
 from pathlib import Path
 
 NAME = "OrbitGuestd"
 ROOT = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Orbit"
 PORT = 7411
-#: SMBIOS serial the Host sets when the Task grants the agent Administrator access.
+#: Where the service reads, at each boot, whether the Task grants the agent Administrator
+#: access: the VM's SMBIOS system serial, which reads ``SUDO_SERIAL`` when it does (a QEMU
+#: runner sets it), or the GCE instance metadata attribute at ``SUDO_METADATA_URL``, which
+#: reads ``1`` when it does.
+SUDO_FROM_SMBIOS_SERIAL = "smbios-serial"
+SUDO_FROM_GCE_METADATA = "gce-metadata"
 SUDO_SERIAL = "orbit-sudo"
+SUDO_METADATA_URL = "http://169.254.169.254/computeMetadata/v1/instance/attributes/orbit-sudo"
+#: How long the service asks, at boot, for a metadata server that does not answer yet.
+METADATA_WAIT_SEC = 120
 #: Where Cua Driver serves guestd's calls; ``gui.py`` connects to the same pipe.
 CUA_DRIVER_PIPE = r"\\.\pipe\orbit-cua-driver"
 _CUA_DRIVER_ARGS = (
@@ -95,9 +108,12 @@ class _ProcessInfo(ctypes.Structure):
 class Service:
     """One run of the service: its Windows entry points and the processes it keeps up."""
 
-    def __init__(self, user: str, runner_address: str) -> None:
+    def __init__(self, user: str, guestd_clients: str, sudo_grant: str) -> None:
         self.user = user
-        self.runner_address = runner_address
+        #: The address or CIDR range guestd's connections come from.
+        self.guestd_clients = guestd_clients
+        #: ``SUDO_FROM_SMBIOS_SERIAL`` or ``SUDO_FROM_GCE_METADATA``.
+        self.sudo_grant = sudo_grant
         self.stopping = threading.Event()
         self.status = w.HANDLE()
         self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -203,7 +219,7 @@ class Service:
     def _keep_up(self) -> None:
         self._lock_down()
         self._open_port()
-        sudo = "1" if self._serial() == SUDO_SERIAL else "0"
+        sudo = "1" if self._sudo_granted() else "0"
         guestd = f'"{sys.executable}" -I -S "{ROOT / "guestd" / "main.py"}" --tcp 0.0.0.0:{PORT}'
         driver = f'"{ROOT / "cua-driver" / "cua-driver.exe"}" {_CUA_DRIVER_ARGS}'
         while not self.stopping.is_set():
@@ -262,7 +278,7 @@ class Service:
             self._run("icacls", str(ROOT / name), "/grant", f"{_USERS}:(OI)(CI)(RX)")
 
     def _open_port(self) -> None:
-        """Let the Host's runner, and nothing else, reach guestd."""
+        """Let guestd's clients, and nothing else, reach it."""
         subprocess.run(
             ["netsh", "advfirewall", "firewall", "delete", "rule", "name=Orbit guest service"],
             capture_output=True,
@@ -271,8 +287,42 @@ class Service:
         self._run(
             "netsh", "advfirewall", "firewall", "add", "rule", "name=Orbit guest service", "dir=in",
             "action=allow", "protocol=TCP", f"localport={PORT}",
-            f"remoteip={self.runner_address}",
+            f"remoteip={self.guestd_clients}",
         )  # fmt: skip
+
+    def _sudo_granted(self) -> bool:
+        """Whether this boot grants the agent Administrator access, read where framing said."""
+        if self.sudo_grant == SUDO_FROM_SMBIOS_SERIAL:
+            return self._serial() == SUDO_SERIAL
+        return self._metadata_grants()
+
+    def _metadata_grants(self) -> bool:
+        """Whether the GCE instance metadata grants it.
+
+        The service starts before the VM's network may be up, so it asks again until the
+        metadata server answers, for at most ``METADATA_WAIT_SEC``. An absent attribute
+        grants nothing, and so does a server that never answers: the Provider then finds the
+        agent's token limited where it asked for an elevated one, and says so.
+        """
+        request = urllib.request.Request(SUDO_METADATA_URL, headers={"Metadata-Flavor": "Google"})
+        # Straight to the metadata server, never through a proxy the machine's settings name.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        deadline = time.monotonic() + METADATA_WAIT_SEC
+        while True:
+            try:
+                with opener.open(request, timeout=5) as response:
+                    return response.read().decode("utf-8", "replace").strip() == "1"
+            except urllib.error.HTTPError as error:
+                if error.code == 404:
+                    return False
+                failure: Exception = error
+            except (OSError, http.client.HTTPException) as error:
+                failure = error
+            if time.monotonic() >= deadline or self.stopping.wait(1):
+                self._log(
+                    f"no elevation this boot: the instance metadata did not answer ({failure})"
+                )
+                return False
 
     def _serial(self) -> str:
         shown = self._run(
@@ -396,10 +446,14 @@ class Service:
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        sys.stderr.write("usage: service.py <agent account> <runner address>\n")
+    arguments = sys.argv[1:]
+    if len(arguments) != 3 or arguments[2] not in (SUDO_FROM_SMBIOS_SERIAL, SUDO_FROM_GCE_METADATA):
+        sys.stderr.write(
+            "usage: service.py <agent account> <guestd clients> "
+            f"{SUDO_FROM_SMBIOS_SERIAL}|{SUDO_FROM_GCE_METADATA}\n"
+        )
         return 2
-    Service(sys.argv[1], sys.argv[2]).run()
+    Service(*arguments).run()
     return 0
 
 

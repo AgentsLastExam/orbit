@@ -59,7 +59,12 @@ from orbit.core.sandbox import (
 )
 from orbit.core.taskspec import NetworkMode, OperatingSystem, Resources
 from orbit.run import HELPER_RUNTIME, guestd, orbit_image
-from orbit.run.framework import MATERIALIZER_IMAGE, frame_disk, framed_disk
+from orbit.run.framework import (
+    MATERIALIZER_IMAGE,
+    QEMU_WINDOWS_PLATFORM,
+    frame_disk,
+    framed_disk,
+)
 from orbit.run.gpu import GpuLease, normalize_pci_bdf, parse_nvidia_smi
 from orbit.run.images import (
     base_layer,
@@ -747,6 +752,7 @@ class QemuProvider(Provider):
                     storage / "data.qcow2",
                     operating_system=request.os,
                     user=request.user,
+                    windows_platform=QEMU_WINDOWS_PLATFORM,
                     builder=MATERIALIZER_IMAGE,
                 )
         except BaseException:
@@ -1059,7 +1065,10 @@ class QemuProvider(Provider):
         the Provider, so any VM disk can serve as a sandbox, as any image can under Docker.
         """
         framed, _ = await framed_disk(
-            request.prepared_image, operating_system=request.os, user=request.user
+            request.prepared_image,
+            operating_system=request.os,
+            user=request.user,
+            windows_platform=QEMU_WINDOWS_PLATFORM,
         )
         if framed == request.prepared_image:
             return resolved

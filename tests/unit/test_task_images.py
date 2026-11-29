@@ -23,6 +23,7 @@ from orbit.core.taskspec import (
     VerifySpec,
 )
 from orbit.run.cli.tasks import _prepare_images
+from orbit.run.framework import QEMU_WINDOWS_PLATFORM, WindowsVmPlatform
 from orbit.run.harnesses.builtin import NopHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.providers import ProviderRegistry
@@ -54,8 +55,13 @@ def framework_layer(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         return image
 
     async def frame(
-        image: PreparedTaskImage, *, operating_system: OperatingSystem, user: str
+        image: PreparedTaskImage,
+        *,
+        operating_system: OperatingSystem,
+        user: str,
+        windows_platform: WindowsVmPlatform,
     ) -> tuple:
+        assert windows_platform == QEMU_WINDOWS_PLATFORM
         LAYERED.append((image.runtime_ref, user, True))
         return image, False
 

@@ -45,7 +45,7 @@ from orbit.core.taskspec import (
     OperatingSystem,
     Resources,
 )
-from orbit.run.framework import MATERIALIZER_IMAGE
+from orbit.run.framework import MATERIALIZER_IMAGE, QEMU_WINDOWS_PLATFORM, WindowsVmPlatform
 from orbit.run.gpu import parse_nvidia_smi
 from orbit.run.images import chain_identity
 from orbit.run.providers import runner
@@ -344,8 +344,16 @@ async def test_a_build_vm_frames_its_own_overlay_on_the_base_copy_before_it_boot
     async def copy(image: PreparedTaskImage) -> Path:
         return base
 
-    async def frame(disk: Path, *, operating_system: object, user: str, builder: str) -> None:
+    async def frame(
+        disk: Path,
+        *,
+        operating_system: object,
+        user: str,
+        windows_platform: WindowsVmPlatform,
+        builder: str,
+    ) -> None:
         assert builder == MATERIALIZER_IMAGE and user == "user"
+        assert windows_platform == QEMU_WINDOWS_PLATFORM
         framed.append((disk, FakeQemuImg.backing(disk)))
         if fails:
             raise TaskDefinitionError("the agent account 'user' does not exist")

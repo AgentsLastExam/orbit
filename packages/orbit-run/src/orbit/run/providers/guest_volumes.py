@@ -4,7 +4,8 @@ The framework installs this file as ``/opt/orbit/volumes.py`` on the framework's
 like guestd it is standard-library only.
 
 * As the guest boots, ``orbit-volumes.service`` runs it with the Sandbox's volumes, which
-  the Provider hands it in QEMU's firmware configuration: each path that is a directory on
+  the Provider hands it in QEMU's firmware configuration or, on a GCE VM, which has none,
+  in the instance metadata attribute ``orbit-volumes``: each path that is a directory on
   the disk, with no link on its way, becomes an overlay of that directory under a layer of
   its own on the disk, ``/opt/orbit/volumes/<name>``, which a snapshot of the disk keeps and
   a VM booted from it mounts again. What it mounted it writes to
@@ -19,14 +20,24 @@ like guestd it is standard-library only.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 CONFIG = Path("/sys/firmware/qemu_fw_cfg/by_name/opt/orbit/volumes/raw")
+#: Where the firmware names the machine: ``GCE_PRODUCT`` on a GCE VM.
+PRODUCT_NAME = Path("/sys/class/dmi/id/product_name")
+GCE_PRODUCT = "Google Compute Engine"
+GCE_METADATA_URL = "http://169.254.169.254/computeMetadata/v1/instance/attributes/orbit-volumes"
+#: How long a GCE VM may take to reach its metadata server as it boots: the unit runs before
+#: the network is up, and DHCP answers within the first seconds.
+METADATA_WAIT_SEC = 30
 VOLUMES = "/opt/orbit/volumes"
 VIEWS = "/opt/orbit/views"
 #: Where a viewed snapshot's disk is mounted.
@@ -88,9 +99,45 @@ def _viewed_root(serial: str) -> str:
     raise RuntimeError(f"the disk {disk} holds no file system with {VOLUMES}")
 
 
-def boot() -> None:
+def _config() -> dict:
+    """What the Provider handed the guest: QEMU's firmware configuration when the VM has it,
+    else a GCE VM's instance metadata, else nothing."""
     subprocess.run(["modprobe", "qemu_fw_cfg"], capture_output=True)
-    config = json.loads(CONFIG.read_bytes()) if CONFIG.exists() else {}
+    if CONFIG.exists():
+        return json.loads(CONFIG.read_bytes())
+    try:
+        product = PRODUCT_NAME.read_text().strip()
+    except OSError:
+        product = ""
+    return _metadata_config() if product == GCE_PRODUCT else {}
+
+
+def _metadata_config() -> dict:
+    """The instance metadata attribute, asked for until the metadata server answers, for at
+    most ``METADATA_WAIT_SEC``; an absent attribute names no volumes."""
+    request = urllib.request.Request(GCE_METADATA_URL, headers={"Metadata-Flavor": "Google"})
+    # Straight to the metadata server, never through a proxy the environment names.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    deadline = time.monotonic() + METADATA_WAIT_SEC
+    while True:
+        try:
+            with opener.open(request, timeout=5) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return {}
+            failure: Exception = error
+        except (OSError, http.client.HTTPException) as error:
+            failure = error
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"the instance metadata did not answer within {METADATA_WAIT_SEC}s: {failure}"
+            )
+        time.sleep(1)
+
+
+def boot() -> None:
+    config = _config()
     volumes = []
     for path in config.get("volumes", ()):
         if os.path.realpath(path) == path and os.path.isdir(path):

@@ -42,6 +42,7 @@ from orbit.run.content import tree_digest
 from orbit.run.framework import (
     KEEP_ALIVE,
     MATERIALIZER_IMAGE,
+    QEMU_WINDOWS_PLATFORM,
     fleet_framework_identity,
     framed_disk,
     framework_identity,
@@ -270,7 +271,12 @@ async def prepare_task_image_result(task: Task, provider: Provider) -> ImagePrep
             # The Orchard Provider frames a macOS image the first time it boots it.
             image, reused = await _stage(
                 "framework-layer",
-                framed_disk(image, operating_system=task.spec.os, user=spec.user),
+                framed_disk(
+                    image,
+                    operating_system=task.spec.os,
+                    user=spec.user,
+                    windows_platform=QEMU_WINDOWS_PLATFORM,
+                ),
             )
             steps.append(
                 ImagePreparationStep(
@@ -427,7 +433,12 @@ async def prepare_verifier_image_result(
         elif task.spec.os is not OperatingSystem.MACOS:
             image, reused = await _stage(
                 "framework-layer",
-                framed_disk(image, operating_system=task.spec.os, user=declared.user),
+                framed_disk(
+                    image,
+                    operating_system=task.spec.os,
+                    user=declared.user,
+                    windows_platform=QEMU_WINDOWS_PLATFORM,
+                ),
             )
             steps.append(
                 ImagePreparationStep(
@@ -824,7 +835,7 @@ async def _prepare_qemu_image(
                 else shlex.join(LINUX_DISCARD)
             ),
             "framework": (
-                windows_framework_identity(user=user)
+                windows_framework_identity(user=user, platform=QEMU_WINDOWS_PLATFORM)
                 if windows
                 else framework_identity(user=user, vm=True)
             ),

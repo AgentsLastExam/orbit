@@ -5,15 +5,21 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
+import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 import pytest
+from tests.support import GceMetadata
 
 from orbit.run import framework_windows as installer
 from orbit.run import guestd
+from orbit.run.framework import SudoGrantSource
 
 pytestmark = pytest.mark.unit
 
@@ -107,35 +113,145 @@ def test_a_disk_that_cannot_run_the_framework_says_why(
 
 def test_the_service_is_registered_in_the_control_set_the_disk_boots_from(registry) -> None:  # type: ignore[no-untyped-def]
     registry(_disk(current="dword:00000002"))
-    text = installer.service_key(Path("/hives"), "user", "172.30.0.1")
+    text = installer.service_key(Path("/hives"), "user", "35.235.240.0/20", "gce-metadata")
     assert "[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet002\\Services\\OrbitGuestd]" in text
     assert '"Start"=dword:00000002' in text and '"ObjectName"="LocalSystem"' in text
     assert (
         '"ImagePath"="\\"C:\\\\ProgramData\\\\Orbit\\\\python\\\\python.exe\\" -I -S '
-        '\\"C:\\\\ProgramData\\\\Orbit\\\\guestd\\\\service.py\\" \\"user\\" 172.30.0.1"'
+        '\\"C:\\\\ProgramData\\\\Orbit\\\\guestd\\\\service.py\\" \\"user\\" 35.235.240.0/20 '
+        'gce-metadata"'
     ) in text
     registry({})
     with pytest.raises(installer.Lacks, match="no control set"):
-        installer.service_key(Path("/hives"), "user", "172.30.0.1")
+        installer.service_key(Path("/hives"), "user", "172.30.0.1", "smbios-serial")
 
 
-@pytest.mark.parametrize(("control", "stops"), [(1, True), (4, False), (5, True)])
-def test_the_service_stops_guestd_only_when_told_to_stop(
-    monkeypatch: pytest.MonkeyPatch, control: int, stops: bool
-) -> None:
-    """Stop (1) and shutdown (5) end the service, and guestd with it. An interrogation (4)
-    must not: Windows sends one minutes after boot, and taken for a shutdown it ended every
-    long Windows command with a lost guest."""
-    # Windows runs the service as a script; it declares Windows callback types as it loads.
+@pytest.fixture
+def service_script(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """``guestd/service.py`` as Windows loads it, a script of its own."""
+    # It declares Windows callback types as it loads.
     monkeypatch.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
     spec = importlib.util.spec_from_file_location("service", guestd.SOURCE / "service.py")
     assert spec is not None and spec.loader is not None
     script = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(script)
+    return script
+
+
+def _service(script: ModuleType, sudo_grant: str) -> Any:
+    """A service as ``main`` makes it, without the Windows libraries it loads."""
     service = object.__new__(script.Service)
+    service.user = "user"
+    service.guestd_clients = "35.235.240.0/20"
+    service.sudo_grant = sudo_grant
+    service.stopping = threading.Event()
+    return service
+
+
+@pytest.mark.parametrize(("control", "stops"), [(1, True), (4, False), (5, True)])
+def test_the_service_stops_guestd_only_when_told_to_stop(
+    service_script: ModuleType, control: int, stops: bool
+) -> None:
+    """Stop (1) and shutdown (5) end the service, and guestd with it. An interrogation (4)
+    must not: Windows sends one minutes after boot, and taken for a shutdown it ended every
+    long Windows command with a lost guest."""
+    service = object.__new__(service_script.Service)
     service.stopping = threading.Event()
     assert service._control(control) == 0
     assert service.stopping.is_set() is stops
+
+
+def test_the_service_takes_its_account_guestd_clients_and_sudo_source(
+    service_script: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    started: list[tuple[str, ...]] = []
+
+    class Service:
+        def __init__(self, *arguments: str) -> None:
+            started.append(arguments)
+
+        def run(self) -> None:
+            pass
+
+    monkeypatch.setattr(service_script, "Service", Service)
+    # Every source framing can name is one the service reads.
+    for source in SudoGrantSource:
+        monkeypatch.setattr(sys, "argv", ["service.py", "user", "35.235.240.0/20", source.value])
+        assert service_script.main() == 0
+    assert started == [("user", "35.235.240.0/20", source.value) for source in SudoGrantSource]
+    for wrong in (["user", "172.30.0.1"], ["user", "172.30.0.1", "bios"]):
+        monkeypatch.setattr(sys, "argv", ["service.py", *wrong])
+        assert service_script.main() == 2
+    assert "usage: service.py" in capsys.readouterr().err
+    assert len(started) == len(SudoGrantSource)
+
+
+def test_only_guestd_clients_may_reach_guestd(
+    service_script: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _service(service_script, "gce-metadata")
+    ran: list[tuple[str, ...]] = []
+    monkeypatch.setattr(service, "_run", lambda *argv: ran.append(argv) or "")
+    monkeypatch.setattr(service_script.subprocess, "run", lambda *args, **kwargs: None)
+    service._open_port()
+    (rule,) = ran
+    assert "localport=7411" in rule and "remoteip=35.235.240.0/20" in rule
+
+
+@pytest.mark.parametrize(("serial", "granted"), [("orbit-sudo", True), ("0", False)])
+def test_the_smbios_serial_grants_elevation_for_a_boot(
+    service_script: ModuleType, monkeypatch: pytest.MonkeyPatch, serial: str, granted: bool
+) -> None:
+    service = _service(service_script, "smbios-serial")
+    monkeypatch.setattr(service, "_serial", lambda: serial)
+    assert service._sudo_granted() is granted
+
+
+@pytest.mark.parametrize(
+    ("answers", "granted"),
+    [
+        ([(200, "1")], True),
+        ([(200, "1\n")], True),
+        ([(200, "0")], False),
+        ([(404, "")], False),  # the attribute is absent
+        ([(503, ""), (503, ""), (200, "1")], True),  # the server is not ready yet
+    ],
+)
+def test_the_instance_metadata_grants_elevation_for_a_boot(
+    service_script: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    answers: list[tuple[int, str]],
+    granted: bool,
+) -> None:
+    service = _service(service_script, "gce-metadata")
+    monkeypatch.setattr(service, "_log", lambda message: None)
+    monkeypatch.setattr(service.stopping, "wait", lambda seconds: False)
+    with GceMetadata(answers) as metadata:
+        monkeypatch.setattr(service_script, "SUDO_METADATA_URL", metadata.url("orbit-sudo"))
+        assert service._sudo_granted() is granted
+    assert metadata.asked == [
+        ("/computeMetadata/v1/instance/attributes/orbit-sudo", "Google")
+    ] * len(answers)
+
+
+def test_a_metadata_server_that_never_answers_grants_nothing(
+    service_script: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with socket.socket() as probe:  # a port where nothing listens
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    service = _service(service_script, "gce-metadata")
+    logged: list[str] = []
+    monkeypatch.setattr(service, "_log", logged.append)
+    monkeypatch.setattr(service.stopping, "wait", lambda seconds: False)
+    monkeypatch.setattr(service_script, "SUDO_METADATA_URL", f"http://127.0.0.1:{port}/")
+    monkeypatch.setattr(service_script, "METADATA_WAIT_SEC", 0.5)
+    started = time.monotonic()
+    assert service._sudo_granted() is False
+    assert time.monotonic() - started < 10
+    assert logged and "did not answer" in logged[0]
 
 
 def test_the_framework_is_installed_and_its_marker_written_last(
@@ -157,12 +273,14 @@ def test_the_framework_is_installed_and_its_marker_written_last(
         sys,
         "argv",
         ["install.py", str(tmp_path / "d.qcow2"), "/framework", "/python", "--user", "user",
-         "--identity", identity, "--runner-address", "172.30.0.1"],
+         "--identity", identity, "--guestd-clients", "172.30.0.1",
+         "--sudo-grant", "smbios-serial"],
     )  # fmt: skip
     assert installer.main() == 0
     *reads, install = edits
     assert [readonly for readonly, _ in reads] == [True, True, True]  # hives, read without writing
     assert len(merged) == 1 and "ControlSet001" in merged[0]
+    assert '\\"user\\" 172.30.0.1 smbios-serial"' in merged[0]
     assert not install[0]
     steps = [line.strip() for line in install[1].strip().splitlines()]
     assert steps[:3] == [
@@ -192,7 +310,8 @@ def test_a_disk_that_lacks_something_prints_one_line_and_changes_nothing(
         sys,
         "argv",
         ["install.py", str(tmp_path / "d.qcow2"), "/framework", "/python", "--user", "user",
-         "--identity", "sha256:" + "a" * 64, "--runner-address", "172.30.0.1"],
+         "--identity", "sha256:" + "a" * 64, "--guestd-clients", "172.30.0.1",
+         "--sudo-grant", "smbios-serial"],
     )  # fmt: skip
     assert installer.main() == 1
     assert capsys.readouterr().err.startswith("Orbit: the agent account 'user' does not exist")

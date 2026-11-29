@@ -1363,12 +1363,18 @@ into `C:\ProgramData\Orbit`:
   Python, copied to `C:\ProgramData\Orbit\python`, as is guestd. At boot it limits
   `C:\ProgramData\Orbit` to the system and Administrators, because files written offline
   carry no access list and otherwise come out writable by everyone, then gives Users read
-  and execute access to `cua-driver` and `python`. It opens guestd's port to the runner's address only,
-  waits for the agent's sign-in, and starts guestd and Cua Driver on the agent's desktop
-  with the account's elevated token (the one UAC keeps beside the limited one), each in its
-  own hidden console, restarting either that exits.
-- The service reads the Host's `orbit-sudo` SMBIOS serial and passes it to guestd, which
-  runs agent commands with the desktop's limited token unless it is set.
+  and execute access to `cua-driver` and `python`. It opens guestd's port to guestd's
+  clients only, waits for the agent's sign-in, and starts guestd and Cua Driver on the
+  agent's desktop with the account's elevated token (the one UAC keeps beside the limited
+  one), each in its own hidden console, restarting either that exits.
+- At each boot the service reads whether the Task grants the agent elevation and passes it
+  to guestd, which runs agent commands with the desktop's limited token unless it does.
+- Who guestd's clients are and where the grant is read are framed into the service, and are
+  part of the framework's identity (`framework.WindowsVmPlatform`). QEMU frames the runner's
+  address, `172.30.0.1`, and the VM's SMBIOS serial, which the runner sets to `orbit-sudo`
+  for `[agent].sudo`. The service can read the grant from the GCE instance metadata
+  attribute `orbit-sudo` instead (`1` grants), asking the metadata server for up to 120 s at
+  boot; an absent attribute, or no answer, grants nothing.
 - A Task image build (`QemuProvider.create_builder`) frames its own overlay on the base
   before the VM boots, so its `build.ps1` runs beside the same guestd as every sandbox, and
   `save_image` keeps that overlay, framework and build together, as the Task's layer.
@@ -1443,11 +1449,16 @@ A Linux disk's framework includes `orbit-volumes.service`, which runs
 [`guest_volumes.py`](guest_volumes.py) as the guest boots, before guestd, the
 display manager and any login. The runner hands it, as QEMU firmware configuration
 (`-fw_cfg name=opt/orbit/volumes`), the Sandbox's volume candidates, or a snapshot's volumes
-for a VM booted from it. It mounts an overlay at each that is a directory on the disk, with
-no link on its way, of that directory under `/opt/orbit/volumes/<hash>/upper` on the same
-disk, giving the layer the directory's owner and mode, and records what it mounted in
-`/run/orbit/volumes.json`, which the Provider reads once guestd answers. A Windows guest
-mounts no overlay: a volume stays a directory of its disk.
+for a VM booted from it. A GCE VM has no firmware configuration: one whose firmware names it
+`Google Compute Engine` reads the same JSON from its instance metadata attribute
+`orbit-volumes` instead, asking for up to 30 s as it boots, since the unit runs before the
+network is up; an absent attribute names no volumes, and no answer fails the unit, so the
+Provider finds no record of what was mounted. It mounts an overlay at each that is a
+directory on the disk, with no link on its way, of that directory under
+`/opt/orbit/volumes/<hash>/upper` on the same disk, giving the layer the directory's owner
+and mode, and records what it mounted in `/run/orbit/volumes.json`, which the Provider reads
+once guestd answers. A Windows guest mounts no overlay: a volume stays a directory of its
+disk.
 
 A separate verifier that views a snapshot's volumes boots with an empty SCSI controller of
 its own. Once guestd answers, the Provider attaches the snapshot's disk to it through the

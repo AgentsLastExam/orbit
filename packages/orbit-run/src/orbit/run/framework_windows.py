@@ -41,7 +41,8 @@ def main() -> int:
     parser.add_argument("python", type=Path)
     parser.add_argument("--user", required=True)
     parser.add_argument("--identity", required=True)
-    parser.add_argument("--runner-address", required=True)
+    parser.add_argument("--guestd-clients", required=True)
+    parser.add_argument("--sudo-grant", required=True)
     args = parser.parse_args()
     try:
         with tempfile.TemporaryDirectory(prefix="orbit-hives-") as temporary:
@@ -50,7 +51,10 @@ def main() -> int:
             guestfish(args.disk, f"download {CONFIG}/SOFTWARE {hives}/SOFTWARE", readonly=True)
             guestfish(args.disk, f"download {CONFIG}/SAM {hives}/SAM", readonly=True)
             check(hives, args.user)
-            merge(hives / "SYSTEM", service_key(hives, args.user, args.runner_address))
+            merge(
+                hives / "SYSTEM",
+                service_key(hives, args.user, args.guestd_clients, args.sudo_grant),
+            )
             guestfish(
                 args.disk,
                 f"""
@@ -168,10 +172,12 @@ def control_set(hives: Path) -> str:
     return f"ControlSet{int(match[1], 16):03d}"
 
 
-def service_key(hives: Path, user: str, runner_address: str) -> str:
-    """The registry text that makes Windows start the framework's service at boot."""
+def service_key(hives: Path, user: str, guestd_clients: str, sudo_grant: str) -> str:
+    """The registry text that makes Windows start the framework's service at boot: for
+    ``user``, admitting ``guestd_clients`` to guestd, and reading each boot's grant of
+    elevation where ``sudo_grant`` says (``guestd/service.py``)."""
     script = r"C:\ProgramData\Orbit\guestd\service.py"
-    image = f'"{PYTHON}" -I -S "{script}" "{user}" {runner_address}'
+    image = f'"{PYTHON}" -I -S "{script}" "{user}" {guestd_clients} {sudo_grant}'
     return "\r\n".join(
         [
             "Windows Registry Editor Version 5.00",
