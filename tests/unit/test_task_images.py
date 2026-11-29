@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import py_compile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -320,6 +321,11 @@ async def test_windows_image_cache_tracks_all_inputs_including_cli_batches(
     (windows_task.folder.environment_dir / "empty").mkdir()
     await prepare_task_image(windows_task, registry.providers[ImageKind.VM])  # type: ignore[arg-type]
     assert len(seen.requests) == 4
+    bytecode = windows_task.folder.environment_dir / "__pycache__/tool.cpython-312.pyc"
+    bytecode.parent.mkdir()
+    bytecode.write_bytes(b"bytecode")
+    await prepare_task_image(windows_task, registry.providers[ImageKind.VM])  # type: ignore[arg-type]
+    assert len(seen.requests) == 4  # bytecode, which Python rebuilds, is not an input
     # Another runner, or another VM builder to frame the disk and discard, is another build.
     seen.runner = "sha256:" + "1" * 64
     await prepare_task_image(windows_task, registry.providers[ImageKind.VM])  # type: ignore[arg-type]
@@ -843,6 +849,59 @@ async def test_image_assets_do_not_change_the_local_source_identity(
     asset.write_text("two")
     second = await prepare_task_image(task, _Registry().providers[ImageKind.CONTAINER])  # type: ignore[arg-type]
     assert first.input_identity == second.input_identity
+
+
+@pytest.mark.asyncio
+async def test_bytecode_changes_no_identity_and_no_prepared_image(
+    write_task_repo, monkeypatch: pytest.MonkeyPatch
+) -> None:  # type: ignore[no-untyped-def]
+    """A clean checkout of the Task's commit has none of the bytecode running its code left."""
+    separate = {"verifier": {"environment_mode": "separate"}}
+    repository = write_task_repo("ale-tasks-demo", config=separate, verifier_dockerfile=True)
+    root = repository / "tasks/demo"
+    module = root / "tests/check.py"
+    module.write_text("VALUE = 1\n")
+    builds: list[tuple[str, ...]] = []
+    images: set[str] = set()
+
+    async def fake_run(
+        *argv: str, timeout: float = 1800, log: Path | None = None
+    ) -> tuple[int, str, str]:
+        if argv[:3] == ("docker", "buildx", "build"):
+            builds.append(argv)
+            image = f"sha256:{len(builds):064x}"
+            images.add(image)
+            Path(argv[argv.index("--metadata-file") + 1]).write_text(
+                json.dumps({"containerimage.config.digest": image})
+            )
+            return 0, "", ""
+        if argv[:3] == ("docker", "image", "inspect"):
+            return (0, argv[-1], "") if argv[-1] in images else (1, "", "No such image")
+        return 0, "", ""
+
+    async def prepare() -> list[object]:
+        task = load_tasks(root)[0]
+        provider = _Registry().providers[ImageKind.CONTAINER]
+        solver = await prepare_task_image(task, provider)  # type: ignore[arg-type]
+        verifier = await prepare_verifier_image(task, provider)  # type: ignore[arg-type]
+        return [
+            task.task_digest,
+            task.non_verifier_digest,
+            task.image_source_digest,
+            task.verifier_image_source_digest,
+            solver,
+            verifier,
+        ]
+
+    monkeypatch.setattr("orbit.run.task_images._run", fake_run)
+    before = await prepare()
+    py_compile.compile(
+        str(module), cfile=str(root / "tests/__pycache__/check.cpython-312.pyc"), doraise=True
+    )
+    (root / "environment/__pycache__").mkdir()
+    (root / "environment/__pycache__/tool.cpython-312.pyc").write_bytes(b"bytecode")
+    assert await prepare() == before
+    assert len(builds) == 2
 
 
 @pytest.mark.asyncio

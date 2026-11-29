@@ -45,7 +45,7 @@ from orbit.core.taskspec import (
     TaskSpec,
     VerificationMode,
 )
-from orbit.run.content import tree_digest
+from orbit.run.content import in_bytecode_cache, tree_digest
 from orbit.run.framework import (
     KEEP_ALIVE,
     QEMU_WINDOWS_PLATFORM,
@@ -874,7 +874,8 @@ async def _prepare_local(
 
 
 def _context_identity(context: Path, *, exclude: tuple[str, ...] = ()) -> str:
-    """What a build reads from its context, apart from the excluded directories.
+    """What a build reads from its context, apart from the excluded directories and its
+    bytecode caches.
 
     File contents are hashed. Assets are observed by path, size, modification time and
     mode, as asset dirtiness is, so finding an unchanged Task's image never re-reads them.
@@ -888,6 +889,7 @@ def _context_identity(context: Path, *, exclude: tuple[str, ...] = ()) -> str:
                 str(entry.relative_to(context))
                 for entry in context.rglob("*")
                 if entry.is_dir()
+                and not in_bytecode_cache(entry.relative_to(context))
                 and not any(entry == item or item in entry.parents for item in excluded)
             ),
             "assets": [
@@ -1224,7 +1226,7 @@ def _vm_context_identity(context: Path) -> str:
             "directories": sorted(
                 str(entry.relative_to(context))
                 for entry in _vm_context_entries(context)
-                if entry.is_dir()
+                if entry.is_dir() and not in_bytecode_cache(entry.relative_to(context))
             ),
         }
     )

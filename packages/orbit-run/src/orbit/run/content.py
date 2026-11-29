@@ -4,15 +4,26 @@ from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath
 
 from orbit.core.errors import TaskDefinitionError
 
-__all__ = ["tree_digest"]
+__all__ = ["in_bytecode_cache", "tree_digest"]
+
+#: The directory Python writes bytecode to beside the source it runs.
+_BYTECODE_CACHE = "__pycache__"
+
+
+def in_bytecode_cache(relative: PurePath) -> bool:
+    """Whether a path in a Task lies in a bytecode cache, which no Task identity covers:
+    Python rebuilds it from the source beside it, so a clean checkout of the commit a Task
+    records reproduces the identities it records, whatever bytecode running the Task's code
+    left in its folder."""
+    return _BYTECODE_CACHE in relative.parts
 
 
 def tree_digest(root: Path, *, exclude: tuple[str, ...] = ()) -> str:
-    """Hash one tree independent of its absolute parent path."""
+    """Hash one tree independent of its absolute parent path, less its bytecode caches."""
     root = root.resolve()
     if not root.is_dir():
         raise TaskDefinitionError(f"content root is not a directory: {root}")
@@ -20,7 +31,9 @@ def tree_digest(root: Path, *, exclude: tuple[str, ...] = ()) -> str:
     excluded = tuple(PurePosixPath(item) for item in exclude)
     for path in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()):
         relative_path = PurePosixPath(path.relative_to(root).as_posix())
-        if any(relative_path == item or item in relative_path.parents for item in excluded):
+        if in_bytecode_cache(relative_path) or any(
+            relative_path == item or item in relative_path.parents for item in excluded
+        ):
             continue
         relative = relative_path.as_posix()
         if path.is_symlink():
