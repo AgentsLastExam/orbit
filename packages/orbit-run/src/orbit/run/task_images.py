@@ -41,12 +41,12 @@ from orbit.core.taskspec import (
 from orbit.run.content import tree_digest
 from orbit.run.framework import (
     KEEP_ALIVE,
-    MATERIALIZER_IMAGE,
     QEMU_WINDOWS_PLATFORM,
     fleet_framework_identity,
     framed_disk,
     framework_identity,
     macos_framework_identity,
+    vm_builder_identity,
     windows_framework_identity,
     with_framework,
 )
@@ -828,7 +828,7 @@ async def _prepare_qemu_image(
             "contract": WINDOWS_BUILD_CONTRACT if windows else LINUX_BUILD_CONTRACT,
             "runner": runner_identity,
             # Frame the build VM's disk and discard its free space.
-            "vm_builder": await _docker_image_identity(MATERIALIZER_IMAGE),
+            "vm_builder": await vm_builder_identity(),
             "discard": (
                 hashlib.sha256(NTFS_DISCARD.read_bytes()).hexdigest()
                 if windows

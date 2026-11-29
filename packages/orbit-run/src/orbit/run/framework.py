@@ -113,6 +113,7 @@ __all__ = [
     "macos_framework_payload",
     "run_vm_builder",
     "stage_container_framework",
+    "vm_builder_identity",
     "windows_framework_identity",
     "with_framework",
 ]
@@ -465,7 +466,7 @@ async def framed_disk(
         {
             "disk": image.prepared_identity,
             "framework": identity,
-            "builder": await _builder_identity(),
+            "builder": await vm_builder_identity(),
         }
     )
     root = cache_root() / "vm-builds"
@@ -845,14 +846,49 @@ async def _inspect(reference: str, *, missing_ok: bool = False) -> dict:
     return loaded
 
 
-async def _builder_identity() -> str:
-    """The VM builder's local image ID, pulling it first when this host lacks it."""
-    if found := await _inspect(MATERIALIZER_IMAGE, missing_ok=True):
-        return found["Id"]
-    code, _, stderr = await _run("docker", "pull", MATERIALIZER_IMAGE, timeout=900)
+async def vm_builder_identity() -> str:
+    """The VM builder's identity, the same on every Host: the digest its registry gives the
+    image, pulled first when this Host lacks it. Docker's image ID is not the same: a store
+    of image layers gives the image's config digest, the containerd store its index's. A
+    builder built on this Host, which no registry names, is known by its image ID."""
+    found = await _registry_digests(MATERIALIZER_IMAGE)
+    if found is None:
+        code, _, stderr = await _run("docker", "pull", MATERIALIZER_IMAGE, timeout=900)
+        found = await _registry_digests(MATERIALIZER_IMAGE) if code == 0 else None
+        if found is None:
+            raise ProviderStartError(
+                f"could not acquire image {MATERIALIZER_IMAGE}: {stderr.strip()}"
+            )
+    digests, image_id = found
+    repository = _repository(MATERIALIZER_IMAGE)
+    return next(
+        (
+            digest
+            for name, _, digest in (entry.partition("@") for entry in digests)
+            if name == repository
+        ),
+        image_id,
+    )
+
+
+async def _registry_digests(reference: str) -> tuple[list[str], str] | None:
+    """The ``repository@digest`` names registries give the local image ``reference``, and
+    its image ID; None when this Host has no such image."""
+    code, output, _ = await _run(
+        "docker", "image", "inspect", "--format",
+        '{{json .RepoDigests}}{{"\\n"}}{{.Id}}', reference, timeout=60,
+    )  # fmt: skip
     if code != 0:
-        raise ProviderStartError(f"could not acquire image {MATERIALIZER_IMAGE}: {stderr.strip()}")
-    return (await _inspect(MATERIALIZER_IMAGE))["Id"]
+        return None
+    digests, _, image_id = output.strip().rpartition("\n")
+    return list(json.loads(digests or "null") or ()), image_id.strip()
+
+
+def _repository(reference: str) -> str:
+    """``reference`` without its tag or digest, as Docker names a repository."""
+    name = reference.partition("@")[0]
+    head, slash, last = name.rpartition("/")
+    return f"{head}{slash}{last.partition(':')[0]}"
 
 
 async def run_vm_builder(

@@ -246,7 +246,11 @@ def _qemu_builder(  # type: ignore[no-untyped-def]
             return sandbox
 
     async def identity(reference: str) -> str:
-        return seen.builder if reference == images.MATERIALIZER_IMAGE else seen.runner
+        assert reference == images.RUNNER_IMAGE
+        return seen.runner
+
+    async def builder_identity() -> str:
+        return seen.builder
 
     async def finished(layer: Path) -> str | None:
         return built.get(layer) if layer.is_file() else None
@@ -256,6 +260,7 @@ def _qemu_builder(  # type: ignore[no-untyped-def]
 
     monkeypatch.setattr(images, "cache_root", lambda: tmp_path / "cache")
     monkeypatch.setattr(images, "_docker_image_identity", identity)
+    monkeypatch.setattr(images, "vm_builder_identity", builder_identity)
     monkeypatch.setattr(images, "QemuProvider", Builder)
     monkeypatch.setattr(images, "finished_layer", finished)
     monkeypatch.setattr(images, "remove_disk", remove)

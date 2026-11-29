@@ -328,7 +328,7 @@ def framing(
     async def on_disk(disk: Path, *, operating_system: OperatingSystem, builder: str) -> str | None:
         return seen["carried"].get(disk)  # type: ignore[attr-defined]
 
-    monkeypatch.setattr(framework, "_builder_identity", builder_identity)
+    monkeypatch.setattr(framework, "vm_builder_identity", builder_identity)
     monkeypatch.setattr(framework, "_run", qemu_img)
     monkeypatch.setattr(framework, "frame_disk", frame)
     monkeypatch.setattr(framework, "framework_on_disk", on_disk)
@@ -809,3 +809,39 @@ def test_an_unreachable_driver_is_started_and_asked_again(monkeypatch: pytest.Mo
     monkeypatch.setattr(gui, "_start_server", lambda: started.append(True) or True)
     assert gui._call("get_cursor_position") == {"x": 5, "y": 6}
     assert started == [True] and len(runs) == 2 and runs[0][1] == "mcp"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("digests", "image_id", "identity"),
+    [
+        # A store of image layers gives the config digest as the image ID ...
+        (
+            ["{repository}@sha256:index", "mirror.example/builder@sha256:other"],
+            "sha256:config",
+            "sha256:index",
+        ),
+        # ... and the containerd store the index's: the registry's digest is both's.
+        (["{repository}@sha256:index"], "sha256:index", "sha256:index"),
+        # A builder built on this Host, which no registry names, is known by its image ID.
+        ([], "sha256:local", "sha256:local"),
+    ],
+)
+async def test_the_vm_builder_is_known_by_its_registry_digest_on_every_host(
+    monkeypatch: pytest.MonkeyPatch, digests: list[str], image_id: str, identity: str
+) -> None:
+    repository = MATERIALIZER_IMAGE.rpartition(":")[0]
+    pulled: list[str] = []
+
+    async def run(*argv: str, timeout: float = 300) -> tuple[int, str, str]:
+        if argv[:2] == ("docker", "pull"):
+            pulled.append(argv[2])
+            return 0, "", ""
+        if not pulled:
+            return 1, "", "No such image"
+        names = [name.format(repository=repository) for name in digests]
+        return 0, f"{json.dumps(names or None)}\n{image_id}\n", ""
+
+    monkeypatch.setattr(framework, "_run", run)
+    assert await framework.vm_builder_identity() == identity
+    assert pulled == [MATERIALIZER_IMAGE]
