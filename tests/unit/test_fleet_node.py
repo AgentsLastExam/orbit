@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import hashlib
 import io
+import os
 import subprocess
 import tarfile
 from collections.abc import AsyncIterator, Sequence
@@ -549,6 +550,25 @@ class TestSandboxApi:
         assert await shot.read() == b"\x89PNG fake"
         egress = await client.post(f"{path}/egress", json={"open": False}, headers=HEADERS)
         assert egress.status == 204 and provider.sandboxes[0].egress_open is False
+
+    async def test_a_written_file_streams_through_the_nodes_disk_and_lands_whole(
+        self, client: TestClient, agent: NodeAgent, provider: MemoryProvider
+    ) -> None:
+        """A file bigger than any piece the Node reads goes to its scratch space on its way,
+        lands in the Sandbox whole, and leaves nothing behind."""
+        assert (await create(client, agent)).status == 200
+        path = "/v1/sandboxes/sandbox-0001"
+        data = os.urandom(5 * 2**20 + 17)
+
+        async def body() -> AsyncIterator[bytes]:
+            for start in range(0, len(data), 2**18):
+                yield data[start : start + 2**18]
+
+        query = {"path": "/home/user/big.bin"}
+        put = await client.put(f"{path}/files", params=query, data=body(), headers=HEADERS)
+        assert put.status == 204
+        assert provider.sandboxes[0].files["/home/user/big.bin"] == data
+        assert list(agent._scratch.iterdir()) == []
 
     async def test_an_upload_keeps_its_links(
         self, client: TestClient, agent: NodeAgent, provider: MemoryProvider

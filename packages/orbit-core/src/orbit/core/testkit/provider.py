@@ -443,6 +443,22 @@ class ProviderConformance:
             assert await sandbox.read_file(path) == payload
 
     @pytest.mark.asyncio
+    async def test_a_host_file_is_uploaded_whole_over_what_was_there(self) -> None:
+        async with await self.provider.create(await self.request()) as sandbox:
+            path = str(PurePosixPath(sandbox.agent_home) / "uploaded.bin")
+            # More than two of the pieces a guest message carries, and not a whole number.
+            payload = bytes(range(256)) * (9 * 4096) + b"tail"
+            await sandbox.write_file(path, b"older and longer" * (len(payload) // 8))
+            with tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / "source.bin"
+                source.write_bytes(payload)
+                await sandbox.upload_file(str(source), path)
+                assert await sandbox.read_file(path) == payload
+                source.write_bytes(b"")
+                await sandbox.upload_file(str(source), path)
+                assert await sandbox.read_file(path) == b""
+
+    @pytest.mark.asyncio
     async def test_large_replies_arrive_whatever_python_the_image_configures(self) -> None:
         """The guest service runs on the framework's Python whatever the image's variables
         say: under ``PYTHONUNBUFFERED`` a pipe that takes less than one write offers, as

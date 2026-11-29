@@ -49,9 +49,9 @@ class LocalSandbox:
             stderr=stderr.decode(),
         )
 
-    async def write_file(self, path, data, *, identity=Identity.FRAMEWORK):
+    async def upload_file(self, source, target, *, identity=Identity.FRAMEWORK):
         assert identity is Identity.FRAMEWORK
-        Path(path).write_bytes(data)
+        shutil.copyfile(source, target)
 
 
 def test_a_link_above_the_artifact_is_not_followed_either(tmp_path):
@@ -262,10 +262,10 @@ async def test_restore_failure_does_not_prevent_other_outputs(tmp_path, caplog):
     shutil.rmtree(output)
 
     class FailingWrite(LocalSandbox):
-        async def write_file(self, path, data, **kwargs):
-            if Path(path).name == "bad":
+        async def upload_file(self, source, target, **kwargs):
+            if Path(target).name == "bad":
                 raise OSError("injected write failure")
-            await super().write_file(path, data, **kwargs)
+            await super().upload_file(source, target, **kwargs)
 
     await sink.restore(FailingWrite())
     assert (output / "good").read_text() == "good"

@@ -391,12 +391,29 @@ class GuestClient:
         """Write ``data`` to ``path``, appending pieces that fit the guest's message limit."""
         for offset in range(0, max(len(data), 1), _WRITE_CHUNK_BYTES):
             piece = data[offset : offset + _WRITE_CHUNK_BYTES]
-            params: dict[str, Any] = {"path": path, "b64": base64.b64encode(piece).decode("ascii")}
-            if offset:
-                params["append"] = True
-            if run_as:
-                params["run_as"] = run_as
-            await self.call("write_file", params)
+            await self._write_piece(path, piece, append=bool(offset), run_as=run_as)
+
+    async def upload_file(self, source: str, target: str, *, run_as: str | None = None) -> None:
+        """Write the Host file ``source`` to ``target`` as :meth:`write_file` writes, read a
+        piece at a time, so that Host memory stays flat whatever its size."""
+        with open(source, "rb") as handle:
+            append = False
+            while True:
+                piece = await asyncio.to_thread(handle.read, _WRITE_CHUNK_BYTES)
+                if append and not piece:
+                    return
+                await self._write_piece(target, piece, append=append, run_as=run_as)
+                append = True
+
+    async def _write_piece(
+        self, path: str, piece: bytes, *, append: bool, run_as: str | None
+    ) -> None:
+        params: dict[str, Any] = {"path": path, "b64": base64.b64encode(piece).decode("ascii")}
+        if append:
+            params["append"] = True
+        if run_as:
+            params["run_as"] = run_as
+        await self.call("write_file", params)
 
     async def read_file(self, path: str, *, offset: int = 0, length: int | None = None) -> bytes:
         if offset < 0 or (length is not None and length < 0):
@@ -450,7 +467,7 @@ class GuestClient:
                 await self.mkdirs(str(destination), run_as=run_as)
             elif entry.is_file():
                 await self.mkdirs(str(destination.parent), run_as=run_as)
-                await self.write_file(str(destination), entry.read_bytes(), run_as=run_as)
+                await self.upload_file(str(entry), str(destination), run_as=run_as)
 
     async def mkdirs(self, path: str, *, run_as: str | None = None) -> None:
         params = {"path": path}

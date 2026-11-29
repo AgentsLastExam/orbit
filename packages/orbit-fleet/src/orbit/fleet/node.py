@@ -1238,10 +1238,15 @@ class _Api:
         return web.Response(body=data, content_type="application/octet-stream")
 
     async def write_file(self, request: web.Request) -> web.Response:
+        """Write the body to the Sandbox's file, kept on disk on its way, as a local Run would
+        upload a file, so that the Node holds a bounded part of it whatever its size."""
         sandbox = self.agent.ready(request.match_info["id"])
-        await sandbox.write_file(
-            request.query["path"], await request.read(), identity=_identity(request)
-        )
+        with tempfile.TemporaryDirectory(dir=self.agent._scratch) as scratch:
+            body = Path(scratch) / "file"
+            with body.open("wb") as handle:
+                async for chunk in request.content.iter_chunked(2**20):
+                    await asyncio.to_thread(handle.write, chunk)
+            await sandbox.upload_file(str(body), request.query["path"], identity=_identity(request))
         return web.Response(status=204)
 
     async def list_files(self, request: web.Request) -> web.Response:

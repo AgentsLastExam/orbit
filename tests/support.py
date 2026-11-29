@@ -709,6 +709,9 @@ class MemorySandbox(Sandbox):
     async def write_file(self, path, data, *, identity=None):  # type: ignore[no-untyped-def]
         self.files[str(path)] = data
 
+    async def upload_file(self, source, target, *, identity=None):  # type: ignore[no-untyped-def]
+        self.files[str(target)] = Path(source).read_bytes()
+
     async def read_file(self, path, *, offset=0, length=None):  # type: ignore[no-untyped-def]
         data = self.files[str(path)]
         return data[offset:] if length is None else data[offset : offset + length]

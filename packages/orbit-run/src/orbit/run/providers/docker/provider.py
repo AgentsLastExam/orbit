@@ -1339,6 +1339,11 @@ class DockerSandbox(Sandbox):
     ) -> None:
         await self._client.write_file(str(path), data, run_as=self._as(identity))
 
+    async def upload_file(
+        self, source: str, target: PurePosixPath | str, *, identity: Identity = Identity.FRAMEWORK
+    ) -> None:
+        await self._client.upload_file(source, str(target), run_as=self._as(identity))
+
     async def read_file(
         self, path: PurePosixPath | str, *, offset: int = 0, length: int | None = None
     ) -> bytes:

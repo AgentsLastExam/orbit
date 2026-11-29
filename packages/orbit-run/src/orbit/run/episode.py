@@ -853,9 +853,8 @@ class _Artifacts(ArtifactSink):
                 if not prepared.ok:
                     raise OSError(prepared.stderr or "cannot prepare artifact destination")
                 if entry["kind"] == "file":
-                    await sandbox.write_file(
-                        source, target.read_bytes(), identity=Identity.FRAMEWORK
-                    )
+                    # Streamed: a captured file can exceed the Host's memory.
+                    await sandbox.upload_file(str(target), source, identity=Identity.FRAMEWORK)
                 if sandbox.request.os is not OperatingSystem.WINDOWS:
                     mode = await sandbox.exec(
                         ["chmod", "--", f"{int(entry['mode']):o}", source],
