@@ -85,15 +85,15 @@ def test_checkpoint_restore_and_isolated_task_worktrees(
         "tasks-example", tasks=("one", "two"), asset_roots=("environment/assets", "tests/assets")
     )
     one, two = (repository / f"tasks/{name}" for name in ("one", "two"))
-    first = checkpoint_assets(one, workspace=tmp_path / "assets-one", branch="brew/one")
+    first = checkpoint_assets(one, workspace=tmp_path / "assets-one", branch="jobs/one")
     check_assets(one, first)
     assert asset_status([one])[0].commit == first.commit
     assert git(asset_remote, "rev-parse", "main") == first.base_commit
     assert (
-        checkpoint_assets(one, workspace=first.workspace, branch="brew/one").commit == first.commit
+        checkpoint_assets(one, workspace=first.workspace, branch="jobs/one").commit == first.commit
     )
 
-    second = checkpoint_assets(two, workspace=tmp_path / "assets-two", branch="brew/two")
+    second = checkpoint_assets(two, workspace=tmp_path / "assets-two", branch="jobs/two")
     assert first.workspace != second.workspace
     assert git(first.workspace, "rev-parse", "--git-common-dir") == git(
         second.workspace, "rev-parse", "--git-common-dir"
@@ -101,7 +101,7 @@ def test_checkpoint_restore_and_isolated_task_worktrees(
     (one / "tests/assets/fixture.txt").write_text("changed verifier")
     with pytest.raises(AssetError, match="differ"):
         check_assets(one, first)
-    changed = checkpoint_assets(one, workspace=first.workspace, branch="brew/one")
+    changed = checkpoint_assets(one, workspace=first.workspace, branch="jobs/one")
     assert diff_assets(first, changed) == ["tests/assets/fixture.txt"]
     assert (second.workspace / "tasks/two/tests/assets/fixture.txt").read_text() == "tests/assets"
     assert "tasks/two" not in git(
@@ -131,7 +131,7 @@ def test_publish_keeps_exact_commit_and_resumes_same_draft(
     advance_main: bool,
 ) -> None:  # type: ignore[no-untyped-def]
     task = write_task_repo("tasks-example", asset_roots=("tests/assets",)) / "tasks/demo"
-    checkpoint = checkpoint_assets(task, workspace=tmp_path / "assets", branch="brew/demo")
+    checkpoint = checkpoint_assets(task, workspace=tmp_path / "assets", branch="jobs/demo")
     created: list[str] = []
     if advance_main:
         seed = tmp_path / "hf-seed"
@@ -195,7 +195,7 @@ def test_empty_assets_cli_stays_offline_and_writes_null_commit(
             "--workspace",
             str(tmp_path / "assets"),
             "--branch",
-            "brew/demo",
+            "jobs/demo",
             "--output",
             str(record),
         ],
@@ -224,7 +224,7 @@ def test_repository_name_uses_origin_and_main_worktree(write_task_repo, tmp_path
         "Tasks",
     )
     linked = tmp_path / "job-uuid"
-    git(repository, "worktree", "add", "-b", "brew/job", str(linked))
+    git(repository, "worktree", "add", "-b", "jobs/job", str(linked))
     assert select_asset_repositories([linked])[0].repository_name == "actual-tasks"
     git(repository, "remote", "add", "origin", "git@github.com:AgentsLastExam/canonical-tasks.git")
     assert select_asset_repositories([linked])[0].repository_name == "canonical-tasks"
@@ -314,9 +314,9 @@ def test_removed_assets_have_a_deletion_commit(
     write_task_repo, asset_remote: Path, tmp_path: Path
 ) -> None:  # type: ignore[no-untyped-def]
     task = write_task_repo(asset_roots=("tests/assets",)) / "tasks/demo"
-    first = checkpoint_assets(task, workspace=tmp_path / "assets", branch="brew/demo")
+    first = checkpoint_assets(task, workspace=tmp_path / "assets", branch="jobs/demo")
     shutil.rmtree(task / "tests/assets")
-    removed = checkpoint_assets(task, workspace=first.workspace, branch="brew/demo")
+    removed = checkpoint_assets(task, workspace=first.workspace, branch="jobs/demo")
     assert removed.commit != first.commit
     assert diff_assets(first, removed) == ["tests/assets/fixture.txt"]
     check_assets(task, removed)
@@ -341,13 +341,13 @@ def test_a_calibration_case_keeps_its_assets_until_the_case_goes(
 ) -> None:  # type: ignore[no-untyped-def]
     task = write_task_repo(asset_roots=("calibration/partial/assets",)) / "tasks/demo"
     _declare_case(task, "partial")
-    first = checkpoint_assets(task, workspace=tmp_path / "assets", branch="brew/demo")
+    first = checkpoint_assets(task, workspace=tmp_path / "assets", branch="jobs/demo")
     materialize_assets(first, tmp_path / "materialized")
     asset = "calibration/partial/assets/fixture.txt"
     assert (tmp_path / "materialized" / asset).read_text() == "calibration/partial/assets"
 
     _remove_case(task, "partial")
-    removed = checkpoint_assets(task, workspace=first.workspace, branch="brew/demo")
+    removed = checkpoint_assets(task, workspace=first.workspace, branch="jobs/demo")
     assert diff_assets(first, removed) == [asset]
     check_assets(task, removed)
 
@@ -528,14 +528,14 @@ def test_partial_task_checkpoint_does_not_require_a_valid_manifest(
     repository = write_task_repo(asset_roots=("tests/assets",))
     task = repository / "tasks/demo"
     (task / "task.toml").write_text("invalid = [")
-    checkpoint = checkpoint_assets(task, workspace=tmp_path / "assets", branch="brew/demo")
+    checkpoint = checkpoint_assets(task, workspace=tmp_path / "assets", branch="jobs/demo")
     check_assets(task, checkpoint)
     executable = task / "tests/assets/fixture.txt"
     executable.chmod(0o755)
     with pytest.raises(AssetError, match="differ"):
         check_assets(task, checkpoint)
     executable_checkpoint = checkpoint_assets(
-        task, workspace=checkpoint.workspace, branch="brew/demo"
+        task, workspace=checkpoint.workspace, branch="jobs/demo"
     )
     assert executable_checkpoint.commit != checkpoint.commit
     assert diff_assets(checkpoint, executable_checkpoint) == ["tests/assets/fixture.txt"]
@@ -544,7 +544,7 @@ def test_partial_task_checkpoint_does_not_require_a_valid_manifest(
     missing = checkpoint_assets(
         repository / "tasks/not-created",
         workspace=tmp_path / "missing-assets",
-        branch="brew/missing",
+        branch="jobs/missing",
     )
     assert missing.commit is None
     check_assets(repository / "tasks/not-created", missing)
@@ -566,7 +566,7 @@ def test_checkpoint_rejects_symlinked_stages_before_any_upload(
         lambda *_: pytest.fail("unsafe Task contacted HF"),
     )
     with pytest.raises(AssetError, match="real directory"):
-        checkpoint_assets(task, workspace=tmp_path / "assets", branch="brew/demo")
+        checkpoint_assets(task, workspace=tmp_path / "assets", branch="jobs/demo")
     assert (outside / "assets/secret.txt").read_text() == "must remain outside"
 
 
@@ -579,7 +579,7 @@ def test_publication_retry_does_not_overwrite_an_updated_pr(
     from orbit.run import asset_git
 
     task = write_task_repo(asset_roots=("tests/assets",)) / "tasks/demo"
-    checkpoint = checkpoint_assets(task, workspace=tmp_path / "assets", branch="brew/demo")
+    checkpoint = checkpoint_assets(task, workspace=tmp_path / "assets", branch="jobs/demo")
     original = asset_git._git
 
     class Api:

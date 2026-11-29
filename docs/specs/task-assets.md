@@ -103,7 +103,7 @@ of a case the Task has but they are absent, the Task counts as dirty.
 The public CLI for an orchestrator is:
 
 ```bash
-orbit assets checkpoint TASK --workspace JOB_ASSET_WORKTREE --branch brew/JOB --output REF.json
+orbit assets checkpoint TASK --workspace JOB_ASSET_WORKTREE --branch jobs/JOB --output REF.json
 orbit assets check TASK --checkpoint REF.json
 orbit assets restore TASK --checkpoint REF.json
 orbit assets diff --before BEFORE.json --after AFTER.json
@@ -142,8 +142,7 @@ to push and is skipped. One with changes is refused when `main` changed its asse
 commit the Task was pulled or pushed at, so an older copy never replaces newer assets; pull
 it again first. If another push lands between the checkpoint and the upload, the upload is
 rejected rather than overwriting it.
-Brew uses `publish` instead, leaving both source and assets as draft PRs for administrator
-review.
+`publish` instead leaves the assets in a draft PR for an administrator to review.
 
 ```bash
 orbit assets status TASK
