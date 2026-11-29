@@ -60,7 +60,7 @@ from orbit.run.providers.daytona.provider import (
     _SshHost,
     _start_image_command,
 )
-from orbit.run.providers.tunnel import GatewayTunnel, tunnel_plan
+from orbit.run.providers.tunnel import GatewayTunnel, _relay_command, tunnel_plan
 
 pytestmark = pytest.mark.unit
 
@@ -193,9 +193,9 @@ class ProbingClient:
         return "127.0.0.1:41999" if proxy else None
 
     async def exec(self, argv: list[str], *, env: dict[str, str] | None = None, **_: Any):
-        if argv[:2] == [guestd.PYTHON["linux"], "-c"] and "wrap_socket" in argv[2]:
+        if argv[:3] == [guestd.PYTHON["linux"], "-I", "-c"] and "wrap_socket" in argv[3]:
             is_open = self.api.sent[-1] == {"networkBlockAll": False}
-            return 0, "open" if is_open else "closed", "", False
+            return 0, "1" if is_open else "0", "", False
         self.envs.append(env)
         return 0, "", "", False
 
@@ -688,9 +688,8 @@ def free_port() -> int:
         return probe.getsockname()[1]
 
 
-async def test_the_tunnel_runs_isolated_in_the_root_directory() -> None:
-    tunnel = GatewayTunnel(LocalRelay(), listeners=[(7412, 0)], targets=[("127.0.0.1", 1)])  # type: ignore[arg-type]
-    assert shlex.split(tunnel._command)[:7] == [
+def test_the_tunnel_runs_isolated_in_the_root_directory() -> None:
+    assert shlex.split(_relay_command([(7412, 0)]))[:7] == [
         "cd", "/", "&&", "exec",
         "/opt/orbit-python/bin/python3", "-I", "/opt/orbit/guestd/tunnel.py",
     ]  # fmt: skip
@@ -724,8 +723,8 @@ async def test_the_host_tunnel_serves_the_sandbox_and_reconnects_when_ssh_drops(
 
         assert await ask(b"through the relay") == b"through the relay"
 
-        assert tunnel._process is not None
-        tunnel._process.kill()  # the SSH session drops
+        assert tunnel._pipe is not None and tunnel._pipe.process is not None
+        tunnel._pipe.process.kill()  # the SSH session drops
         for _ in range(100):
             try:
                 assert await ask(b"after the drop") == b"after the drop"
@@ -749,7 +748,8 @@ async def test_closing_the_tunnel_ends_its_guest_end_by_its_input() -> None:
         targets=[("127.0.0.1", 1)],
     )
     await tunnel.start(timeout_sec=30)
-    process = tunnel._process
+    assert tunnel._pipe is not None
+    process = tunnel._pipe.process
     await tunnel.close()
     assert process is not None and process.returncode == 0
 
@@ -778,7 +778,8 @@ async def test_a_tunnel_that_reconnects_ends_its_lost_session_by_its_input() -> 
     )
     await tunnel.start(timeout_sec=30)
     try:
-        first = tunnel._process
+        assert tunnel._pipe is not None
+        first = tunnel._pipe.process
         assert first is not None
         await asyncio.wait_for(first.wait(), 10)
         assert first.returncode == 0

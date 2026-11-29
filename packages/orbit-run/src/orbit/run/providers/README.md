@@ -35,8 +35,14 @@ guest through guestd alone, whatever hosts the VM: it reads the guest's account 
 grows its root filesystem, waits for a desktop that has drawn something, checks a Windows
 guest's tokens, resets the ACLs of a Windows upload, asks the guest to power off, finds the
 volumes the guest mounted (`mounted_volumes`), and mounts a verifier's views of a snapshot's
-volumes (`mount_views`). `memory.py` counts the OOM kills in a gVisor, Kata or Daytona
-sandbox from inside it ([Memory](#memory)).
+volumes (`mount_views`). `tunnel.py` carries the Gateway and the egress proxy onto the
+loopback of a Sandbox that cannot reach the Host: its pipe is an SSH session that runs
+`guestd/tunnel.py`, or one of guestd's own TCP connections that guestd's `tunnel` operation
+turns into that pipe, for a VM whose guestd the Host reaches only through a forwarded port.
+It also holds `handshakes`, which tells whether such a Sandbox's network reaches the
+internet, and with which Daytona waits until a change to it has taken effect. `memory.py`
+counts the OOM kills in a gVisor, Kata or Daytona sandbox from inside it
+([Memory](#memory)).
 
 They implement the `orbit.core.sandbox.Provider` and `Sandbox` contracts: capability
 profiles, preflight, image verification, lifecycle, command/file transport, egress changes,

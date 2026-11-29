@@ -11,6 +11,10 @@ long-lived pipe into the sandbox, and this module turns it into streams in both 
 The sandbox can only name an index into the Host's own list, never an address, so a process
 inside cannot make the Host connect anywhere it was not told to.
 
+The pipe is a session the Host runs this file in, whose standard input and output it is (an
+SSH session), or one of guestd's own TCP connections, which its ``tunnel`` operation hands
+over (a VM whose guestd the Host reaches through a forwarded port).
+
 Framing is ``type:1 stream:4 length:4`` followed by the payload. Each stream has a send
 window that the receiver refills as it writes to its socket, so one slow stream never makes
 the reader of the shared pipe wait and never grows an unbounded buffer.
@@ -26,9 +30,9 @@ import asyncio
 import contextlib
 import struct
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 
-__all__ = ["Mux", "TunnelError"]
+__all__ = ["ListenerError", "Mux", "TunnelError", "carry", "open_listeners"]
 
 OPEN, DATA, EOF, CLOSE, CREDIT, READY = range(1, 7)
 _HEADER = struct.Struct("!BII")
@@ -196,7 +200,9 @@ class Mux:
                 return
             await self._bridge(stream, reader, writer)
 
-        return await asyncio.start_server(accepted, host, port, reuse_address=True)
+        # The platform's default: address reuse on Linux and macOS, and none on Windows,
+        # where it would let a second socket listen on the same port beside this one.
+        return await asyncio.start_server(accepted, host, port)
 
     # --- one stream ------------------------------------------------------------
 
@@ -255,6 +261,40 @@ class Mux:
 # --- the sandbox side ----------------------------------------------------------
 
 
+class ListenerError(Exception):
+    """A loopback port the sandbox end could not listen on."""
+
+
+async def open_listeners(mux: Mux, listeners: Sequence[tuple[int, int]]) -> list[asyncio.Server]:
+    """Listen on each loopback port for the Host target it names.
+
+    Raises :class:`ListenerError` for the first port that cannot be had, with none of the
+    others left listening.
+    """
+    servers: list[asyncio.Server] = []
+    try:
+        for port, target in listeners:
+            try:
+                servers.append(await mux.listen(port, target))
+            except OSError as exc:
+                raise ListenerError(f"cannot listen on port {port}: {exc}") from exc
+    except BaseException:
+        for server in servers:
+            server.close()
+        raise
+    return servers
+
+
+async def carry(mux: Mux, servers: Sequence[asyncio.Server]) -> None:
+    """Tell the Host the sandbox end listens, then carry streams until the pipe ends."""
+    try:
+        await mux.send(READY, 0)
+        await mux.run()
+    finally:
+        for server in servers:
+            server.close()
+
+
 async def _stdio() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader()
@@ -268,17 +308,12 @@ async def _stdio() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
 async def _serve(listeners: list[tuple[int, int]]) -> int:
     reader, writer = await _stdio()
     mux = Mux(reader, writer)
-    servers = []
     try:
-        for port, target in listeners:
-            servers.append(await mux.listen(port, target))
-    except OSError as exc:
-        print(f"tunnel: cannot listen on port {port}: {exc}", file=sys.stderr, flush=True)
+        servers = await open_listeners(mux, listeners)
+    except ListenerError as exc:
+        print(f"tunnel: {exc}", file=sys.stderr, flush=True)
         return 1
-    await mux.send(READY, 0)
-    await mux.run()
-    for server in servers:
-        server.close()
+    await carry(mux, servers)
     return 0
 
 
