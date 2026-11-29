@@ -19,19 +19,12 @@
 # protocol driving its own sandbox. The engine brings its own Python for the guest service
 # too, so the Python here is only for Tasks and agents.
 #
-# Rebuild with:
-#   docker build -f images/base/container-ubuntu22/Dockerfile -t ghcr.io/agentslastexam/container-ubuntu22-base .
+# Build it with `images/build.sh container-ubuntu22-base` (images/README.md).
 #
 FROM ubuntu:22.04
 
-# Desktop session user. Default `user` (sandbox, lite.osworld, lite.demo).
-# cuaworld builds this SAME Dockerfile with `--build-arg USER=ga` because
-# its upstream gym-anything assets hardcode the unix user `ga` in task prompts,
-# verifiers, and setup scripts (e.g. "save to /home/ga/Documents/..."); it's
-# cleaner to match the container to the assets than to rewrite thousands of
-# hardcoded references. EVERYTHING below is templated on ${USER} so the
-# two builds differ only by this arg. (The env-side naming stays `cuaworld` — this
-# is only the in-container unix user.)
+# The desktop account, `user` unless a build passes another with `--build-arg USER=`;
+# everything below is templated on ${USER}.
 ARG USER=user
 
 # HOME is not set here: Docker gives each account its own, so what root installs never
@@ -58,7 +51,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         fonts-dejavu fonts-liberation \
         psmisc procps less nano \
         python3 \
-        gedit \
         pulseaudio pulseaudio-utils \
     && rm -rf /var/lib/apt/lists/*
 
@@ -95,10 +87,6 @@ RUN sed -i 's#:/usr/local/bin:#:/usr/local/bin:/opt/python/bin:#' \
 # that opens one from a stage script would hand the agent whatever PATH that stage had.
 # Shadowing gnome-terminal with a wrapper that resets PATH to the image's means every
 # terminal, however it was launched, starts from the same clean session environment.
-#
-# cua-lite needed this to keep an agent away from a separate engine interpreter. We have
-# only one interpreter, so that reason is gone — but a predictable PATH for anything the
-# agent opens is worth keeping on its own.
 RUN cat > /usr/local/bin/gnome-terminal <<'EOF' && chmod +x /usr/local/bin/gnome-terminal
 #!/bin/sh
 export PATH=/usr/local/sbin:/usr/local/bin:/opt/python/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -145,7 +133,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         adwaita-icon-theme \
         gnome-shell-common \
         ubuntu-wallpapers \
-        papirus-icon-theme \
         humanity-icon-theme \
         yaru-theme-gtk \
         yaru-theme-icon \
@@ -160,7 +147,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         gobject-introspection \
     && { gdk-pixbuf-query-loaders --update-cache 2>/dev/null || true; } \
     && { gtk-update-icon-cache /usr/share/icons/Yaru 2>/dev/null || true; } \
-    && { gtk-update-icon-cache /usr/share/icons/Papirus 2>/dev/null || true; } \
     && { update-mime-database /usr/share/mime 2>/dev/null || true; } \
     && rm -rf /var/lib/apt/lists/*
 # gnome-shell-common ships the org.gnome.shell.* schemas (e.g. favorite-apps, which
@@ -175,8 +161,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Yaru look upstream's GNOME-Shell desktop uses, which a vision-trained agent expects.
 # `org.gnome.desktop.wm.preferences theme=Yaru-dark` styles X11 server-side titlebars
 # dark (matches osworld GNOME-Shell's dark titlebar appearance).
-# papirus-icon-theme + humanity-icon-theme retained as fallback layers in case
-# Yaru is missing a specific MIME glyph; theme inheritance handles lookup.
+# humanity-icon-theme is the theme Yaru takes the icons it lacks from (its Inherits).
 # update-mime-database refreshes /usr/share/mime/mime.cache so nautilus
 # correctly classifies new file extensions seen by the agent.
 # at-spi2-core + python3-gi/introspection: the accessibility (AT-SPI) stack.
@@ -199,7 +184,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # logind/hardware gsd plugin (Power/Wacom/Smartcard/Rfkill/UsbProtection — none work
 # in a container) can't fail the whole session. gsd still autostarts from
 # /etc/xdg/autostart; start-gnome.sh disables the container-incompatible plugins at
-# boot (apt-proof — a per-env gsd re-install would otherwise restore them).)
+# boot (apt-proof — a Task image's gsd re-install would otherwise restore them).)
 RUN <<'DONE'
 cat > /etc/dbus-1/system.d/logind-shim.conf <<'EOF'
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
@@ -224,7 +209,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         tigervnc-common \
     && rm -rf /var/lib/apt/lists/*
 
-# ----- [ISOLATION 4/5] Desktop account: ${USER} — NO sudo (the load-bearing edit) (templated; default `user`) -----
+# ----- Desktop account: ${USER} (default `user`), with no sudo -----
 # Note: /home/${USER} may already exist (apt drag-in during the GNOME
 # stack install). We force-chown after useradd so subsequent `USER` RUN steps can
 # write into HOME. `-m` creates the home dir if absent.
@@ -272,7 +257,7 @@ WORKDIR /home/${USER}
 #     dconf/gsettings cannot fix this: the string is gated on screenShield === null.
 RUN <<'DONE'
 mkdir -p $HOME/.config/autostart $HOME/.cache/dconf \
-         $HOME/storage $HOME/shared $HOME/.local/share $HOME/.local/state \
+         $HOME/.local/share $HOME/.local/state \
          $HOME/Desktop $HOME/Documents $HOME/Downloads $HOME/Music \
          $HOME/Pictures $HOME/Public $HOME/Templates $HOME/Videos \
          $HOME/.local/share/gnome-shell
@@ -335,8 +320,8 @@ DONE
 # ----- System D-Bus bring-up (root supervisor program, priority 15) -----
 # GNOME-Shell needs a reachable SYSTEM bus, and its bring-up (pkill/rm/mkdir +
 # dbus-daemon) plus the container-incompatible gsd autostart cleanup all need root.
-# start-gnome.sh runs as ${USER}, and the agent user is NO LONGER in group `sudo`
-# (§2.A.5), so those `sudo` calls would hard-abort under `set -e` and brick boot.
+# start-gnome.sh runs as ${USER}, and the agent user is not in group `sudo`, so
+# `sudo` calls there would hard-abort under `set -e` and brick boot.
 # Move them into THIS root-run program instead. It runs at priority 15 (before
 # gnome at 30); start-gnome.sh's socket-wait loop bridges the ~4s gap. The script
 # execs `dbus-daemon --system --nofork` so the daemon stays supervised in the
@@ -361,8 +346,8 @@ mkdir -p /run/dbus
 # Disable the container-incompatible gnome-settings-daemon plugins EVERY boot
 # (apt-proof). gsd-power exits code 1 with no logind and crash-loops; Wacom/
 # Smartcard/Rfkill/UsbProtection are likewise useless here. A build-time rm doesn't
-# survive a per-env image that re-installs gnome-settings-daemon (lite.osworld
-# does), so remove the system autostart entries here — after any build-time apt,
+# survive a Task image that re-installs gnome-settings-daemon, so remove the system
+# autostart entries here — after any build-time apt,
 # before gnome-session (this program is priority 15, gnome is 30). Runs as root.
 rm -f /etc/xdg/autostart/org.gnome.SettingsDaemon.Power.desktop \
       /etc/xdg/autostart/org.gnome.SettingsDaemon.Wacom.desktop \
@@ -405,8 +390,8 @@ set -e
 while ! xdpyinfo -display :1 >/dev/null 2>&1; do sleep 0.3; done
 
 # The SYSTEM dbus is brought up by the root-run [program:system-dbus] supervisor
-# program (priority 15), NOT here: this script runs as ${USER}, who is no longer in
-# group `sudo` (§2.A.5), so a `sudo dbus-daemon` here would hard-abort under set -e.
+# program (priority 15), NOT here: this script runs as ${USER}, who is not in group
+# `sudo`, so a `sudo dbus-daemon` here would hard-abort under set -e.
 # Just wait for that program's socket to appear (~4s bridge; system-dbus is priority
 # 15, this gnome program is 30, and supervisord does not block between priorities).
 for _ in $(seq 1 20); do [ -S /run/dbus/system_bus_socket ] && break; sleep 0.2; done
@@ -420,7 +405,7 @@ for _ in $(seq 1 20); do [ -S /run/dbus/system_bus_socket ] && break; sleep 0.2;
 # python3-dbus/python3-dbusmock + their _dbus_bindings C extension are built for the jammy
 # system 3.10 — running the shim under any other interpreter dies "No module named
 # _dbus_bindings", the mock never owns login1, and GNOME-Shell then crash-loops. python3.10
-# is the jammy system python, always present in the base and every env built on it.
+# is the jammy system python, always present in the base and every Task image built on it.
 # Reap any stale mock first so a supervisor autorestart of this program (which re-runs
 # this script) doesn't leave two mocks contending for the well-known name.
 pkill -f 'python3.10 -m dbusmock' 2>/dev/null || true
@@ -601,8 +586,8 @@ cat > /etc/dconf/db/local.d/02-desktop-icons <<'EOF'
 start-corner='top-right'
 EOF
 # Dock content (GNOME-Shell's ubuntu-dash renders org.gnome.shell favorite-apps).
-# Generic default for every env — the base apps a bare sandbox ships; a per-env image
-# overwrites this same file with ITS app set (osworld does). A task that sets
+# The default: the apps a bare sandbox ships. A Task image overwrites this same file
+# with its own app set. A task that sets
 # favorite-apps at runtime writes the user dconf db, which overrides this default.
 cat > /etc/dconf/db/local.d/03-shell-dock <<'EOF'
 [org/gnome/shell]
@@ -611,8 +596,8 @@ EOF
 # Suppress the "Screen Lock disabled — Screen Locking requires the GNOME display
 # manager" notification that GNOME-Shell's ScreenShield raises on EVERY turn-0 when
 # lock-enabled is true but no GDM/logind can actually lock (our supervisord + dbusmock
-# logind shim has no display manager). The real osworld VM has GDM and never shows it,
-# so the lite agent sees a distracting banner the osworld agent never does → OOD.
+# logind shim has no display manager). OSWorld's VM has GDM and never shows it, so an
+# agent here would see a banner it never sees there.
 # Setting lock-enabled=false as a system DEFAULT stops the shield from attempting the
 # lock → no banner. Safe for the lock-family tasks (os a4d98375 + its perturb/synth
 # variants): their `config` seeds `lock-enabled false` at reset and the agent flips it
@@ -634,20 +619,16 @@ EOF
 dconf update
 DONE
 
-# ----- Ubuntu/GNOME-Shell appearance defaults (osworld-VM-matched; NOT neutral) -----
-# Honest label: this is an OSWORLD-VM-matched look, not a generic/neutral one — the base
-# bakes GNOME-Shell (Ubuntu session) + Yaru theme + warty wallpaper + 24h clock +
-# appmenu:minimize,maximize,close as the shared DEFAULT, so cuaworld / lite.osworld /
-# lite.demo currently all match the real osworld VM. The base is deliberately the single
-# place desktop appearance lives; an env that needs a different look OVERRIDES by shadowing
-# the same dconf `local.d` files at a later apply-settings priority (osworld already does
-# this for the dock / file-chooser / desktop-icon slices). ARG-gate the theme/clock/color
-# block only when a genuinely non-osworld env lands (none today). GNOME-Shell draws its own top bar (Activities /
-# centered clock / aggregate menu) + the vertical ubuntu-dock, so there is no
-# gnome-panel layout, no plank, and no panel gtk.css to maintain. Build-time gsettings
-# writes go to a transient dconf store and don't persist to the runtime profile, so
-# re-apply at container start (gated on gnome-ready). Per-env app settings (e.g.
-# LibreOffice profile) live in the per-env image at a later supervisor priority.
+# ----- Ubuntu/GNOME-Shell appearance defaults (matched to OSWorld's VM, not neutral) -----
+# The base bakes GNOME-Shell (Ubuntu session) + Yaru theme + warty wallpaper + 24h clock +
+# appmenu:minimize,maximize,close as its default look, the look of OSWorld's reference VM.
+# A Task image that needs another look overrides it by shadowing the same dconf `local.d`
+# files. GNOME-Shell draws its own top bar (Activities / centered clock / aggregate menu)
+# + the vertical ubuntu-dock, so there is no gnome-panel layout, no plank, and no panel
+# gtk.css to maintain. Build-time gsettings writes go to a transient dconf store and don't
+# persist to the runtime profile, so re-apply at container start (gated on gnome-ready). A
+# Task image's own app settings (e.g. a LibreOffice profile) go in at a later supervisor
+# priority.
 RUN <<'DONE'
 cat > /usr/local/bin/apply-settings.sh <<'EOF'
 #!/bin/bash
@@ -752,10 +733,8 @@ RUN sed -i \
         -e "s#/home/user/.config#/home/${USER}/.config#g" \
         /etc/supervisor/conf.d/*.conf
 
-# Node, and only Node. Several autonomous harnesses are distributed as npm packages, and
-# a runtime is a property of the platform — the kind of thing an image is for.
-#
-# Node, from nodejs.org's own pinned tarball.
+# Node and npm, from nodejs.org's own pinned tarball, for Tasks and agents; Orbit installs
+# each Harness with a Node of its own.
 # xz-utils to unpack it; the desktop base does not ship one.
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils \
     && rm -rf /var/lib/apt/lists/*
@@ -772,7 +751,7 @@ RUN set -eux; \
         --exclude=CHANGELOG.md --exclude=LICENSE --exclude=README.md; \
     rm /tmp/node.tar.xz; \
     test -z "$(find /usr/local ! -user root)"; \
-    node --version; npm --version
-
+    node --version; npm --version; \
+    rm -rf /tmp/node-compile-cache
 
 CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/supervisord.conf"]
