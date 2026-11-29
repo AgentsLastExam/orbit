@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import struct
 import tempfile
@@ -30,6 +31,7 @@ from orbit.core.errors import (
 )
 from orbit.core.sandbox import (
     SANDBOX_GATEWAY_PORT,
+    SANDBOX_PIDS_LIMIT,
     DesktopResolution,
     Identity,
     ImageRef,
@@ -108,6 +110,57 @@ except OSError as error:
     print("full", written)
 else:
     print("wrote", written)
+"""
+
+#: Forks children of up to 1,000 threads each, as gVisor runs at most 4,095 tasks in one
+#: process, until the Sandbox refuses a thread or a fork or they hold twice ``$1`` tasks;
+#: once a thread is refused, forks bare children until one fails, 64 at most, as gVisor
+#: counts a few tasks either way. Ends them, then prints the tasks it held and the errno of
+#: the refused fork, 0 if none was.
+_RUNAWAY = """
+import os, signal, sys, threading, time
+threading.stack_size(1 << 16)
+tasks, refused, children = 1, 0, []
+while tasks < 2 * int(sys.argv[1]):
+    read, write = os.pipe()
+    try:
+        pid = os.fork()
+    except OSError as error:
+        refused = error.errno
+        break
+    if pid == 0:
+        started = 0
+        try:
+            while started < 1000:
+                threading.Thread(target=time.sleep, args=(600,), daemon=True).start()
+                started += 1
+        except RuntimeError:
+            pass
+        os.write(write, b"%d\\n" % started)
+        time.sleep(600)
+        os._exit(0)
+    children.append(pid)
+    os.close(write)
+    with os.fdopen(read) as reported:
+        started = int(reported.readline())
+    tasks += 1 + started
+    if started < 1000:
+        for _ in range(64):
+            try:
+                pid = os.fork()
+            except OSError as error:
+                refused = error.errno
+                break
+            if pid == 0:
+                time.sleep(600)
+                os._exit(0)
+            children.append(pid)
+            tasks += 1
+        break
+for pid in children:
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+print(tasks, refused, flush=True)
 """
 
 #: Python's multiprocessing in its spawn context, as vLLM and SGLang start their processes:
@@ -295,6 +348,11 @@ class ProviderConformance:
     storage_sec: float = 60.0
     """How long after it wrote past its ``storage_mb`` a Sandbox that a Provider holds to it by
     measuring what it writes may go on before it ends."""
+
+    pids_limit: int | None = SANDBOX_PIDS_LIMIT
+    """The tasks, processes and their threads together, a Sandbox of this backend holds at
+    most; None for one whose tasks are its own kernel's in a VM, which only its memory
+    bounds."""
 
     missing_features: (
         Callable[[Sandbox, Iterable[ContainerFeature]], Awaitable[Mapping[ContainerFeature, str]]]
@@ -936,6 +994,29 @@ class ProviderConformance:
                 ["python3", "-c", _ALLOCATE], identity=Identity.AGENT, timeout_sec=900
             )
             assert not allocated.ok and not allocated.timed_out
+            assert (await sandbox.exec(["true"])).ok
+
+    @pytest.mark.asyncio
+    async def test_a_runaway_fork_fails_in_the_sandbox(self) -> None:
+        """A Linux Sandbox holds its tasks, processes and their threads together, to its
+        backend's limit: past it a thread or a fork fails with ``EAGAIN``, as on a machine out
+        of processes, and the Sandbox goes on, so a runaway in code the agent delivered never
+        takes the Host's process table from the Sandboxes beside it."""
+        limit = self.pids_limit
+        if limit is None:
+            pytest.skip("its Sandboxes' tasks are their own kernel's, which only memory bounds")
+        request = await self.request(resources=Resources(cpus=1, memory_mb=2048))
+        if request.os is not OperatingSystem.LINUX:
+            pytest.skip("a Linux Sandbox's limit")
+        async with await self.provider.create(request) as sandbox:
+            ran = await sandbox.exec(
+                ["python3", "-c", _RUNAWAY, str(limit)], identity=Identity.AGENT, timeout_sec=300
+            )
+            assert ran.ok, (ran.exit_code, ran.stdout, ran.stderr)
+            held, refused = (int(word) for word in ran.stdout.split())
+            # Beside its own processes, which hold a few hundred at most.
+            assert limit - 1024 <= held <= limit + 64, ran.stdout
+            assert refused == errno.EAGAIN, ran.stdout
             assert (await sandbox.exec(["true"])).ok
 
     @pytest.mark.asyncio

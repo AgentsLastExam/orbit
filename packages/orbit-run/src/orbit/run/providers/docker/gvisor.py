@@ -15,10 +15,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from orbit.core.errors import ProviderStartError
 from orbit.core.sandbox import SANDBOX_GATEWAY_PORT
 from orbit.run import guestd, iptables
 from orbit.run.providers.docker import tc
+
+if TYPE_CHECKING:
+    from orbit.run.transport import GuestClient
 
 __all__ = [
     "ARGUMENTS",
@@ -33,13 +38,16 @@ __all__ = [
     "NESTED",
     "NET_RAW",
     "OOM_KILLS",
+    "PIDS_MAX",
     "RUNTIME",
     "SEAL_PROBE",
     "VERSION",
     "VETH",
     "filters",
+    "hold_tasks",
     "memory_mb",
     "netstack",
+    "pids_limit",
     "seal",
     "set_netstack",
     "unseal",
@@ -107,6 +115,11 @@ FLAGS = ("--oom-score-adj", "500", "--ipc=shareable")
 #: below its cgroup's limit on the Host (patch 0009): the root of the cgroup v1 memory
 #: hierarchy a Docker container sees, which the Host's cgroup never learns of.
 OOM_KILLS = "/sys/fs/cgroup/memory/memory.oom_control"
+#: Where the Sentry holds the sandbox's tasks to a number, refusing a fork or a thread past
+#: it with ``EAGAIN`` as Linux's pids controller does: the root of its own cgroup v1 pids
+#: hierarchy, which runsc leaves unlimited whatever the container's ``--pids-limit``.
+PIDS_MAX = "/sys/fs/cgroup/pids/pids.max"
+_WRITE_PIDS_MAX = "import sys; open(sys.argv[1], 'w').write(sys.argv[2])"
 #: The container's veth in the sandbox's network namespace. netstack sends every frame
 #: through it, so the seal is on its egress: tc's ingress runs after netstack's packet
 #: socket has already read a frame.
@@ -128,6 +141,28 @@ def memory_mb(memory_mb: int) -> int:
     run to run: 108 MiB puts runc's share in the middle of that spread.
     """
     return memory_mb + 108 + memory_mb // 1024
+
+
+def pids_limit(tasks: int) -> int:
+    """The container pids limit above which the Sentry's own refuses the sandbox's ``tasks``.
+
+    The Host counts the Sentry's, the gofer's and the stubs' tasks, not the sandbox's: about
+    60 at rest, two more for each process the sandbox starts, three while it runs, and none
+    for its threads. At the container's limit the Sentry cannot start a thread of its own and
+    the whole sandbox exits (status 2), so the Sentry's limit must be reached first.
+    """
+    return 3 * tasks + 1024
+
+
+async def hold_tasks(client: GuestClient, tasks: int) -> None:
+    """Have the Sentry hold a sandbox that has just started to ``tasks``, through guestd as
+    root, before any of its Task's code runs."""
+    code, _, stderr, _ = await client.exec(
+        [guestd.PYTHON["linux"], "-I", "-c", _WRITE_PIDS_MAX, PIDS_MAX, str(tasks)],
+        timeout_sec=30,
+    )
+    if code != 0:
+        raise ProviderStartError(f"could not hold the gVisor sandbox's tasks: {stderr.strip()}")
 
 
 def filters(peers: tc.Peers, *, gateway_port: str, proxy_port: str, reattached: bool) -> list[str]:

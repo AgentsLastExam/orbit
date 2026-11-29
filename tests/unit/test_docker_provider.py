@@ -2385,7 +2385,9 @@ async def test_a_sandbox_is_granted_only_the_features_it_asked_for(
     """The union of their grants, the whole Sandbox under the runtime one of them needs, its
     memory with what the runtime itself takes and no swap, its network mode recorded, and,
     under Kata or gVisor, a network of its own, which goes again when the Sandbox does not
-    start. A container engine's storage is on volumes of its own."""
+    start. A container engine's storage is on volumes of its own. Its pids limit is the
+    Sandbox's under runc, the Sentry's and its stubs' room above it under gVisor, and none
+    under Kata, which keeps it from the microVM."""
     calls: list[tuple[str, ...]] = []
 
     async def docker(*argv: str, **_: object) -> tuple[int, str, str]:
@@ -2425,6 +2427,11 @@ async def test_a_sandbox_is_granted_only_the_features_it_asked_for(
         await provider.create(asked)
     (run,) = [call for call in calls if call[:2] == ("run", "-d")]
     assert [run[index + 1] for index, flag in enumerate(run) if flag == "--cap-add"] == granted
+    assert [run[index + 1] for index, flag in enumerate(run) if flag == "--pids-limit"] == {
+        "runc": ["16384"],
+        "gvisor": ["50176"],
+        "kata": [],
+    }[runtime]
     engine = ContainerFeature.NESTED_CONTAINERS in features
     mounted = [run[index + 1] for index, flag in enumerate(run) if flag == "--mount"]
     assert [re.sub(r"src=[^,]+,", "", spec) for spec in mounted] == [

@@ -29,6 +29,7 @@ from orbit.core.errors import (
     ProviderStartError,
 )
 from orbit.core.sandbox import (
+    SANDBOX_PIDS_LIMIT,
     GpuAllocation,
     GpuDevice,
     PreparedTaskImage,
@@ -38,7 +39,7 @@ from orbit.core.sandbox import (
     SandboxState,
 )
 from orbit.core.taskspec import NetworkMode, NetworkPolicy, Resources
-from orbit.run.providers.docker import gpu_sharing, subnets
+from orbit.run.providers.docker import gpu_sharing, gvisor, subnets
 from orbit.run.providers.docker.gpu_sharing import GpuProcess, Holder, Overrun
 from orbit.run.providers.docker.provider import (
     DockerProvider,
@@ -865,7 +866,7 @@ def _starts(monkeypatch: pytest.MonkeyPatch, runtime: str) -> None:
 
     async def connect(_provider: DockerProvider, container: str, *_: object) -> _Session:
         session = _Session([], container, 1024)
-        session.client = SimpleNamespace(close=_nothing)  # type: ignore[assignment]
+        session.client = SimpleNamespace(close=_nothing, exec=_ran)  # type: ignore[assignment]
         return session
 
     async def contract(_provider: DockerProvider, _client: object) -> tuple[str, bool]:
@@ -888,6 +889,42 @@ def _starts(monkeypatch: pytest.MonkeyPatch, runtime: str) -> None:
     monkeypatch.setattr("orbit.run.providers.docker.provider._watcher", no_watcher)
     # Inspected as Docker records the runtime the Sandbox was started under.
     _ = RUNTIME_NAMES[runtime]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime", ["gvisor", "runc"])
+async def test_a_gvisor_sandbox_holds_its_tasks_before_its_agent_is_elevated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, runtime: str
+) -> None:
+    """The Sentry's own pids.max is written through guestd, as root, before the agent's
+    elevation is set, and so before anything of the Task runs; Docker alone holds a runc
+    Sandbox to its limit."""
+    provider = DockerProvider(runtime=runtime, gpu_lock_dir=tmp_path)
+    _starts(monkeypatch, runtime)
+    Daemon(monkeypatch, starts=True)
+    order: list[tuple[str, ...]] = []
+
+    async def exec(argv: list[str], **_: object) -> tuple[int, str, str, bool]:
+        order.append(tuple(argv))
+        return 0, "", "", False
+
+    async def connect(_provider: DockerProvider, container: str, *_: object) -> _Session:
+        session = _Session([], container, 1024)
+        session.client = SimpleNamespace(close=_nothing, exec=exec)  # type: ignore[assignment]
+        return session
+
+    async def elevated(*_: object, **__: object) -> None:
+        order.append(("elevation",))
+
+    monkeypatch.setattr(DockerProvider, "_connect", connect)
+    monkeypatch.setattr("orbit.run.providers.docker.provider.set_and_prove_elevation", elevated)
+    await provider.create(_request(Resources()))
+    held = [step for step in order if gvisor.PIDS_MAX in step]
+    if runtime == "gvisor":
+        assert held and held[0][-1] == str(SANDBOX_PIDS_LIMIT)
+        assert order.index(held[0]) < order.index(("elevation",))
+    else:
+        assert not held
 
 
 def _free(lock: Path) -> bool:
@@ -1134,6 +1171,10 @@ async def test_a_shared_sandbox_records_its_reservation_and_is_watched_while_a_r
     again = await provider.reattach(kept.handle, kept.request, kept.allocation, kept.resolved_image)
     assert provider._watchdog._watched[again.container_id].memory_mb == 8192
     await again.destroy()
+
+
+async def _ran(*_: object, **__: object) -> tuple[int, str, str, bool]:
+    return 0, "", "", False
 
 
 async def _nothing() -> None:

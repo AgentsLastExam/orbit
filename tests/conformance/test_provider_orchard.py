@@ -54,6 +54,9 @@ class TestOrchardProvider(ProviderConformance):
     the Softnet setup installs on macOS 26 or later.
     """
 
+    #: A macOS VM's tasks are its kernel's.
+    pids_limit = None
+
     @pytest.fixture(autouse=True)
     def configure(self, unprivileged: tuple[PreparedTaskImage, str]) -> None:
         self.provider = OrchardProvider()

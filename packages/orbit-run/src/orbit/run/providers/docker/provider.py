@@ -40,7 +40,7 @@ import re
 import shutil
 import uuid
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from ipaddress import IPv4Network
 from pathlib import Path, PurePosixPath
@@ -58,6 +58,7 @@ from orbit.core.errors import (
 )
 from orbit.core.sandbox import (
     SANDBOX_GATEWAY_PORT,
+    SANDBOX_PIDS_LIMIT,
     DesktopResolution,
     ExecOutputSink,
     ExecResult,
@@ -848,8 +849,8 @@ class Grant:
     volumes: tuple[str, ...] = ()
 
 
-def _as_declared(memory_mb: int) -> int:
-    return memory_mb
+def _as_declared(amount: int) -> int:
+    return amount
 
 
 @dataclass(frozen=True)
@@ -872,6 +873,13 @@ class Runtime:
     """The Host devices it needs."""
     memory_mb: Callable[[int], int] = _as_declared
     """The container memory that leaves a Sandbox's processes what its Task declared."""
+    pids_limit: Callable[[int], int] | None = _as_declared
+    """The container pids limit that leaves a Sandbox so many tasks, or None for a runtime
+    whose guest kernel in a VM keeps the Sandbox's tasks from the Host's process table and
+    which ``--pids-limit`` does not reach, as Kata's."""
+    hold_tasks: Callable[[GuestClient, int], Awaitable[None]] | None = None
+    """For a runtime whose own kernel counts the Sandbox's tasks apart from the Host, as
+    gVisor's Sentry does, what holds them to so many once guestd answers."""
     flags: tuple[str, ...] = ()
     """``docker run`` flags every one of its Sandboxes gets."""
     arguments: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
@@ -971,6 +979,7 @@ RUNTIMES: dict[str, Runtime] = {
         confinement=_KataConfinement,
         devices=("/dev/kvm",),
         memory_mb=kata.memory_mb,
+        pids_limit=None,
         guest_kernel=True,
         oom_kills=kata.OOM_KILLS,
         oom_counter="its cgroup",
@@ -991,6 +1000,8 @@ RUNTIMES: dict[str, Runtime] = {
         gpus=True,
         confinement=_GvisorConfinement,
         memory_mb=gvisor.memory_mb,
+        pids_limit=gvisor.pids_limit,
+        hold_tasks=gvisor.hold_tasks,
         flags=gvisor.FLAGS,
         arguments=gvisor.ARGUMENTS,
         build=gvisor.BUILD,
@@ -2031,6 +2042,8 @@ class DockerProvider(Provider):
             "--runtime", registered,
             *runtime.flags,
         ]  # fmt: skip
+        if runtime.pids_limit is not None:
+            argv += ["--pids-limit", str(runtime.pids_limit(SANDBOX_PIDS_LIMIT))]
         for capability in grant.capabilities:
             argv += ["--cap-add", capability]
         for mount in mounts:
@@ -2129,6 +2142,8 @@ class DockerProvider(Provider):
             session = await self._connect(container, agent_user, resources.memory_mb, watcher)
             sessions.append(session)
             client = session.client
+            if runtime.hold_tasks is not None:
+                await runtime.hold_tasks(client, SANDBOX_PIDS_LIMIT)
             if isolated:
                 await confinement.seal_guest(client)
             agent_home, has_desktop = await self._guest_contract(client)

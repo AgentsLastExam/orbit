@@ -318,7 +318,13 @@ half its `memory_mb`, as on a Linux machine of that memory, so that processes th
 memory through it, such as PyTorch's DataLoader workers, get the same room on every
 Provider, and a semaphore one process creates there and another opens by name is one
 semaphore, as Python's multiprocessing needs
-([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#memory)).
+([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#memory)). Every
+container Sandbox but Kata's, the verifier's as well as the agent's, holds about 16,384
+tasks, its processes and their threads together, so that a runaway fork in code the agent
+delivered fails there with `EAGAIN`, as on a machine out of processes, rather than filling
+the Host's process table beside other Sandboxes; a VM's tasks, a Kata microVM's included,
+stay off that table, and only its memory bounds them
+([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#processes)).
 
 ### GPUs
 

@@ -162,6 +162,8 @@ class TestGceProvider(ProviderConformance):
     """Every assertion in the shared suite, run against a GCE VM."""
 
     framework = framework_identity(user="user", vm=True)
+    #: A guest's tasks are its kernel's.
+    pids_limit = None
     #: GCE's display offers a Linux desktop no mode wider than 1360x768.
     resolution = DesktopResolution(width=1280, height=720)
 

@@ -847,3 +847,29 @@ and volumes that vanished since.
 - A path is a volume only if it is a directory in the image, found by the image's own
   framework Python before the container starts: a file cannot be a volume, and a path that
   passes through a link would mount somewhere else than the image means.
+
+## A gVisor sandbox at its pids limit exited whole
+
+**Problem.** Started with `--pids-limit` alone, a gVisor sandbox whose processes reached the
+limit ended entirely, with status 2 and none of its output kept, where under runc a fork
+fails and the sandbox goes on (November 2026, giving every Sandbox a pids limit, #233).
+
+**Context.** runsc applies the container's pids limit to its cgroup on the Host alone, which
+counts the Sentry's, the gofer's and the stubs' tasks rather than the sandbox's. Measured on
+Orbit's runsc release-20261109.0 under rootful Docker 29 on Linux 6.12: 58 at rest, 471
+with 200 sleeping processes, 1,669 with 800 and 222 with 64 busy ones, and 40 to 66 whatever
+the threads, 500 sleeping or 256 busy. Under a limit of 2,000 the sandbox ended between its
+750th and 1,000th process: the Sentry's Go runtime could start no thread and exited. The
+Sentry has a pids controller of its own, mounted read-write at `/sys/fs/cgroup/pids` in the
+sandbox and unlimited from the start; with 100 written to its `pids.max`, the next fork
+failed with `EAGAIN` and the sandbox went on. It counts a few dozen tasks loosely: under a
+`pids.max` of 16,384, 16,427 were held before a fork failed.
+
+**Solution.** Once guestd answers, the Provider writes the Sandbox's limit to the Sentry's
+`pids.max` as root (`gvisor.hold_tasks`), and starts the container with `--pids-limit` three
+times that plus 1,024 (`gvisor.pids_limit`), so that the Sentry's is reached first. The
+cluster Provider writes the same limit in its gVisor containers.
+
+**Decision.** Set the Sentry's limit from outside rather than patch runsc to take the
+container's, which would need a new build on every Host. Root in the sandbox, an agent with
+`sudo` among them, can raise it; the Host's limit still holds.

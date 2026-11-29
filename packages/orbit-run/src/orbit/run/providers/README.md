@@ -574,6 +574,27 @@ VMs have no swap: the VM base, built from `ubuntu:24.04`, and Firecracker's micr
 from the Task's image, have neither a swap file nor a swap partition. Windows keeps its page
 file and macOS its swap on the guest's own disk, part of what the VM holds.
 
+## Processes
+
+Every container Sandbox but Kata's holds about 16,384 tasks, its processes and their threads
+together (`SANDBOX_PIDS_LIMIT` in `orbit.core.sandbox`), as a Daytona sandbox does: past it
+a fork or a new thread fails with `EAGAIN` and the Sandbox goes on, which the conformance
+suite checks.
+Every Sandbox on a Host shares its process table, and every one whose processes run as one
+uid that uid's process limit: a verifier that ran code forking without bound reached about
+52,000 processes while other Sandboxes' forks failed. The busiest of 24 Sandboxes running on
+a 128-core Host held 411.
+
+| Provider | The limit |
+|---|---|
+| `docker:runc` | `--pids-limit 16384`, the container's cgroup on the Host |
+| `docker:gvisor` | the Sentry's own `pids.max`, which the Provider sets through guestd before setup and which lets a few dozen more through (16,427 tasks held), and `--pids-limit 50176` above it for the Sentry, the gofer and the stubs, which the Host counts in the sandbox's stead ([Docker](docker/AGENTS.md#a-gvisor-sandbox-at-its-pids-limit-exited-whole)). Apart from it, gVisor kills a process past 4,095 threads: its systrap platform runs at most 4,095 tasks in one address space |
+| `docker:kata` | none: the microVM's tasks are its kernel's, which `--pids-limit` does not reach (300 forks went on under a limit of 100) and only its memory bounds; none is on the Host's process table |
+| `slurm`, PBS, LSF | the Sentry's own, as on `docker:gvisor`; the step's cgroup is the workload manager's, and runsc ignores Podman's there (`--ignore-cgroups`) |
+| `daytona` | Daytona's: its sandbox's cgroup has a `pids.max` of 16,384, which Orbit cannot change |
+| `firecracker`, `qemu`, `gce`, `orchard` | none: a guest's tasks are its kernel's, which only its memory bounds |
+| `fleet` | as on its Node's leaf |
+
 ## Container features
 
 A Task's `container_features` name the kernel features its container needs

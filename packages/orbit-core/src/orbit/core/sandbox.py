@@ -29,6 +29,7 @@ from orbit.core.taskspec import ImageKind, NetworkMode, NetworkPolicy, Operating
 
 __all__ = [
     "SANDBOX_GATEWAY_PORT",
+    "SANDBOX_PIDS_LIMIT",
     "DesktopResolution",
     "ExecOutputSink",
     "ExecResult",
@@ -57,6 +58,11 @@ __all__ = [
 #: An agent may keep its endpoint in its native session, and a later episode continues
 #: that session in the kept Sandbox or in one booted from its snapshot, with its own Gateway.
 SANDBOX_GATEWAY_PORT = 7412
+#: About the tasks, processes and their threads together, a container Sandbox but Kata's may
+#: hold at once, so that a runaway fork fails in it rather than filling the Host's process
+#: table beside other Sandboxes. Daytona's own limit, which Orbit cannot change, so that a
+#: Task gets the same on every such Provider; a busy Sandbox holds a few hundred.
+SANDBOX_PIDS_LIMIT = 16384
 
 
 class ImageRef(BaseModel):

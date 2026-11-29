@@ -40,6 +40,8 @@ class TestFirecrackerProvider(ProviderConformance):
     #: The base starts its own desktop under Xvnc, which runs in a microVM unchanged.
     gui_image = image
     framework = framework_identity(user="user", vm=False)
+    #: A microVM's tasks are its kernel's.
+    pids_limit = None
     missing_features = staticmethod(missing_features)
 
     @pytest.fixture(autouse=True)
