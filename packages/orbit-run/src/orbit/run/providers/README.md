@@ -290,9 +290,9 @@ Orbit closes the job's allocation.
 Compute nodes need, for a Sandbox of several nodes, pasta, catatonit for Podman's pods, and
 the kernel's WireGuard module ([Compute nodes](#slurm-compute-nodes)).
 
-Measured on OpenRSI (H100, Linux 6.8, Podman 4.9.3, NCCL 2.27.5, November 2026), each once,
-in gVisor containers on the network above, given their devices as patch 0012 gives them,
-against the same steps on the bare nodes:
+Measured on a Slurm cluster's H100 nodes (Linux 6.8, Podman 4.9.3, NCCL 2.27.5, November
+2026), each once, in gVisor containers on the network above, given their devices as patch
+0012 gives them, against the same steps on the bare nodes:
 
 | | gVisor | Bare node |
 |---|---|---|
@@ -336,7 +336,7 @@ the overlay's extended attributes, which that job unpacks into its stores with t
 before a Sandbox boots from it. The job is sized for the separate verifier too, and loads
 that verifier's image, prepared for the cluster as the solver's is, when it starts;
 destroying a snapshot removes its layers that no other snapshot and no running view
-stacks. Measured on OpenRSI (Linux 6.8, Podman, gVisor 0.1.4): a Podman volume
+stacks. Measured on a Slurm cluster (Linux 6.8, Podman, gVisor 0.1.4): a Podman volume
 filled from the image, a view of a stack of two layers, a deletion through it kept as a
 whiteout that the next view honours, and a container engine's images and deletions kept by a
 snapshot written out and loaded in another allocation.
@@ -1040,16 +1040,16 @@ shared_fs_dir = "/scratch/me/orbit"  # on the shared file system; ~/.cache/orbit
 node_local_dir = "/local/$USER"      # each node's own disk's; $SLURM_TMPDIR, else /tmp
 
 [[sandbox.slurm.partitions]]
-name = "cpu_1"
-qos = "cpu"
-max_cpus = 42
-max_memory_mb = 204800
+name = "cpu"
+qos = "normal"
+max_cpus = 64
+max_memory_mb = 262144
 
 [[sandbox.slurm.partitions]]
-name = "h100_1"
-qos = "short"
-max_cpus = 166
-max_memory_mb = 1593403
+name = "gpu"
+qos = "normal"
+max_cpus = 192
+max_memory_mb = 1572864
 gpu_model = { name = "NVIDIA H100 80GB HBM3", memory_mb = 81559 }
 max_gpus = 8
 max_nodes = 2
@@ -1076,8 +1076,8 @@ Sandboxes of several nodes, so it belongs on a shared file system with room, suc
 scratch one, rather than in a home with a small quota. `node_local_dir`, expanded on each
 node, is where on the node's own disk each job keeps its Podman store, its images and what
 its Sandboxes write. Slurm runs each job in the node's `/tmp`, from which the job moves to
-its directory, so what a site's epilog writes as root into the job's working directory, as
-OpenRSI's GPU statistics, stays out of the cache.
+its directory, so what a site's epilog writes as root into the job's working directory, such
+as a GPU job's statistics, stays out of the cache.
 
 Running jobs have a Slurm wall time even when Orbit is lost: `walltime_minutes`, within the
 QoS's limit, is each job's. The Provider in the job takes the job's end from Slurm's
@@ -1129,7 +1129,7 @@ Sandbox: node 1 wrote 4102 MiB over its image, past the 4096 MiB its Task declar
 measures as often as the room left asks ([`storage.py`](storage.py)), counting every node of
 the Sandbox as a writer of what it measures, as each writes the shared directory. A
 measurement took 0.02 s of a new Sandbox and 0.14 s with 100,000 files of 1 KiB, on a node's
-ext4 disk, and 0.32 s of a shared directory of 20,000 files (OpenRSI, November 2026).
+ext4 disk, and 0.32 s of a shared directory of 20,000 files on NFS (November 2026).
 
 Blocking drops packets on the sandbox's private tap outside gVisor. Opening removes the
 filters while the container keeps running. `allowlist` and `blocklist` use the same seal and

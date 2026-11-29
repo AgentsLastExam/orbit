@@ -93,8 +93,8 @@ class SlurmJob(Job):
             f"--time={minutes}",
             # The job runs in its directory (command_line), its output in its log. Slurm's
             # working directory and output file for it, which it fills no further, are the
-            # node's /tmp, beside which a site's epilog may leave files of root's, as
-            # OpenRSI's GPU statistics beside the output file, which in the job's directory
+            # node's /tmp, beside which a site's epilog may leave files of root's, such as
+            # a GPU job's statistics beside the output file, which in the job's directory
             # would outlive it.
             "--chdir=/tmp",
             "--output=/tmp/orbit-%u.out",
