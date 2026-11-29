@@ -348,10 +348,10 @@ async def test_a_hand_off_after_a_round_continues_the_rounds_where_they_were(
     ]
     prompts = first.prompts + second.prompts
     assert _moved(prompts) == [False, False, True, False]
-    assert prompts[1].startswith("Validation round 1 of 2: reward 0.33.")
+    assert prompts[1].startswith("Validation round 1 of 2: score 0.33.")
     assert "Validation rounds left: 1." in prompts[1]
-    assert prompts[3].startswith("Validation round 2 of 2: reward 0.67.")
-    assert "Validation rounds left: none." in prompts[3]
+    assert prompts[3].startswith("Validation round 2 of 2: score 0.67.")
+    assert "No validation rounds are left: your next submission is final." in prompts[3]
     assert [(item.began, item.round) for item in result.record.segments] == [
         ("provisioned", None),
         ("round", 1),
@@ -377,8 +377,8 @@ async def test_a_round_whose_next_solver_the_job_cannot_hold_hands_off_that_turn
     assert isinstance(record, EpisodeContinuation)
     assert record.turn.began == "round" and record.turn.round == 1
     assert record.turn.prompt is not None
-    assert record.turn.prompt.startswith("Validation round 1 of 1: reward 0.33.")
-    assert "Validation rounds left: none." in record.turn.prompt
+    assert record.turn.prompt.startswith("Validation round 1 of 1: score 0.33.")
+    assert "No validation rounds are left: your next submission is final." in record.turn.prompt
     result = await _job(
         tmp_path, task, JobProvider("job2", store, held=5.0, boots=None), second, record
     )
@@ -394,6 +394,36 @@ async def test_a_round_whose_next_solver_the_job_cannot_hold_hands_off_that_turn
         ("round", 1),
     ]
     assert _marked(result, "validation_round") == [None, 1]
+
+
+@pytest.mark.asyncio
+async def test_a_round_handed_off_is_the_submission_the_next_job_scores_where_it_is_cut(
+    tmp_path: Path, verifiers: Verifiers
+) -> None:
+    """The snapshot a round hands off is the agent's last submission: the next job's turn
+    runs out of the agent's time, and tests/ scores that snapshot, not what the turn left."""
+    store: dict[str, dict[str, bytes]] = {}
+    task = _task(tmp_path, rounds=1)
+    timeouts = RunTimeouts(verify=1.0, agent=0.5)
+    first, second = JobHarness(0.05, 5.0), JobHarness(0.05, 5.0)
+    record = await _job(
+        tmp_path,
+        task,
+        JobProvider("job1", store, held=5.0, boots=0),
+        first,
+        timeouts=timeouts,
+    )
+    assert isinstance(record, EpisodeContinuation) and record.turn.began == "round"
+    provider = JobProvider("job2", store, held=5.0, boots=None)
+    result = await _job(tmp_path, task, provider, second, record, timeouts=timeouts)
+
+    assert isinstance(result, EpisodeResult)
+    assert result.verdict.status is Status.TIMEOUT, result.verdict.failure
+    assert result.verdict.rewards == {"reward": round(1 / 3, 2)}
+    stage, scored = verifiers.runs[-1]
+    assert stage == "/opt/orbit/tests" and scored not in second.sandboxes
+    booted = {box.sandbox_id: box for box in provider.sandboxes}
+    assert booted[scored].request.snapshot == record.snapshot.handle
 
 
 @pytest.mark.asyncio
@@ -459,7 +489,7 @@ async def test_unlimited_rounds_go_on_from_the_round_after_a_hand_off(
     assert isinstance(record, EpisodeContinuation)
     assert record.turn.began == "round" and record.turn.round == 2
     assert record.turn.prompt is not None
-    assert record.turn.prompt.startswith("Validation round 2: reward 0.67.")
+    assert record.turn.prompt.startswith("Validation round 2: score 0.67.")
     assert "rounds left" not in record.turn.prompt
     result = await job("job2", second, boots=None, record=record)
 
@@ -468,7 +498,7 @@ async def test_unlimited_rounds_go_on_from_the_round_after_a_hand_off(
     assert result.verdict.status is Status.TIMEOUT, result.verdict.failure
     assert [item.index for item in result.record.validation_rounds] == [1, 2, 3]
     assert second.prompts[0] == record.turn.prompt
-    assert second.prompts[1].startswith("Validation round 3: reward 1.00.")
+    assert second.prompts[1].startswith("Validation round 3: score 1.00.")
     assert [(item.began, item.round) for item in result.record.segments] == [
         ("provisioned", None),
         ("round", 1),

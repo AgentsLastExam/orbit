@@ -89,6 +89,11 @@ class SandboxLease(Protocol):
 
     async def release(self, sandbox: Sandbox) -> None: ...
 
+    async def discard(self, sandbox: Sandbox) -> None:
+        """Destroy ``sandbox`` now, whatever the Run's retention: a solver whose state since
+        the agent's last submission is not scored."""
+        ...
+
     async def release_snapshot(self, handle: str) -> None:
         """Release the snapshot ``handle`` a solver was saved as for a validation round or a
         move, which goes once no Sandbox booted from it runs."""

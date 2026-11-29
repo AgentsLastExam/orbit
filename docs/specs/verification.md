@@ -28,21 +28,21 @@ check = checks.text_equals("/home/user/output/answer.txt", "42")
 write({"reward": check["score"], "answer": check})
 ```
 
-`write(result, *, feedback=None)` checks and rounds `reward`, then atomically replaces
-`verification.json` with the complete result and `reward.json` with `{"reward": ...}`,
-without modifying the caller's object. It does not end the program or mark the episode
-successful. Repeated calls replace the previous result. Other languages or Python programs
-may write the same files directly, `verification.json` being optional; the engine applies
-the same checks. An exception, timeout or nonzero exit still fails verification after a
-result was written.
+`write(result, *, validation_feedback=None)` checks and rounds `reward`, then atomically
+replaces `verification.json` with the complete result and `reward.json` with
+`{"reward": ...}`, without modifying the caller's object. It does not end the program or
+mark the episode successful. Repeated calls replace the previous result. Other languages or
+Python programs may write the same files directly, `verification.json` being optional; the
+engine applies the same checks. An exception, timeout or nonzero exit still fails
+verification after a result was written.
 
 ### Feedback
 
 Beside the result, a verifier may write a feedback text for the agent, `feedback.md` in the
 verifier directory: UTF-8, at most 64 KiB (`orbit_verify.MAX_FEEDBACK_BYTES`).
-`write(result, feedback=text)` writes it beside the result, each file atomically, and
-refuses a longer text before it writes anything; `write(result)` removes one an earlier call
-wrote. Only a [validation round](task-authoring.md#validation)'s feedback is read,
+`write(result, validation_feedback=text)` writes it beside the result, each file atomically,
+and refuses a longer text before it writes anything; `write(result)` removes one an earlier
+call wrote. Only a [validation round](task-authoring.md#validation)'s feedback is read,
 `validation/`'s or `tests/`'s where `tests/` validates: it reaches the agent, verbatim below
 its reward, as its next turn begins. The final run of `tests/` has its feedback ignored, so
 a `verify.py` both stages run may write it. A round's feedback text that is larger, is not
@@ -154,7 +154,8 @@ structured-response or rubric-scoring mode.
 `Trajectory`, or `None` where the episode recorded none, as when its agent never started. An
 oracle's, as in calibration, holds the instruction and its final message, its agent named
 `oracle`. A validation round receives the trajectory up to the turn that ended, `tests/` all
-of it, and `orbit reverify` its source episode's.
+of it, or up to the agent's last submission where it scores that one, and `orbit reverify`
+its source episode's.
 
 A `Trajectory` holds the ATIF v1.8 `document` and `incomplete`, which names why it is
 incomplete (`agent_interrupted`, `collection_failed` or `conversion_failed`) and is

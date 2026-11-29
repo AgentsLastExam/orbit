@@ -732,13 +732,18 @@ ends, `validation/`, or else `tests/`, scores the state it left, the agent recei
 result as its next turn begins, and so on until `tests/` scores the state its last turn
 left, once. A turn ends when the agent's program finishes normally, so the agent submits its
 work by ending its turn; there is nothing else to call. A turn that a timeout, a limit or a
-failure ends is the last. `[agent].timeout_sec` covers all turns together. The framework
-tells the agent only its time, so the instruction says what ending a turn does. Between turns
-the agent's Sandbox is saved and a new one booted from what it saved, without setup: files on
-its disk survive the end of a turn; files in memory, such as a tmpfs, and its desktop
-session do not, nor does any process, the agent's or a service setup started. A round
-therefore never sees a process the agent or setup left running. How the rounds run is in the
-[Episode protocol](episode-protocol.md#validation-rounds).
+failure ends is the last, and what it changed is no submission: `tests/` scores the state
+the last round saved, in a Sandbox booted from that snapshot, or, before any round, the
+state the agent stopped in. A `tests/` of a Task with rounds therefore relies on no process
+setup started, even under shared verification. `[agent].timeout_sec` covers all turns
+together. The framework tells the agent what ending a turn does, how many rounds it has, its
+time and what is scored if that runs out; what its work is checked against is the
+instruction's to say. Between turns the agent's Sandbox is saved and a new one booted from
+what it saved, without setup: files on its disk survive the end of a turn; files in memory,
+such as a tmpfs, and its desktop session do not, nor does any process, the agent's or a
+service setup started. A round therefore never sees a process the agent or setup left
+running. How the rounds run is in the [Episode
+protocol](episode-protocol.md#validation-rounds).
 
 Rounds need a Harness that resumes its native session, since every turn after the first
 resumes it: a Run that gives rounds to one that cannot, such as the `computer-use` policy

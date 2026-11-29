@@ -121,6 +121,10 @@ class WorkHarness(TurnsHarness):
         return AgentRun(exit_code=0, final_message="done", continuation=TURNS_SESSION)
 
 
+#: Where :class:`WorkHarness` subclasses mark which run last changed the agent's state.
+RUN_MARK = "/home/user/run.txt"
+
+
 async def _read(sandbox: Any, path: str) -> bytes:
     try:
         return await sandbox.read_file(path)
@@ -251,7 +255,7 @@ async def test_rounds_and_moves_share_the_turns_of_one_session(
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     assert _moved(harness.prompts) == [False, True, False]
-    assert harness.prompts[2].startswith("Validation round 1 of 1: reward")
+    assert harness.prompts[2].startswith("Validation round 1 of 1: score")
     assert [(item.index, item.reward) for item in result.record.validation_rounds] == [
         (1, round(1 / 3, 2))
     ]
@@ -262,6 +266,41 @@ async def test_rounds_and_moves_share_the_turns_of_one_session(
     ]
     assert _marked(result, "moved") == [None, 2, None]
     assert _marked(result, "validation_round") == [None, None, 1]
+
+
+@pytest.mark.asyncio
+async def test_a_submission_outlives_the_moves_of_the_turn_after_it(
+    tmp_path: Path, verifiers: Verifiers
+) -> None:
+    """The turn after round 1 is cut by its Sandbox's deadline, goes on where the solver
+    moves, and runs out of the agent's time there: tests/ scores round 1's submission, whose
+    snapshot the move kept, in a solver booted from it, never what the cut turn left."""
+
+    class Marking(WorkHarness):
+        async def _turn(
+            self, prompt: str, sandbox: Any, session: HarnessSession, timeout_sec: float
+        ) -> AgentRun:
+            # Each run leaves its mark, its line of work only as its turn ends.
+            await sandbox.write_file(RUN_MARK, str(len(self.prompts) + 1).encode())
+            return await super()._turn(prompt, sandbox, session, timeout_sec)
+
+    # The first solver and round 1's Sandboxes, then the solver it boots, which the
+    # deadline cuts, and every one after.
+    provider, harness = DeadlineProvider(5.0, 5.0, 5.0, 0.3, 5.0), Marking(0.1, 5.0)
+    result = await _run(
+        tmp_path, provider, _task(tmp_path, rounds=1), harness, RunTimeouts(agent=1.0)
+    )
+
+    assert result.verdict.status is Status.TIMEOUT, result.verdict.failure
+    assert _moved(harness.prompts) == [False, False, True]
+    assert result.verdict.rewards == {"reward": round(1 / 3, 2)}
+    stage, scored = verifiers.runs[-1]
+    assert stage == "/opt/orbit/tests" and scored not in harness.sandboxes
+    solvers = {box.sandbox_id: box for box in _solvers(provider)}
+    assert solvers[scored].request.snapshot == solvers[harness.sandboxes[1]].request.snapshot
+    assert solvers[scored].files[RUN_MARK] == b"1"
+    assert provider.snapshots == {}
+    assert all(box.destroyed for box in provider.sandboxes)
 
 
 @pytest.mark.asyncio
@@ -444,7 +483,7 @@ async def test_a_round_whose_verifier_lost_its_allocation_runs_again_on_its_snap
     assert [(item.index, item.status, item.reward) for item in result.record.validation_rounds] == [
         (1, Status.COMPLETED, round(1 / 3, 2))
     ]
-    assert harness.prompts[1].startswith("Validation round 1 of 1: reward 0.33.")
+    assert harness.prompts[1].startswith("Validation round 1 of 1: score 0.33.")
 
 
 @pytest.mark.asyncio

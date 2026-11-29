@@ -78,12 +78,12 @@ def test_plain_nested_result_and_repeated_write(verify_env):
 def test_feedback_is_written_beside_the_result_and_replaced_by_each_call(verify_env):
     verifier, _ = verify_env
     feedback = verifier / "feedback.md"
-    write({"reward": 0.5}, feedback="Two of four cases pass.\n\n- `edge` fails: 多")
+    write({"reward": 0.5}, validation_feedback="Two of four cases pass.\n\n- `edge` fails: 多")
     assert feedback.read_text(encoding="utf-8") == "Two of four cases pass.\n\n- `edge` fails: 多"
     assert saved(verifier) == {"reward": 0.5}
-    write({"reward": 0.5}, feedback="")
+    write({"reward": 0.5}, validation_feedback="")
     assert feedback.read_bytes() == b""
-    # A call without feedback leaves only its own result.
+    # A call without validation_feedback leaves only its own result.
     write({"reward": 1})
     assert not feedback.exists()
     assert not list(verifier.glob(".*.tmp"))
@@ -101,9 +101,9 @@ def test_feedback_is_written_beside_the_result_and_replaced_by_each_call(verify_
 def test_feedback_is_bounded_text(verify_env, feedback, problem):
     verifier, _ = verify_env
     with pytest.raises(ValueError, match=problem):
-        write({"reward": 1}, feedback=feedback)
+        write({"reward": 1}, validation_feedback=feedback)
     assert not (verifier / "reward.json").exists()
-    write({"reward": 1}, feedback="x" * orbit_verify.MAX_FEEDBACK_BYTES)
+    write({"reward": 1}, validation_feedback="x" * orbit_verify.MAX_FEEDBACK_BYTES)
 
 
 @pytest.mark.parametrize(

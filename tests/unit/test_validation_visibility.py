@@ -14,9 +14,9 @@ from orbit.core.verdict import Status
 
 pytestmark = pytest.mark.unit
 
-#: What the first prompt says below the instruction, the time first and last the Task's own
-#: resources, which the Sandbox got.
-_TIME = "If it runs out, your work is scored as it is then.\n"
+#: How the first prompt's terms below the instruction end, where the agent's time is limited,
+#: and last the Task's own resources, which the Sandbox got.
+_TIME = "your work is scored as it is at that moment.\n"
 _MACHINE = f"Your machine: 1 CPU and 1 GiB of memory. {LIMITS}\n"
 
 
@@ -68,7 +68,9 @@ async def test_without_rounds_the_time_and_the_machine_follow_the_instruction(
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     (prompt,) = harness.prompts
     assert prompt == (
-        f"{task.spec.instruction}\n\n---\n\nYour time limit is 10 minutes. {_TIME}{_MACHINE}"
+        f"{task.spec.instruction}\n\n---\n\nYour time limit is 10 minutes. Ending your turn "
+        "submits your work as final: it is scored as you leave it, and you cannot change it "
+        f"afterwards. If your time runs out first, you are stopped at once and {_TIME}{_MACHINE}"
     )
 
 

@@ -139,14 +139,15 @@ def read_result(reward: str | bytes, verification: str | bytes | None = None) ->
     return {**result, "reward": rounded}
 
 
-def write(result: dict[str, Any], *, feedback: str | None = None) -> None:
+def write(result: dict[str, Any], *, validation_feedback: str | None = None) -> None:
     """Atomically save a result. The engine accepts it only after normal exit.
 
     ``verification.json`` receives the complete result and ``reward.json`` its ``reward``,
     both with ``reward`` rounded, in the platform's framework-owned verifier directory.
-    ``feedback``, at most ``MAX_FEEDBACK_BYTES`` of UTF-8, goes to ``feedback.md`` beside
-    them; a validation round of ``validation/`` shows it to the agent. Without it, a feedback
-    text an earlier call wrote is removed, so the files always hold one call's result.
+    ``validation_feedback``, at most ``MAX_FEEDBACK_BYTES`` of UTF-8, goes to ``feedback.md``
+    beside them; a validation round shows it to the agent, and the final run of ``tests/``
+    ignores it. Without it, a feedback text an earlier call wrote is removed, so the files
+    always hold one call's result.
     """
     # Round-tripping also rejects non-JSON Python objects and non-finite values.
     _json_types(result)
@@ -155,14 +156,14 @@ def write(result: dict[str, Any], *, feedback: str | None = None) -> None:
     complete = json.dumps(result, ensure_ascii=False, allow_nan=False)
     normalized = read_result(json.dumps({"reward": result["reward"]}), complete)
     path = _VERIFIER_DIR / "feedback.md"
-    if feedback is None:
+    if validation_feedback is None:
         path.unlink(missing_ok=True)
     else:
-        if not isinstance(feedback, str):
-            raise ValueError("feedback must be text")
-        if len(feedback.encode("utf-8")) > MAX_FEEDBACK_BYTES:
-            raise ValueError(f"feedback exceeds {MAX_FEEDBACK_BYTES} bytes of UTF-8")
-        atomic_text(path, feedback)
+        if not isinstance(validation_feedback, str):
+            raise ValueError("validation_feedback must be text")
+        if len(validation_feedback.encode("utf-8")) > MAX_FEEDBACK_BYTES:
+            raise ValueError(f"validation_feedback exceeds {MAX_FEEDBACK_BYTES} bytes of UTF-8")
+        atomic_text(path, validation_feedback)
     atomic_json(_VERIFIER_DIR / "verification.json", normalized)
     atomic_json(_VERIFIER_DIR / "reward.json", {"reward": normalized["reward"]})
 

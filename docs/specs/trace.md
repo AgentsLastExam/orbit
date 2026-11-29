@@ -43,7 +43,7 @@ against that schema before atomic replacement:
 
 Step IDs start at 1 and are contiguous. The complete instruction, between the Run's prefix
 and suffix where it sets them, is the first agent-visible user content, followed by what the
-framework states below it, the agent's time limit and
+framework states below it, the terms of the agent's work and its
 [machine](episode-protocol.md#agent-or-oracle), as it was sent. Each round's prompt is a
 user message of the same
 native session, so one trajectory covers every turn. Native tool-use/result events are
