@@ -27,9 +27,12 @@ class LogMirror:
     beyond the Host copy, and a file that shrank is copied again from its start. Session
     files are appended to, but a CLI may rewrite a small index or repair a session in
     place, so the final sync, after the agent stopped, compares each file's guest digest
-    with its Host copy once and copies a rewritten file again. One check per file and run
-    keeps the cost linear in the size of the logs. The rule needs no file identity, so
-    every guest OS behaves alike.
+    with its Host copy once and copies a rewritten file again. It also drops the copy of a
+    file the guest no longer has, such as a SQLite write-ahead log a store folded back in
+    as it closed, which beside the store would replay stale pages over it; a log root that
+    lists nothing, gone entirely, keeps its copies. One check per file and run keeps the
+    cost linear in the size of the logs. The rule needs no file identity, so every guest OS
+    behaves alike.
 
     The agent's turns after a validation round each run in a new Sandbox, booted from a
     snapshot that holds the same files, so the mirror follows the current one and goes on
@@ -68,13 +71,19 @@ class LogMirror:
         """Copy what the guest appended; the final sync also confirms every copy."""
         self._failures.clear()
         pending: list[tuple[SandboxFile, _Copy]] = []
+        present: set[str] = set()
+        silent: list[str] = []
         for declared in self._paths:
             root = self._home / declared
             try:
                 listed = await self._sandbox.list_files(str(root))
             except Exception as exc:
                 self._failed(str(root), type(exc).__name__)
+                silent.append(str(root))
                 continue
+            if not listed:
+                silent.append(str(root))
+            present.update(file.path for file in listed)
             for file in listed:
                 try:
                     relative = self._path_type(file.path).relative_to(root)
@@ -93,6 +102,11 @@ class LogMirror:
         await self._pull_all(pending)
         if not final:
             return
+        for path in [path for path in self._copies if path not in present]:
+            # A root gone entirely, or one that could not be listed, says nothing about what
+            # became of each of its files.
+            if not any(self._path_type(path).is_relative_to(root) for root in silent):
+                self._copies.pop(path).path.unlink(missing_ok=True)
         for file, copy in pending:
             if file.path in self._failures:
                 continue

@@ -283,3 +283,50 @@ async def test_copy_left_by_an_earlier_mirror_is_kept_only_if_still_a_prefix(
     (tmp_path / ".orbit-harness/stdout.log").write_bytes(b"other\n")
     await mirror(tmp_path, guest).sync(final=True)
     assert copied(tmp_path, ".orbit-harness/stdout.log") == b"first\nsecond\n"
+
+
+async def test_final_sync_drops_the_copy_of_a_log_the_guest_removed(tmp_path: Path) -> None:
+    """A SQLite store folds its write-ahead log back in as it closes and deletes it; the stale
+    copy beside the final store would replay old pages over it."""
+    guest = MemoryFiles()
+    guest.put(".zcode/cli/db/db.sqlite", b"store")
+    guest.put(".zcode/cli/db/db.sqlite-wal", b"frames")
+    logs = mirror(tmp_path, guest, ".zcode/cli/db")
+    await logs.sync()
+    assert copied(tmp_path, ".zcode/cli/db/db.sqlite-wal") == b"frames"
+
+    del guest.files[guest.path(".zcode/cli/db/db.sqlite-wal")]
+    guest.put(".zcode/cli/db/db.sqlite", b"folded store")
+    await logs.sync(final=True)
+
+    assert copied(tmp_path, ".zcode/cli/db/db.sqlite") == b"folded store"
+    assert not (tmp_path / ".zcode/cli/db/db.sqlite-wal").exists()
+
+
+async def test_a_root_that_cannot_be_listed_keeps_its_copies(tmp_path: Path) -> None:
+    guest = MemoryFiles()
+    guest.put(".zcode/cli/db/db.sqlite-wal", b"frames")
+    logs = mirror(tmp_path, guest, ".zcode/cli/db")
+    await logs.sync()
+
+    async def unlisted(root: str) -> tuple[SandboxFile, ...]:
+        raise PermissionError(root)
+
+    guest.list_files = unlisted  # type: ignore[method-assign]
+    await logs.sync(final=True)
+
+    assert logs.incomplete
+    assert copied(tmp_path, ".zcode/cli/db/db.sqlite-wal") == b"frames"
+
+
+async def test_a_log_root_gone_entirely_keeps_its_copies(tmp_path: Path) -> None:
+    guest = MemoryFiles()
+    guest.put(".zcode/cli/db/db.sqlite", b"store")
+    logs = mirror(tmp_path, guest, ".zcode/cli/db")
+    await logs.sync()
+
+    guest.files.clear()
+    await logs.sync(final=True)
+
+    assert not logs.incomplete
+    assert copied(tmp_path, ".zcode/cli/db/db.sqlite") == b"store"

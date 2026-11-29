@@ -160,7 +160,11 @@ it replies, so the solver has stopped when evidence capture begins; the Host's o
 deadline, 60 s later, only bounds a guest that no longer replies. Orbit then stops copying
 and makes a final copy with its own 300 s budget. Session files are appended to, but a
 CLI may rewrite a small index or repair a session in place, so the final copy compares
-each file's guest digest with its Host copy once and copies a rewritten file again.
+each file's guest digest with its Host copy once and copies a rewritten file again. It
+drops the copy of a file the guest removed from a declared log that still lists files: a
+SQLite store folds its write-ahead log back in and deletes it as it closes, and a stale
+copy beside the store would replay old pages over it. A declared log that lists nothing,
+gone entirely, keeps its copies.
 Conversion is a pure function of the copied bytes, so it runs after the final copy, and
 after the copy that ends each turn followed by a [validation round](#validation-rounds),
 which confirms the copy as the final one does, the agent's program having stopped. An
