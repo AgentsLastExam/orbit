@@ -658,6 +658,17 @@ async def test_a_record_without_a_dockerfile_is_published_again(docker: FakeDock
     assert (await publisher.publish(DIGEST)).dockerfile != first.dockerfile
 
 
+async def test_an_image_pushed_earlier_is_built_with_credentials_that_last(
+    docker: FakeDocker,
+) -> None:
+    """Pushed by an earlier process, an image is used with credentials minted by this one."""
+    await ImagePublisher(FakeRegistryApi()).publish(DIGEST)  # type: ignore[arg-type]
+    later = FakeRegistryApi()
+    await ImagePublisher(later).publish(DIGEST)  # type: ignore[arg-type]
+    assert docker.pushes == 1
+    assert later.minted == 1 and later.created[0]["username"] == "robot-1"
+
+
 async def test_the_organization_registry_entry_is_updated_not_duplicated(
     docker: FakeDocker,
 ) -> None:

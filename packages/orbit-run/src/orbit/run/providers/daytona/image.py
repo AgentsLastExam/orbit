@@ -136,6 +136,9 @@ class ImagePublisher:
     async def publish(self, framed_id: str, *, force: bool = False) -> PublishedImage:
         """The image in Daytona's registry, pushing it first if it is not there already.
 
+        Either way the registry entries the Provider keeps then hold credentials that last:
+        an image pushed earlier may have outlived the ones it was pushed with.
+
         ``force`` pushes again even when a record says it was pushed, for when Daytona
         refused to pull the image or lost it: the new publication is built from a Dockerfile
         Daytona has not seen fail.
@@ -145,6 +148,7 @@ class ImagePublisher:
         async with self._exclusive(key, record):
             found = None if force else await self._recorded(record, framed_id)
             if found is not None:
+                await self._fresh_access()
                 return found
             adapted = await self._adapt(framed_id, key)
             digest, reference = await self._push(adapted, key)

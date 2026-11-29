@@ -189,10 +189,17 @@ into `orbit-transient` at every push.
 - Each push access is a new account, and minting another revokes none. The registry gives
   any credentials, or none, a token, so a refused pull reads `401` on the manifest whatever
   was wrong.
+- Push access says it lasts an hour. Its credentials still read the registry twenty minutes
+  after that, but the day-old ones in `ale-transient` were refused. The Provider minted
+  credentials only to push, so an image pushed in an earlier run was built with whatever the
+  entries held.
 
-**Solution.** `_register` in [image.py](image.py) keeps `orbit-transient` current and
-creates it when it is missing, and keeps `ale-transient` current too, by name, while it
-exists. It writes into no other entry.
+**Solution.**
+- `_register` in [image.py](image.py) keeps `orbit-transient` current and creates it when
+  it is missing, and keeps `ale-transient` current too, by name, while it exists. It writes
+  into no other entry.
+- `publish` mints and registers credentials before an image pushed earlier is used, as
+  before a push, so no sandbox is built with credentials past their stated hour.
 
 **Decision.** Orbit refreshes `ale-transient` until that entry is gone: it is the older
 entry, written by the engine before the rename, and Daytona pulls with it. This is the one
