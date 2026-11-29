@@ -8,7 +8,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -125,6 +125,40 @@ def _paths(task_path: str) -> list[str]:
     return [*(f"{task_path}/{root}" for root in ASSET_ROOTS), f"{task_path}/{CALIBRATION_DIR}"]
 
 
+def _dataset_url(repo_id: str) -> str:
+    return f"https://huggingface.co/datasets/{repo_id}"
+
+
+def committed_executables(repo_id: str, commit: str, task_paths: Sequence[str]) -> set[str]:
+    """The dataset paths of the Tasks' asset files that ``commit`` records as executable.
+
+    The Hub's file API reports no mode, so this reads the commit's Git tree, fetching only
+    its trees.
+    """
+    with tempfile.TemporaryDirectory(prefix="orbit-assets-tree-") as directory:
+        root = Path(directory)
+        _git(root, "init", "--quiet", "--bare")
+        _git(
+            root,
+            "fetch",
+            "--quiet",
+            "--depth=1",
+            "--filter=blob:none",
+            _dataset_url(repo_id),
+            commit,
+        )
+        tree = _git(
+            root,
+            "ls-tree",
+            "-r",
+            "-z",
+            commit,
+            "--",
+            *(path for task in task_paths for path in _paths(task)),
+        )
+    return {entry.split("\t", 1)[1] for entry in tree.split("\0") if entry.startswith("100755 ")}
+
+
 def _metadata(workspace: Path) -> Path:
     return Path(_git(workspace, "rev-parse", "--absolute-git-dir")) / "orbit-assets.json"
 
@@ -215,7 +249,7 @@ def _initialize(
                 root,
                 "clone",
                 "--no-checkout",
-                f"https://huggingface.co/datasets/{repo_id}",
+                _dataset_url(repo_id),
                 str(repository),
             )
             _git(repository, "lfs", "install", "--local")

@@ -14,6 +14,12 @@ from orbit.run.assets import asset_status, pull_assets
 pytestmark = pytest.mark.integration
 
 
+@pytest.fixture(autouse=True)
+def tree_without_executables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fake datasets' Git trees record no executable file."""
+    monkeypatch.setattr("orbit.run.asset_git.committed_executables", lambda *args: set())
+
+
 class FakeApi:
     def __init__(self, *, token: object = None) -> None:
         self.token = token

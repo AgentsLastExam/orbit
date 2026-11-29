@@ -20,6 +20,7 @@ from orbit.run.asset_git import (
     check_assets,
     checkpoint_assets,
     comment_asset_pr,
+    committed_executables,
     diff_assets,
     materialize_assets,
     publish_assets,
@@ -61,7 +62,7 @@ def asset_remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     original = asset_git._git
 
     def redirected(root: Path, *args: str) -> str:
-        if args[0] == "clone":
+        if args[0] in {"clone", "fetch"}:
             args = tuple(
                 str(remote) if value.startswith("https://huggingface.co/") else value
                 for value in args
@@ -497,6 +498,21 @@ def test_a_push_keeps_a_task_worktree_with_uncommitted_changes(
         push_assets([task])
     assert leftover.read_text() == "half copied"
     assert git(asset_remote, "rev-parse", "main") == pushed.commit
+
+
+def test_committed_executables_are_read_from_the_commit_s_tree(
+    write_task_repo, asset_remote: Path
+) -> None:  # type: ignore[no-untyped-def]
+    repository = write_task_repo(tasks=("one", "two"), asset_roots=("environment/assets",))
+    for name in ("one", "two"):
+        wrapper = repository / f"tasks/{name}/environment/assets/run.sh"
+        wrapper.write_text("#!/bin/sh\n")
+        wrapper.chmod(0o755)
+    push_assets([repository / "tasks"])
+    commit = git(asset_remote, "rev-parse", "main")
+    assert committed_executables("agents-last-exam/tasks-example", commit, ["tasks/one"]) == {
+        "tasks/one/environment/assets/run.sh"
+    }
 
 
 def test_checkpoint_rejects_unsafe_task_path(tmp_path: Path) -> None:

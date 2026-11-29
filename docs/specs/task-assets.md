@@ -74,8 +74,8 @@ a public, gated or private one alike. Commands pass `ORBIT_HF_TOKEN` from the ch
 `.env` explicitly to every Hugging Face call and Git request; without it they are anonymous,
 which is enough to pull a public dataset. The operator's own `HF_TOKEN` or cached Hugging
 Face login is never used, so the checkout alone decides which account Orbit acts as.
-Credentials never enter a remote Git URL or the Task definition. Git and Git LFS must be
-installed for local checkpoints and uploads. Pull does not read the collection.
+Credentials never enter a remote Git URL or the Task definition. Git must be installed to
+pull, and Git LFS too for local checkpoints and uploads. Pull does not read the collection.
 `ORBIT_ASSETS_COLLECTION` or `--collection`, when supplied for manual push, must identify
 the namespace's collection titled `assets`; otherwise it is discovered.
 
@@ -154,6 +154,8 @@ orbit assets push TASK                       # explicit manual sync to main
 
 Pull refuses any existing selected asset root, including empty or clean roots;
 `--force` explicitly replaces them. A revision is resolved to an immutable SHA before downloading.
+Downloads carry no file mode, so pull reads the commit's Git tree, fetching only its trees,
+and gives each file the executable bit recorded there before marking the Task clean.
 Recovery, verification, and export from a recorded version must use that fixed SHA or
 the saved local checkpoint, never a moving branch name. The accepted asset commit also
 participates in completed-episode reuse identity; dirty assets cannot reuse an episode.

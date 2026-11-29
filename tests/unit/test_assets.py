@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -124,12 +125,14 @@ def test_no_assets_task_has_no_public_asset_record(write_task_repo) -> None:  # 
 
 
 class _Dataset:
-    """A Hugging Face dataset at one commit, served through the Hub's client functions."""
+    """A Hugging Face dataset at one commit, served through the Hub's client functions and
+    Orbit's read of its Git tree."""
 
     commit = "c" * 40
 
-    def __init__(self, files: dict[str, str]) -> None:
+    def __init__(self, files: dict[str, str], executables: frozenset[str] = frozenset()) -> None:
         self.files = files
+        self.executables = executables
         self.patterns: list[str] = []
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -139,6 +142,10 @@ class _Dataset:
             lambda *, token: SimpleNamespace(repo_info=lambda *_a, **_k: SimpleNamespace(sha=sha)),
         )
         monkeypatch.setattr("huggingface_hub.snapshot_download", self.download)
+        monkeypatch.setattr(
+            "orbit.run.asset_git.committed_executables",
+            lambda repo_id, commit, task_paths: set(self.executables),
+        )
 
     def download(self, **kwargs: object) -> str:
         self.patterns = list(kwargs["allow_patterns"])  # type: ignore[call-overload]
@@ -193,4 +200,26 @@ def test_pull_replaces_a_case_s_assets_only_with_force_and_only_for_its_cases(
     assert (status.commit, status.dirty) == (_Dataset.commit, False)
 
     (task / "calibration/partial/assets/answer.txt").write_text("edited")
+    assert asset_status([task])[0].dirty
+
+
+def test_pull_gives_each_file_the_executable_bits_of_its_commit(
+    write_task_repo, monkeypatch: pytest.MonkeyPatch
+) -> None:  # type: ignore[no-untyped-def]
+    task = write_task_repo("ale-tasks-demo", tasks=("one",)) / "tasks/one"
+    wrapper, data = (task / "environment/assets" / name for name in ("run.sh", "data.txt"))
+    dataset = {"tasks/one/environment/assets/run.sh": "#!/bin/sh\n"}
+    dataset["tasks/one/environment/assets/data.txt"] = "data"
+    _Dataset(dataset, frozenset({"tasks/one/environment/assets/run.sh"})).install(monkeypatch)
+
+    pull_assets([task])
+    assert os.access(wrapper, os.X_OK)
+    assert not data.stat().st_mode & 0o111
+    assert not asset_status([task])[0].dirty
+
+    wrapper.chmod(0o644)
+    assert asset_status([task])[0].dirty
+    wrapper.chmod(0o755)
+    assert not asset_status([task])[0].dirty
+    data.chmod(0o755)
     assert asset_status([task])[0].dirty
