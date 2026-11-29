@@ -42,7 +42,7 @@ Orbit integrates these official upstream agent programs:
 | `claude-code` | `@anthropic-ai/claude-code@2.1.227` | Anthropic Messages | `max_turns`, `permission_mode`, `allowed_tools`, `disallowed_tools`, `append_system_prompt`, `effort` |
 | `grok-build` | `@xai-official/grok@0.2.112` | OpenAI Responses by default; Messages, Chat Completions, or Responses configurable | `max_turns`, `reasoning_effort`, `disabled_tools` |
 | `codex-cli` | `@openai/codex@0.146.0` | OpenAI Responses | `reasoning_effort`, `web_search` |
-| `openclaw-cli` | `openclaw@2026.7.1` | OpenAI Responses | `provider`, `thinking`, `timeout_seconds`, `tool_profile`, `tools_allow`, `tools_deny`, `model_params`, `input` |
+| `openclaw-cli` | `openclaw@2026.11.11` | OpenAI Responses | `provider`, `thinking`, `timeout_seconds`, `tool_profile`, `tools_allow`, `tools_deny`, `model_params`, `input` |
 
 Each integration installs its program's official distribution; Orbit does not install a fork
 or carry agent-program patches. The Host resolves which files make up the program and the
@@ -104,7 +104,7 @@ work on the Task's system.
 Every CLI adapter supports local Skills, canonical stdio and Streamable HTTP MCP
 servers, and native resume at its pinned version, except for a limit its
 package README names. Support is determined from the pinned program's verified behavior,
-not a permanent assumption about a product name. In particular, `openclaw@2026.7.1`
+not a permanent assumption about a product name. In particular, `openclaw@2026.11.11`
 supports MCP; a future pin that changes this must update its checks and acceptance
 together.
 

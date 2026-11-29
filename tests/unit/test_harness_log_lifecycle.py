@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.unit.test_cli_harnesses import openclaw_session
 
 from orbit.core.config import LoggingPolicy
 from orbit.core.harness import AgentRun, AutonomousHarness, HarnessSession, TrajectoryParseContext
@@ -92,6 +93,21 @@ def _context(path: Path) -> SimpleNamespace:
 
 def _read(ctx: SimpleNamespace) -> dict:
     return json.loads((ctx.run_dir / "trajectory.json").read_text())
+
+
+def _finished_run(tmp_path: Path, harness: AutonomousHarness) -> tuple[SimpleNamespace, Path]:
+    """A finished run of ``harness`` in native session ``session``, under minimal retention."""
+    ctx = _context(tmp_path)
+    logs = tmp_path / "logs" / harness.name
+    (tmp_path / "logs/evidence-test").rename(logs)
+    (logs / STDOUT_PATH).parent.mkdir()
+    (logs / STDOUT_PATH).write_text("")
+    (logs / INVOCATIONS_PATH).write_text(
+        json.dumps({"prompt": "instruction", "session_id": "session", "stdout_offset": 0}) + "\n"
+    )
+    ctx.agent_run = AgentRun(exit_code=0, final_message="done")
+    ctx.logging_policy = LoggingPolicy(native_logs="minimal")
+    return ctx, logs
 
 
 def test_complete_conversion_drops_native_logs_under_minimal_retention(tmp_path):
@@ -193,35 +209,18 @@ async def test_polling_only_copies_logs_and_retries_after_a_timeout(tmp_path, mo
             ".grok-orbit/sessions/session/chat_history.jsonl",
             {"type": "assistant", "content": "done"},
         ),
-        (
-            OpenClawCliHarness(),
-            ".openclaw-orbit/agents/main/sessions/session.jsonl",
-            {
-                "type": "message",
-                "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
-            },
-        ),
     ],
 )
 def test_minimal_retention_names_an_unconverted_session_and_drops_the_logs(
     tmp_path, harness, native_file, root_event
 ):
-    ctx = _context(tmp_path)
-    logs = tmp_path / "logs" / harness.name
-    (tmp_path / "logs/evidence-test").rename(logs)
-    (logs / STDOUT_PATH).parent.mkdir()
-    (logs / STDOUT_PATH).write_text("")
-    (logs / INVOCATIONS_PATH).write_text(
-        json.dumps({"prompt": "instruction", "session_id": "session", "stdout_offset": 0}) + "\n"
-    )
+    ctx, logs = _finished_run(tmp_path, harness)
     root = logs / native_file
     root.parent.mkdir(parents=True)
     root.write_text(json.dumps(root_event) + "\n")
     child = logs / native_file.replace("session/", "child/").replace("session.jsonl", "child.jsonl")
     child.parent.mkdir(parents=True, exist_ok=True)
     child.write_text('{"message":"unconverted child evidence"}\n')
-    ctx.agent_run = AgentRun(exit_code=0, final_message="done")
-    ctx.logging_policy = LoggingPolicy(native_logs="minimal")
 
     EpisodeProtocol(harness)._parse_harness_trajectory(ctx)
 
@@ -236,6 +235,25 @@ def test_minimal_retention_names_an_unconverted_session_and_drops_the_logs(
         }
     ]
     # Parse issues describe the trajectory; they do not keep the native logs.
+    assert not logs.exists()
+
+
+def test_minimal_retention_names_an_unconverted_openclaw_session_and_drops_the_logs(tmp_path):
+    """OpenClaw keeps every session in one store, so the unconverted one is named by its ID."""
+    harness = OpenClawCliHarness()
+    ctx, logs = _finished_run(tmp_path, harness)
+    done = {"role": "assistant", "content": [{"type": "text", "text": "done"}]}
+    openclaw_session(logs, "session", [{"type": "message", "message": done}])
+    openclaw_session(logs, "child", [{"message": "unconverted child evidence"}])
+
+    EpisodeProtocol(harness)._parse_harness_trajectory(ctx)
+
+    trajectory = _read(ctx)
+    assert ctx.trajectory_written
+    assert "unconverted child evidence" not in json.dumps(trajectory)
+    assert trajectory["extra"]["orbit"]["parse_issues"] == [
+        {"reason": "unconverted_native_sessions", "count": 1, "session_ids": ["child"]}
+    ]
     assert not logs.exists()
 
 

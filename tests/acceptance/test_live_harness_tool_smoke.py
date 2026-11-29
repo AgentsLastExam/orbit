@@ -12,7 +12,7 @@ from .trajectory import (
     artifact,
     jsonl,
     llm_audit_evidence,
-    native_session_file,
+    native_session_events,
     run_task,
     task_path,
 )
@@ -35,7 +35,7 @@ CASES = (
     (
         "openclaw-cli",
         MODELS["openai"],
-        "2026.7.1",
+        "2026.11.11",
         ('agent.settings.thinking="off"',),
     ),
 )
@@ -97,9 +97,7 @@ def test_real_harness_exercises_its_visible_tool_surface(
     trajectory = json.loads((episode / "trajectory.json").read_text())
     transport = jsonl(episode / "trace.transport.jsonl")
     execution = jsonl(episode / "trace.execution.jsonl")
-    native = jsonl(
-        native_session_file(episode / "logs" / harness, harness, trajectory["session_id"])
-    )
+    native = native_session_events(episode / "logs" / harness, harness, trajectory["session_id"])
     report = json.loads(artifact(episode, "/home/user/output/tool_report.json").read_text())
 
     tested = len(report["tools_tested"])

@@ -353,9 +353,10 @@ async def test_resume_asks_the_store_for_the_exact_top_level_session() -> None:
     sandbox = FakeSandbox()
     assert await ZCodeHarness()._session_exists(sandbox, session(), SESSION_ID)  # type: ignore[arg-type]
     argv = sandbox.commands[-1]
-    assert argv[0] == guestd.PYTHON["linux"]
-    assert argv[-2:] == ["/home/agent/.zcode/cli/db/db.sqlite", SESSION_ID]
-    assert "parent_id is null" in argv[2]
+    assert argv[:3] == [guestd.PYTHON["linux"], "-I", "-c"]
+    assert argv[4] == "/home/agent/.zcode/cli/db/db.sqlite"
+    assert "parent_id is null" in argv[5]
+    assert argv[6:] == [SESSION_ID]
     assert not await ZCodeHarness()._session_exists(FakeSandbox(1), session(), SESSION_ID)  # type: ignore[arg-type]
 
 

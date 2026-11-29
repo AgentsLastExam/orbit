@@ -6,10 +6,14 @@ import json
 import re
 import shlex
 import shutil
-from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path, PurePosixPath
 from typing import ClassVar
 
 import pytest
+import zstandard
 
 from orbit.core.config import load_run_config
 from orbit.core.errors import (
@@ -34,6 +38,7 @@ from orbit.core.taskspec import (
     StreamableHttpMcpServer,
 )
 from orbit.core.trajectory import AtifMetrics, AtifTrajectory
+from orbit.run import guestd
 from orbit.run.cli.tasks import PRESET_DIR, _harness
 from orbit.run.harnesses._agent import reported_version
 from orbit.run.harnesses._install import ReleaseAsset, ReleaseAssets, release_identity
@@ -234,7 +239,7 @@ async def test_openclaw_declares_native_conversation_without_post_exit_copy() ->
     sandbox.native_stdout = b'{"payloads": [{"isError": true, "text": "x"}]}'
     with pytest.raises(AgentError):
         await OpenClawCliHarness().launch("work", sandbox, session(), timeout_sec=60)
-    assert OpenClawCliHarness().logs == (LOG_ROOT, ".openclaw-orbit/agents/main/sessions")
+    assert OpenClawCliHarness().logs == (LOG_ROOT, ".openclaw-orbit/agents/main/agent")
     assert not any("cp --" in " ".join(argv) for argv in sandbox.commands)
 
 
@@ -1847,7 +1852,57 @@ def test_codex_children_are_unconverted_without_the_root_rollout(tmp_path: Path)
 
 #: Where Codex keeps one day's rollouts, each named `rollout-<timestamp>-<thread id>.jsonl`.
 CODEX_DAY = ".codex-orbit/sessions/2026/10/26"
-OPENCLAW_SESSIONS = ".openclaw-orbit/agents/main/sessions"
+#: The store in which OpenClaw keeps every session of agent `main`.
+OPENCLAW_STORE = ".openclaw-orbit/agents/main/agent/openclaw-agent.sqlite"
+
+
+def openclaw_store(root: Path) -> sqlite3.Connection:
+    """OpenClaw's store under ``root``, with the columns Orbit reads."""
+    path = root / OPENCLAW_STORE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        "create table if not exists transcript_events (session_id text not null,"
+        " seq integer not null, event_json text, event_zstd blob, primary key (session_id, seq));"
+        "create table if not exists session_nodes (session_key text primary key,"
+        " current_session_id text not null, spawned_by text);"
+    )
+    return connection
+
+
+def openclaw_session(root: Path, session_id: str, events: list[dict[str, object]]) -> None:
+    """Append ``events`` to the transcript of session ``session_id`` in OpenClaw's store.
+
+    OpenClaw compresses a large event with zstd; every other event here is compressed, so
+    both forms are read.
+    """
+    connection = openclaw_store(root)
+    with connection:
+        (last,) = connection.execute(
+            "select coalesce(max(seq), 0) from transcript_events where session_id = ?",
+            (session_id,),
+        ).fetchone()
+        for seq, event in enumerate(events, last + 1):
+            text = json.dumps(event)
+            packed = zstandard.ZstdCompressor().compress(text.encode()) if seq % 2 == 0 else None
+            connection.execute(
+                "insert into transcript_events (session_id, seq, event_json, event_zstd)"
+                " values (?, ?, ?, ?)",
+                (session_id, seq, None if packed else text, packed),
+            )
+    connection.close()
+
+
+def openclaw_key(root: Path, key: str, session_id: str, spawned_by: str | None = None) -> None:
+    """Index session ``session_id`` under ``key``, spawned by the session of ``spawned_by``."""
+    connection = openclaw_store(root)
+    with connection:
+        connection.execute(
+            "insert into session_nodes (session_key, current_session_id, spawned_by)"
+            " values (?, ?, ?)",
+            (key, session_id, spawned_by),
+        )
+    connection.close()
 
 
 def subagent_refs(trajectory: AtifTrajectory) -> dict[str, list[str]]:
@@ -1920,11 +1975,16 @@ def codex_subagent_run(tmp_path: Path) -> TrajectoryParseContext:
     return context(tmp_path, "codex")
 
 
-def openclaw_subagent_run(tmp_path: Path) -> TrajectoryParseContext:
-    """Session ``session``, whose ``sessions_spawn`` call ``spawn`` started session ``child``."""
-    sessions = tmp_path / OPENCLAW_SESSIONS
-    write_jsonl(
-        sessions / "session.jsonl",
+def openclaw_subagent_run(
+    tmp_path: Path, child_events: list[dict[str, object]] | None = None
+) -> TrajectoryParseContext:
+    """Session ``session``, whose ``sessions_spawn`` call ``spawn`` started session ``child``.
+
+    The child holds ``child_events``, or by default a delegated write.
+    """
+    openclaw_session(
+        tmp_path,
+        "session",
         [
             {"type": "message", "message": {"role": "user", "content": "Use the task MCP."}},
             {
@@ -1953,9 +2013,11 @@ def openclaw_subagent_run(tmp_path: Path) -> TrajectoryParseContext:
             },
         ],
     )
-    write_jsonl(
-        sessions / "child.jsonl",
-        [
+    openclaw_session(
+        tmp_path,
+        "child",
+        child_events
+        or [
             {
                 "type": "message",
                 "message": {"role": "user", "content": "[Subagent Task] Write the marker."},
@@ -1993,17 +2055,8 @@ def openclaw_subagent_run(tmp_path: Path) -> TrajectoryParseContext:
             },
         ],
     )
-    (sessions / "sessions.json").write_text(
-        json.dumps(
-            {
-                "agent:main:explicit:session": {"sessionId": "session"},
-                "agent:main:subagent:run-1": {
-                    "sessionId": "child",
-                    "spawnedBy": "agent:main:explicit:session",
-                },
-            }
-        )
-    )
+    openclaw_key(tmp_path, "agent:main:explicit:session", "session")
+    openclaw_key(tmp_path, "agent:main:subagent:run-1", "child", "agent:main:explicit:session")
     return context(tmp_path, "openclaw")
 
 
@@ -2076,28 +2129,26 @@ def test_a_child_no_spawn_result_names_stays_reported(
                 {"type": "event_msg", "payload": {"type": "user_message", "message": "hi"}},
             ],
         )
+        expected = [
+            {"reason": "unlinked_subagent", "source": orphan},
+            {"reason": "unconverted_native_sessions", "count": 1, "sources": [orphan]},
+        ]
     else:
-        orphan = f"{OPENCLAW_SESSIONS}/orphan.jsonl"
-        index = tmp_path / OPENCLAW_SESSIONS / "sessions.json"
-        entries = json.loads(index.read_text())
-        entries["agent:main:subagent:orphan"] = {
-            "sessionId": "orphan",
-            "spawnedBy": "agent:main:explicit:session",
-        }
-        index.write_text(json.dumps(entries))
-        write_jsonl(
-            tmp_path / orphan,
-            [{"type": "message", "message": {"role": "user", "content": "hi"}}],
+        openclaw_session(
+            tmp_path, "orphan", [{"type": "message", "message": {"role": "user", "content": "hi"}}]
         )
+        openclaw_key(
+            tmp_path, "agent:main:subagent:orphan", "orphan", "agent:main:explicit:session"
+        )
+        expected = [
+            {"reason": "unlinked_subagent", "session_id": "orphan"},
+            {"reason": "unconverted_native_sessions", "count": 1, "session_ids": ["orphan"]},
+        ]
 
     trajectory = harness.parse_trajectory(parse)
 
     assert [item.session_id for item in trajectory.subagent_trajectories] == ["child"]
-    assert trajectory.extra["orbit"]["parse_issues"] == [
-        {"reason": "unlinked_subagent", "source": orphan},
-        {"reason": "unconverted_native_sessions", "count": 1, "sources": [orphan]},
-        *untraced,
-    ]
+    assert trajectory.extra["orbit"]["parse_issues"] == expected + untraced
 
 
 @pytest.mark.parametrize(("harness", "run", "untraced"), SUBAGENT_RUNS)
@@ -2114,10 +2165,8 @@ def test_a_child_claimed_twice_is_converted_once(
             {"reason": "unconverted_native_sessions", "count": 1, "sources": [duplicate]},
         ]
     else:
-        index = tmp_path / OPENCLAW_SESSIONS / "sessions.json"
-        entries = json.loads(index.read_text())
-        entries["agent:main:subagent:alias"] = entries["agent:main:subagent:run-1"]
-        index.write_text(json.dumps(entries))
+        # A second key names the same child session.
+        openclaw_key(tmp_path, "agent:main:subagent:alias", "child", "agent:main:explicit:session")
         expected = []
 
     trajectory = harness.parse_trajectory(parse)
@@ -2422,8 +2471,6 @@ def test_codex_trace_reads_only_its_own_payload_files(tmp_path: Path) -> None:
 
 
 def test_openclaw_nested_spawns_nest_their_trajectories(tmp_path: Path) -> None:
-    sessions = tmp_path / OPENCLAW_SESSIONS
-
     def session(name: str, first: str, spawns: str | None) -> None:
         records: list[dict[str, object]] = [
             {"type": "message", "message": {"role": "user", "content": first}}
@@ -2450,20 +2497,14 @@ def test_openclaw_nested_spawns_nest_their_trajectories(tmp_path: Path) -> None:
                     },
                 },
             ]
-        write_jsonl(sessions / f"{name}.jsonl", records)
+        openclaw_session(tmp_path, name, records)
 
     session("session", "Use the task MCP.", "child")
     session("child", "Help session", "grandchild")
     session("grandchild", "Help child", None)
-    (sessions / "sessions.json").write_text(
-        json.dumps(
-            {
-                "key-session": {"sessionId": "session"},
-                "key-child": {"sessionId": "child", "spawnedBy": "key-session"},
-                "key-grandchild": {"sessionId": "grandchild", "spawnedBy": "key-child"},
-            }
-        )
-    )
+    openclaw_key(tmp_path, "key-session", "session")
+    openclaw_key(tmp_path, "key-child", "child", "key-session")
+    openclaw_key(tmp_path, "key-grandchild", "grandchild", "key-child")
 
     trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
     (child,) = trajectory.subagent_trajectories
@@ -2484,29 +2525,34 @@ def test_turns_missing_from_the_native_session_come_from_stdout_with_their_failu
     """A resume that failed before writing to the session still appears, with its error."""
     if name == "grok":
         harness = GrokBuildHarness()
-        session = native_path(tmp_path, ".grok-orbit/sessions/session/chat_history.jsonl")
-        native = [
-            {
-                "type": "user",
-                "prompt_index": 0,
-                "content": [{"type": "text", "text": "<user_query>\nfirst\n</user_query>"}],
-            },
-            {"type": "assistant", "content": "one"},
-        ]
+        write_jsonl(
+            tmp_path / ".grok-orbit/sessions/session/chat_history.jsonl",
+            [
+                {
+                    "type": "user",
+                    "prompt_index": 0,
+                    "content": [{"type": "text", "text": "<user_query>\nfirst\n</user_query>"}],
+                },
+                {"type": "assistant", "content": "one"},
+            ],
+        )
         stdout = [
             json.dumps({"type": "error", "message": "late failure", "sessionId": "session"}),
             json.dumps({"type": "error", "message": "could not resume", "sessionId": "session"}),
         ]
     else:
         harness = OpenClawCliHarness()
-        session = native_path(tmp_path, ".openclaw-orbit/agents/main/sessions/session.jsonl")
-        native = [
-            {"type": "message", "message": {"role": "user", "content": "first"}},
-            {
-                "type": "message",
-                "message": {"role": "assistant", "content": [{"type": "text", "text": "one"}]},
-            },
-        ]
+        openclaw_session(
+            tmp_path,
+            "session",
+            [
+                {"type": "message", "message": {"role": "user", "content": "first"}},
+                {
+                    "type": "message",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "one"}]},
+                },
+            ],
+        )
         meta = {"agentMeta": {"sessionId": "session"}}
         stdout = [
             json.dumps(
@@ -2517,7 +2563,6 @@ def test_turns_missing_from_the_native_session_come_from_stdout_with_their_failu
             ),
             json.dumps({"status": "error", "error": "could not resume", "meta": meta}),
         ]
-    session.write_text("".join(json.dumps(event) + "\n" for event in native))
     first = stdout[0] + "\n"
     native_path(tmp_path, STDOUT_PATH).write_text(first + stdout[1] + "\n")
     native_path(tmp_path, INVOCATIONS_PATH).write_text(
@@ -2541,53 +2586,41 @@ def test_turns_missing_from_the_native_session_come_from_stdout_with_their_failu
 
 
 def test_openclaw_parser_preserves_mcp_call_and_result(tmp_path: Path) -> None:
-    native_path(tmp_path, ".openclaw-orbit/agents/main/sessions/session.jsonl").write_text(
-        "\n".join(
-            [
-                json.dumps(
-                    {
-                        "type": "message",
-                        "message": {
-                            "role": "user",
-                            "content": "Use the task MCP.",
-                        },
-                    }
-                ),
-                json.dumps(
-                    {
-                        "type": "message",
-                        "message": {
-                            "role": "assistant",
-                            "content": [
-                                {
-                                    "type": "toolCall",
-                                    "id": "call-1",
-                                    "name": "task-proof__derive_fragment",
-                                    "arguments": {"nonce": "abc"},
-                                }
-                            ],
-                            "usage": {
-                                "input": 10,
-                                "cacheRead": 30,
-                                "cacheWrite": 5,
-                                "output": 2,
-                                "cost": {"total": 0.25},
-                            },
-                        },
-                    }
-                ),
-                json.dumps(
-                    {
-                        "type": "message",
-                        "message": {
-                            "role": "toolResult",
-                            "toolCallId": "call-1",
-                            "content": [{"type": "text", "text": "xyz"}],
-                        },
-                    }
-                ),
-            ]
-        )
+    openclaw_session(
+        tmp_path,
+        "session",
+        [
+            {"type": "message", "message": {"role": "user", "content": "Use the task MCP."}},
+            {
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "call-1",
+                            "name": "task-proof__derive_fragment",
+                            "arguments": {"nonce": "abc"},
+                        }
+                    ],
+                    "usage": {
+                        "input": 10,
+                        "cacheRead": 30,
+                        "cacheWrite": 5,
+                        "output": 2,
+                        "cost": {"total": 0.25},
+                    },
+                },
+            },
+            {
+                "type": "message",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "call-1",
+                    "content": [{"type": "text", "text": "xyz"}],
+                },
+            },
+        ],
     )
     trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
 
@@ -2602,44 +2635,83 @@ def test_openclaw_parser_preserves_mcp_call_and_result(tmp_path: Path) -> None:
     assert "cost" not in trajectory.model_dump_json()
 
 
-def test_openclaw_reports_other_transcripts_but_not_what_it_keeps_beside_them(
-    tmp_path: Path,
-) -> None:
-    sessions = ".openclaw-orbit/agents/main/sessions"
-    native_path(tmp_path, f"{sessions}/session.jsonl").write_text(
-        json.dumps(
+def test_openclaw_names_the_store_s_other_sessions_but_not_its_index(tmp_path: Path) -> None:
+    openclaw_session(
+        tmp_path,
+        "session",
+        [
             {
                 "type": "message",
                 "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
             }
-        )
-        + "\n"
+        ],
     )
-    # What a live OpenClaw run leaves beside its transcripts.
-    for name in (
-        "sessions.json",
-        "session.trajectory.jsonl",
-        "session.trajectory-path.json",
-        "session.jsonl.lock",
-        "skills-prompts/sha256/50/prompt.txt",
-    ):
-        native_path(tmp_path, f"{sessions}/{name}").write_text("{}")
-    native_path(tmp_path, f"{sessions}/subagent.jsonl").write_text('{"type":"message"}\n')
+    openclaw_key(tmp_path, "agent:main:explicit:session", "session")
+    # A key whose session holds no transcript is no session to convert.
+    openclaw_key(tmp_path, "agent:main:explicit:gone", "gone")
+    # Sessions neither the root nor spawned by it, written out of order: the first ten are named.
+    for index in reversed(range(11)):
+        openclaw_session(tmp_path, f"other-{index:02}", [{"type": "message"}])
 
     trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
 
-    unconverted = [
-        issue
-        for issue in trajectory.extra["orbit"]["parse_issues"]
-        if issue["reason"] == "unconverted_native_sessions"
-    ]
-    assert unconverted == [
+    assert trajectory.extra["orbit"]["parse_issues"] == [
         {
             "reason": "unconverted_native_sessions",
-            "count": 1,
-            "sources": [f"{sessions}/subagent.jsonl"],
+            "count": 11,
+            "session_ids": [f"other-{index:02}" for index in range(10)],
         }
     ]
+
+
+def test_openclaw_reports_an_event_it_cannot_read_and_converts_the_rest(tmp_path: Path) -> None:
+    reply = {
+        "type": "message",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+    }
+    openclaw_session(tmp_path, "session", [reply])
+    with openclaw_store(tmp_path) as connection:
+        connection.execute(
+            "insert into transcript_events (session_id, seq, event_json, event_zstd)"
+            " values ('session', 5, '{not json', null), ('session', 6, null, x'00')"
+        )
+    connection.close()
+
+    trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
+
+    assert [step.message for step in trajectory.steps if step.source == "agent"] == ["done"]
+    assert [
+        (issue["reason"], issue["seq"]) for issue in trajectory.extra["orbit"]["parse_issues"]
+    ] == [("malformed_json", 5), ("malformed_json", 6)]
+
+
+def test_openclaw_reports_a_damaged_store_rather_than_the_rows_it_still_answers(
+    tmp_path: Path,
+) -> None:
+    long = {"type": "message", "message": {"role": "user", "content": "x" * 3000}}
+    openclaw_session(tmp_path, "session", [long] * 60)
+    store = tmp_path / OPENCLAW_STORE
+    data = bytearray(store.read_bytes())
+    data[4096 * 2 + 8 : 4096 * 2 + 40] = b"\xff" * 32  # one table page's cell pointers
+    store.write_bytes(bytes(data))
+
+    trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
+
+    (unreadable, missing) = trajectory.extra["orbit"]["parse_issues"]
+    assert unreadable["reason"] == "native_store_unreadable"
+    assert unreadable["detail"].startswith("quick_check: ")
+    assert missing["reason"] == "native_session_unavailable"
+
+
+def test_openclaw_reports_a_store_it_cannot_read(tmp_path: Path) -> None:
+    store = tmp_path / OPENCLAW_STORE
+    store.parent.mkdir(parents=True)
+    store.write_bytes(b"not a database")
+
+    trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
+
+    reasons = [issue["reason"] for issue in trajectory.extra["orbit"]["parse_issues"]]
+    assert reasons == ["native_store_unreadable", "native_session_unavailable"]
 
 
 def openclaw_entry(second: int | None, role: str, **message: object) -> dict[str, object]:
@@ -2656,8 +2728,9 @@ def test_openclaw_steps_keep_entry_times_and_each_call_its_usage_and_response(
     tmp_path: Path,
 ) -> None:
     text = [{"type": "text", "text": "done"}]
-    write_jsonl(
-        tmp_path / OPENCLAW_SESSIONS / "session.jsonl",
+    openclaw_session(
+        tmp_path,
+        "session",
         [
             openclaw_entry(1, "user", content="Use the task MCP."),
             openclaw_entry(
@@ -2733,8 +2806,9 @@ def test_openclaw_reads_a_call_s_usage_only_when_it_holds_its_counts(
     reply = openclaw_entry(
         2, "assistant", content=[{"type": "text", "text": "done"}], usage=usage, responseId="r1"
     )
-    write_jsonl(
-        tmp_path / OPENCLAW_SESSIONS / "session.jsonl",
+    openclaw_session(
+        tmp_path,
+        "session",
         [openclaw_entry(1, "user", content="Use the task MCP."), {**reply, "id": "entry-2"}],
     )
 
@@ -2753,9 +2827,8 @@ def test_openclaw_reads_a_call_s_usage_only_when_it_holds_its_counts(
 
 
 def test_openclaw_subagent_steps_keep_their_times_usage_and_responses(tmp_path: Path) -> None:
-    run = openclaw_subagent_run(tmp_path)
-    write_jsonl(
-        tmp_path / OPENCLAW_SESSIONS / "child.jsonl",
+    run = openclaw_subagent_run(
+        tmp_path,
         [
             openclaw_entry(1, "user", content="[Subagent Task] Write the marker."),
             openclaw_entry(
@@ -2897,7 +2970,6 @@ SESSION_FILES = {
     "claude-code": f".claude-config/projects/project/{NATIVE_ID}.jsonl",
     "codex-cli": f".codex-orbit/sessions/2026/rollout-2026-{NATIVE_ID}.jsonl",
     "grok-build": f".grok-orbit/sessions/{NATIVE_ID}/updates.jsonl",
-    "openclaw-cli": f".openclaw-orbit/agents/main/sessions/{NATIVE_ID}.jsonl",
 }
 
 
@@ -2921,9 +2993,16 @@ async def test_resume_sends_new_input_or_an_explicit_continue_and_records_each_p
         monkeypatch.setattr("uuid.uuid4", lambda: NATIVE_ID)
     first = await harness.launch("first", sandbox, session(), timeout_sec=60)
     assert first.continuation is not None
-    sandbox.files[f"/home/agent/{SESSION_FILES[harness.name]}"] = b"{}\n"
+    if harness.name in SESSION_FILES:
+        sandbox.files[f"/home/agent/{SESSION_FILES[harness.name]}"] = b"{}\n"
     await harness.resume("second", first.continuation, sandbox, session(), timeout_sec=60)
     await harness.resume(None, first.continuation, sandbox, session(), timeout_sec=60)
+    if isinstance(harness, OpenClawCliHarness):
+        # No file is one session's: before each resume, the store is asked for the session.
+        asked = [argv for argv in sandbox.commands if argv[0] == guestd.AGENT_PYTHON["linux"]]
+        assert [[*argv[:3], argv[4], *argv[6:]] for argv in asked] == 2 * [
+            [guestd.AGENT_PYTHON["linux"], "-I", "-c", f"/home/agent/{OPENCLAW_STORE}", NATIVE_ID]
+        ]
     records = [
         json.loads(line)
         for line in sandbox.files["/home/agent/.orbit-harness/invocations.jsonl"].splitlines()
@@ -2933,12 +3012,8 @@ async def test_resume_sends_new_input_or_an_explicit_continue_and_records_each_p
     assert sandbox.files["/home/agent/.orbit-harness/prompt.md"] == CONTINUE_PROMPT.encode()
 
 
-@pytest.mark.parametrize(
-    "harness", [ClaudeCodeHarness(), CodexCliHarness(), GrokBuildHarness(), OpenClawCliHarness()]
-)
+@pytest.mark.parametrize("harness", [ClaudeCodeHarness(), CodexCliHarness(), GrokBuildHarness()])
 def test_session_files_match_one_exact_native_id(harness) -> None:
-    from pathlib import PurePosixPath
-
     path = PurePosixPath(SESSION_FILES[harness.name])
     assert harness.is_session_file(path, NATIVE_ID)
     assert not harness.is_session_file(path, NATIVE_ID[1:])
@@ -2956,6 +3031,33 @@ async def test_resume_requires_the_exact_native_session_in_the_sandbox() -> None
     sandbox.files[f"/home/agent/.codex-orbit/sessions/rollout-{NATIVE_ID}.jsonl.bak"] = b""
     with pytest.raises(NativeContinuationError, match="absent"):
         await harness.resume("second", first.continuation, sandbox, session(), timeout_sec=60)
+
+
+async def test_openclaw_resume_asks_its_store_for_the_exact_session(tmp_path: Path) -> None:
+    """No file is one session's, so the store in the Sandbox answers, on the framework's Python."""
+    openclaw_session(tmp_path, NATIVE_ID, [{"type": "message"}])
+
+    class StoreSandbox(FakeSandbox):
+        async def exec(self, argv, **kwargs):  # type: ignore[no-untyped-def]
+            if argv[0] != guestd.AGENT_PYTHON["linux"]:
+                return await super().exec(argv, **kwargs)
+            self.commands.append(list(argv))
+            store = tmp_path / PurePosixPath(argv[4]).relative_to("/home/agent")
+            ran = subprocess.run(
+                [sys.executable, *argv[1:4], str(store), *argv[5:]],
+                capture_output=True,
+                check=False,
+            )
+            return ExecResult(exit_code=ran.returncode)
+
+    harness = OpenClawCliHarness()
+    sandbox = StoreSandbox()
+    assert not harness.is_session_file(PurePosixPath(OPENCLAW_STORE), NATIVE_ID)
+    assert await harness._session_exists(sandbox, session(), NATIVE_ID)  # type: ignore[arg-type]
+    assert not await harness._session_exists(sandbox, session(), NATIVE_ID[:-1])  # type: ignore[arg-type]
+    argv = sandbox.commands[-1]
+    assert argv[1:3] == ["-I", "-c"]
+    assert (argv[4], argv[6:]) == (f"/home/agent/{OPENCLAW_STORE}", [NATIVE_ID[:-1]])
 
 
 INSTALLED_BYTES = b"#!/bin/sh\necho 'fixture 2.0.0'\n"

@@ -21,7 +21,7 @@ pytestmark = [pytest.mark.needs_docker, pytest.mark.needs_llm, LIVE]
 CASES = (
     ("grok-build", MODELS["xai"], "0.2.112"),
     ("codex-cli", MODELS["openai"], "0.146.0"),
-    ("openclaw-cli", MODELS["openai"], "2026.7.1"),
+    ("openclaw-cli", MODELS["openai"], "2026.11.11"),
 )
 
 

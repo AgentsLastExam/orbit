@@ -47,7 +47,7 @@ from orbit.core.sandbox import Identity, Sandbox
 from orbit.core.taskspec import OperatingSystem, SseMcpServer
 from orbit.core.trajectory import AtifMetrics
 from orbit.run.harnesses import _install
-from orbit.run.harnesses._agent import agent_home, agent_path, bash_command
+from orbit.run.harnesses._agent import agent_home, agent_path, agent_python, bash_command
 from orbit.run.harnesses._diagnostics import failure_detail
 from orbit.run.recording import Redactor
 from orbit.run.subscription import classify_subscription_error
@@ -704,6 +704,30 @@ def call_metrics(prompt: int, completion: int, cached: int) -> AtifMetrics | Non
     if not (prompt or completion):
         return None
     return AtifMetrics(prompt_tokens=prompt, completion_tokens=completion, cached_tokens=cached)
+
+
+_STORE_QUERY = (
+    "import pathlib, sqlite3, sys\n"
+    "uri = pathlib.Path(sys.argv[1]).as_uri() + '?mode=ro'\n"
+    "row = sqlite3.connect(uri, uri=True).execute(sys.argv[2], sys.argv[3:]).fetchone()\n"
+    "sys.exit(0 if row else 1)\n"
+)
+
+
+async def guest_store_has(
+    sandbox: Sandbox, session: HarnessSession, store: str, query: str, *parameters: str
+) -> bool:
+    """Whether a native SQLite store in the Sandbox answers ``query`` with a row.
+
+    Asked as the agent with the framework's Python, isolated from the agent's environment
+    and working directory, which hold files the agent wrote.
+    """
+    result = await sandbox.exec(
+        [agent_python(session.os), "-I", "-c", _STORE_QUERY, store, query, *parameters],
+        timeout_sec=60,
+        identity=Identity.AGENT,
+    )
+    return result.ok
 
 
 @contextmanager
