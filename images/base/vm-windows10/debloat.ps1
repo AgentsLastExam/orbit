@@ -99,7 +99,7 @@ Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
     $_.TaskName -match $vendorPattern -or $_.TaskPath -match $vendorPattern
 } | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
 Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
-    $_.TaskName -in "AutoShutdown-agenthle", "CuaServer-agenthle" -or
+    $_.TaskName -match "^(AutoShutdown|CuaServer)-" -or
     ($_.Actions | Where-Object {
         "$($_.Execute) $($_.Arguments)" -match "Users\\[^\\]+\\scripts|start_server\.vbs"
     })
