@@ -579,11 +579,11 @@ class FakeDocker:
 
 
 class FakeRegistryApi:
-    def __init__(self, existing: bool = False) -> None:
+    def __init__(self, existing: list[dict[str, Any]] | None = None) -> None:
         self.created: list[dict[str, Any]] = []
         self.updated: list[dict[str, Any]] = []
         self.minted = 0
-        self.existing = existing
+        self.existing = existing or []
 
     async def registry_push_access(self) -> dict[str, str]:
         self.minted += 1
@@ -596,7 +596,7 @@ class FakeRegistryApi:
         }
 
     async def registries(self) -> list[dict[str, Any]]:
-        return [{"id": "reg-1", "name": "orbit-transient"}] if self.existing else []
+        return self.existing
 
     async def create_registry(self, body: dict[str, Any]) -> dict[str, Any]:
         self.created.append(body)
@@ -643,13 +643,32 @@ async def test_a_published_image_is_not_pushed_again_until_it_is_lost(docker: Fa
 async def test_the_organization_registry_entry_is_updated_not_duplicated(
     docker: FakeDocker,
 ) -> None:
-    api = FakeRegistryApi(existing=True)
+    api = FakeRegistryApi([{"id": "reg-1", "name": "orbit-transient", "url": "cr.example.io"}])
     publisher = ImagePublisher(api)  # type: ignore[arg-type]
     await publisher.publish(DIGEST)
     assert api.created == [] and api.updated[0]["id"] == "reg-1"
     await publisher.refresh_access()
     await publisher.publish(DIGEST, force=True)
     assert api.minted == 2 and len(api.updated) == 2  # new credentials, same entry
+
+
+async def test_the_older_entry_daytona_pulls_with_is_refreshed_and_no_other(
+    docker: FakeDocker,
+) -> None:
+    """Daytona pulls with the oldest entry for a registry: the engine's from before its rename."""
+    api = FakeRegistryApi(
+        [
+            {"id": "reg-1", "name": "ale-transient", "url": "cr.example.io"},
+            {"id": "reg-2", "name": "another-tool", "url": "cr.example.io"},
+            {"id": "reg-3", "name": "orbit-transient", "url": "cr.example.io"},
+        ]
+    )
+    await ImagePublisher(api).publish(DIGEST)  # type: ignore[arg-type]
+    assert api.created == []
+    assert sorted((entry["id"], entry["name"], entry["username"]) for entry in api.updated) == [
+        ("reg-1", "ale-transient", "robot-1"),
+        ("reg-3", "orbit-transient", "robot-1"),
+    ]
 
 
 async def test_credentials_are_reused_while_they_last(docker: FakeDocker) -> None:

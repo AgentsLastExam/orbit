@@ -169,3 +169,31 @@ other Provider's sandbox does, and Grok's build, which the Host decompresses, is
 **Decision.** Downloading in the sandbox, though a program of many small npm packages
 installs a few seconds slower: its cost is the registry's and stays per sandbox, while an
 upload's grows with every episode the Host runs at once.
+
+## Daytona pulls with the oldest registry entry for a URL
+
+**Problem.** From 2026-11-29 every Daytona sandbox failed to build with `401 Unauthorized`
+on the manifest of the image Orbit had pushed, though the Provider wrote fresh credentials
+into `orbit-transient` at every push.
+
+**Context.** Measured on Daytona's `us` region (November 2026):
+- The organization held two entries for `cr.app.daytona.io` with the same project:
+  `orbit-transient`, and the older `ale-transient`, which the engine wrote under its name
+  before the rename to Orbit. The failures began 28 hours after `ale-transient` was last
+  written and ended once it was written again.
+- With a wrong password in `orbit-transient` when Daytona dispatched the build, an image no
+  runner had pulled built and started: the build pulled with the other entry.
+- Daytona's source, public up to v0.190.0, gives a Dockerfile build every organization
+  registry, newest first, and its runner keys their credentials by URL, so a pull uses the
+  oldest entry's; neither an entry's name nor its project counts.
+- Each push access is a new account, and minting another revokes none. The registry gives
+  any credentials, or none, a token, so a refused pull reads `401` on the manifest whatever
+  was wrong.
+
+**Solution.** `_register` in [image.py](image.py) keeps `orbit-transient` current and
+creates it when it is missing, and keeps `ale-transient` current too, by name, while it
+exists. It writes into no other entry.
+
+**Decision.** Orbit refreshes `ale-transient` until that entry is gone: it is the older
+entry, written by the engine before the rename, and Daytona pulls with it. This is the one
+piece of compatibility with that engine.

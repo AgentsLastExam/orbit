@@ -222,17 +222,17 @@ class ImagePublisher:
     async def _register(self, access: dict[str, str]) -> None:
         """Make Daytona's builder able to pull what was pushed with these credentials."""
         body = {
-            "name": REGISTRY_ENTRY,
             "url": access["registryUrl"],
             "username": access["username"],
             "password": access["secret"],
             "project": access["project"],
         }
-        for entry in await self._api.registries():
-            if entry.get("name") == REGISTRY_ENTRY:
-                await self._api.update_registry(entry["id"], body)
-                return
-        await self._api.create_registry(body)
+        entries = {entry.get("name"): entry["id"] for entry in await self._api.registries()}
+        for name in (REGISTRY_ENTRY, "ale-transient"):  # the older entry; see AGENTS.md
+            if name in entries:
+                await self._api.update_registry(entries[name], {"name": name, **body})
+        if REGISTRY_ENTRY not in entries:
+            await self._api.create_registry({"name": REGISTRY_ENTRY, **body})
 
     # --- records ---------------------------------------------------------------
 
