@@ -160,8 +160,9 @@ class MemoryExhaustedError(ResourceExhaustedError):
 
 
 class StorageExhaustedError(ResourceExhaustedError):
-    """It wrote past the ``storage_mb`` its Task declares, which a Provider that measures
-    what a Sandbox writes, rather than giving it a disk of that size, ends it for."""
+    """Its disk is full, which Orbit found when its own write to the Sandbox failed; or it
+    wrote past the ``storage_mb`` its Task declares, which a Provider that measures what a
+    Sandbox writes, rather than giving it a disk of that size, ends it for."""
 
 
 class SubscriptionProfileError(EnvironmentError_):

@@ -22,8 +22,14 @@ from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Protocol
 
-from orbit.core.errors import GuestUnreachableError, OutputStreamError, ProviderStartError
+from orbit.core.errors import (
+    GuestUnreachableError,
+    OutputStreamError,
+    ProviderStartError,
+    StorageExhaustedError,
+)
 from orbit.core.sandbox import ExecOutputSink, SandboxFile
+from orbit.run.guestd.protocol import ERR_NO_SPACE
 from orbit.run.process import end
 
 __all__ = ["GuestClient", "StdioTransport", "TcpTransport", "Transport"]
@@ -292,9 +298,11 @@ class GuestClient:
                         ) from callback_error
                     return message.get("data") or {}, events
                 error = message.get("error") or {}
-                raise GuestUnreachableError(
-                    f"guest operation {op!r} failed [{error.get('code')}]: {error.get('message')}"
-                )
+                code, why = error.get("code"), error.get("message")
+                failed = f"guest operation {op!r} failed [{code}]: {why}"
+                if code == ERR_NO_SPACE:
+                    raise StorageExhaustedError(f"the Sandbox's disk is full: {failed}")
+                raise GuestUnreachableError(failed)
 
     async def _send(self, data: bytes) -> None:
         """Send ``data``, or raise what the transport says of the guest it lost."""

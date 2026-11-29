@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import errno
 import hashlib
 import hmac
 import io
@@ -47,6 +48,7 @@ from protocol import (
     CHUNK_BYTES,
     ERR_BAD_REQUEST,
     ERR_INTERNAL,
+    ERR_NO_SPACE,
     ERR_NOT_FOUND,
     ERR_PERMISSION,
     ERR_UNAUTHORIZED,
@@ -67,6 +69,11 @@ GUESTD_VERSION = "0.1.2"
 #: saved as an image carries no token forward. Windows keeps it in memory only, because
 #: its image builder saves a running guest's disk.
 DEFAULT_TOKEN_FILE = None if os.name == "nt" else Path("/run/orbit/guestd-token")
+
+
+#: The errors of a write that found the disk full: ENOSPC, and EDQUOT where a quota limits
+#: it. Windows' "disk full" errors come as ENOSPC too.
+_NO_SPACE = frozenset({errno.ENOSPC, errno.EDQUOT})
 
 
 class _Desync(Exception):
@@ -872,7 +879,12 @@ def _copy(reader: BinaryIO, size: int, sink: int | None, *, splice: bool = False
 
 
 def _os_failure(exc: OSError, entry: str = "") -> ProtocolError:
-    code = ERR_PERMISSION if isinstance(exc, PermissionError) else ERR_INTERNAL
+    if isinstance(exc, PermissionError):
+        code = ERR_PERMISSION
+    elif exc.errno in _NO_SPACE:
+        code = ERR_NO_SPACE
+    else:
+        code = ERR_INTERNAL
     return ProtocolError(code, f"{entry + ': ' if entry else ''}{exc.strerror or exc}")
 
 
@@ -1228,6 +1240,9 @@ def serve_stream(
             return
         except ProtocolError as exc:
             emit(err(req_id, exc.code, exc.message))
+        except OSError as exc:
+            code = ERR_NO_SPACE if exc.errno in _NO_SPACE else ERR_INTERNAL
+            emit(err(req_id, code, f"{type(exc).__name__}: {exc}"))
         except Exception as exc:  # keep the session alive; one bad request is not fatal
             emit(err(req_id, ERR_INTERNAL, f"{type(exc).__name__}: {exc}"))
 

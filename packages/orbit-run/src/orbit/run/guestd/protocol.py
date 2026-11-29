@@ -30,6 +30,8 @@ ERR_TIMEOUT = "timeout"
 ERR_UNSUPPORTED = "unsupported"
 ERR_INTERNAL = "internal"
 ERR_UNAUTHORIZED = "unauthorized"
+#: The Sandbox's disk is full: a write failed with ENOSPC, or EDQUOT where a quota holds it.
+ERR_NO_SPACE = "no_space"
 
 
 class ProtocolError(Exception):
