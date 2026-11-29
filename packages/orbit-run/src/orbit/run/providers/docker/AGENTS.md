@@ -595,6 +595,83 @@ alone, and the Sandbox answered, with the shareable namespace and the private on
   twice as much through it, charged to the container as before; its semaphores need patch
   0015.
 
+## A runc Sandbox counted the Host's CPUs
+
+**Problem.** A runc Sandbox's `--cpus` is a CFS quota, which leaves every count of CPUs a
+program reads at the Host's. In Sandboxes of 4 CPUs on a shared 128-CPU Host, PyTorch's
+default of 64 threads ran a small training 58 times slower than 4 threads, and a Task's
+default process pool would have started 128 workers in 15 GB (November 2026).
+
+**Context.** Programs count CPUs from one of four sources. The quota reaches only the
+cgroup's, which Go from 1.25, libuv (Node's `os.availableParallelism()`), Java and Rust
+read. The affinity mask is read by `nproc`, OpenMP and so PyTorch and OpenBLAS, Python
+3.13's `os.process_cpu_count()` and its pools, and Go before 1.25; the kernel's list of
+online CPUs by glibc's online count, so Python's `os.cpu_count()` before 3.13 and
+`multiprocessing`, and by hwloc; `/proc/cpuinfo` and `/proc/stat` by scripts and Node's
+`os.cpus()`. A `--cpuset-cpus` of 4 made the mask's readers count 4 and left the online
+list's at 128 (Docker 26.1.5, Linux 6.12, Python 3.12 and 3.13, PyTorch 2.15 for CPU).
+gVisor counted 4 everywhere, and a Kata VM of 4 its 5 vCPUs.
+
+**Solution.** The variables OpenMP, Python and Go read before the mask, on every runtime,
+and under runc an online list of the Sandbox's own over the kernel's ([cpus](cpus.py),
+[README](../README.md#docker-cpu-count)).
+
+Pinning was measured against the quota: a Sandbox of 4 CPUs ran the same work as 4
+independent threads, as 1000 OpenMP regions of 4 threads, and as PyTorch matrix products on
+4 threads, in seconds. On a Host of 128 CPUs (two sockets of 32 cores of two threads, Docker
+26.1.5), beside other work started for it, the cpuset four CPUs of four cores, medians of
+three:
+
+| Other work on the Host | Threads: quota; cpuset | OpenMP: quota; cpuset | PyTorch: quota; cpuset |
+|---|---|---|---|
+| None (load about 8) | 4.74; 4.77 | 4.78; 4.82 | 4.61; 4.45 |
+| 64 busy threads, unpinned | 4.77; 6.36 | 4.81; 4.81 | 6.04; 6.03 |
+| 128, unpinned | 4.82; 5.14 | 5.14; 18.35 | 6.95; 25.01 |
+| 192, unpinned | 5.10; 5.30 | 6.08; 25.83 | 7.23; 36.38 |
+| 4 pinned to the cpuset's CPUs | 4.75; 11.80 | 4.80; 19.44 | 4.56; 29.40 |
+| 4 pinned to their other threads | 4.75; 4.74 | 4.77; 4.76 | 4.44; 5.94 |
+
+On a shared Host of 112 CPUs (two sockets of 28 cores of two threads, Docker 29.1.3) under
+its own load of 43 to 80 from other users, the cpuset either on the first free cores or on
+the idlest CPUs, sampled just before; medians, with the slowest:
+
+| | Quota | First cores | Idlest CPUs |
+|---|---|---|---|
+| One Sandbox, 8 runs: threads | 4.83 (5.00) | 5.61 (7.12) | 4.86 (6.66) |
+| OpenMP | 4.90 (5.54) | 5.11 (7.53) | 4.94 (5.74) |
+| PyTorch | 5.56 (6.01) | 8.73 (11.66) | 7.41 (8.62) |
+| 8 Sandboxes at once on disjoint CPUs, the slowest of 5 runs: OpenMP | 5.49 (5.55) | 10.56 (11.39) | 9.88 (14.80) |
+| PyTorch | 9.44 (10.22) | 16.99 (18.06) | 18.39 (21.07) |
+
+**Decisions.**
+- Never pinned, not even to CPUs no other Sandbox holds: a pinned thread cannot leave a CPU
+  other work comes to, so work that waits on its slowest thread ran up to five times slower
+  on a busy Host, and nothing Orbit chooses at start knows the load to come. The affinity
+  mask, which only pinning narrows, stays the Host's.
+- Only the online list, not `/proc/cpuinfo` or `/proc/stat`: `/proc/stat`'s times are live,
+  and `top` and `ps` read them, and LLVM's OpenMP builds its topology from `/proc/cpuinfo`;
+  few defaults count either. Nor LXCFS, a FUSE daemon root runs on the Host.
+- The list names CPUs `0` to `cpus - 1` though the Sandbox runs on any. In glibc,
+  libstdc++, GNU and LLVM OpenMP, jemalloc, tcmalloc, Go, libuv, oneTBB, OpenBLAS,
+  PyTorch's cpuinfo, folly, Abseil, Rust, HotSpot and CPython, read in November 2026,
+  nothing indexed by the CPU a thread runs on is sized by the online count. libgomp, LLVM's
+  and Intel's OpenMP, jemalloc, tcmalloc, PyTorch, NumPy and a process pool ran on CPUs 100
+  to 127 of a Sandbox that listed 4; jemalloc's opt-in per-CPU arenas turned themselves off
+  with a warning.
+- The variables go in the container's environment on every start rather than in an image:
+  a snapshot commits them, and a Sandbox of another size booted from it must count its own.
+  They replace an image's own values, and the Task's `[environment].env` applies on top of
+  them to the commands it runs, as on every command, with no rule of Orbit's between them.
+  `GOMAXPROCS` because Go 1.24 set it to 128; Go 1.25 reads the quota itself.
+- One rule for every runtime: the variables on every Sandbox, the list only where the
+  Sandbox sees the Host's online CPUs. Under gVisor they name what its kernel counts; under
+  Kata they hold OpenMP and Python 3.13 to `cpus` where the VM has a vCPU more.
+- The list's directory is readable by anyone: it is the first entry of Orbit's cache the
+  Docker daemon itself reads, which a root daemon on a root-squashed share reads as nobody.
+- `sudo` resets the environment, so a process it starts counts OpenMP's and Python 3.13's
+  threads by the mask; the list holds for it. sudo's rule stays Orbit's grant of elevation
+  alone.
+
 ## guestd's replies under gVisor
 
 **Problem.** A screenshot of 1.1 MB never arrived from a gVisor sandbox whose image set
