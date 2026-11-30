@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -101,8 +103,23 @@ fi
 """
 
 
+def _buildx_reports_base_materials() -> bool:
+    """Whether Buildx writes a build's provenance, and with it the base the build read, into
+    its metadata file, as it does from 0.14."""
+    fields = subprocess.run(
+        ["docker", "buildx", "version"], capture_output=True, text=True, check=False
+    ).stdout.split()
+    version = re.match(r"v?(\d+)\.(\d+)", fields[1]) if len(fields) > 1 else None
+    return version is not None and (int(version[1]), int(version[2])) >= (0, 14)
+
+
 @pytest.mark.asyncio
-async def test_a_harbor_task_runs_as_it_is_as_root(tmp_path: Path) -> None:
+async def test_a_harbor_task_runs_as_it_is_as_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A Task that names none is named by its repository; keep this one outside any, wherever
+    # pytest puts its temporary directories.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
     task = write_task(
         tmp_path / "hello-harbor",
         config={"schema_version": None, "task": None, "agent": {"user": None}},
@@ -118,8 +135,11 @@ async def test_a_harbor_task_runs_as_it_is_as_root(tmp_path: Path) -> None:
     assert (lock.task.name, lock.task.harbor) == ("local/hello-harbor", True)
     assert len(lock.task.warnings) == 3
     assert (lock.sandbox.user, lock.sandbox.sudo) == ("root", True)
-    # The base the build got for its moving FROM, by digest.
-    assert any(item.startswith("pkg:docker/debian@latest") for item in lock.image.base_materials)
+    # The base the build got for its moving FROM, by digest, where Buildx reports it.
+    if _buildx_reports_base_materials():
+        assert any(
+            item.startswith("pkg:docker/debian@latest") for item in lock.image.base_materials
+        )
 
 
 @pytest.mark.asyncio

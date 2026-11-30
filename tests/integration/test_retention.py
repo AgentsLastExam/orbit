@@ -140,7 +140,12 @@ def context(root: Path, policy: LoggingPolicy, run: AgentRun | None):
         session=SimpleNamespace(model="model", token="episode-token"),
         secrets=("episode-token",),
         agent_version="1",
-        spec=SimpleNamespace(instruction="instruction", validation_visible=False),
+        spec=SimpleNamespace(
+            instruction="instruction",
+            validation_visible=False,
+            timeouts=SimpleNamespace(agent=1800),
+        ),
+        resource_allocation=None,
         agent_run=run,
         logging_policy=policy,
         trajectory_written=False,
