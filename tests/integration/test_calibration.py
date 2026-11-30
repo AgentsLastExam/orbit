@@ -13,9 +13,11 @@ pytestmark = [pytest.mark.integration, pytest.mark.needs_docker]
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("concurrency", [1, 3])
 async def test_calibration_checks_every_case_against_its_expectation(
     tmp_path: Path,
     write_repo: Callable[..., Path],
+    concurrency: int,
 ) -> None:
     root = tmp_path / "repo"
     task = write_repo(
@@ -58,7 +60,8 @@ async def test_calibration_checks_every_case_against_its_expectation(
     (task / "calibration" / "start-state").mkdir()
     (task / "calibration" / "start-state" / "solve.sh").write_text("true\n")
 
-    assert await _calibrate(str(root), RunConfig(), tmp_path / "runs") == 2
+    settings = RunConfig(concurrency=concurrency)
+    assert await _calibrate(str(root), settings, tmp_path / "runs") == 2
 
     path = next((tmp_path / "runs").glob("calibrate-*/calibration.json"))
     (observed,) = json.loads(path.read_text())["tasks"]

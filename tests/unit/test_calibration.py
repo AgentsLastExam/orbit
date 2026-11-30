@@ -6,7 +6,9 @@ import asyncio
 import json
 import re
 import shutil
+import sqlite3
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
@@ -365,21 +367,29 @@ async def _calibrate(
     outcomes: Mapping[str, Outcome],
     *,
     retries: int = 0,
-) -> tuple[int, dict[str, Any], list[str], list[str]]:
-    """Calibrate a scaffolded Task declaring ``entries`` with faked episodes.
+    concurrency: int = 1,
+    durations: Mapping[str, float] | None = None,
+    names: tuple[str, ...] = ("demo",),
+) -> tuple[int, list[dict[str, Any]], list[str], list[str], int]:
+    """Calibrate a collection of scaffolded Tasks, one for each of ``names``, each declaring
+    ``entries``, with faked episodes.
 
-    Each case's episode ends as ``outcomes`` says, by default with full marks; a verifier's
-    result is stored rounded, as the engine stores it. Returns the exit code, the Task's
-    calibration record, the console lines and the cases each episode ran, in order.
+    Each case's episode lasts as ``durations`` says, by default no time, and ends as
+    ``outcomes`` says, by default with full marks; a verifier's result is stored rounded, as
+    the engine stores it. Returns the exit code, the Tasks' calibration records, the console
+    lines, the cases each episode ran in the order they started, and the most episodes that
+    ran at once.
     """
     task_cli = import_module("orbit.run.cli.tasks")
-    task = scaffold_task(tmp_path / "demo")
-    if entries:
-        edit_task_config(task, {"calibration": entries})
-    for entry in entries:
-        if entry["name"] != "solution":
-            _with_case(task, entry["name"])
+    for name in names:
+        task = scaffold_task(tmp_path / "tasks" / name)
+        if entries:
+            edit_task_config(task, {"calibration": entries})
+        for entry in entries:
+            if entry["name"] != "solution":
+                _with_case(task, entry["name"])
     ran: list[str] = []
+    running = peak = 0
     lock = make_lock()
 
     async def prepare(tasks, _providers, _continued=None):  # type: ignore[no-untyped-def]
@@ -395,10 +405,17 @@ async def _calibrate(
         return ()
 
     async def execute(_task, protocol, _providers, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal running, peak
         harness = protocol.harness
         assert isinstance(harness, OracleHarness) and protocol.agent_enabled
         case = harness.case
         ran.append(case)
+        running += 1
+        peak = max(peak, running)
+        try:
+            await asyncio.sleep((durations or {}).get(case, 0))
+        finally:
+            running -= 1
         episode_id = kwargs["episode_id"]
         directory = kwargs["run_dir"] / episode_id
         directory.mkdir(parents=True, exist_ok=True)
@@ -433,13 +450,14 @@ async def _calibrate(
     monkeypatch.setattr(task_cli, "_prepare_images", prepare)
     monkeypatch.setattr(task_cli, "run_episode", execute)
     code = await task_cli._calibrate(
-        str(task), RunConfig(episode_retries=retries), tmp_path / "runs"
+        str(tmp_path / "tasks"),
+        RunConfig(episode_retries=retries, concurrency=concurrency),
+        tmp_path / "runs",
     )
     (path,) = (tmp_path / "runs").glob("calibrate-*/calibration.json")
     record = json.loads(path.read_text())
     jsonschema.validate(record, SCHEMA)
-    (observed,) = record["tasks"]
-    return code, observed, capsys.readouterr().out.splitlines(), ran
+    return code, record["tasks"], capsys.readouterr().out.splitlines(), ran, peak
 
 
 def _by_name(observed: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -450,7 +468,7 @@ def _by_name(observed: dict[str, Any]) -> dict[str, dict[str, Any]]:
 async def test_calibrate_runs_the_solution_then_each_case_in_file_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    code, observed, output, ran = await _calibrate(
+    code, (observed,), output, ran, peak = await _calibrate(
         tmp_path,
         monkeypatch,
         capsys,
@@ -468,9 +486,11 @@ async def test_calibrate_runs_the_solution_then_each_case_in_file_order(
         retries=1,
     )
     assert code == 2
-    # Every case is an oracle run of its own directory, the solution first wherever its entry
-    # stands, and a completed case outside its expectation is not retried.
+    # Every case is an oracle run of its own directory, one at a time by default, the
+    # solution first wherever its entry stands, and a completed case outside its expectation
+    # is not retried.
     assert ran == ["solution", "hardcoded-output", "partial", "start-state"]
+    assert peak == 1
     assert observed["name"] == "agentslastexam/demo"
     assert observed["passed"] is False
     cases = _by_name(observed)
@@ -494,10 +514,147 @@ async def test_calibrate_runs_the_solution_then_each_case_in_file_order(
 
 
 @pytest.mark.asyncio
+async def test_calibrate_runs_up_to_its_concurrency_and_records_cases_in_file_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entries = [{"name": name, "expect": {"reward": 1}} for name in ("slow", "quick", "broken")]
+    entries.append({"name": "last", "expect": {"reward": 1}})
+    durations = {"solution": 0.6, "slow": 0.3}
+
+    def results(observed: dict[str, Any]) -> list[tuple[object, ...]]:
+        return [
+            (case["name"], case["passed"], case["observed"], case["failures"])
+            for case in observed["cases"]
+        ]
+
+    runs = {
+        concurrency: await _calibrate(
+            tmp_path / str(concurrency),
+            monkeypatch,
+            capsys,
+            entries,
+            {"broken": Status.ENV_ERROR},
+            concurrency=concurrency,
+            durations=durations,
+        )
+        for concurrency in (1, 3)
+    }
+    code, (observed,), output, ran, peak = runs[3]
+    # Three cases run at once and start in file order; each line is printed as its case
+    # ends, and calibration.json keeps file order and one case's failure to itself.
+    assert peak == 3
+    assert ran == ["solution", "slow", "quick", "broken", "last"]
+    assert [case["name"] for case in observed["cases"]] == ran
+    assert [line.split()[2].rstrip(":") for line in output[:5]] == [
+        "quick",
+        "broken",
+        "last",
+        "slow",
+        "solution",
+    ]
+    assert output[5] == "FAIL  agentslastexam/demo: 4/5 cases as expected"
+    sequential = runs[1]
+    assert sequential[3] == ran and sequential[4] == 1
+    assert (code, results(observed)) == (sequential[0], results(sequential[1][0]))
+
+
+@pytest.mark.asyncio
+async def test_one_concurrency_bounds_the_cases_of_every_task_calibrated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, observed, output, ran, peak = await _calibrate(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        [{"name": "a", "expect": {"reward": 1}}],
+        {},
+        concurrency=3,
+        durations={"solution": 0.3},
+        names=("one", "two"),
+    )
+    assert code == 0
+    # Both Tasks' solutions and the first Task's other case fill the three slots, and the
+    # second Task's other case starts once one is free; each Task is recorded in its order.
+    assert (peak, ran) == (3, ["solution", "a", "solution", "a"])
+    assert [(task["name"], [case["name"] for case in task["cases"]]) for task in observed] == [
+        ("agentslastexam/one", ["solution", "a"]),
+        ("agentslastexam/two", ["solution", "a"]),
+    ]
+    assert [line for line in output if line.endswith("as expected")] == [
+        "ok    agentslastexam/one: 2/2 cases as expected",
+        "ok    agentslastexam/two: 2/2 cases as expected",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrency", [1, 2])
+@pytest.mark.parametrize("stop", ["cancel", "error"])
+async def test_a_stopped_calibration_starts_no_case_that_was_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, concurrency: int, stop: str
+) -> None:
+    """Calibration stops when it is cancelled, or when the solution's episode raises an error
+    no case records; either way every case that holds a slot ends with it, and none frees
+    one for a case still waiting."""
+    task_cli = import_module("orbit.run.cli.tasks")
+    task = scaffold_task(tmp_path / "demo")
+    edit_task_config(
+        task, {"calibration": [{"name": name, "expect": {"reward": 1}} for name in "abc"]}
+    )
+    for name in "abc":
+        _with_case(task, name)
+    ran: list[str] = []
+
+    async def prepare(tasks, _providers, _continued=None):  # type: ignore[no-untyped-def]
+        for item in tasks:
+            item.prepared_image = PreparedTaskImage(
+                kind=ImageKind.CONTAINER,
+                source="solver-local",
+                input_identity=DIGEST,
+                image_source_identity=DIGEST,
+                runtime_ref="orbit-task:fixture",
+                prepared_identity=DIGEST,
+            )
+        return ()
+
+    async def execute(_task, protocol, _providers, **_kwargs):  # type: ignore[no-untyped-def]
+        ran.append(protocol.harness.case)
+        if stop == "error" and protocol.harness.case == "solution":
+            while len(ran) < concurrency:
+                await asyncio.sleep(0)
+            raise RuntimeError("no case records this")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(task_cli, "_prepare_images", prepare)
+    monkeypatch.setattr(task_cli, "run_episode", execute)
+    calibration = asyncio.create_task(
+        task_cli._calibrate(str(task), RunConfig(concurrency=concurrency), tmp_path / "runs")
+    )
+    if stop == "cancel":
+        while len(ran) < concurrency:
+            await asyncio.sleep(0)
+        calibration.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await calibration
+    else:
+        with pytest.RaisesGroup(RuntimeError):
+            await calibration
+    started = ["solution", "a", "b", "c"][:concurrency]
+    assert ran == started
+    # Every case was queued before any held a slot, and marked running only once it did.
+    (database,) = (tmp_path / "runs").glob("calibrate-*/ledger.db")
+    with closing(sqlite3.connect(database)) as ledger:
+        rows = ledger.execute("SELECT episode_id, status FROM episodes").fetchall()
+    assert {
+        episode.removeprefix("agentslastexam.demo-").rpartition("-")[0]: status
+        for episode, status in rows
+    } == {case: "running" if case in started else "queued" for case in ("solution", *"abc")}
+
+
+@pytest.mark.asyncio
 async def test_a_case_whose_episode_fails_is_not_completed_and_the_rest_still_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    code, observed, _, ran = await _calibrate(
+    code, (observed,), _, ran, _ = await _calibrate(
         tmp_path,
         monkeypatch,
         capsys,
@@ -530,7 +687,7 @@ async def test_a_case_meets_its_expectation_by_the_stored_reward_and_the_results
         "text": ({"reward": 0.5, "label": 1}, {"reward": 0.5, "label": "fast"}),
         "boolean": ({"reward": 0.5, "flag": 1}, {"reward": 0.5, "flag": True}),
     }
-    code, observed, _, _ = await _calibrate(
+    code, (observed,), _, _, _ = await _calibrate(
         tmp_path,
         monkeypatch,
         capsys,
@@ -595,6 +752,27 @@ def test_calibrate_accepts_run_level_judge_config(
     assert observed["runs_dir"] == tmp_path / "runs"
 
 
+def test_calibrate_runs_one_case_at_a_time_unless_its_flag_says_otherwise(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """As for `orbit run`, the flag sets the concurrency: a run configuration that raises
+    `concurrency` leaves calibration at one case at a time."""
+    cli = import_module("orbit.run.cli.main")
+    config = tmp_path / "run.toml"
+    config.write_text("concurrency = 4\n")
+    seen: list[int] = []
+
+    async def fake_calibrate(_reference, settings, _runs_dir):  # type: ignore[no-untyped-def]
+        seen.append(settings.concurrency)
+        return 0
+
+    monkeypatch.setattr(cli, "_calibrate", fake_calibrate)
+    for flags in ([], ["--concurrency", "3"]):
+        result = CliRunner().invoke(app, ["calibrate", "task", "--config", str(config), *flags])
+        assert result.exit_code == 0, result.output
+    assert seen == [1, 3]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("policy", "expected"), [("host", True), ("none", False)])
 async def test_calibration_passes_artifact_policy_to_episodes(
@@ -631,7 +809,7 @@ async def test_calibration_passes_artifact_policy_to_episodes(
     monkeypatch.setattr(task_cli, "_prepare_images", fake_prepare)
     monkeypatch.setattr(task_cli, "run_episode", fake_episode)
     settings = RunConfig.model_validate({"seed": 42, "artifacts": {"collect": policy}})
-    with pytest.raises(EpisodeReached):
+    with pytest.RaisesGroup(EpisodeReached):
         await task_cli._calibrate(str(repository), settings, tmp_path / "runs")
 
 
@@ -702,7 +880,7 @@ async def test_an_oracle_run_gives_a_listed_task_its_egress_proxy(
     monkeypatch.setattr(task_cli, "_prepare_images", fake_prepare)
     monkeypatch.setattr(task_cli, "run_episode", fake_episode)
     if command == "calibrate":
-        with pytest.raises(EpisodeReached):
+        with pytest.RaisesGroup(EpisodeReached):
             await task_cli._calibrate(str(repository), RunConfig(), tmp_path / "runs")
     else:
         oracle = RunConfig.model_validate({"agent": {"name": "oracle"}})

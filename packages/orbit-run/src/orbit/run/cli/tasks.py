@@ -1154,10 +1154,77 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
         resources = EffectiveAgentResources()
         failures = 0
         observations: list[TaskCalibrationObservation] = []
+        # Cases are independent episodes in fresh Sandboxes, so as in `orbit run` only what
+        # the host can hold bounds how many run at once; they start in the order
+        # calibration.json lists them.
+        gate = asyncio.Semaphore(settings.concurrency)
+
+        async def calibrate_case(
+            task: ManifestTask,
+            case: CalibrationCase,
+            harness: OracleHarness,
+            episode_id: str,
+            inputs: ProvenanceInputs,
+        ) -> CaseCalibrationObservation:
+            async def execute() -> EpisodeResult:
+                return await run_episode(
+                    task,
+                    EpisodeProtocol(
+                        harness,
+                        max_steps=settings.agent.max_steps,
+                        timeouts=settings.timeouts,
+                        check_validation=task.validates,
+                    ),
+                    providers,
+                    run_dir=run_dir,
+                    episode_id=episode_id,
+                    seed=settings.seed,
+                    collect_artifacts=settings.artifacts.collect == "host",
+                    proxy_url=proxy.url if proxy is not None else "",
+                    session_registry=sessions,
+                    provenance=inputs,
+                    phase_callback=lambda phase: ledger.update_phase(episode_id, phase.value),
+                    logging_policy=settings.logging,
+                    gateway=gateway,
+                    gateway_url=gateway_url,
+                    verification_config=settings.verification,
+                    sandbox_retention=settings.sandbox_retention,
+                    desktop_resolution=settings.desktop_resolution,
+                    destroy_failed_sandboxes=settings.episode_retries > 0,
+                )
+
+            # Only a case that ends normally gives its slot back: one that raises keeps it, so
+            # no waiting case starts before the group cancels them all.
+            await gate.acquire()
+            ledger.mark_running(episode_id)
+            result = await run_episode_with_retries(
+                execute, retries=settings.episode_retries, on_retry=_report_retry
+            )
+            ledger.finish_episode(episode_id, result.record)
+            observed, case_failures = _calibration_check(case, result.verdict, result.run_dir)
+            validation = (
+                _validation_check(case, result.record, result.run_dir, task.validation_stage)
+                if task.validates
+                else None
+            )
+            observation = CaseCalibrationObservation(
+                name=case.name,
+                expect=case.expect,
+                attempt=_calibration_attempt(result, run_dir),
+                observed=observed,
+                failures=case_failures,
+                validation=validation,
+                passed=not case_failures and (validation is None or validation.passed),
+            )
+            gate.release()
+            typer.echo(_case_line(str(task.spec.name), observation, task.validation_stage))
+            return observation
+
         try:
+            queued = []
             for task in tasks:
                 spec = task.spec
-                cases: list[CaseCalibrationObservation] = []
+                cases = []
                 for case in spec.calibration:
                     # Every case is an oracle run of its directory: the same protocol, limits
                     # and [solution].env as the Task's reference solution.
@@ -1190,84 +1257,36 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
                         identity=identity,
                         spec=spec,
                     )
-                    ledger.mark_running(episode_id)
+                    cases.append((case, harness, episode_id, inputs))
+                queued.append((task, cases))
 
-                    async def execute(
-                        task: ManifestTask = task,
-                        harness: OracleHarness = harness,
-                        episode_id: str = episode_id,
-                        inputs: ProvenanceInputs = inputs,
-                    ) -> EpisodeResult:
-                        return await run_episode(
-                            task,
-                            EpisodeProtocol(
-                                harness,
-                                max_steps=settings.agent.max_steps,
-                                timeouts=settings.timeouts,
-                                check_validation=task.validates,
-                            ),
-                            providers,
-                            run_dir=run_dir,
-                            episode_id=episode_id,
-                            seed=settings.seed,
-                            collect_artifacts=settings.artifacts.collect == "host",
-                            proxy_url=proxy.url if proxy is not None else "",
-                            session_registry=sessions,
-                            provenance=inputs,
-                            phase_callback=lambda phase, current=episode_id: ledger.update_phase(
-                                current, phase.value
-                            ),
-                            logging_policy=settings.logging,
-                            gateway=gateway,
-                            gateway_url=gateway_url,
-                            verification_config=settings.verification,
-                            sandbox_retention=settings.sandbox_retention,
-                            desktop_resolution=settings.desktop_resolution,
-                            destroy_failed_sandboxes=settings.episode_retries > 0,
-                        )
-
-                    result = await run_episode_with_retries(
-                        execute, retries=settings.episode_retries, on_retry=_report_retry
-                    )
-                    ledger.finish_episode(episode_id, result.record)
-                    observed, case_failures = _calibration_check(
-                        case, result.verdict, result.run_dir
-                    )
-                    validation = (
-                        _validation_check(
-                            case, result.record, result.run_dir, task.validation_stage
-                        )
-                        if task.validates
-                        else None
-                    )
-                    cases.append(
-                        CaseCalibrationObservation(
-                            name=case.name,
-                            expect=case.expect,
-                            attempt=_calibration_attempt(result, run_dir),
-                            observed=observed,
-                            failures=case_failures,
-                            validation=validation,
-                            passed=not case_failures and (validation is None or validation.passed),
+            # A case that fails is recorded as such; an error no case can record cancels the
+            # others and ends the calibration, as it did when cases ran one at a time.
+            async with asyncio.TaskGroup() as group:
+                running = [
+                    (task, [group.create_task(calibrate_case(task, *entry)) for entry in cases])
+                    for task, cases in queued
+                ]
+                for task, started in running:
+                    # Waiting, unlike awaiting a case, leaves a cancellation to the group,
+                    # which cancels every case at once.
+                    await asyncio.wait(started)
+                    observed = tuple(job.result() for job in started)
+                    passed = all(case.passed for case in observed)
+                    observations.append(
+                        TaskCalibrationObservation(
+                            name=str(task.spec.name),
+                            spec_hash=task.spec.spec_hash,
+                            cases=observed,
+                            passed=passed,
                         )
                     )
-                    typer.echo(_case_line(str(spec.name), cases[-1], task.validation_stage))
-
-                passed = all(case.passed for case in cases)
-                observations.append(
-                    TaskCalibrationObservation(
-                        name=str(spec.name),
-                        spec_hash=spec.spec_hash,
-                        cases=tuple(cases),
-                        passed=passed,
+                    failures += 0 if passed else 1
+                    as_expected = sum(case.passed for case in observed)
+                    typer.echo(
+                        f"{'ok  ' if passed else 'FAIL'}  {task.spec.name}: "
+                        f"{as_expected}/{len(observed)} cases as expected"
                     )
-                )
-                failures += 0 if passed else 1
-                as_expected = sum(case.passed for case in cases)
-                typer.echo(
-                    f"{'ok  ' if passed else 'FAIL'}  {spec.name}: "
-                    f"{as_expected}/{len(cases)} cases as expected"
-                )
         finally:
             ledger.close()
 
