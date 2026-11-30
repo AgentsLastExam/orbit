@@ -139,7 +139,13 @@ class Dispatcher:
                     continuation = (job.directory / CONTINUATION).read_text()
                     continue
                 if outcome.kind == "error":
-                    _lost(spec, started, outcome.message, "ProviderStartError")
+                    _lost(
+                        spec,
+                        started,
+                        outcome.message,
+                        "ProviderStartError",
+                        reported_by=job.job_label,
+                    )
                 return
             except ProviderStartError as error:
                 _lost(spec, started, str(error), type(error).__name__)
@@ -185,12 +191,21 @@ class Dispatcher:
             await asyncio.sleep(POLL_SEC)
 
 
-def _lost(spec: EpisodeJobSpec, started: datetime, message: str, error: str) -> None:
+def _lost(
+    spec: EpisodeJobSpec, started: datetime, message: str, error: str, *, reported_by: str = ""
+) -> None:
     """Record an attempt whose job ended without its result as the episode's failure, unless
     it wrote one after all."""
     episode = Path(spec.run_dir) / spec.episode_id
     episode.mkdir(parents=True, exist_ok=True)
     if (episode / "result.json").is_file():
+        if reported_by:
+            logging.getLogger("orbit.execution").warning(
+                "%s reported an error after recording the episode result: %s",
+                reported_by,
+                message,
+                extra={"orbit_data": {"job": reported_by, "episode": spec.episode_id}},
+            )
         return
     record = ResultRecord(
         episode_id=spec.episode_id,

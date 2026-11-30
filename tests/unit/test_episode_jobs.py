@@ -173,6 +173,17 @@ async def test_a_job_that_fails_says_why_in_the_result(tmp_path, dispatch):
     assert record.failure.message == "it broke"
 
 
+async def test_a_job_reports_a_late_error_and_preserves_its_result(tmp_path, dispatch, caplog):
+    dispatcher, size, behaviours = dispatch
+    behaviours.append(_finishes("error", result=True))
+    spec = _spec(tmp_path)
+    await dispatcher.attempt(spec, size, "")
+    assert (Path(spec.run_dir) / spec.episode_id / "result.json").read_text() == "{}"
+    (warning,) = [r for r in caplog.records if r.name == "orbit.execution"]
+    assert warning.levelname == "WARNING"
+    assert "slurm job 100" in warning.message and "it broke" in warning.message
+
+
 def test_credentials_carry_the_env_file_and_the_overrides_of_this_process(tmp_path):
     env = tmp_path / ".env"
     env.write_text("ORBIT_ANTHROPIC_API_KEY=from-file\nTASK_TOKEN=t\n")
