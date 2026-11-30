@@ -778,7 +778,9 @@ def group_up(command: list[str], box: Path, index: str, rank: int, count: int, s
     )
     deadline = time.monotonic() + GROUP_TIMEOUT_SEC
     while not all(appeared(offers / f"{k}.json") for k in range(count)):
-        if delegated is not None and (appeared(box / "error") or read(box / "stop")):
+        if delegated is not None and (
+            appeared(box / "error") or read(box / "stop") or read("stop")
+        ):
             raise RuntimeError("another rank ended during network setup")
         if time.monotonic() > deadline:
             raise RuntimeError("the Sandbox's other nodes did not offer their routers")
@@ -1046,8 +1048,19 @@ def clean(command: list[str], directory: str) -> None:
         shutil.rmtree(directory)
         return
     try:
-        subprocess.run([*command, "rm", "-a", "-f", "-v", "-t", "1"], check=True)
-        release(command, directory)
+        remove = [*command, "rm", "-a", "-f", "-v", "-t", "1"]
+        if delegated is not None and len(delegated.nodes) > 1:
+            # A lost exec monitor can make Podman report a stale session as it clears it
+            # (see save). Retry that job's private store. Even if Podman still fails,
+            # release its mounts and disk after the worker drained its step cgroups.
+            try:
+                if subprocess.run(remove).returncode:
+                    subprocess.run(remove, check=True)
+            finally:
+                release(command, directory)
+        else:
+            subprocess.run(remove, check=True)
+            release(command, directory)
     except Exception as exc:
         failure = (
             f"cleanup-{this_node()}"
@@ -1291,14 +1304,26 @@ def supervise() -> None:
             if holders is not None and holders.poll() is not None:
                 raise RuntimeError("a node's store ended: " + read("hold.log")[-2000:])
             time.sleep(0.5)
+    except BaseException as exc:
+        if ranked:
+            reason = str(exc)
+            if isinstance(exc, SystemExit) and exc.code == 128 + signal.SIGTERM:
+                reason = "allocation worker received SIGTERM"
+            delegated.fail(Path("error"), reason)
+            for index in steps:
+                delegated.fail(SANDBOXES / index / "error", reason)
+        raise
     finally:
-        # Orbit stops the worker once its Sandboxes are gone; any left now end with their
-        # steps, which srun ends on a signal.
-        for step in steps.values():
-            step.terminate()
+        # A delegated rank sees the allocation stop or the first failure in its group's
+        # control files. Let its start process remove the Podman container and network
+        # pods before ending their cgroup, which would also kill their conmon processes.
+        if not ranked:
+            for step in steps.values():
+                step.terminate()
+        deadline = time.monotonic() + 60
         for index, step in steps.items():
             try:
-                step.wait(timeout=60)
+                step.wait(timeout=max(0, deadline - time.monotonic()) if ranked else 60)
             except subprocess.TimeoutExpired:
                 step.kill()
                 step.wait()
@@ -1531,8 +1556,11 @@ def start(index: str) -> None:
                 return
             if order:
                 return
-            if delegated is not None and count > 1 and appeared(box / "error"):
-                raise RuntimeError("another Sandbox rank failed")
+            if delegated is not None and len(delegated.nodes) > 1:
+                if appeared(box / "error"):
+                    raise RuntimeError("the Sandbox's allocation failed")
+                if read("stop"):
+                    return
             if not alive(conmon):
                 raise RuntimeError(f"the sandbox image command exited on {this_node()}")
             if schedule and time.monotonic() >= due:

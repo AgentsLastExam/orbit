@@ -3,12 +3,86 @@
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from orbit.run.providers.cluster import delegated_worker as worker
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.asyncio
+async def test_rank_cause_explains_lost_guest_unless_the_kernel_recorded_an_oom(tmp_path):
+    from orbit.core.errors import GuestUnreachableError, MemoryExhaustedError
+    from orbit.run.providers.cluster.job import JobTransport
+
+    async def settled(_seconds):
+        pass
+
+    async def state(_step):
+        return ""
+
+    job = SimpleNamespace(
+        id="42",
+        directory=tmp_path,
+        workload_manager="LSF",
+        job_label="LSF job 42",
+        step_accounting_state=state,
+    )
+    watcher = SimpleNamespace(settled=settled, oom_killed=lambda: "")
+    box = tmp_path / "sandboxes" / "2"
+    for rank in range(2):
+        own = box / "nodes" / str(rank)
+        own.mkdir(parents=True)
+        (own / "memory").write_text("oom_kill 0\n")
+    (box / "error").write_text('"rank 1 on n1: allocation worker received SIGTERM"')
+    (tmp_path / "error").write_text('"a worker ended"')
+    transport = JobTransport(
+        [], SimpleNamespace(job=job, index="2"), SimpleNamespace(step="2"), [watcher, watcher]
+    )
+    lost = GuestUnreachableError("container has already been removed")
+    assert (
+        str(await transport.explain(lost))
+        == "LSF job 42: rank 1 on n1: allocation worker received SIGTERM"
+    )
+    (box / "nodes" / "1" / "memory").write_text("oom_kill 1\n")
+    assert isinstance(await transport.explain(lost), MemoryExhaustedError)
+
+
+@pytest.mark.parametrize("retry_fails", [True, False])
+def test_lost_peer_releases_its_private_store_after_a_stale_exec_session(
+    tmp_path, monkeypatch, retry_fails
+):
+    from orbit.run.providers.cluster import worker as runtime
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runtime, "delegated", SimpleNamespace(rank=1, nodes=["n0", "n1"]))
+    monkeypatch.setattr(runtime, "this_node", lambda: "n1")
+    private = str(tmp_path / "orbit-lsf-private")
+    (Path(private) / "root").mkdir(parents=True)
+    command = ["podman", "--root", str(Path(private) / "root")]
+    attempts = []
+
+    def remove(argv, check=False):
+        assert argv == [*command, "rm", "-a", "-f", "-v", "-t", "1"]
+        attempts.append(check)
+        if check and retry_fails:
+            raise subprocess.CalledProcessError(125, argv)
+        return SimpleNamespace(returncode=0 if check else 125)
+
+    released = []
+    monkeypatch.setattr(subprocess, "run", remove)
+    monkeypatch.setattr(runtime, "release", lambda argv, path: released.append((argv, path)))
+    if retry_fails:
+        with pytest.raises(subprocess.CalledProcessError):
+            runtime.clean(command, private)
+        assert "125" in (tmp_path / "cleanup-n1").read_text()
+    else:
+        runtime.clean(command, private)
+        assert not (tmp_path / "cleanup-n1").exists()
+    assert attempts == [False, True]
+    assert released == [(command, private)]
 
 
 def test_job_device_visibility(monkeypatch):

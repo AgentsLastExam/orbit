@@ -614,4 +614,9 @@ class JobTransport(StdioTransport):
             return MemoryExhaustedError(
                 f"{job.workload_manager} recorded an OOM kill in step {job.id}.{self.ready.step}"
             )
+        for path in (box / "error", job.directory / "error"):
+            if failure := read(path):
+                with contextlib.suppress(ValueError):
+                    failure = json.loads(failure)
+                return GuestUnreachableError(f"{job.job_label}: {failure}")
         return error
