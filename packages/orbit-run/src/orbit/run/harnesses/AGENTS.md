@@ -9,7 +9,10 @@ Harness.
 - Keep native configuration and state below `HarnessSession.home`; never discover the
   operator's ordinary agent home.
 - Check settings and optional resources before launch. Unknown settings fail closed.
-- Pin the native program version and record a meaningful integrity identity.
+- Pin the native program version, record a meaningful integrity identity, and keep the
+  pin in the [index](README.md) table, its only place in the docs.
+- A Harness README states what a user of that CLI must know, as the index lists; parser
+  internals and measurements stay in the code and its tests.
 - Native logs are evidence, not canonical trajectory. Parsing must be deterministic and
   preserve malformed/incomplete evidence as explicit issues.
 - Native continuation names the harness and the exact native session ID; resume
