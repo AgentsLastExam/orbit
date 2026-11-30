@@ -29,7 +29,7 @@ from tests.support import (
 )
 from tests.unit.test_runtime_contracts import DIGEST, make_lock
 
-from orbit.core.config import RunTimeouts
+from orbit.core.config import RunTimeouts, SandboxRetentionConfig
 from orbit.core.errors import AllocationEndedError, PhaseTimeoutError
 from orbit.core.harness import AgentRun, HarnessSession
 from orbit.core.sandbox import ExecResult, PreparedTaskImage, SandboxRequest, SandboxRole
@@ -144,6 +144,7 @@ async def _run(
     task: ManifestTask,
     harness: TurnsHarness,
     timeouts: RunTimeouts | None = None,
+    retention: SandboxRetentionConfig | None = None,
 ) -> Any:
     lock = make_lock()
     rounds = task.spec.validation_rounds
@@ -154,6 +155,7 @@ async def _run(
         EpisodeProtocol(harness, validation_rounds=rounds, timeouts=timeouts),
         provider_registry(provider),
         run_dir=tmp_path / "runs",
+        sandbox_retention=retention,
         provenance=ProvenanceInputs(
             source=lock.task.source,
             agent=lock.agent,
@@ -216,6 +218,21 @@ async def test_a_turn_that_outlasts_its_sandbox_goes_on_in_one_episode(
     assert agent == ["moved", "moved", "succeeded"]
     outcomes = [item.outcome for item in result.record.sandboxes]
     assert all(outcome == "destroyed" for outcome in outcomes), outcomes
+
+
+@pytest.mark.asyncio
+async def test_a_moved_solver_kept_is_kept_as_a_snapshot(
+    tmp_path: Path, verifiers: Verifiers
+) -> None:
+    """Kept running, it would hold the snapshot of the agent's state in the middle of its
+    episode it booted from, which goes with the episode: its disk is kept instead."""
+    provider, harness = DeadlineProvider(0.4), WorkHarness(1.0)
+    retention = SandboxRetentionConfig(solver="keep")
+    result = await _run(tmp_path, provider, _task(tmp_path), harness, retention=retention)
+
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    moved = next(item for item in result.record.sandboxes if item.outcome == "snapshotted")
+    assert moved.requested == "snapshot" and list(provider.snapshots) == [moved.handle]
 
 
 @pytest.mark.asyncio

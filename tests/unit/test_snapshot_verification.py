@@ -115,7 +115,14 @@ def _task(tmp_path: Path, environment: dict[str, Any] | None = VERIFIER) -> Mani
     return task
 
 
-async def _run(tmp_path: Path, provider: Provider, task: ManifestTask, **retention: str) -> Any:
+async def _run(
+    tmp_path: Path,
+    provider: Provider,
+    task: ManifestTask,
+    *,
+    destroy_failed_sandboxes: bool = False,
+    **retention: str,
+) -> Any:
     lock = make_lock()
     return await run_episode(
         task,
@@ -123,6 +130,7 @@ async def _run(tmp_path: Path, provider: Provider, task: ManifestTask, **retenti
         provider_registry(provider),
         run_dir=tmp_path / "runs",
         sandbox_retention=SandboxRetentionConfig(**retention),  # type: ignore[arg-type]
+        destroy_failed_sandboxes=destroy_failed_sandboxes,
         provenance=ProvenanceInputs(
             source=lock.task.source,
             agent=lock.agent,
@@ -214,8 +222,8 @@ async def test_a_snapshot_the_solver_keeps_is_the_one_its_verifier_booted_from(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["provision", "verify"])
-async def test_a_failed_verifier_still_takes_the_snapshot_with_it(
+@pytest.mark.parametrize("failure", ["provision", "verify", "timeout"])
+async def test_a_failed_verifier_takes_the_snapshot_with_it_unless_tests_failed_in_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     provider = Provider()
@@ -226,20 +234,42 @@ async def test_a_failed_verifier_still_takes_the_snapshot_with_it(
 
         async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
             if list(argv) == ["bash", "test.sh"]:
+                self.files["/logs/verifier/run/pytest.log"] = b"E   KeyError: 'weights'\n"
+                if failure == "timeout":
+                    return ExecResult(exit_code=None, timed_out=True)
                 return ExecResult(exit_code=1, stderr="the verifier crashed")
             return await exec_(self, argv, **options)
 
         monkeypatch.setattr(MemorySandbox, "exec", exec)
-    result = await _run(tmp_path, provider, _task(tmp_path))
+    # A retry would replace it, which takes what its retention kept, never what is held.
+    result = await _run(tmp_path, provider, _task(tmp_path), destroy_failed_sandboxes=True)
 
     # A verifier that fails is the Task's failure, as a separate one's is.
-    expected = Status.ENV_ERROR if failure == "provision" else Status.TASK_ERROR
+    expected = {
+        "provision": Status.ENV_ERROR,
+        "verify": Status.TASK_ERROR,
+        "timeout": Status.TIMEOUT,
+    }[failure]
     assert result.verdict.status is expected
-    assert provider.snapshots == {}
-    assert all(sandbox.destroyed for sandbox in provider.sandboxes)
-    assert (("solver",), "destroyed") in [
-        (item.roles, item.outcome) for item in result.record.sandboxes
-    ]
+    outcomes = {item.roles: item for item in result.record.sandboxes}
+    log = result.run_dir / "logs" / "verifier" / "run" / "pytest.log"
+    if failure != "verify":
+        # One that never ran tests/, or ran out of time as a deadline would stop it, is no
+        # crash to keep.
+        assert not log.exists()
+        assert provider.snapshots == {}
+        assert all(sandbox.destroyed for sandbox in provider.sandboxes)
+        assert outcomes[("solver",)].outcome == "destroyed"
+        return
+    # tests/ failed in it: it is kept as it was left, with the snapshot it runs on, whatever
+    # the Run's retention, for a person to debug, and never continued from.
+    assert len(provider.snapshots) == 1 and not provider.sandboxes[1].destroyed
+    verifier, solver = outcomes[("verifier",)], outcomes[("solver",)]
+    assert (verifier.outcome, verifier.unsanitized) == ("retained", True)
+    assert (solver.outcome, solver.unsanitized) == ("snapshotted", False)
+    for kept in (verifier, solver):
+        assert (kept.reason or "").startswith("kept as tests/ left it, which ended in an error")
+    assert log.read_text() == "E   KeyError: 'weights'\n"
 
 
 @pytest.mark.asyncio

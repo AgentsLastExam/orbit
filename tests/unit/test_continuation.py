@@ -41,7 +41,12 @@ from orbit.core.trajectory import (
     TrajectoryBuilder,
 )
 from orbit.core.verdict import Status
-from orbit.run.cli.tasks import _continuation, _continued, _prepare_images
+from orbit.run.cli.tasks import (
+    _continuation,
+    _continued,
+    _prepare_images,
+    _retained_source_episodes,
+)
 from orbit.run.episode import _Lease
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.protocol.episode_protocol import (
@@ -310,7 +315,8 @@ def _retention_context(
         home=home,
         episode_id="episode",
         sandboxes=SimpleNamespace(
-            mark_sanitized=lambda _, *, succeeded, reason=None: record.append((succeeded, reason))
+            mark_sanitized=lambda _, *, succeeded, reason=None: record.append((succeeded, reason)),
+            held=lambda sandbox: None,
         ),
     )
 
@@ -800,6 +806,26 @@ def test_a_validation_rounds_snapshot_that_outlived_its_episode_is_never_continu
     )
     with pytest.raises(TaskDefinitionError, match="left no retained solver"):
         _continued(episode, [task], RunConfig())
+
+
+def test_a_solver_kept_as_a_failed_stage_left_it_is_never_continued_or_reverified(
+    tmp_path: Path,
+) -> None:
+    """It holds the Task's stages, the verifier's output and the solution."""
+    held = SandboxOutcome(
+        roles=("solver", "verifier"),
+        requested="destroy",
+        outcome="retained",
+        provider="docker",
+        handle="docker:held",
+        reason="kept as tests/ left it, which ended in an error: tests/ failed with exit code 1",
+        unsanitized=True,
+    )
+    episode, task = _source(tmp_path, record={"sandboxes": (held,)})
+    with pytest.raises(TaskDefinitionError, match="as a failed verifier stage left it"):
+        _continued(episode, [task], RunConfig())
+    with pytest.raises(ValueError, match="kept its solver or a snapshot of it"):
+        _retained_source_episodes(episode)
 
 
 def test_the_fleet_checks_a_continued_sandboxs_image_by_its_key(tmp_path: Path) -> None:

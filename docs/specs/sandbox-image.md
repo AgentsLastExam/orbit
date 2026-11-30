@@ -439,9 +439,14 @@ Given a conforming image, the Docker Provider:
   RunLock records
   ([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#docker-runtimes));
 - labels every Orbit container with episode, physical role, requested retention, GPU
-  identity and, on a GPU it shares, the memory it reserved there;
+  identity and, on a GPU it shares, the memory it reserved there; the retention label is
+  `keep` for one a verifier stage runs in, since a failure of the stage keeps it and a
+  container's labels never change;
 - destroys by default, or after framework sanitation returns a retained handle or saves a
   snapshot.
+
+A Provider lists every Sandbox it retained, and destroys it by its handle, whatever
+retention it was created with.
 
 The QEMU Provider applies the same retention contract to its runner container and the
 episode qcow2 overlay mounted into it. `keep` leaves both alive and discoverable;

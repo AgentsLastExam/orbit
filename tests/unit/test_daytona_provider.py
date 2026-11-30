@@ -229,6 +229,7 @@ def network_sandbox(api: NetworkApi, policy: NetworkPolicy) -> tuple[DaytonaSand
         agent_user="user",
         agent_home="/home/user",
         memory=_Memory(2048),
+        retained_lifetime_hours=72,
     )
     return sandbox, client
 
@@ -470,6 +471,49 @@ async def test_a_gpu_request_names_the_task_s_models_daytona_offers_and_is_never
 
     assert "gpuType" not in provider._body(gpu_request(gpu_types=()), published, "s", None)
     assert "gpu" not in provider._body(request(), published, "s", None)
+
+
+class KeepingApi(NetworkApi):
+    """Records the labels and lifetimes Daytona is given."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.labels: list[tuple[str, dict[str, str]]] = []
+        self.lifetimes: list[tuple[str, int]] = []
+
+    async def replace_labels(self, sandbox_id: str, labels: dict[str, str]) -> None:
+        self.labels.append((sandbox_id, labels))
+
+    async def set_lifetime(self, sandbox_id: str, *, minutes: int) -> None:
+        self.lifetimes.append((sandbox_id, minutes))
+
+
+async def test_a_sandbox_lives_its_retentions_lifetime_and_once_kept_the_retained_one() -> None:
+    """Created to be destroyed, a sandbox is labeled so and deleted a day later if its Run
+    dies; kept, as one a verifier stage failed in is, it is labeled kept, which
+    `orbit sandbox list` reads, and lives the retained lifetime from then on."""
+    published = PublishedImage(f"registry/orbit-task@{DIGEST}", DIGEST, "framed", DIGEST, "")
+    provider = DaytonaProvider()
+    destroyed = provider._body(request(retention="destroy"), published, "s", None)
+    assert destroyed["labels"]["orbit.run.retention"] == "destroy"
+    assert destroyed["ttlMinutes"] == provider.config.lifetime_hours * 60
+    kept = provider._body(request(retention="keep"), published, "s", None)
+    assert kept["ttlMinutes"] == provider.config.retained_lifetime_hours * 60
+
+    api = KeepingApi()
+    sandbox, _ = network_sandbox(api, NetworkPolicy(mode=NetworkMode.BLOCK))
+    sandbox._ssh = _Closing()  # type: ignore[assignment]
+    retained = await sandbox.retain(roles=("verifier",), reason="kept as tests/ left it")
+    assert retained.handle == "daytona:d"
+    ((daytona_id, labels),) = api.labels
+    assert daytona_id == "d" and labels["orbit.run.retention"] == "keep"
+    assert labels["orbit.run.episode"] == "episode-1"
+    assert api.lifetimes == [("d", 72 * 60)]
+
+
+class _Closing:
+    def close(self) -> None:
+        return None
 
 
 async def test_a_task_naming_only_models_daytona_does_not_offer_is_refused() -> None:

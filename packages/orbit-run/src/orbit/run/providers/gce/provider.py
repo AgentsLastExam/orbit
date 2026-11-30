@@ -891,6 +891,19 @@ class GceSandbox(TunneledSandbox):
     async def retain(
         self, *, roles: tuple[Literal["solver", "verifier"], ...], reason: str
     ) -> RetainedSandbox:
+        # Kept whatever it was created for, as one a verifier stage failed in is: listed by
+        # its label from now on. It still lives the run duration it was created with.
+        instance = await self._api.get_instance(self.zone, self.name)
+        if instance is None:
+            raise ProviderStartError(f"instance {self.name} is gone")
+        labels = dict(instance.get("labels") or {})
+        if labels.get(RETENTION_LABEL) != "keep":
+            await self._api.set_instance_labels(
+                self.zone,
+                self.name,
+                {**labels, RETENTION_LABEL: "keep"},
+                fingerprint=str(instance.get("labelFingerprint") or ""),
+            )
         await self._disconnect()
         handle = f"{HANDLE_PREFIX}{self.zone}/{self.name}"
         return RetainedSandbox(

@@ -190,6 +190,11 @@ class _LeaseEntry:
     carried: bool = False
     """Saved for the next solver, after a validation round or for a move: its snapshot holds
     the agent's state in the middle of its episode."""
+    held: str | None = None
+    """Why it is kept as a verifier stage that failed in it, or in a Sandbox booted from its
+    snapshot, left it, for a person to debug: unsanitized, whatever the retention."""
+    validation: bool = False
+    """A validation round's verifier."""
 
 
 class _Lease:
@@ -223,6 +228,8 @@ class _Lease:
         """Sandboxes that could not be destroyed, which may still run on a saved snapshot."""
         self.outcomes: list[SandboxOutcome] = []
         self.retained: list[tuple[_LeaseEntry, SandboxOutcome]] = []
+        #: Whether a failed validation round's verifier is held: an episode holds one.
+        self.held_round = False
 
     async def acquire(self, request: SandboxRequest, *, validation: bool = False) -> Sandbox:
         roles, policy = self._policy(request)
@@ -243,7 +250,9 @@ class _Lease:
                 )
             provider = self.providers.get(selected)
         sandbox = await provider.create(self._configured(request, policy))
-        self.live.append(_LeaseEntry(sandbox, provider, roles, policy, booted_from=origin))
+        self.live.append(
+            _LeaseEntry(sandbox, provider, roles, policy, booted_from=origin, validation=validation)
+        )
         return sandbox
 
     async def serves_views(
@@ -310,6 +319,11 @@ class _Lease:
             return
         if entry.saved is not None:
             await self._release_saved(entry)
+            return
+        if entry.held is not None:
+            if entry.validation:
+                # Kept now: where it cannot stay up, its room is the next turn's.
+                await self._finalize(entry, allow_retention=True)
             return
         if entry.requested != "destroy":
             if entry.sanitation == "succeeded":
@@ -419,6 +433,19 @@ class _Lease:
             entry.sanitation = "succeeded" if succeeded else "failed"
             entry.sanitation_reason = reason
 
+    def hold(self, sandbox: Sandbox, reason: str) -> None:
+        entry = self._find(sandbox)
+        if entry is None or (entry.validation and self.held_round):
+            return  # one failed round to debug is enough; later ones leave their logs
+        self.held_round = self.held_round or entry.validation
+        while entry is not None:
+            entry.held = entry.held or reason
+            entry = entry.booted_from
+
+    def held(self, sandbox: Sandbox) -> str | None:
+        entry = self._find(sandbox)
+        return None if entry is None else entry.held
+
     async def finalize(self, *, allow_retention: bool = True) -> None:
         """Keep what retention asks for and destroy the rest, every entry whatever another's
         failure, which is raised once all are done: an earlier round's snapshot that cannot
@@ -433,13 +460,18 @@ class _Lease:
             raise failure
 
     async def _finalize(self, entry: _LeaseEntry, *, allow_retention: bool) -> None:
+        # A held Sandbox is kept as it is, and a held snapshot while a held Sandbox runs on it;
+        # anything else as its retention says.
+        held = entry.held is not None and (entry.saved is None or self._booted_from(entry))
         if entry.saved is not None:
-            if not (allow_retention and entry.requested == "snapshot"):
+            if not held and not (allow_retention and entry.requested == "snapshot"):
                 await self._destroy_saved(entry)
                 return
             # Saved for its verifier already: that snapshot is the one kept.
             retained = entry.saved
-        elif not allow_retention or entry.requested == "destroy" or entry.sanitation != "succeeded":
+        elif not held and (
+            not allow_retention or entry.requested == "destroy" or entry.sanitation != "succeeded"
+        ):
             outcome = (
                 "destroyed"
                 if not allow_retention or entry.requested == "destroy"
@@ -448,31 +480,53 @@ class _Lease:
             await self._destroy(entry, outcome=outcome)
             return
         else:
-            reason = "requested by sandbox_retention run configuration"
+            assert entry.sandbox is not None
+            reason = entry.held or "requested by sandbox_retention run configuration"
+            if not held and entry.booted_from is not None and entry.booted_from.carried:
+                # A moved solver, which kept running would hold the snapshot of the agent's
+                # state in the middle of its episode it booted from: its disk is kept instead.
+                entry.requested = "snapshot"
             try:
-                if entry.requested == "snapshot":
+                if entry.requested == "snapshot" and not held:
                     retained = await entry.sandbox.snapshot(roles=entry.roles, reason=reason)
                 else:
                     retained = await entry.sandbox.retain(roles=entry.roles, reason=reason)
             except Exception as exc:
-                entry.sanitation_reason = str(exc)
+                # A held one its Provider cannot keep running leaves what the episode recorded
+                # of it, such as the stage's logs.
+                entry.sanitation_reason = (
+                    f"could not keep it for debugging: {exc}" if held else str(exc)
+                )
                 await self._destroy(entry, outcome="retention-failed")
                 return
         outcome = _retained_outcome(entry, retained)
+        if held:
+            kept = (
+                "retained"
+                if entry.saved is None
+                else "not-destroyed"
+                if entry.carried
+                else "snapshotted"
+            )
+            outcome = outcome.model_copy(update={"outcome": kept, "reason": entry.held})
         self.outcomes.append(outcome)
         self.retained.append((entry, outcome))
-        if entry.requested == "snapshot":
+        if entry.requested == "snapshot" and not held:
             # The snapshot holds the agent's state now; its Sandbox goes, again if its save
             # for its verifier could not destroy it.
             await self._destroy(entry, outcome=None)
         else:
-            entry.sandbox.release_resources()
+            # Kept running, it holds what admitted it, which goes on counting it.
             self.live.remove(entry)
 
     async def destroy_retained(self) -> None:
-        """Undo retention if terminal recording fails after Sandbox finalization."""
+        """Undo retention if terminal recording fails after Sandbox finalization, or the
+        episode failed and a retry replaces it; never what is held for debugging."""
         failure: RetentionFinalizationError | None = None
+        held = [(entry, outcome) for entry, outcome in self.retained if entry.held is not None]
         for entry, outcome in self.retained:
+            if entry.held is not None:
+                continue
             self.outcomes.remove(outcome)
             try:
                 if outcome.outcome == "snapshotted" and outcome.handle is not None:
@@ -481,7 +535,7 @@ class _Lease:
                     await self._destroy(entry, outcome="destroyed")
             except RetentionFinalizationError as exc:
                 failure = failure or exc
-        self.retained.clear()
+        self.retained = held
         if failure is not None:
             raise failure
 
@@ -569,9 +623,10 @@ class _Lease:
     def _booted_from(self, entry: _LeaseEntry) -> bool:
         """Whether a Sandbox booted from ``entry``'s snapshot still runs, since no Provider
         destroys a snapshot under one; one saved as a snapshot in turn runs no more."""
+        kept = (other for other, outcome in self.retained if outcome.outcome == "retained")
         return any(
             other.booted_from is entry and other.saved is None
-            for other in (*self.live, *self.undestroyed)
+            for other in (*self.live, *self.undestroyed, *kept)
         )
 
     def _in_order(self) -> list[_LeaseEntry]:
@@ -675,6 +730,7 @@ def _retained_outcome(entry: _LeaseEntry, retained: RetainedSandbox) -> SandboxO
         reason=retained.reason,
         cleanup_command=retained.cleanup_command,
         gpu_devices=retained.gpu_devices,
+        unsanitized=entry.sanitation != "succeeded",
     )
 
 

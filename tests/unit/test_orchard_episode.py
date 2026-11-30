@@ -395,6 +395,12 @@ class MemoryOrchard:
         return connection
 
 
+@pytest.fixture(autouse=True)
+def _state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The records of kept VMs go to the test's directory, never the Host's."""
+    monkeypatch.setattr(orchard.orchard_client, "STATE_DIR", tmp_path / "orchard-state")
+
+
 def episode_fixture(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guest: MemoryGuest
 ) -> tuple[Path, ProviderRegistry, MemoryOrchard]:
@@ -685,7 +691,12 @@ async def test_macos_verifier_failure_does_not_accept_a_written_reward(
     assert result.verdict.status is expected
     assert result.verdict.rewards is None
     assert not (result.run_dir / "verification.json").exists()
-    assert controller.deleted == controller.created
+    if failure == "exit":
+        # Kept as tests/ left it, whatever the Run's retention, for a person to debug.
+        assert controller.deleted == []
+        assert [item.outcome for item in result.record.sandboxes] == ["retained"]
+    else:
+        assert controller.deleted == controller.created
 
 
 #: Each resource a Sandbox may be lost to, with the error that says so and the agent's status.

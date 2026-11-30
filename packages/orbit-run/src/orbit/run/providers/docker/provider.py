@@ -2050,7 +2050,11 @@ class DockerProvider(Provider):
             "--label", f"{LABEL}={request.episode_id}",
             "--label", f"{MANAGED_LABEL}=true",
             "--label", f"{ROLE_LABEL}={request.role.value}",
-            "--label", f"{RETENTION_LABEL}={request.retention}",
+            # A verifier stage that fails keeps the Sandbox it ran in whatever its retention,
+            # and a container's labels never change: one is labelled kept from the start.
+            "--label",
+            f"{RETENTION_LABEL}="
+            + ("keep" if request.role is not SandboxRole.SOLVER else request.retention),
             "--label", f"{NETWORK_LABEL}={request.network.mode.value}",
             "--label", f"{WRITTEN_LABEL}={written}",
             "--label", f"{volumes.MOUNTS_LABEL}={volumes.mounts_label(mounts)}",

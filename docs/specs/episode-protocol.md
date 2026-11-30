@@ -254,10 +254,23 @@ round's snapshot, which is never kept, and `snapshot` keeps the last one's disk.
 whose effective policy would keep such a solver running, `keep` for the solver, or for the
 verifier under shared verification, where the verifier is the solver, is refused before
 anything is prepared, and so is a calibration with one. Every round's verifier and snapshot
-are destroyed. A round's snapshot that cannot be is recorded `not-destroyed`, with its
-handle, the reason and its cleanup command, and stays listed by `orbit sandbox list`; it
-holds the agent's state between turns, so it is never a continuation or reverification
-source.
+are destroyed, but for a failed stage's below. A round's snapshot that cannot be is recorded
+`not-destroyed`, with its handle, the reason and its cleanup command, and stays listed by
+`orbit sandbox list`; it holds the agent's state between turns, so it is never a
+continuation or reverification source.
+A moved solver that `keep` asks for is kept as a snapshot: kept running, it would hold the
+snapshot of the agent's state in the middle of its episode that it booted from.
+A run of `tests/` or `validation/` that ends in an error, not its time limit, keeps the
+Sandbox it ran in as it left it, with any snapshot it booted from, whatever the retention,
+and copies the end of each file it left in the verifier directory into its records'
+`logs/verifier` once its time limit no longer runs: a crash is the Task's to debug. An
+episode keeps one failed round this way at most, as the round ends; later ones leave their
+logs. Such a Sandbox is recorded `unsanitized`, so no Run continues from or reverifies it
+and no retry destroys it. A Provider that keeps no Sandbox running, such as a cluster,
+records a retention that failed, which frees a held round's room for the next turn. A
+Sandbox kept running keeps what admitted it, such as GPUs, a VM slot and memory, until it is
+destroyed: a held round can leave the next turn without room, and a Run that fills its Host
+with kept Sandboxes waits.
 Subscription credentials never enter the Sandbox, so retention does not add a provider
 credential cleanup step. Failure of other required sanitation still forces destruction.
 Result and RunLock record the requested policy, actual Provider outcome, retained handle,

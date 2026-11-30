@@ -67,6 +67,10 @@ class SandboxOutcome(BaseModel):
     reason: str | None = None
     cleanup_command: str | None = None
     gpu_devices: tuple[str, ...] = ()
+    unsanitized: bool = False
+    """Kept as a failed verifier stage left it, for a person to debug: it may hold the Task's
+    stages, the verifier's output and the solution, so no Run continues from or reverifies
+    it."""
 
 
 class ValidationFeedback(BaseModel):
