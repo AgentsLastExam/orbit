@@ -2,38 +2,65 @@
 
 This directory builds Orbit's gVisor runtime: `runsc` from an official gVisor release with
 the numbered patches in [`patches/`](patches/) applied in order, and [ptq](#ptq), the
-server of a rootless Sandbox's disk. The patches are Orbit's own and are
-not sent upstream, apart from backports of upstream changes that no release has yet; a stock
-`runsc` lacks them.
+server of a rootless Sandbox's disk. The patches are Orbit's own and not sent upstream,
+apart from backports of upstream changes no release has yet; a stock `runsc` lacks them.
+Every patch but 0010 has a header that says what it changes, why, and how it was verified.
 
-| Patch | Effect |
-|---|---|
-| `0001-runsc-rootless-systemd-cgroups` | Under rootless Docker, `--memory` and `--cpus` are enforced through the user's own systemd manager instead of failing or being dropped with `--ignore-cgroups`, and a container starts without the device filter, which an unprivileged user cannot load, instead of failing with `loading device filter: operation not permitted`. |
-| `0002-runsc-container-oom-score-adj-on-stubs` | A container that exceeds `--memory` with an `oom_score_adj` above the one it inherits loses the process that maps the most memory, normally the one allocating, as under runc, instead of the whole sandbox ([Out of memory](#out-of-memory)). |
-| `0003-runsc-oom-score-adj-of-exiting-process` | Under rootless Docker, a container whose process exits at once starts instead of failing with `open /proc/<pid>/oom_score_adj: permission denied`. |
-| `0004-nvproxy-gpu-memory-limit` | A container can be given a limit on the memory it allocates on each of its GPUs; an allocation beyond it fails as out of memory inside the container ([GPU memory limit](#gpu-memory-limit)). |
-| `0005-runsc-tmp-on-writable-rootfs` | On a writable root filesystem, the `/tmp` of an image whose `/tmp` is empty stays a directory of the root instead of an in-memory tmpfs whose files count against the container's memory: under `--overlay2=none` it is in the container's filesystem on the Host, as under runc, where `docker commit` keeps it; under a root overlay it is in the overlay with the rest of the root, so that with the overlay's file store on a Sandbox's disk, filling it fails with `ENOSPC` when the disk is full. |
-| `0006-nftables-batch-subsystem-in-host-byte-order` | The `iptables` 1.8.7 of Ubuntu 22.04, whose libnftnl writes a batch's subsystem id in host byte order, changes nf_tables instead of failing with `Invalid argument`, as Linux takes it. |
-| `0007-nftables-xt-tcp-udp-matches` | A rule that the `iptables` 1.8.7 of Ubuntu 22.04 writes with `--sport`, `--dport` or `--tcp-flags`, through the xtables `tcp` and `udp` matches, matches only the packets it names, instead of every one. |
-| `0008-netstack-nftables-connection-state-of-its-own` | Under `--TESTONLY-nftables`, a packet that iptables tracks and NATs, as once any of its tables is set, is tracked and NATed by nf_tables as well, each by its own rules, instead of the Sentry panicking (`packet already had NAT`) and ending the sandbox. |
-| `0009-runsc-sentry-oom-killer-below-cgroup-limit` | A container whose cgroup has a memory limit and no swap loses only the process the Sentry's own OOM killer chooses when its memory runs out, as under runc, instead of, at times, the whole sandbox; the Sentry counts its kills in `memory.oom_control` ([Out of memory](#out-of-memory)). |
-| `0011-rdmaproxy-mlx5-data-direct` | Under `--rdmaproxy`, NCCL in an image with a newer rdma-core's libmlx5, such as the AWS EFA installer's, uses InfiniBand on Mellanox HCAs instead of falling back to TCP sockets without an error; a backport of upstream gVisor's [#17524](https://github.com/google/gvisor/pull/17524), which no release has yet. |
-| `0012-rdmaproxy-bind-mounted-uverbs-devices` | Under `--rdmaproxy`, a container that rootless Podman gives an InfiniBand device with `--device /dev/infiniband/uverbsN` can use it, instead of finding no RDMA device (`Failed to get IB devices list: Function not implemented`) because Podman bind-mounts the device rather than listing it among the spec's devices. |
-| `0013-runsc-shared-mount` | `--shared-mount=PATH=UID:GID` makes the bind mount at `PATH` a directory other machines share, as a Slurm Sandbox's `/shared` on the cluster's network file system: an ordinary account in the sandbox can create files there, every file belongs to `UID:GID` in the sandbox while the host account keeps owning it, and the sandbox sees what other machines add to it, instead of `Operation not permitted` and listings that miss other machines' new files. |
-| `0014-nvproxy-coherent-arm-gpus` | On Grace Blackwell systems such as GB200, systrap associates NVIDIA unified memory with the CUDA application's address space. A live gVisor checkpoint requires the application to release UVM descriptors bound to that address space. Adapted from [gVisor #16643](https://github.com/gvisor/gvisor/pull/16643). |
-| `0015-gofer-one-mappable-per-file` | A POSIX semaphore in a directory of the Host bound into the container, as `/dev/shm` is under rootless Podman's `--shm-size` and Docker's `--ipc=shareable`, wakes every process that waits on it, whatever name each opened it by, instead of never waking one that opened it under another name (a hard link) than the process posting, as glibc's `sem_open` makes Python's multiprocessing do in its spawn context. |
-| `0016-tmpfs-statfs-of-its-file-store` | An overlay whose file store is on disk and which has no size, as `--overlay2=root:self` or `all:dir=` makes, shows in `df` the filesystem its file store is on, a Sandbox's disk, instead of 8 EiB with none of it used. |
-| `0017-pgalloc-commit-disk-backed-pages-as-allocated` | A file store on disk, as `--overlay2=root:self` or `all:dir=` makes, holds disk space for every page its overlay takes, reserved in 4 MiB blocks, so that a write the disk has no room for fails with `ENOSPC`, and a write through a shared mapping with `SIGBUS`, at once, instead of succeeding and being lost when the host writes it back to a filesystem that reserves no space for it, such as a FUSE one. `df` may show up to one block less free than can be written. |
-| `0018-runsc-tar-upper-layer-of-a-mount` | `runsc tar rootfs-upper --mount PATH` writes the upper layer of the overlay mounted at `PATH` in the container, as it writes the root's without `--mount`: whiteouts, opaque directories, hard links, owners, modes and xattrs, as a tar that extracts into a layer a later overlay takes as a lower. |
-| `0019-runsc-overlay-the-mounts-an-annotation-lists` | With the annotation `dev.gvisor.overlay2.mounts`, a colon-separated list of mount destinations, `--overlay2=all` overlays only the mounts it lists, a read-only one as a writable overlay over it, and leaves the rest plain binds. |
-
-Each patch's header says what it changes, why, and how it was verified.
+- `0001-runsc-rootless-systemd-cgroups`: under rootless Docker, `--memory` and `--cpus` are
+  enforced through the user's own systemd manager, and a container starts without the
+  device filter an unprivileged user cannot load; stock `runsc` fails or must drop limits.
+- `0002-runsc-container-oom-score-adj-on-stubs`: the container's `oom_score_adj` goes to the
+  stubs, not the Sentry and gofer, so the Host's OOM killer takes the allocating process
+  rather than the whole sandbox ([Out of memory](#out-of-memory)).
+- `0003-runsc-oom-score-adj-of-exiting-process`: under rootless Docker, a container whose
+  process exits at once starts instead of failing with `permission denied` on
+  `oom_score_adj`.
+- `0004-nvproxy-gpu-memory-limit`: a per-GPU limit on the device memory a container
+  allocates, so that Sandboxes can share a GPU ([GPU memory limit](#gpu-memory-limit)).
+- `0005-runsc-tmp-on-writable-rootfs`: an image's empty `/tmp` stays on a writable root
+  rather than an in-memory tmpfs, so its files take disk, not memory, and a snapshot keeps
+  them.
+- `0006-nftables-batch-subsystem-in-host-byte-order`: nf_tables takes the batches the
+  `iptables` 1.8.7 of Ubuntu 22.04 writes, as Linux does, so that its dockerd starts.
+- `0007-nftables-xt-tcp-udp-matches`: the xtables `tcp` and `udp` matches that `iptables`
+  1.8.7 writes match only the ports and flags they name, not every packet.
+- `0008-netstack-nftables-connection-state-of-its-own`: nf_tables tracks and NATs
+  connections apart from iptables, instead of panicking the Sentry when both NAT a packet.
+- `0009-runsc-sentry-oom-killer-below-cgroup-limit`: the Sentry keeps the sandbox below its
+  cgroup's memory limit and kills one process, as a guest kernel would, instead of at times
+  losing the whole sandbox ([Out of memory](#out-of-memory)).
+- `0010-enclosing-memory-cgroup`: `--enclosing-memory-cgroup=DIR`, with `--ignore-cgroups`,
+  applies 0009 to the limit of a cgroup v2 directory something else manages, such as a
+  cluster job's.
+- `0011-rdmaproxy-mlx5-data-direct`: a backport of upstream
+  [#17524](https://github.com/google/gvisor/pull/17524): NCCL with a newer libmlx5, such as
+  the AWS EFA installer's, uses InfiniBand instead of falling back to TCP without an error.
+- `0012-rdmaproxy-bind-mounted-uverbs-devices`: under `--rdmaproxy`, an InfiniBand device
+  that rootless Podman bind-mounts rather than lists is usable.
+- `0013-runsc-shared-mount`: `--shared-mount=PATH=UID:GID` makes a bind mount a directory
+  other machines share, such as a Slurm Sandbox's `/shared`: an ordinary account creates
+  files there, each owned by `UID:GID` in the sandbox, and sees other machines' new files.
+- `0014-nvproxy-coherent-arm-gpus`: a backport of upstream
+  [#16643](https://github.com/gvisor/gvisor/pull/16643): CUDA's unified memory works on
+  coherent ARM systems such as GB200.
+- `0015-gofer-one-mappable-per-file`: a POSIX semaphore in a Host directory bound into the
+  container, as `/dev/shm` is under Docker's `--ipc=shareable`, wakes its waiters whatever
+  name each opened it by, as Python's multiprocessing needs.
+- `0016-tmpfs-statfs-of-its-file-store`: `df` of an overlay whose file store is on disk
+  shows that disk instead of 8 EiB.
+- `0017-pgalloc-commit-disk-backed-pages-as-allocated`: a file store on disk reserves space
+  for its pages in 4 MiB blocks, so a write past the disk fails with `ENOSPC` at once
+  instead of being lost at writeback.
+- `0018-runsc-tar-upper-layer-of-a-mount`: `runsc tar rootfs-upper --mount PATH` exports
+  the upper layer of any overlay mount, so a snapshot keeps what a Sandbox wrote to each
+  volume.
+- `0019-runsc-overlay-the-mounts-an-annotation-lists`: the annotation
+  `dev.gvisor.overlay2.mounts` limits `--overlay2=all` to the mounts it lists.
 
 ## The image
 
 `ghcr.io/agentslastexam/orbit-gvisor:<version>` holds, under `/gvisor`, the layout of
-gVisor's release tarball. The tag contains native Linux amd64 and arm64 images.
-The arm64 runtime selects 4 KiB or 64 KiB pages at startup from the Host's page size.
+gVisor's release tarball, for Linux amd64 and arm64:
 
 ```text
 /gvisor/
@@ -47,14 +74,14 @@ The arm64 runtime selects 4 KiB or 64 KiB pages at startup from the Host's page 
 
 `runsc`, its sidecars and ptq come from one build and are installed together.
 
-The image's version is `VERSION` in [`build.sh`](build.sh), 0.1.0 while Orbit is in
-development. Its build id, which `build.sh --id` prints, is a digest of the gVisor release,
-each patch's change and the `Dockerfile`'s instructions, libfuse's release among them; the
-image carries it as the label `orbit.gvisor.build`, and `runsc --version` reports the
-release, the version and the id, as `release-20261116.0+orbit.0.1.0.<build id>`. A changed
-build is published under the same version, and each engine names the build it runs (`BUILD_ID` in
-`packages/orbit-run/src/orbit/run/providers/docker/gvisor.py`): Docker's preflight refuses a
-Host whose `runsc` is another build, and a Slurm node the registry's image when it is.
+The version is `VERSION` in [`build.sh`](build.sh), 0.1.0 while Orbit is in development. A
+changed build is published under the same version; its build id, which `build.sh --id`
+prints, is a digest of the gVisor release, each patch's change and the `Dockerfile`'s
+instructions. The image carries the id as the label `orbit.gvisor.build`, and
+`runsc --version` reports `release-20261116.0+orbit.0.1.0.<build id>`. Each engine names the
+build it runs (`BUILD_ID` in `packages/orbit-run/src/orbit/run/providers/docker/gvisor.py`):
+Docker's preflight refuses a Host whose `runsc` is another build, and a Slurm node such an
+image from the registry.
 
 ## Install on a Host
 
@@ -114,51 +141,29 @@ docker`, which leaves running containers alone:
 }
 ```
 
-Orbit's `docker:gvisor` leaf starts a sandbox under `runsc`, under `runsc-net-raw` when its
-Task needs raw sockets, or under `runsc-nested` when it runs a container engine, and its
-preflight refuses a Host where a runtime it needs is missing, is registered with other
-arguments than these, or is not this build
+The `docker:gvisor` leaf runs a Sandbox under `runsc`, under `runsc-net-raw` when its Task
+needs raw sockets, and under `runsc-nested` when it runs a container engine; its preflight
+refuses a Host where a runtime it needs is missing, has other arguments than these, or is
+another build
 ([Providers](../../../packages/orbit-run/src/orbit/run/providers/README.md#docker-on-gvisor)).
 
 - Registered by `path`, `runsc` runs under containerd's runc shim, which passes it
-  `runtimeArgs`. gVisor's own shim, `io.containerd.runsc.v1`, would read `runsc`'s flags
-  only from a TOML file that `ConfigPath` names in the runtime's options; its
-  `/etc/containerd/runsc/config.toml` holds only the shim's own settings.
-- `--overlay2=none` leaves a container's writes in its Docker filesystem, where Docker
-  and the Host see them, as under runc; gVisor's default overlay keeps them inside the
-  sandbox.
-- `--allow-suid` makes a setuid program, such as `sudo`, run with its owner's identity, as
-  under runc; `runsc` otherwise ignores the setuid bit.
-- `runsc` turns on nvproxy, its proxy of the NVIDIA driver, for a container that
-  `docker run --gpus` gives GPUs, and only for it: a container without GPUs never touches
-  the driver, while `--nvproxy` would turn nvproxy on, and probe the driver, for every
-  container. `--gpus` needs the NVIDIA Container Toolkit on the Host, as under runc.
-  `--nvproxy-allowed-driver-capabilities=all` allows the driver capabilities `compute`,
-  `utility`, `graphics`, `video` and `ngx`, not only gVisor's default `compute,utility`;
-  a container that asks for another, such as `display`, fails to start. Without GPUs it
-  changes nothing.
+  `runtimeArgs`; gVisor's own shim reads `runsc`'s flags only from a TOML file.
+- `--overlay2=none` leaves a container's writes in its Docker filesystem, where Docker sees
+  them, as under runc.
+- `--allow-suid` runs a setuid program, such as `sudo`, as its owner; `runsc` otherwise
+  ignores the bit.
+- `--nvproxy-allowed-driver-capabilities=all` allows `graphics`, `video` and `ngx` besides
+  gVisor's default `compute,utility`. `runsc` turns nvproxy on only for a container that
+  `docker run --gpus` gives GPUs, which needs the NVIDIA Container Toolkit, as under runc.
 - `--allow-flag-override` lets a container's annotations, `dev.gvisor.flag.<flag>=<value>`,
-  set any of `runsc`'s flags, as a Sandbox on a rootless daemon sets its overlay
-  (`dev.gvisor.flag.overlay2=all:dir=…`); without it, only a few flags may be set so.
-  Whoever creates containers on the daemon already holds the daemon's rights.
-- `--net-raw` gives a container the raw and packet sockets Docker's default capabilities
-  hold, which `runsc` otherwise removes: ping works and a packet socket captures, while a
-  packet socket's write fails (`ENOTSUP`) without `--allow-packet-socket-write`, which Orbit
-  does not pass.
-- `--TESTONLY-nftables` gives the Sentry's network stack nf_tables, which the `iptables` of
-  Debian, Ubuntu and Alpine (its `nf_tables` variant), Docker and Podman set their rules
-  through; without it they fail with `Failed to initialize nft: Protocol not supported`.
-  The Sentry's netlink then takes nf_tables messages from a process that holds
-  `CAP_NET_ADMIN` in a network namespace, as any process does in one of its own, so only
-  the runtime for container engines passes it. It goes without `--net-raw`: the `docker.io`
-  dockerd 29.1.3 of Ubuntu 22.04 and 24.04 fails to start a container when it can open a
-  packet socket but not write one (`failed to advertise addresses: operation not
-  supported`), and only warns when it cannot open one.
-- For a container with OCI hooks, as `--gpus` adds, `runsc` refuses to mount into the
-  root filesystem through a symlink, so Docker's data root must be given as a path
-  without one. Reached through a symlinked home directory, for instance, it keeps GPU
-  containers from starting on a Host with NVIDIA's fabric manager, whose socket the
-  NVIDIA Container Toolkit mounts into them.
+  set any flag, as a Sandbox on a rootless daemon sets its overlay.
+- `--net-raw` gives the raw and packet sockets Docker's default capabilities hold; a packet
+  socket still cannot write.
+- `--TESTONLY-nftables` gives the Sentry's network stack the nf_tables that distributions'
+  `iptables`, Docker and Podman set their rules through.
+- `runsc` refuses to mount through a symlink for a container with OCI hooks, as `--gpus`
+  adds, so give Docker's data root as a path without one.
 
 Under rootless Docker, copy `/gvisor` without `sudo` into a directory of the user's, such as
 `~/.local/lib/orbit-gvisor/$version.$build`, register it in `~/.config/docker/daemon.json`,
@@ -178,100 +183,49 @@ ptq --quota-mb N -o allow_other,suid,dev SOURCE MOUNTPOINT
 ```
 
 mounts the empty directory `SOURCE` at `MOUNTPOINT` as a disk of N MiB and daemonizes
-(`--foreground` keeps it attached). `df` shows N MiB and one inode per 16 KiB, as ext4 makes
-them; a write, `fallocate` or new inode past either fails with `ENOSPC`. Every byte allocated
-under `SOURCE` counts once per inode, hard links included, and a file's room returns when
-its last link and descriptor are gone.
+(`--foreground` keeps it attached). `df` shows N MiB and one inode per 16 KiB; a write,
+`fallocate` or new inode past either fails with `ENOSPC`, and a file's room returns when its
+last link and descriptor are gone.
 
 - It runs in a user namespace without privileges in the initial one, as rootless Docker's
-  and Podman's are: Linux then clears setuid, setgid and file capabilities in its writes and
-  refuses it device nodes and `trusted.*` attributes, and only processes in that user
-  namespace and those below it can use the mount.
+  and Podman's are: Linux then clears setuid, setgid and file capabilities in its writes,
+  refuses it device nodes and `trusted.*` attributes, and lets only that namespace use the
+  mount.
 - `SOURCE` changes only through the mount, which one thread serves without writeback cache,
-  so that a write past the size fails as it is made. `O_TMPFILE` fails with `EOPNOTSUPP`.
+  so that a write past the size fails as it is made.
 - A range `fallocate` reserved counts as held, so writing it never fails for room, as the
-  host writes back a gVisor file store's pages (patch 0017). `ptq` tells reserved ranges by
+  Host writes back a gVisor file store's pages (patch 0017). `ptq` tells reserved ranges by
   FIEMAP, which ext4, XFS and Btrfs have and tmpfs has not; Orbit refuses a disk without it.
-- A new file, directory, node or symlink belongs to its maker, its group the directory's
-  where the directory is setgid.
-- `ptq` holds a descriptor for each inode the kernel caches and bounds them by evicting
-  entries: past half its descriptor limit, which it raises to the hard limit, it has the
-  kernel drop the least recently used, directories included, until a quarter is left. A
-  process on the Host whose working directory it drops gets `ENOENT` from `getcwd`, though
-  names relative to it still resolve.
 - The page cache of what passes through it is charged to its own cgroup, so it belongs in
   the Sandbox's.
 
 ## Out of memory
 
 The application's memory is in the Sentry's memory file, which the Host charges to the
-container's cgroup; the stub processes that run the application on the systrap platform map
-it and do not own it. When the cgroup is full and cannot swap, the Host's OOM killer takes
-the stub that maps the most, and that frees nothing until the Sentry has torn its process
-down, 20 to 75 ms later. Whatever is charged meanwhile, the Sentry's own memory included,
-invokes the OOM killer again, until it takes a process whose loss ends the sandbox, such as
-the Sentry.
+container's cgroup; the stubs that run the application map it and do not own it. When the
+cgroup is full and cannot swap, the Host's OOM killer takes the stub that maps the most,
+which frees nothing until the Sentry has torn its process down, tens of milliseconds later.
+Whatever is charged meanwhile invokes the OOM killer again, until it takes a process whose
+loss ends the sandbox, such as the Sentry.
 
-With patch 0009, when the container's cgroup v2 has a limit and no swap (`memory.swap.max`
-0, as `--memory-swap` equal to `--memory` sets, or no swap on the Host), the Sentry keeps the
-application's memory `--memory-limit-headroom`, 16 MiB by default, below that limit, counting
-the cgroup's memory less its file cache. An allocation that would go past it waits while the
-Sentry kills one process, the one Linux's OOM killer would choose (resident set plus
-`oom_score_adj` thousandths of the limit), and releases its memory, and is then tried again.
-Like Linux, which spares the global init, the Sentry never kills the sandbox's init or a
-process at `oom_score_adj` -1000; with nothing left to kill, allocations go on to the Host's
-limit. It counts each kill in `oom_kill` of `memory.oom_control`, which a container sees at
-`/sys/fs/cgroup/memory/memory.oom_control`, as Linux counts its own: the Host's cgroup counts
-no OOM for it, and Docker does not report the container as `OOMKilled`. Memory the Sentry
-does not see when it allocates, its own heap for sockets and pipes and the stubs' page
-tables, still reaches the Host's limit, where the Host's OOM killer acts as before, as it
-does in a cgroup that may swap.
+With patch 0009, when the container's cgroup v2 has a limit and no swap, the Sentry keeps
+the application's memory `--memory-limit-headroom`, 16 MiB by default, below that limit. An
+allocation that would pass it waits while the Sentry kills the process Linux's OOM killer
+would choose and releases its memory. Like Linux, the Sentry spares the sandbox's init and
+any process at `oom_score_adj` -1000. It counts each kill in `oom_kill` of
+`/sys/fs/cgroup/memory/memory.oom_control` in the container; the Host's cgroup and Docker
+count none. Memory the Sentry does not see when it allocates, such as its own heap, still
+reaches the Host's limit, where the Host's OOM killer acts as before.
 
-Measured in `python:3.12-slim` with `--memory 572m`, `--memory-swap` equal to it and
-`--oom-score-adj 500`, against runc with `--memory 512m` and no swap, 20 runs with the patch
-and 10 to 30 without; "lost" means the container stopped, "held" is what the process held,
-in 8 MiB steps, when it was killed, and a second, small process ran beside the 300 processes
-and the writer. Rootful is Docker 29.1.3 on Linux 7.0, without patch 0009 Orbit's 0.1.0,
-whose out-of-memory code 0.1.1 shares; rootless is Docker 29.9.3 on Linux 6.12 with no swap
-on the Host, without patch 0009 Orbit's 0.1.1:
-
-| Workload | Docker | Without patch 0009 | With patch 0009 | runc |
-|---|---|---|---|---|
-| One process allocating as the container starts | rootful | 3 of 30 lost; held 544 MiB | none lost, no OOM kill on the Host; held 520 to 528 MiB | none lost; held 504 MiB |
-| | rootless | none lost; held 528 to 544 MiB | none lost, no OOM kill on the Host; held 496 to 512 MiB | none of 10 lost; held 504 MiB |
-| 300 processes of 16 MiB | rootful | 6 of 20 lost, and the second process in 13 more | none lost, nor the second process; the Sentry ended 278 to 280 | none lost, nor the second process |
-| | rootless | 10 of 10 lost, at the 21st to 23rd process | none lost, nor the second process; the Sentry ended 279 to 281 | none of 10 lost, nor the second process; the OOM killer ended 270 |
-| `/dev/shm` written full with `write(2)` | rootful | 13 of 20 lost | none lost; the writer held 518 to 526 MiB; the second process ended in 8 | none lost; the writer held 501 to 505 MiB; the second process ended in all |
-| | rootless | 10 of 10 lost | none lost; the writer held 496 to 513 MiB; the second process ended in 9 | none of 10 lost; the writer held 501 to 506 MiB; the second process ended in 9 |
-
-A process holds 16 to 32 MiB less than without patch 0009, by the medians: the headroom and
-the allocation refused at it. Away from the limit, touching 1 GiB and 100000 4 KiB writes to
-`/dev/shm` took as long with the patch as without it.
-
-Where the Host's OOM killer acts, it chooses among the Sentry, the gofer and the stubs by
-`oom_score_adj`. A sandbox's processes start with the value of the containerd shim that
-starts them, one above containerd's own: -998 under rootful Docker, and under rootless
-Docker one above the user's containerd, such as 1 where it runs at 0. Stock `runsc` gives
-the Sentry the container's value and leaves the stubs at the inherited one; with patch 0002
-it gives the stubs the container's value and keeps the Sentry and the gofer at the inherited
-value, or at the container's where that is lower. On a platform without stubs, such as KVM,
-the Sentry gets the container's value. Anonymous memory allocated past `--memory` with
-Docker's default swap allowance, before patch 0009:
-
-| Docker | Container's `oom_score_adj` | Ranks | What the OOM killer took |
-|---|---|---|---|
-| Rootful (29.1.3, Linux 7.0) | 0, Docker's default | stubs 0; Sentry and gofer -998 | 1 of 25 allocations ended the whole sandbox; 2 of the 13 checked for it also took another process |
-| Rootful | 500 | stubs 500; Sentry and gofer -998 | in 20 of 20, neither the sandbox nor another process |
-| Rootless (29.9.3, Linux 5.15, systemd 249) | 0, Docker's default | all 0, a tie | with the container base's desktop, the whole sandbox in 3 of 3, and once as the desktop started; in a bare Python image, only the allocating process in 3 of 3 |
-| Rootless | 500 | stubs 500; Sentry and gofer 1 | in 15 of 15, 10 of them with the desktop, neither the sandbox nor another process |
-
-Rootless Docker's default ties the stubs with the Sentry, and when the OOM killer takes the
-Sentry the sandbox ends, so a gVisor container needs `--oom-score-adj` above the inherited
-value; Orbit's Docker Provider passes 500, and its cluster Provider none
-([Cluster](../../../packages/orbit-run/src/orbit/run/providers/cluster/AGENTS.md)). `runsc`
-cannot hold the Sentry lower instead: an unprivileged process cannot go below its
-`oom_score_adj_min`, the value its user's systemd manager was started with (`OOMScoreAdjust`
-of `user@.service`: 100 in systemd 259, unset and so 0 in systemd 249).
+There the OOM killer chooses among the Sentry, the gofer and the stubs by `oom_score_adj`.
+They start with the value of the containerd shim that starts them: -998 under rootful
+Docker, one above the user's containerd under rootless Docker. With patch 0002 the stubs get
+the container's value, and the Sentry and gofer keep the inherited one or the container's
+where that is lower. The OOM killer therefore prefers a stub only when the container's value
+is above the inherited one, which Docker's default of 0 is not under rootless Docker;
+Orbit's Docker Provider passes `--oom-score-adj 500`. `runsc` cannot hold the Sentry lower
+instead: an unprivileged process cannot go below the `oom_score_adj` its user's systemd
+manager started with.
 
 ## GPU memory limit
 
@@ -284,52 +238,19 @@ docker run --runtime runsc --gpus device=GPU-... \
 ```
 
 The limit applies to each GPU separately and is shared by all the container's processes.
-It counts every allocation of device memory as the driver sizes it, in whole pages, so
-that a 3 MiB `cuMemAlloc` counts 4 MiB: `cudaMalloc`, `cuMemAlloc`, `cuMemCreate`,
-PyTorch's allocator, and the buffers of each CUDA context, 516 MiB per process on an H100
-with driver 570 and 608 MiB under PyTorch 2.7. An allocation beyond the limit fails as on
-a full GPU: CUDA returns `CUDA_ERROR_OUT_OF_MEMORY` (`cudaErrorMemoryAllocation`), PyTorch
-raises `torch.OutOfMemoryError`, and the process and the container go on; a CUDA context
-that does not fit fails to be created with the same error. Memory stays counted while the
-container keeps it allocated: through a handle to it in any of its processes, one opened
-with `cuIpcOpenMemHandle` included, an export to a file descriptor
-(`cuMemExportToShareableHandle`) until every process holding the descriptor has closed
-it, an import of one, or a mapping of it (`cuMemMap`) until it is unmapped. It returns to
-the limit when the last of these goes, at the latest when the processes holding them
-exit. Without the annotation there is no limit.
+It counts every allocation of device memory as the driver sizes it, CUDA contexts' buffers
+included, for as long as any process holds a handle, export, import or mapping of it. An
+allocation beyond it fails as on a full GPU: CUDA returns `CUDA_ERROR_OUT_OF_MEMORY`,
+PyTorch raises `torch.OutOfMemoryError`, and the container goes on. The patch's header lists
+the requests it refuses under a limit because it cannot count them. Without the annotation,
+or the flag `--nvproxy-gpu-memory-limit` on the runtime, there is no limit.
 
-The patch's header lists the other ways the driver keeps memory allocated that nvproxy
-counts, such as graphics semaphore surfaces, and the requests it refuses under a limit
-because it could not count them: an allocation at a fixed physical address fails as
-unsupported, as does an export of device memory to a dma-buf for GPUDirect RDMA, and an
-allocation under a device object that the process duplicated or imported, rather than
-allocated itself, fails as out of memory. These follow the driver's source and were not
-tested on a GPU. CUDA 12.8 and PyTorch 2.7 made no fixed-address allocation and none under
-such a device in the tests, which did not enable the `rdma` driver capability that dma-buf
-export needs.
-
-Not counted:
-
-- memory the driver allocates for itself, such as channels, context buffers and page
-  tables: 6 MiB per CUDA context on an H100 with driver 570, so it grows with the number
-  of contexts a container creates;
-- managed memory (`cudaMallocManaged`), whose pages the driver moves to the GPU on use and
-  evicts when the GPU is full.
-
-Apart from the limit, a single `cudaMallocManaged` (`cuMemAllocManaged`) of 1536 MiB or
-more did not return within 60 s under gVisor, in the upstream release as in this build:
-libcuda retries `UVM_VALIDATE_VA_RANGE`, which keeps failing with
-`NV_ERR_INVALID_ADDRESS`. 1024 MiB works. Under runc on the same Host and driver,
-`cuMemAllocManaged` of 1024, 1536 and 4096 MiB and `cudaMallocManaged` of 2048 MiB work.
-
-`cuMemGetInfo` (`cudaMemGetInfo`), `torch.cuda.mem_get_info`, NVML and `nvidia-smi` in the
-container report the whole GPU, as under runc: its total memory and the memory that every
-process on it uses, other tenants' included, not the limit. NVML lists the container's
-processes as one, the Sentry, by its Host PID. A framework that sizes its memory pool from
-them must be configured to stay within the limit.
-
-The limit was tested with the CUDA 12.8 driver and runtime APIs and PyTorch 2.7 on H100s
-with driver 570; graphics, video and GPUDirect RDMA use of the GPU were not tested.
+Not counted: memory the driver allocates for itself, about 6 MiB per CUDA context on an
+H100 with driver 570, and managed memory (`cudaMallocManaged`). `cudaMemGetInfo`, NVML and
+`nvidia-smi` in the container report the whole GPU, other tenants included, not the limit,
+so a framework that sizes its memory pool from them must be configured to stay within it.
+On that GPU and driver, a single `cudaMallocManaged` of 1536 MiB or more did not return
+under gVisor, with or without the patch; 1024 MiB worked.
 
 ## Build
 
@@ -337,22 +258,15 @@ with driver 570; graphics, video and GPUDirect RDMA use of the GPU were not test
 images/runtimes/gvisor/build.sh WORKDIR
 ```
 
-Run the build on the target architecture, x86_64 or aarch64. The script checks out
-`GVISOR_TAG`, verifies it still names `GVISOR_COMMIT`, applies every numbered patch in
-`patches/` in name order, and builds `//debian:gvisor-release-tar-bz2` with gVisor's Makefile.
-This runs Bazel in gVisor's builder container with the options of
-gVisor's own release pipeline. It then checks the tarball's layout and the version `runsc`
-reports, and builds `ghcr.io/agentslastexam/orbit-gvisor:$VERSION` from this directory's
-`Dockerfile`, whose first stage builds ptq from libfuse's release tarball, checked against its
-digest, with `patches/ptq.patch`. When that version is already
-published, it warns that the local image only shadows the published one. It needs a rootful
-Docker daemon and about 15 GB in `WORKDIR` and Docker's storage together. On a 112-core Host
-it takes 5.5 minutes with an empty `WORKDIR`, plus the pull of gVisor's builder image the
-first time, and under 2 minutes again with the Bazel cache in `WORKDIR`.
+Run it on the target architecture, x86_64 or aarch64, with a rootful Docker daemon and about
+15 GB in `WORKDIR` and Docker's storage together. It checks out `GVISOR_TAG`, verifies it
+still names `GVISOR_COMMIT`, applies the numbered patches in name order, builds gVisor's
+release tarball with gVisor's own Bazel pipeline, checks its layout and the version `runsc`
+reports, and builds `ghcr.io/agentslastexam/orbit-gvisor:$VERSION` from the `Dockerfile`,
+which also builds ptq. A published version is shadowed only in the local Docker.
 
-`.github/workflows/images.yml` builds and boots each architecture on its own native runner.
-Once both succeed, CI publishes one multi-platform tag to GHCR. A patch added or changed,
-a new gVisor release (`GVISOR_TAG` and `GVISOR_COMMIT`, with the patches rebased and
-verified again) or a new libfuse release changes the id: set
-`BUILD_ID` in `gvisor.py` to what `build.sh --id` prints, and every Host to the new build
-after it is published.
+`.github/workflows/images.yml` builds and boots each architecture on its own native runner
+and publishes one multi-platform tag. A changed patch, a new gVisor release (`GVISOR_TAG`
+and `GVISOR_COMMIT`, with the patches rebased) or a new libfuse release changes the build
+id: set `BUILD_ID` in `gvisor.py` to what `build.sh --id` prints, and move every Host to the
+new build once it is published.
