@@ -233,6 +233,41 @@ async def _plain_request(
     )
 
 
+#: What a program counts as the Sandbox's CPUs: ``nproc``, Python's ``os.cpu_count()`` and
+#: ``multiprocessing``, the online list and the OpenMP variable.
+_COUNTS = """
+import json, multiprocessing, os, subprocess
+nproc = subprocess.run(["nproc"], capture_output=True, text=True, check=True).stdout
+online = open("/sys/devices/system/cpu/online").read().strip()
+print(json.dumps([int(nproc), os.cpu_count(), multiprocessing.cpu_count(), online,
+                  os.environ.get("OMP_NUM_THREADS")]))
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "runtime", ["runc", "gvisor", pytest.param("kata", marks=pytest.mark.needs_kvm)]
+)
+async def test_a_sandbox_counts_the_cpus_it_was_given(runtime: str) -> None:
+    """The agent and the framework alike get the variables, and under runc, whose quota
+    leaves the Host's online CPUs, the Provider's list; gVisor's kernel lists the quota's
+    CPUs, and a Kata VM, a vCPU more, its own."""
+    if runtime == "gvisor":
+        skip_without_gvisor()
+    elif runtime == "kata":
+        skip_without_kata()
+    provider = DockerProvider(runtime=runtime)
+    request = (await _plain_request(provider, f"cpus-{runtime}")).model_copy(
+        update={"resources": Resources(cpus=3, memory_mb=512)}
+    )
+    listed = [3, 3, "0-2"] if runtime != "kata" else [4, 4, "0-3"]
+    async with await provider.create(request) as sandbox:
+        for identity in Identity:
+            counted = await sandbox.exec(["python3", "-c", _COUNTS], identity=identity)
+            assert counted.ok, counted.stderr
+            assert json.loads(counted.stdout) == [3, *listed, "3"], identity
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("memory_mb", [512, 2048, 4096, 8192])
 async def test_processes_in_a_gvisor_sandbox_get_the_declared_memory(memory_mb: int) -> None:

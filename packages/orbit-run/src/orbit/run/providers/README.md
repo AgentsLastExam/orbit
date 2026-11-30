@@ -823,6 +823,60 @@ neither the Internet, another Host port nor a neighbour's listener; a rootless d
 (Docker 29.9.3, rootlesskit with slirp4netns and `--detach-netns`) whose pools refused a
 31st network created 150 at once, each on a /29 of its own (November 2026).
 
+## Docker CPU count
+
+A runc Sandbox gets its Task's `cpus` as a CFS quota (`--cpus`), which holds its processes
+to that much CPU time but leaves every count of CPUs a program reads at the Host's, and a
+Kata VM has a vCPU more than `cpus`. A program that starts a thread or process per CPU
+would start one per Host CPU and be throttled to the quota. The Provider makes programs
+count the Sandbox's CPUs without changing where its threads run
+([`docker/cpus.py`](docker/cpus.py)):
+
+- Every Docker Sandbox gets `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT` and `GOMAXPROCS` of
+  `cpus` in its container's environment, which replaces an image's own values. OpenMP
+  otherwise takes its thread count from the affinity mask, and OpenBLAS, MKL and PyTorch
+  take theirs from OpenMP's variable; coreutils' `nproc` takes it too. Python from 3.13
+  returns `PYTHON_CPU_COUNT` from `os.cpu_count()` and `os.process_cpu_count()`, which its
+  process pools take, and Go before 1.25 takes its thread count from the affinity mask
+  otherwise. A command run with the Task's `[environment].env` gets that on top, as every
+  command does. A snapshot keeps its container's variables, and a Sandbox booted from it
+  gets its own count again.
+- A runc Sandbox also gets a file of its own, mounted read-only over
+  `/sys/devices/system/cpu/online`, that lists CPUs `0` to `cpus - 1`. glibc counts online
+  CPUs by that file, so `sysconf(_SC_NPROCESSORS_ONLN)`,
+  `std::thread::hardware_concurrency()`, Python's `os.cpu_count()` before 3.13 and
+  `multiprocessing` count `cpus`, and so does hwloc, which reads it too. The file is made once per count at
+  `docker-cpu-online/<count>/online` in Orbit's cache, readable by anyone, since the daemon
+  reads it, as root on a root-squashed share too. gVisor's kernel lists the quota's CPUs
+  and a Kata VM its own, so neither gets the file: a Kata Sandbox's `os.cpu_count()` before
+  Python 3.13 counts `cpus + 1`.
+
+What a runc Sandbox of 4 CPUs counts on a Host of 128 (Docker 26.1.5,
+Linux 6.12):
+
+| | The quota alone | With the file and variables |
+|---|---|---|
+| `nproc` | 128 | 4 |
+| `os.cpu_count()`, Python 3.12 and 3.13 | 128 | 4 |
+| `multiprocessing.Pool()` and `ProcessPoolExecutor()` workers, Python 3.12 and 3.13 | 128 | 4 |
+| OpenMP (libgomp) threads | 128 | 4 |
+| PyTorch's threads; OpenBLAS's | 64; 64 | 4; 4 |
+| Open MPI's ranks by default (hwloc's cores) | 64 | 4 |
+| Go's `GOMAXPROCS`, 1.24; 1.25 | 128; 4 | 4; 4 |
+| Node's `os.availableParallelism()`, Java's `availableProcessors()`, Rust's `available_parallelism()` | 4, from the quota | 4 |
+| `os.sched_getaffinity(0)`, Go's `runtime.NumCPU()`, Node's `os.cpus()`, `/proc/cpuinfo` | 128 | 128 |
+
+The affinity mask stays the Host's, since only pinning narrows it, and a pinned Sandbox
+ran up to five times slower on a busy shared Host
+([AGENTS.md](docker/AGENTS.md#a-runc-sandbox-counted-the-hosts-cpus)). So
+`sched_getcpu()` returns the Host CPU a thread runs on, which may be past `cpus - 1`; the
+libraries checked size nothing they index by it from the online count, and ran on CPUs 100
+to 127 of a Sandbox that listed 4. hwloc takes CPUs past the list for offline, so a program
+that binds through it binds to Host CPUs among `0` to `cpus - 1`, as Open MPI binds one or
+two ranks, which it binds to the first cores without the file too. A process that `sudo`
+starts gets sudo's environment, without the variables, and counts by the affinity mask
+where they would have applied.
+
 ## Docker writable storage
 
 Docker gives a container no writable storage of a fixed size under its containerd image
@@ -908,7 +962,7 @@ configuration is used as it ships.
 | Hands the VM its networks at boot: `docker network connect` succeeds and the VM never sees the network | The sandbox boots on a bridge network of its own, `orbit-net-<sandbox id>`, which no other container joins, so frames another container writes as the Host never reach it (measured). The network is not internal, an `open` Task's included: egress opens by removing the seal and leaves through the network's NAT. Sealing adds filters that drop every frame but those to and from the Host's address, ARP included, so it reaches neither the Internet nor another container; while it is open, the Host's other addresses are reached as any other host is. A sandbox that is not `open` starts sealed: the filters are in place before guestd connects, though the image's own command starts before them. Sealing again replaces each filter in place, so a drop is never missing; opening egress removes them and checks that no drop filter is left. Destroying the sandbox removes its network |
 | Docker's embedded DNS server, `127.0.0.11` on any network but the default bridge, is served through netfilter in the namespace and out of the guest's reach: a lookup failed | As the sandbox starts, the Provider writes over its `/etc/resolv.conf` the one Docker gives a container on the default bridge, which names the Host's upstream servers, read once by a helper there, so the daemon needs its default bridge; the file stays the container's own and writable |
 | Makes the VM exactly the container's memory limit; the guest kernel and agent take about 96 MiB plus 2.5 % of it (512 MiB declared left 395 MiB usable, against 504 MiB on runc) | Starts the VM with `memory_mb + 96 + memory_mb / 40` MiB, which leaves the Task's processes at least what runc gives them; the allocation records `memory_mb`. With the base image's desktop running in 512 MiB, one process then held 312–320 MiB against 240–288 MiB on runc: in a VM the kernel's own work for the desktop is not charged to the container |
-| Gives the VM one vCPU more than `--cpus` and applies the quota in the guest's cgroup | Nothing: the quota holds, and `nproc` reports `cpus + 1` rather than the Host's count |
+| Gives the VM one vCPU more than `--cpus` and applies the quota in the guest's cgroup | Nothing: the quota holds, and `nproc` and OpenMP count `cpus` by the variables every Docker Sandbox gets ([Docker CPU count](#docker-cpu-count)); `os.cpu_count()` before Python 3.13 counts `cpus + 1` |
 | Cannot take Docker's `--gpus` | Its profile attaches no GPUs |
 | Drops what a filter drops: tc cannot answer with a rejection, so a sealed guest's DNS lookup took 112 s to fail, and broke sudo's first use when the guest did not yet list its own host name | A sandbox that can be sealed gets `NET_ADMIN`, and the framework removes the guest's default route while it is sealed and restores it when it opens. What runc's internal network refuses then fails at once here too; only a blocked port of the Host's address, which stays on-link, times out. The capability works inside the VM only: root there that re-adds the route makes failures slow again, and still reaches nothing. The framework removes the route through guestd, which holds only the container's own capabilities, so root that replaces the framework's Python gains nothing at its next start |
 | Runs no seccomp filter in the guest (`disable_guest_seccomp`) | Nothing: the VM is the boundary, and the filters are outside it |

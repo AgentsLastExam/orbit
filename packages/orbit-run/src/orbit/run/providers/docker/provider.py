@@ -89,6 +89,7 @@ from orbit.run.process import run
 from orbit.run.providers import machine_arch, memory, relay
 from orbit.run.providers.desktop import CONTAINER_VARIABLE, require_resolution
 from orbit.run.providers.docker import (
+    cpus,
     gpu_sharing,
     gvisor,
     kata,
@@ -882,6 +883,9 @@ class Runtime:
     gVisor's Sentry does, what holds them to so many once guestd answers."""
     flags: tuple[str, ...] = ()
     """``docker run`` flags every one of its Sandboxes gets."""
+    host_cpus: bool = False
+    """Whether its Sandboxes see the Host's online CPUs, which the Provider lists as their
+    own ([cpus](cpus.py))."""
     arguments: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     """For each name it is registered under by path, the ``runtimeArgs`` it is registered
     with, no more and no fewer."""
@@ -963,7 +967,11 @@ class Runtime:
 #: storage on volumes.
 RUNTIMES: dict[str, Runtime] = {
     "runc": Runtime(
-        "runc", {ContainerFeature.RAW_SOCKETS: Grant()}, gpus=True, confinement=_RuncConfinement
+        "runc",
+        {ContainerFeature.RAW_SOCKETS: Grant()},
+        gpus=True,
+        confinement=_RuncConfinement,
+        host_cpus=True,
     ),
     "kata": Runtime(
         kata.RUNTIME,
@@ -2060,6 +2068,9 @@ class DockerProvider(Provider):
             # to it, and its assets, however large, are never copied.
             argv += ["--mount", _bind_mount(shown.source, shown.target)]
             argv += ["--label", f"{SHOWN_LABEL}=true"]
+        argv += cpus.variables(resources.cpus)
+        if runtime.host_cpus:
+            argv += ["--mount", _bind_mount(str(cpus.online(resources.cpus)), cpus.ONLINE)]
         for key, value in request.env.items():
             argv += ["-e", f"{key}={value}"]
         argv += ["-e", f"{CONTAINER_VARIABLE}={request.desktop_resolution}"]

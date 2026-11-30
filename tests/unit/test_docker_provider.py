@@ -49,6 +49,7 @@ from orbit.run import guestd, iptables
 from orbit.run.providers import memory
 from orbit.run.providers import storage as storage_rule
 from orbit.run.providers.docker import (
+    cpus,
     gpu_sharing,
     gvisor,
     kata,
@@ -1893,6 +1894,72 @@ async def test_every_leaf_holds_a_sandbox_to_storage_mb_but_on_an_engines_volume
     assert "--storage-opt" not in run
 
 
+@pytest.mark.parametrize("runtime", sorted(RUNTIMES))
+async def test_every_sandbox_counts_its_own_cpus(
+    monkeypatch: pytest.MonkeyPatch, runtime: str
+) -> None:
+    """Every Sandbox gets the variables runtimes count CPUs by before the affinity mask, and
+    a runc one, whose quota leaves the kernel's list of online CPUs the Host's, a list of
+    its own, readable to the daemon that mounts it."""
+    calls: list[tuple[str, ...]] = []
+
+    async def docker(*argv: str, **_: object) -> tuple[int, str, str]:
+        calls.append(argv)
+        if argv[:2] == ("run", "-d"):
+            return 1, "", "stopped after the flags were read"
+        return _scripted_reply(argv)
+
+    image = ResolvedImage(
+        kind="container",
+        prepared_identity=DIGEST,
+        observed_identity=DIGEST,
+        observed_ref="image@" + DIGEST,
+    )
+
+    async def resolved(_prepared: PreparedTaskImage) -> ResolvedImage:
+        return image
+
+    async def no_problems(_reference: str) -> list[str]:
+        return []
+
+    async def framed(found: ResolvedImage, _request: SandboxRequest) -> ResolvedImage:
+        return found
+
+    monkeypatch.setattr("orbit.run.providers.docker.provider._docker", docker)
+    monkeypatch.setattr(
+        "orbit.run.providers.docker.provider.resolve_prepared_container_image", resolved
+    )
+    provider = DockerProvider(runtime=runtime)
+    monkeypatch.setattr(provider, "check_image", no_problems)
+    monkeypatch.setattr(provider, "_framed", framed)
+    asked = request(network=NetworkPolicy(mode=NetworkMode.OPEN), resources=Resources(cpus=3))
+    with pytest.raises(ProviderStartError, match="stopped after the flags were read"):
+        await provider.create(asked)
+    (run,) = [call for call in calls if call[:2] == ("run", "-d")]
+    variables = [run[index + 1] for index, flag in enumerate(run) if flag == "-e"]
+    assert [value for value in variables if value.startswith(cpus.VARIABLES)] == [
+        "OMP_NUM_THREADS=3",
+        "PYTHON_CPU_COUNT=3",
+        "GOMAXPROCS=3",
+    ]
+    listed = [flag for flag in run if cpus.ONLINE in flag]
+    if runtime != "runc":
+        assert listed == []
+        return
+    online = cpus.cache_root() / "docker-cpu-online" / "3" / "online"
+    assert listed == [f"type=bind,src={online},dst={cpus.ONLINE},readonly"]
+    assert online.read_text() == "0-2\n"
+    modes = [path.stat().st_mode & 0o777 for path in (online, online.parent, online.parent.parent)]
+    assert modes == [0o644, 0o755, 0o755]
+
+
+def test_a_single_cpu_is_listed_as_the_kernel_lists_it() -> None:
+    assert cpus.online(1).read_text() == "0\n"
+    assert cpus.variables(1) == [
+        "-e", "OMP_NUM_THREADS=1", "-e", "PYTHON_CPU_COUNT=1", "-e", "GOMAXPROCS=1"
+    ]  # fmt: skip
+
+
 def _measured(
     monkeypatch: pytest.MonkeyPatch, *replies: tuple[int, str, str]
 ) -> list[tuple[str, ...]]:
@@ -2533,8 +2600,10 @@ async def test_a_sandbox_is_granted_only_the_features_it_asked_for(
     }[runtime]
     engine = ContainerFeature.NESTED_CONTAINERS in features
     mounted = [run[index + 1] for index, flag in enumerate(run) if flag == "--mount"]
+    # runc's list of online CPUs, and a container engine's volumes.
     assert [re.sub(r"src=[^,]+,", "", spec) for spec in mounted] == [
-        f"type=volume,dst={path}" for path in sorted(gvisor.ENGINE_STORAGE) if engine
+        *([f"type=bind,dst={cpus.ONLINE},readonly"] if runtime == "runc" else []),
+        *(f"type=volume,dst={path}" for path in sorted(gvisor.ENGINE_STORAGE) if engine),
     ]
     # Named even for runc, so a Host's default runtime never stands in for the leaf's.
     pinned = [run[index + 1] for index, flag in enumerate(run) if flag == "--runtime"]
