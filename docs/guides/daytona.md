@@ -9,9 +9,9 @@ VMs with the local Orchard. How the backend holds Orbit's guarantees on Daytona 
 
 ## Before the first run
 
-- **A Daytona organization on Tier 3 or Tier 4.** Orbit switches a sandbox's network on and
-  off while it runs, which Daytona allows only at those tiers. On a lower tier the first
-  `open_egress` fails with a message saying so.
+- **A Daytona organization on Tier 3 or Tier 4.** Orbit switches the network of a sandbox
+  whose Task is not `public` on and off while it runs, which Daytona allows only at those
+  tiers; on a lower tier the first switch fails with a message saying so.
 - **An API key** from the Daytona dashboard, in the checkout's `.env`:
 
   ```bash
@@ -20,9 +20,9 @@ VMs with the local Orchard. How the backend holds Orbit's guarantees on Daytona 
 
   The key stays on the Host. To use another variable, set
   `sandbox.daytona.api_key_env` to its name.
-- **`docker` and `ssh` on the Host.** `ssh` is the OpenSSH client: guestd and the Gateway
-  tunnel run over it. Daytona's gateway host key is recorded in
-  `~/.cache/orbit/daytona/known_hosts` on first use; delete that file if Daytona rotates it.
+- **`docker` and the OpenSSH client `ssh` on the Host**: guestd and the Gateway tunnel run
+  over SSH. Daytona's gateway host key is recorded in `daytona/known_hosts` under the Orbit
+  cache (`~/.cache/orbit` by default) on first use; delete that file if Daytona rotates it.
 
 ## Select the backend
 
@@ -38,7 +38,7 @@ providers = ["daytona", "qemu", "orchard"]
 [sandbox.daytona]
 target = "us"                # Daytona region
 lifetime_hours = 24          # Daytona deletes a sandbox this long after creation
-retained_lifetime_hours = 72 # how long a kept sandbox lives once kept
+retained_lifetime_hours = 72 # the same for a sandbox the Run keeps
 ```
 
 ```bash
@@ -47,24 +47,21 @@ uv run orbit run TASK --agent claude-code \
 ```
 
 A Sandbox Daytona cannot serve, such as one whose memory is not a whole number of GiB or
-that needs the `perf` container feature, goes to the next Provider listed that serves it;
-when none does, the Run is refused before anything starts, with each Provider's reason.
-Every Daytona sandbox has the same container features, whether its Task names them or not;
-which they are is in
-[Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#container-features).
+that needs the `perf` container feature, goes to the next listed Provider that serves it
+([what Daytona serves](../../packages/orbit-run/src/orbit/run/providers/README.md#provider-ids-and-profiles)).
+Daytona keeps no snapshots, so a solver kept as a snapshot
+(`sandbox_retention.solver = "snapshot"`), and the solver and verifier of a Task with
+snapshot verification, go to another listed Provider too.
 
 ## GPU Tasks
 
 A Task that sets `[environment].gpus` gets that many GPUs in Daytona's GPU region, which
-Daytona chooses itself, of a model its `gpu_types` accepts; how those names become Daytona's
-GPU types is in the
-[Providers README](../../packages/orbit-run/src/orbit/run/providers/README.md#gpu-models).
-The organization needs GPU quota there; Daytona's usage report lists it per region, with the
-CPU, memory and disk each GPU may come with. A sandbox takes up to 8 GPUs.
-
-GPU sandboxes are billed per GPU while they exist, and a kept one runs until
+Daytona chooses itself, of a model its `gpu_types` accepts
+([GPU models](../../packages/orbit-run/src/orbit/run/providers/README.md#gpu-models)). The
+organization needs GPU quota there; Daytona's usage report lists it per region. GPU
+sandboxes are billed per GPU while they exist, and a kept one runs until
 `retained_lifetime_hours`. The first GPU episode of an image also waits for Daytona to pull
-it into the GPU region, about a minute and a half for the desktop base.
+it into the GPU region.
 
 ## Tasks with an allowlist or a blocklist
 
@@ -84,33 +81,26 @@ ORBIT_TEST_DAYTONA_GPU=1 uv run pytest -m needs_daytona tests/conformance/test_p
 
 ## What it creates in your organization
 
-- **Sandboxes**, labeled `orbit.run.managed=true` with the episode, role and retention. They are
-  deleted when the episode ends, and by Daytona after `lifetime_hours` if a run dies first.
-  One the episode keeps is relabeled kept and lives `retained_lifetime_hours` from then.
-  A kept sandbox is listed by `orbit sandbox list` and removed by `orbit sandbox destroy
-  daytona:<id>`; both touch only sandboxes carrying the `orbit.run.*` labels, so other tools
-  in a shared organization, including ones that label their own sandboxes `ale.*`, are not
-  affected.
-- **One registry entry**, `orbit-transient`, which Orbit keeps current so Daytona can build
-  from the images it pushes, and creates when it is missing; Orbit also keeps
-  `ale-transient` current while the organization has it, and writes no other entry. Leave
-  them in place. Daytona removes pushed images on its own schedule, and Orbit pushes again
-  when one is gone.
+- **Sandboxes** labeled `orbit.run.managed=true`, deleted when the episode ends, or by
+  Daytona after `lifetime_hours` if a run dies first. One the Run keeps has
+  `retained_lifetime_hours` instead; `orbit sandbox list` lists it and
+  `orbit sandbox destroy daytona:<id>` removes it. Both touch only sandboxes with Orbit's
+  labels, so other tools in a shared organization are not affected.
+- **One registry entry**, `orbit-transient`, which Orbit creates and keeps current so that
+  Daytona can build from the images it pushes; it also keeps `ale-transient`, the entry of
+  Orbit's earlier name, current while the organization has it. Leave them in place. Daytona
+  removes pushed images on its own schedule, and Orbit pushes again when one is gone.
 
-Nothing else is created: no snapshots, so Daytona's snapshot quota is not used. Under
-`sandbox_retention.solver = "snapshot"` no solver goes to Daytona, nor a Task's solver or
-verifier under snapshot verification, and a Run whose list names no other Provider for them
-is refused before a sandbox is made.
+Nothing else: no snapshots, so Daytona's snapshot quota is not used.
 
 ## Limits to know
 
-- **Resources are whole GiB.** A Task with `memory_mb = 1536` is not rounded: Daytona does
-  not serve it. Its disk is `storage_mb`, Orbit's 256 MiB and 64 MiB rounded up to whole
-  GiB, at most 500 GiB.
+- **Memory is whole GiB.** A Task with `memory_mb = 1536` is not rounded: Daytona does not
+  serve it.
 - **Quotas.** A create Daytona rate-limits waits for up to five minutes; a quota or
   capacity refusal fails the episode with Daytona's message.
-- **Cold start.** The first episode of an image pushes it to Daytona, which is minutes for
-  a large desktop base. Later sandboxes start in about 15 seconds.
+- **Cold start.** The first episode of an image pushes it to Daytona, which takes minutes
+  for a large desktop base; later sandboxes start in seconds.
 - **The SSH session is the sandbox's lifeline.** If it drops, the tunnel reconnects but an
   operation in flight fails, as it would if a `docker exec` session died.
 - **Daytona sees the sandbox.** The image and everything run in it are on Daytona's
@@ -121,7 +111,7 @@ is refused before a sandbox is made.
 | Message | Cause |
 |---|---|
 | `Daytona rejected the API key` | `ORBIT_DAYTONA_API_KEY` is wrong or for another organization |
-| `would not change the sandbox's network settings at runtime` | the organization is below Tier 3 |
-| `is not a whole number of GiB` | the Task's memory or storage is not a multiple of 1024 MB |
-| `can still reach Daytona's daemon` | the sandbox could not be sealed; it was destroyed. Report it with the image |
-| `REMOTE HOST IDENTIFICATION HAS CHANGED` | delete `~/.cache/orbit/daytona/known_hosts` |
+| `would not change the sandbox's network settings at runtime` | the organization is below Tier 3; the message ends with Daytona's reason |
+| `is not a whole number of GiB` | the Task's `memory_mb` is not a multiple of 1024 |
+| `can still reach Daytona's daemon` | the sandbox could not be sealed, and Orbit deleted it. Report it with the image |
+| `REMOTE HOST IDENTIFICATION HAS CHANGED` | delete the `daytona/known_hosts` file in the Orbit cache |

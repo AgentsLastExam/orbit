@@ -1,51 +1,39 @@
 # macOS Tasks
 
-macOS Tasks run in fresh macOS VMs on the Mac that runs Orbit, through a local Orchard
-controller and Tart worker. A Task with `os = "macos"` goes there with no run settings.
-Supported capabilities and cleanup behavior follow the
-[sandbox contract](../specs/sandbox-image.md#runtime-behavior).
+macOS Tasks run in macOS VMs on the Mac that runs Orbit, through a local Orchard
+controller and Tart worker. A Task with `os = "macos"` goes there with no run settings. How
+the Provider frames images, seals networks and cleans up is in
+[Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#orchard).
 
 ## Start the local Orchard
 
-On Apple Silicon, run the setup script from the Orbit checkout and leave it running:
+On Apple Silicon, run the setup script from the Orbit checkout and leave it running, then
+check it from another shell:
 
 ```bash
 uv run scripts/setup_macos.py
-```
-
-Then, in another shell:
-
-```bash
 uv run scripts/setup_macos.py --check
 ```
 
-Setup pins Orchard **0.58.0**, Tart **2.41.1** and Softnet **0.25.0**, verifies release
-checksums, and starts an isolated controller and worker. Once the pinned releases are in
-place it stops services an earlier pin started, and refuses while their controller holds VMs
-or their worker runs without its controller. Their state, credentials and images live in
-`~/.local/share/orbit/macos`, where Orbit finds them; existing services and system trust
-settings are unchanged. The worker is a child of the setup command, which stays in the
-foreground: macOS's Local Network privacy lets a program started from a Terminal or SSH
-login reach the VMs only while it descends from that login, and a worker left behind fails
-every VM with `no route to host`. Ctrl-C or closing the login stops the worker; run setup
-again to restart it, including after a reboot. To reuse installed binaries at these
-versions, pass `--orchard-path` and `--tart-path`. Setup does not bypass macOS signature
-checks.
+Setup pins Orchard **0.58.0**, Tart **2.41.1** and Softnet **0.25.0**, verifies their
+checksums and runs a private controller and worker, whose state, credentials and images live
+in `~/.local/share/orbit/macos`; existing services and system trust settings are unchanged.
+`--orchard-path` and `--tart-path` reuse installed binaries of those versions. A setup with
+new pins stops the services of the earlier ones, and refuses while those hold VMs.
 
-Setup also installs Orbit's macOS framer, which frames images offline as root:
-`framework_macos.sh` as `/usr/local/libexec/orbit/framework-macos`, owned by root, and the
-sudoers rule `/etc/sudoers.d/orbit-framework-macos`, which lets the account that runs setup
-run that one program as root without a password. sudo asks for the account's password the
-first time and whenever the framer changes; Orbit refuses to frame with an outdated copy.
+Setup stays in the foreground as the worker's parent: macOS's Local Network privacy lets a
+program started from a Terminal or SSH login reach the VMs only while it descends from that
+login, and a worker left behind fails every VM with `no route to host`. Ctrl-C or closing
+the login stops the worker; run setup again to restart it, also after a reboot.
 
-On macOS 26 or later, setup also installs Softnet, the packet filter that seals the VMs of
-`no-network`, `allowlist` and `blocklist` Tasks on this Mac, as
-`/usr/local/libexec/orbit/softnet`, owned by root and set-user-ID because it sets a VM's network
-up as root, and puts it on the worker's PATH; sudo asks for the password for that too.
-`--check` says whether the worker has it. Without it, as on macOS before 26, only `public` Tasks run. Softnet sets the DHCP
-lease time for VM networks to 10 minutes, for every VM and Internet Sharing on the Mac, and
-that setting stays after cleanup
-([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#restricted-networking)).
+sudo asks for the account's password to install Orbit's macOS framer, which frames images
+offline as root, and again whenever the framer changes; Orbit refuses to frame with an
+outdated copy. On macOS 26 or later setup also installs Softnet, the packet filter that
+seals the VMs of `no-network`, `allowlist` and `blocklist` Tasks; `--check` says whether the
+worker has it. Without it, as before macOS 26, only `public` Tasks run. Softnet sets the
+DHCP lease time of every VM network on the Mac, Internet Sharing's included, to 10 minutes,
+and that setting stays after cleanup
+([Restricted networking](../../packages/orbit-run/src/orbit/run/providers/README.md#restricted-networking)).
 
 ## Choose an image
 
@@ -71,62 +59,45 @@ network_mode = "no-network"
 sudo = true
 ```
 
-The first time a VM runs an image for an account, Orbit frames it on this Mac: it clones the
-image, installs the framework into the clone's disk without starting it (guestd, its own
-Python, and Cua Driver with the Screen Recording and Accessibility grants macOS otherwise
-takes only through System Settings), boots the clone once so macOS finishes the account's
-first login, and keeps the result as a local image that every later VM clones; that boot
-turns off macOS's background downloads of updates. Framing
-takes about two minutes and happens again only for a new image, account or framework.
+Resolving a tag needs the Docker CLI with Buildx, but no Docker daemon; `docker login` gives
+it a private registry. A digest needs neither, and Tart pulls the image itself.
+
+The first time a VM runs an image for an account, Orbit frames it on this Mac: it installs
+guestd, its own Python and Cua Driver, with the Screen Recording and Accessibility grants
+macOS otherwise takes only through System Settings, into a clone of the image, boots the
+clone once so macOS finishes the account's first login, and keeps the result as the local
+image every later VM clones. Framing takes a few minutes and happens again only for a new
+image, account or framework.
 
 The image needs:
 
 - an `admin` account with the password `admin`, which Orchard logs in to every VM as;
-  Cirrus Labs' Tart images have it. Framing turns on Remote Login and passwordless sudo
-  for it;
-- automatic login of the Task's account, which needs a home and its first login already
-  done, so no Setup Assistant appears;
-- FileVault off, so its disk can be framed;
-- its APFS container last on its disk, as in Tart's images, so a VM's disk can grow into it;
-- the applications and licenses the Task uses, with no preexisting model credentials.
-  To install them on a stock image instead, name it the same way and add
-  `environment/build.sh`, which Orbit runs once as root in a VM of the base framed for
-  `admin`, so the base must sign `admin` in, and keeps; the result is framed for the
-  Task's account when a sandbox first uses it, so the build may create that account
+  Cirrus Labs' Tart images have it;
+- automatic login of the Task's account, with a home and its first login done, so that no
+  Setup Assistant appears;
+- FileVault off, so that its disk can be framed;
+- its APFS container last on its disk, as in Tart's images, so that a VM's disk can grow
+  into it;
+- the applications and licenses the Task uses, with no model credentials, or an
+  `environment/build.sh` that installs them on the image
   ([Task authoring](../specs/task-authoring.md#environment)).
+
+Orbit keeps passwordless sudo for `admin` for itself, so a Task that runs as `admin` must
+declare `[agent].sudo = true`. A Task without sudo runs as another account, which
+`build.sh` can create: add it with `sysadminctl` and its home at `$ORBIT_HOME`, set
+`autoLoginUser` in `/Library/Preferences/com.apple.loginwindow` and its password in
+`/etc/kcpassword`, and mark its Setup Assistant panes seen.
+`tests/fixtures/tasks/macos-unprivileged` does this, and
+`tests/fixtures/tasks/macos-desktop-smoke` drives the desktop.
 
 macOS keeps its swap on the VM's disk, so memory the agent's processes swap out takes from
 the Task's `storage_mb`
-([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#orchard-disks)).
+([Memory](../../packages/orbit-run/src/orbit/run/providers/README.md#memory)).
 
-`[agent].sudo` is applied at every boot, as on Linux: a last sudoers rule gives the account
-passwordless sudo, or with `false` denies it every command, and Orbit also takes it out of
-the `admin` group. `admin` keeps passwordless sudo for Orbit itself, so a Task that runs as
-`admin` must declare `sudo = true`; for a Task without it, create and sign in another
-account in `build.sh`: add it with `sysadminctl` and its home at `$ORBIT_HOME`, set
-`autoLoginUser` in `/Library/Preferences/com.apple.loginwindow` and its password in
-`/etc/kcpassword`, and mark the account's Setup Assistant panes seen.
-
-Tag resolution needs the Docker CLI with Buildx (no Docker daemon); use `docker login` for
-private registries. Digest-pinned references need neither, and Tart pulls the image itself.
-
-Every `network_mode` is supported; the sealed modes need Softnet, and their setup and
-verification reach IPv4 addresses only. Use the
-[standard Task layout](../specs/task-authoring.md) with `.sh` stage entries; the reward
-goes to `/opt/orbit/logs/verifier`, because the macOS root volume is read-only. Every
-shipped Harness supports macOS, and none needs Node.js or npm in the image
-([Autonomous Harness](../specs/autonomous-harness.md#shipped-integrations)); Hermes and
-OpenHands CLI need Git, which the Orbit bases provide on Linux and Windows. The
-`computer-use` Harness needs an Anthropic-compatible Gateway and a model endpoint that
-accepts its computer tool schema.
-
-`tests/fixtures/tasks/macos-desktop-smoke` exercises the desktop path: its oracle takes a
-Driver screenshot, clicks, types and saves in TextEdit, and its verifier checks the file.
-The click matters: a window in front does not hold the keyboard until its document is
-clicked. `tests/fixtures/tasks/macos-unprivileged` builds an administrator with passwordless
-sudo on the base, with its home and a file in it at `ORBIT_HOME`, and signs it in; with
-`sudo = false`, its oracle finds the account out of the `admin` group, without sudo, and the
-file its build left.
+Every `network_mode` is supported; the sealed ones need Softnet and reach IPv4 addresses
+only. Use the [standard Task layout](../specs/task-authoring.md) with `.sh` stage entries.
+Every shipped Harness runs on macOS without Node.js or npm in the image; Hermes and
+OpenHands CLI need Git in it.
 
 ## Run and check
 
@@ -136,29 +107,26 @@ uv run orbit prepare /absolute/path/to/task
 uv run orbit run /absolute/path/to/task --agent oracle
 ```
 
-`prepare` resolves tags, records image identity and, for a Task with `environment/build.sh`,
-builds its image; the oracle run frames the image if needed, creates a VM and exercises
-setup, output collection and verification.
+`prepare` resolves tags and runs `environment/build.sh`; the oracle run frames the image if
+needed and exercises setup, output collection and verification in a VM.
 
-For Provider conformance tests, run
-`ORBIT_TEST_ORCHARD=1 uv run pytest tests/conformance/test_provider_orchard.py`. The suite
-builds `macos-unprivileged` on this Mac the first time, so its sudo=false cases run as an
-account other than `admin`, then creates fresh VMs of it, sealed as `no-network` unless a
-case asks otherwise, and checks cleanup. The CLI
-Harness integration tests run in macOS VMs as well ([Tests](../../tests/README.md)).
+The Orchard suites run on a Mac whose setup keeps running; the first builds
+`macos-unprivileged` there once, and the second runs the CLI Harness installs in macOS VMs:
+
+```bash
+ORBIT_TEST_ORCHARD=1 uv run pytest tests/conformance/test_provider_orchard.py
+ORBIT_TEST_CLI_OS=macos just test-harnesses
+```
 
 ## Clean up
 
 Orbit tears down episode VMs. Kept VMs and snapshots are listed by `orbit sandbox list` and
-stay until `orbit sandbox destroy <handle>`; until then, `scripts/setup_macos.py --cleanup`
-refuses. If a teardown fails, inspect the reported VM name and UID in Orchard before
-reconciling it; do not delete a same-name replacement. Uncollected guest logs and outputs
-can be lost when execution is interrupted.
+stay until `orbit sandbox destroy <handle>`. If a teardown fails, inspect the reported VM
+name and UID in Orchard before reconciling it; do not delete a same-name replacement.
 
-To remove the local services, their state, the framed images, the framer and Softnet:
+Once no VM or snapshot remains, remove the local services, their state, the framed images,
+the framer and Softnet; other deployments and services are left unchanged:
 
 ```bash
 uv run scripts/setup_macos.py --cleanup
 ```
-
-Cleanup refuses while VMs remain. Other deployments and services are left unchanged.

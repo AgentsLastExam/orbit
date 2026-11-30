@@ -1,65 +1,46 @@
 # Development
 
-## The environment contract
-
-One rule makes everything else work: **the committed `uv.lock` is the only source of
-truth, and every command goes through `uv run`.** No virtualenv activation, no
-`pip install`, no hand-built environments.
+## Set up
 
 ```bash
-just bootstrap        # uv sync --frozen + pre-commit hooks
+just bootstrap        # uv sync --frozen --all-groups, then the pre-commit hooks
 uv run pytest -m unit
 uv run orbit --help
 ```
 
+Every command runs through `uv run`; [`AGENTS.md`](../../AGENTS.md) holds the working rules
+and the checks to run before merging.
+
 ## Worktrees
 
-Worktrees live in `../orbit-worktrees/<name>`, one per feature or track:
-
 ```bash
-just wt us1-gateway   # creates the worktree, branch, and a ready-to-use environment
-cd ../orbit-worktrees/us1-gateway
+just wt my-change     # ../orbit-worktrees/my-change, its branch and its own .venv
+cd ../orbit-worktrees/my-change
 just doctor
 ```
 
-### Why each tree gets its own `.venv`
-
-Workspace members (`orbit-core`, `orbit-run`) are installed as *editables pointing at
-absolute paths*. A venv shared between worktrees would therefore import another
-tree's source — silently, and only sometimes. So sharing is not a shortcut, it is a
-bug generator.
-
-Speed comes from elsewhere: uv's global cache (`~/.cache/uv`) holds already-built
-wheels and installs them into a new tree by **hardlink**, so a fresh worktree is ready
-in seconds and nothing is rebuilt. `just doctor` verifies that the cache and your
-checkout are on the same filesystem, because hardlinks cannot cross filesystems — that
-is the one condition under which installs silently degrade to copies.
+Each tree has its own `.venv`: workspace members are installed as editables at absolute
+paths, so a shared one would import another tree's source. A new tree still installs in
+seconds, because uv hardlinks the wheels from its cache, which must therefore be on the
+checkout's filesystem; `just doctor` checks that.
 
 ### Shared state, by default
 
 | What | Where | Note |
 |---|---|---|
-| Built wheels | `~/.cache/uv` (uv default) | shared by every tree; hardlinked in |
-| Task checkouts and guest disks | `~/.cache/orbit` (`ORBIT_CACHE_DIR`) | a new worktree can reuse operator-managed runtime artifacts |
-| Task image build logs | `images/`, `vm-builds/`, `gce-images/` and `macos-builds/` under `ORBIT_CACHE_DIR`, beside each prepared image's record | the latest build's output; a build that fails or times out names its log |
-| Task asset sync state | each Task repository's `.orbit-cache/` | generated commit/dirty marker; ignored by Git |
-| Task assets | each Task's [asset roots](../specs/task-assets.md) | direct development paths; explicit HF pull/push/status |
-| Secrets | checkout `.env` (`ORBIT_ENV_FILE` overrides) | `ORBIT_`-prefixed names from [`.env.example`](../../.env.example), and the [Task variables](../specs/task-authoring.md#variables) the selected Tasks refer to; provider and Judge keys stay on the Host Gateway |
-| Default run configuration | `ORBIT_RUN_CONFIG` points to a run TOML | used when `--config` is absent; see [`orbit-run`](../../packages/orbit-run/README.md) for precedence |
-
-Set `ORBIT_REPO_PATH` to the absolute active engine checkout for engine discovery. Configure
-`ORBIT_HF_TOKEN` to push Task assets or pull them from a gated or private dataset, with an account
-that dataset has approved. The `assets`
-collection of `agents-last-exam`, or of `ORBIT_ASSETS_NAMESPACE` when set, is discovered
-automatically; see [Task assets](../specs/task-assets.md). Runtime never downloads assets,
-and Tasks without stage-local assets require no collection or token.
+| Built wheels | `~/.cache/uv` (uv default) | shared by every tree |
+| VM disks, agent downloads and other runtime caches | `~/.cache/orbit` (`ORBIT_CACHE_DIR`) | shared by every tree |
+| Task image build logs | under `ORBIT_CACHE_DIR`, one per image | the latest build's; a build that fails or times out names its log |
+| Task asset sync state | each Task repository's `.orbit-cache/` | ignored by Git |
+| Task assets | each Task's [asset roots](../specs/task-assets.md) | pulled and pushed explicitly, with `ORBIT_HF_TOKEN` |
+| Secrets | checkout `.env` (`ORBIT_ENV_FILE` overrides) | `ORBIT_`-prefixed names from [`.env.example`](../../.env.example) and the [variables](../specs/task-authoring.md#variables) the selected Tasks refer to; model and Judge keys stay on the Host Gateway |
+| Default run configuration | the run TOML `ORBIT_RUN_CONFIG` names | used when `--config` is absent ([`orbit-run`](../../packages/orbit-run/README.md)) |
 
 ## When something looks wrong
 
-Run `just doctor` first. It checks the interpreter, lockfile sync, venv freshness,
-cache locations and filesystem, secrets, container runtime, KVM and QEMU, and prints
-the exact command that fixes each failure. It is standard-library only, so it works
-even before `uv sync`.
+Run `just doctor` first. It checks the tools, interpreter, lockfile, caches, secrets,
+container runtime, KVM and QEMU, and prints the command that fixes each failure. It uses
+only the standard library, so it works before `uv sync`.
 
 ## Host prerequisites
 
@@ -67,9 +48,9 @@ even before `uv sync`.
 |---|---|---|
 | container (`docker:runc`, default) | Docker Engine reachable, with its `runc` runtime | `just doctor` |
 | container in a Kata microVM (`docker:kata`) | Docker, `/dev/kvm`, Kata's shim on the daemon's PATH and `vhost_vsock` ([Kata](../../packages/orbit-run/src/orbit/run/providers/README.md#docker-on-kata-containers)) | `just doctor` for KVM; the Run's preflight names a missing shim or `/dev/kvm` |
-| container on gVisor (`docker:gvisor`) | Docker with Orbit's `runsc` registered as `runsc`, `runsc-net-raw` and `runsc-nested` ([install](../../images/runtimes/gvisor/README.md#install-on-a-host)) | the Run's preflight names a missing runtime or argument, another build of `runsc` or one without the GPU memory limit, or a GPU driver nvproxy does not support |
-| virtual machine (`qemu`, default) | `/dev/kvm` plus `qemu-system-x86_64`, `qemu-img` | `just doctor` |
-| microVM (`firecracker`) | Docker, `/dev/kvm` and `/dev/net/tun`; `images/build.sh orbit-firecracker-runner` until the runner is published | `just doctor` for KVM; the Provider names anything else missing |
+| container on gVisor (`docker:gvisor`) | Docker with Orbit's `runsc` registered as `runsc`, `runsc-net-raw` and `runsc-nested` ([install](../../images/runtimes/gvisor/README.md#install-on-a-host)) | the Run's preflight names what is missing |
+| virtual machine (`qemu`, default) | Docker, `/dev/kvm` and `qemu-img` | `just doctor`; the Run's preflight names what is missing |
+| microVM (`firecracker`) | Docker, `/dev/kvm`, `/dev/net/tun` and the runner image `images/build.sh orbit-firecracker-runner` builds | `just doctor` for KVM; the Provider names anything else missing |
 | macOS VM (`orchard`, default) | an Apple Silicon Mac running the local Orchard of `scripts/setup_macos.py` | `uv run scripts/setup_macos.py --check` |
 
 An x86-64 machine without KVM still runs every Linux container Task that `docker:runc` or
@@ -128,49 +109,38 @@ With `["docker:runc", "docker:kata", "qemu", "orchard"]`, a Task that needs a fe
 lacks, such as `perf`, runs on Kata while every other container Task stays on runc.
 `--set 'sandbox.providers=["docker:kata", "qemu"]'` replaces the list for one command.
 
-A Run with a Sandbox that no listed Provider serves is refused before anything is prepared,
-naming each such Sandbox and each Provider's reason. Before the first episode, each chosen
-leaf runs its preflight, which finds its runtime, and one whose Tasks need container
-features probes them in a throwaway Sandbox for each set they ask for; `docker:gvisor`
-checks in its first such Sandbox, or in one started for that alone, that it runs on gVisor.
-`orbit prepare` prints the Provider chosen for each image.
+A Run with a Sandbox that no listed Provider serves is refused before anything is
+prepared, with each Provider's reason. `orbit prepare` prints the Provider chosen for each
+image.
 
 ## Workflow
 
-This repository is developed primarily by one maintainer, so the process is
-deliberately light:
+This repository is developed primarily by one maintainer, so the process is light:
 
-- **Commit straight to `main`.** No pull request is required for your own work; CI
-  is the safety net. Every push to `main` runs everything; a pull request runs lint and
-  the unit suites, and the slow backend suites run on demand
-  (`gh workflow run ci.yml --ref BRANCH`).
-- Use a worktree (`just wt <name>`) when you want parallel tracks or a risky change,
-  not as a ritual for every edit.
-- Keep the *substance* of the norms even where the ceremony is dropped: when a change
-  adds an abstraction, the commit message says what it buys and what it replaces; when
-  it borrows from an existing implementation, it says what was deliberately changed.
-- Run `just lint && just test` before pushing. That is the whole checklist.
+- **Commit straight to `main`.** No pull request is required for your own work; CI is the
+  safety net. A pull request runs lint and the unit suites; a push to `main` that changes
+  code also runs the container, VM and desktop suites, and
+  `gh workflow run ci.yml --ref BRANCH` runs them on demand.
+- Use a worktree (`just wt <name>`) for parallel tracks or a risky change.
+- A commit that adds an abstraction says what it buys and what it replaces; one that borrows
+  from an existing implementation says what it changed deliberately.
+- Run the checks [`AGENTS.md`](../../AGENTS.md#checks) lists before pushing.
 
 ## Task repository CI
 
-Task repositories, including `ale-tasks-base`, call the public
-[`task-check.yml`](../../.github/workflows/task-check.yml) reusable workflow at `main`.
-Their `tasks` workflow keeps only `push`/`pull_request` triggers, read-only contents
-permission, and a `check` job using
-`AgentsLastExam/orbit/.github/workflows/task-check.yml@main`. GitHub reports the nested
-check as `check / check`; required-check rules must use that name when enabled.
-Updating the shared workflow affects each caller's next run, not already recorded runs.
+A Task repository's `tasks` workflow calls the reusable
+[`task-check.yml`](../../.github/workflows/task-check.yml):
 
-The shared workflow statically lints Tasks and compiles Python source on Python 3.12.
-It does not execute Task code, pull images, download assets, or call models, so it neither
-calibrates a Task (`orbit calibrate`) nor runs a solver against its source and asset
-revisions. Engine integration and Judge regression tests remain in this repository's `ci`
-workflow. A passing static check is not build evidence.
+```yaml
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    uses: AgentsLastExam/orbit/.github/workflows/task-check.yml@main
+```
 
-## Conventions
-
-- Everything in this repository is written in standard English.
-- Names come from [the lexicon](../specs/lexicon.md); each has one meaning.
-- Start at [`docs/README.md`](../README.md) and read the owning specification before
-  changing a contract.
-- Commit per task or logical group; keep `uv.lock` committed and in sync.
+GitHub reports it as `check / check`, the name a required-check rule uses. It runs
+`orbit lint` and compiles the Tasks' Python on Python 3.12. It runs no Task code, pulls no
+image, downloads no asset and calls no model, so it is no substitute for `orbit prepare` or
+`orbit calibrate`.
