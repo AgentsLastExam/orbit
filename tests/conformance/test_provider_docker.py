@@ -64,6 +64,8 @@ class TestDockerKataProvider(TestDockerProvider):
     confines with tc filters rather than an internal bridge."""
 
     provider = DockerProvider(runtime="kata")
+    #: The microVM's tasks are its kernel's, which ``--pids-limit`` does not reach.
+    pids_limit = None
 
     @pytest.fixture(autouse=True)
     def _kata(self) -> None:

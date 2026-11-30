@@ -51,6 +51,7 @@ from orbit.core.errors import (
     SandboxHandOff,
 )
 from orbit.core.sandbox import (
+    SANDBOX_PIDS_LIMIT,
     GpuAllocation,
     ImageKind,
     ImageRef,
@@ -1153,6 +1154,7 @@ class ClusterProvider(Provider):
             if not home:
                 raise ProviderStartError(f"{self.name} guestd did not report an agent home")
             for client in clients:
+                await gvisor.hold_tasks(client, SANDBOX_PIDS_LIMIT)
                 await set_and_prove_elevation(client, request, request.user)
             gpu = await _gpu_allocation(
                 clients,

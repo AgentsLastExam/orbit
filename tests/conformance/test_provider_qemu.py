@@ -56,6 +56,8 @@ class TestQemuProvider(ProviderConformance):
     #: the shared suite runs against it rather than being skipped.
     gui_image = image
     framework = framework_identity(user="user", vm=True)
+    #: A guest's tasks are its kernel's.
+    pids_limit = None
 
     @pytest.fixture(autouse=True)
     def _provider(self, vm_disk: Path) -> None:

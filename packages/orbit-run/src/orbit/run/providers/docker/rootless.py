@@ -29,7 +29,7 @@ from urllib.parse import urlsplit
 
 from orbit.core.errors import ProviderStartError
 
-__all__ = ["HostPorts", "Namespaces", "namespaces"]
+__all__ = ["HostPorts", "Namespaces", "answering", "namespaces"]
 
 #: The variable rootlesskit gives the daemon, naming the directory of its state.
 _STATE_DIR = b"ROOTLESSKIT_STATE_DIR="
@@ -60,6 +60,18 @@ class Namespaces:
     net: str
 
 
+def answering(endpoint: str) -> int:
+    """The process that answers on the daemon's socket at ``endpoint``, a ``unix://`` URL
+    (``SO_PEERCRED``): the daemon, or systemd for a socket it activates, in the daemon's
+    mount namespace either way."""
+    with socket.socket(socket.AF_UNIX) as daemon:
+        daemon.connect(urlsplit(endpoint).path)
+        credentials = daemon.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+        )
+    return int(struct.unpack("3i", credentials)[0])
+
+
 def namespaces(endpoint: str) -> Namespaces | None:
     """Where the bridges of the rootless daemon at ``endpoint``, a ``unix://`` URL, are; None
     when that is this process's network namespace, as when it runs inside it.
@@ -69,12 +81,7 @@ def namespaces(endpoint: str) -> Namespaces | None:
     them, and in its own network namespace otherwise, as ``dockerd-rootless.sh`` finds them.
     """
     try:
-        with socket.socket(socket.AF_UNIX) as daemon:
-            daemon.connect(urlsplit(endpoint).path)
-            credentials = daemon.getsockopt(
-                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
-            )
-        pid = struct.unpack("3i", credentials)[0]
+        pid = answering(endpoint)
         environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
         state = next(
             (entry[len(_STATE_DIR) :] for entry in environ if entry.startswith(_STATE_DIR)), b""

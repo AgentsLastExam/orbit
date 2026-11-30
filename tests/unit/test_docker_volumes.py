@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from orbit.run.providers.docker import volumes
+from orbit.run.providers.docker import storage, volumes
 
 pytestmark = pytest.mark.unit
 
@@ -24,7 +24,10 @@ class _FakeDocker:
         self.images: dict[str, dict[str, str]] = {}
         self.vanished: set[str] = set()
         self.directories: list[str] = []
-        self.measured = (0, 0)
+        #: What the meter's helper reports: its baseline, the volumes now and the layer.
+        self.measured: tuple[object, object, object] = (0, 0, 0)
+        #: What Docker counts of a container's layer, SizeRw.
+        self.counted = 0
 
     def copies(self) -> list[tuple[str, str]]:
         return [
@@ -76,8 +79,10 @@ class _FakeDocker:
                 return 0, json.dumps([p for p in asked if p in self.directories]), ""
             case ("run", _):
                 return 0, "", ""
+            case ("container", "inspect"):
+                return 0, f"{self.counted}\n", ""
             case ("exec", _):
-                return 0, f"{self.measured[0]}\n{self.measured[1]}\n", ""
+                return 0, "".join(f"{count}\n" for count in self.measured), ""
             case ("rm", "-f"):
                 return 0, "", ""
         raise AssertionError(args)
@@ -87,6 +92,7 @@ class _FakeDocker:
 def docker(monkeypatch: pytest.MonkeyPatch) -> _FakeDocker:
     fake = _FakeDocker()
     monkeypatch.setattr(volumes, "run", fake)
+    monkeypatch.setattr(storage, "run", fake)
     return fake
 
 
@@ -161,13 +167,34 @@ async def test_an_engines_storage_is_copied_never_viewed(docker) -> None:
 
 @pytest.mark.asyncio
 async def test_a_meter_counts_what_was_written_since_the_sandbox_started(docker) -> None:
+    """All of its writable layer, which holds nothing over the image at first, and what its
+    volumes gained."""
     (fresh,) = await volumes.mount("s1", fresh=["/work"], helper=HELPER)
-    meter = await volumes.Meter.start("s1", [fresh], HELPER)
+    meter = await storage.Meter.start(
+        "s1", "orbit-s1", "/var/lib/docker/overlay2/c1/diff", [fresh], HELPER
+    )
     started = next(call for call in docker.calls if call[:2] == ("run", "-d"))
+    assert "-v=/var/lib/docker/overlay2/c1/diff:/layer:ro" in started
     assert f"-v={fresh.volume}:/m/0:ro" in started
-    docker.measured = (4096, 4096 + (5 << 20))
-    assert await meter.written() == 5 << 20
-    docker.measured = (4096, 0)
+    docker.measured = (4096, 4096 + (5 << 20), 3 << 20)
+    assert await meter.written() == (5 << 20) + (3 << 20)
+    docker.measured = (4096, 0, 0)
     assert await meter.written() == 0
     await meter.stop()
     assert docker.calls[-1] == ("rm", "-f", "orbit-meter-s1")
+
+
+@pytest.mark.asyncio
+async def test_a_meter_on_a_daemon_that_keeps_no_upper_directory_takes_its_count(docker) -> None:
+    """Under zfs, btrfs, vfs or the native snapshotter the layer's count is Docker's own,
+    SizeRw, and the volumes' still the meter's."""
+    (fresh,) = await volumes.mount("s1", fresh=["/work"], helper=HELPER)
+    meter = await storage.Meter.start("s1", "orbit-s1", None, [fresh], HELPER)
+    started = next(call for call in docker.calls if call[:2] == ("run", "-d"))
+    assert not any(":/layer:" in flag for flag in started)
+    docker.measured = (4096, 4096 + (5 << 20), "daemon")
+    docker.counted = 3 << 20
+    assert await meter.written() == (5 << 20) + (3 << 20)
+    assert ("container", "inspect", "--size", "--format", "{{json .SizeRw}}", "orbit-s1") in (
+        docker.calls
+    )

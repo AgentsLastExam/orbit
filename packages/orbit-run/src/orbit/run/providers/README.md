@@ -190,7 +190,7 @@ How each counts what a snapshot holds against the `storage_mb` of a Sandbox boot
 
 | Provider | What the snapshot holds, and how it counts |
 |---|---|
-| Docker | A commit labels the image `orbit.written` with the bytes written over the Task's image, the container's `SizeRw` measured once it has stopped plus what the snapshot it booted from held. A container booted from it carries that label, and the [storage watch](#docker-writable-storage) adds it to every measurement. Each commit stacks one more layer, and Docker's layer store chains 125 at most under any graph driver: a commit that a Sandbox booted from it would stack past that is flattened instead, the stopped container exported and imported as one layer with its configuration (environment, command, account, directory, ports, volumes, labels, stop signal and health check), so a chain saves any number in a row |
+| Docker | A commit labels the image `orbit.written` with the bytes written over the Task's image, what the Sandbox's [meter](#docker-writable-storage) counts once it has stopped, by a meter started for the commit where the Sandbox has none, plus what the snapshot it booted from held. A container booted from it carries that label, and the [storage watch](#docker-writable-storage) adds it to every measurement. Each commit stacks one more layer, and Docker's layer store chains 125 at most under any graph driver: a commit that a Sandbox booted from it would stack past that is flattened instead, the stopped container exported and imported as one layer with its configuration (environment, command, account, directory, ports, volumes, labels, stop signal and health check), so a chain saves any number in a row |
 | QEMU | The overlay is the larger of the snapshot's virtual size and `storage_mb` plus its overhead, and the guest's root filesystem already holds what the solver wrote |
 | GCE | The same, for the copy of the snapshot's disk |
 | Firecracker | `snapshot.json` records `written_mb`, the writable disk's use as the guest's `df /` showed it before shutdown plus what the snapshot it booted from held; a microVM booted from it gets a writable disk of `storage_mb` less that, plus the overhead, and one whose `storage_mb` that already fills is refused before it boots, as the Task's error. Each save stacks one more layer, of eight at most, so the profile saves eight in a row (`max_saves`), and a Sandbox whose snapshot's layers and [planned saves](../../../../../../docs/specs/sandbox-image.md#provider-selection) together would exceed eight is refused before it boots. Each microVM says how many more it can save (`saves_left`), where unlimited validation rounds end |
@@ -227,7 +227,7 @@ On Docker ([`docker/volumes.py`](docker/volumes.py)):
 | A Sandbox the snapshot serves | mounts, for each path, a view: a `local`-driver overlay volume of the stack under an empty upper and a work volume of its own, created by the daemon, with no copy of the image's content (`volume-nocopy`), so a verifier's own image adds nothing; it gives the view's root the recorded owner and mode, which an overlay takes from its upper layer; saving it puts that upper layer on top of the stack |
 | A stack of 60 layers | is copied into one layer of its own as the 60th save is taken, with `cp -a --reflink=auto` in a helper container, since an overlay's options, the layers' mount points among them, must fit in one page: a solver saved for each of many rounds keeps saving |
 | A container engine's storage | of a Sandbox that asks for `nested_containers`, `/var/lib/docker`, `/var/lib/containerd` and `/var/lib/containers`, is a volume of its own too, which its snapshot keeps whole; a Sandbox booted from the snapshot that runs an engine gets a copy of it, as above, never a view, and one of another image, a separate verifier's, none |
-| `storage_mb` | counts what the Sandbox writes to its volumes as to its writable layer: a helper container of its own, `orbit-meter-<sandbox id>`, mounts the volumes that hold its writes read-only and counts their blocks with `du`, less what they held as it started, at each measurement of the [storage watch](#docker-writable-storage); a snapshot's `orbit.written` adds what they held. A measurement took 0.06 s with nothing written and 0.33 s with 100,000 files of 1 KiB, where the daemon's of the layer took 0.04 s and 0.54 s (Docker 29.1.3, NVMe) |
+| `storage_mb` | counts what the Sandbox writes to its volumes as to its writable layer: its [meter](#docker-writable-storage) mounts the volumes that hold its writes read-only beside the layer and counts their blocks with `du`, less what they held as it started, at each measurement of the storage watch; a snapshot's `orbit.written` adds what they held |
 | Destroying the snapshot | removes the image, then each of its layers that no other snapshot's label and no view's `orbit.volume-lowers` label names: a later round's snapshot still stacks an earlier one's layers |
 
 Kata shares a view with its microVM through virtio-fs and gVisor through its gofer, as any
@@ -574,6 +574,27 @@ VMs have no swap: the VM base, built from `ubuntu:24.04`, and Firecracker's micr
 from the Task's image, have neither a swap file nor a swap partition. Windows keeps its page
 file and macOS its swap on the guest's own disk, part of what the VM holds.
 
+## Processes
+
+Every container Sandbox but Kata's holds about 16,384 tasks, its processes and their threads
+together (`SANDBOX_PIDS_LIMIT` in `orbit.core.sandbox`), as a Daytona sandbox does: past it
+a fork or a new thread fails with `EAGAIN` and the Sandbox goes on, which the conformance
+suite checks.
+Every Sandbox on a Host shares its process table, and every one whose processes run as one
+uid that uid's process limit: a verifier that ran code forking without bound reached about
+52,000 processes while other Sandboxes' forks failed. The busiest of 24 Sandboxes running on
+a 128-core Host held 411.
+
+| Provider | The limit |
+|---|---|
+| `docker:runc` | `--pids-limit 16384`, the container's cgroup on the Host |
+| `docker:gvisor` | the Sentry's own `pids.max`, which the Provider sets through guestd before setup and which lets a few dozen more through (16,427 tasks held), and `--pids-limit 50176` above it for the Sentry, the gofer and the stubs, which the Host counts in the sandbox's stead ([Docker](docker/AGENTS.md#a-gvisor-sandbox-at-its-pids-limit-exited-whole)). Apart from it, gVisor kills a process past 4,095 threads: its systrap platform runs at most 4,095 tasks in one address space |
+| `docker:kata` | none: the microVM's tasks are its kernel's, which `--pids-limit` does not reach (300 forks went on under a limit of 100) and only its memory bounds; none is on the Host's process table |
+| `slurm`, PBS, LSF | the Sentry's own, as on `docker:gvisor`; the step's cgroup is the workload manager's, and runsc ignores Podman's there (`--ignore-cgroups`) |
+| `daytona` | Daytona's: its sandbox's cgroup has a `pids.max` of 16,384, which Orbit cannot change |
+| `firecracker`, `qemu`, `gce`, `orchard` | none: a guest's tasks are its kernel's, which only its memory bounds |
+| `fleet` | as on its Node's leaf |
+
 ## Container features
 
 A Task's `container_features` name the kernel features its container needs
@@ -810,18 +831,25 @@ under rootless Docker, whose `overlay2` refuses it; only the classic `overlay2` 
 xfs mounted with `pquota`, rootful, enforces one. So a Docker leaf holds a Sandbox that
 names `storage_mb` to it as Kubernetes holds a Pod to its `ephemeral-storage`
 ([`docker/storage.py`](docker/storage.py)): while a Run or a Node drives it, as often as the
-room it has left asks ([`storage.py`](storage.py)), the
-leaf reads what the Sandbox has written over its image, `SizeRw` of
-`docker container inspect --size`, which the daemon counts on the Host, outside the
-Sandbox's reach. Once that passes `storage_mb` MiB the leaf kills the container and logs, in
-the phase of the command that ran last, `Orbit's storage watch stopped the Sandbox: it wrote
-4102 MiB over its image, past the 4096 MiB its Task declares`; the Sandbox's next call,
-and one that waits on it then, raises `StorageExhaustedError` with the same sizes, which
-ends the Episode as `storage_exhausted`
+room it has left asks ([`storage.py`](storage.py)), the leaf counts what the Sandbox has
+written over its image, from outside its reach. A helper container of its own,
+`orbit-meter-<sandbox id>`, mounts the directory of its writable layer on the Host
+read-only, with its volumes, and counts their blocks with `du`. That directory is the upper
+directory a classic graph driver names, and under the containerd image store, whose
+Sandboxes Docker 29 names none for, the `upperdir` of the overlay mounted as the container's
+root, which the mount table of the process answering on the daemon's socket shows while the
+container runs. A driver that keeps no upper directory, zfs, btrfs or vfs, or the
+containerd store's native snapshotter, leaves the layer to Docker's own count, `SizeRw` of
+`docker container inspect --size` ([Docker](docker/AGENTS.md#a-sandboxs-layer-took-a-minute-to-measure-under-fuse-overlayfs)).
+Once what it wrote passes `storage_mb` MiB the leaf kills the container and logs, in the
+phase of the command that ran last, `Orbit's storage watch stopped the Sandbox: it wrote
+4102 MiB over its image, past the 4096 MiB its Task declares`; the Sandbox's next call, and
+one that waits on it then, raises `StorageExhaustedError` with the same sizes, which ends the
+Episode as `storage_exhausted`
 ([Episode protocol](../../../../../../docs/specs/episode-protocol.md#agent-or-oracle)). A
-Node's leaf measures as a Run's does, and the error crosses to the Run by name. Nothing is
-asked of the daemon's setup: Docker 29.1.3 rootful and 29.9.3 rootless, both with the
-containerd image store on ext4, counted alike, and so did every runtime:
+Node's leaf measures as a Run's does, and the error crosses to the Run by name. Under the
+containerd image store Docker's count is the meter's to the byte; measured by it, Docker
+29.1.3 rootful and 29.9.3 rootless, both on ext4, counted alike, and so did every runtime:
 
 | Written in the Sandbox | Counted |
 |---|---|
@@ -837,21 +865,23 @@ What Orbit writes counts as the Sandbox's own, as on a disk of that size: a read
 the container base has written 3.4 MiB, and 16 MiB 30 s later, the framework's Python
 caches and the desktop's start, before setup and the Harness's installation add theirs.
 
-A measurement walks the writable layer, so its cost grows with the files in it, and a
-Sandbox goes on writing until the next one. Measured in November 2026 on two Hosts: Docker
-29.1.3, rootful, on an NVMe disk (Linux 7.0, 112 cores under a load of about 25), and
-Docker 29.9.3, rootless, on a busy disk array (Linux 5.15, 384 cores under a load of about
-70):
+A measurement walks the writable layer and the volumes, so its cost grows with the files in
+them, and a Sandbox goes on writing until the next one. One measurement of a Sandbox of the
+container base by its meter, and in brackets Docker's own count, in November 2026:
 
-| | Rootful, NVMe | Rootless, disk array |
+| Daemon | Nothing written | Files of 1 KiB |
 |---|---|---|
-| One measurement of no files, or of one file of 4 GiB | 0.04 s | 0.06 s |
-| One measurement of 100,000 files of 1 KiB | 0.5 s, and about 1 s of dockerd's and containerd's CPU | 0.6 s, and 1.1 s of their CPU |
-| 51 Sandboxes measured at once, 50 of 10,000 files and one of 100,000 | 0.6 s, and about 5 s of their CPU | not measured |
-| One Sandbox writing with `dd` as fast as it can | runc 0.95 GB/s, in bursts of up to 2 GiB a second; gVisor 0.85 GB/s; Kata 0.4 GB/s | runc and gVisor about 0.2 GB/s for 10 s, then 0.05 GB/s |
+| Docker 29.1.3, rootful, containerd image store, NVMe (Linux 7.0, 112 cores) | 0.06 s (0.03 s) | 100,000: 0.37 s (0.49 s) |
+| Docker 26.1.5, rootful, `overlay2`, ext4 (Linux 6.12, 128 cores) | 0.18 s (0.05 s) | 100,000: 0.51 s (0.49 s) |
+| Docker 29.1.3, rootless, fuse-overlayfs, ZFS (Linux 7.0, 112 cores) | 0.07 s (60 s) | 10,000: 0.11 s (38 s) |
 
-So a Sandbox may write about 5 GiB past its limit on a fast disk before it ends, and all of
-a Host's Sandboxes together no more than its disk takes in 5 s, which the Host keeps free.
+On a ZFS data root a file's blocks are counted once ZFS commits them, 4 to 5 s after they are
+written. A Sandbox writing with `dd` as fast as it can wrote 0.95 GB/s under runc, in bursts
+of up to 2 GiB a second, 0.85 GB/s under gVisor and 0.4 GB/s under Kata on a rootful NVMe
+Host, and about 0.2 GB/s for 10 s, then 0.05 GB/s, under rootless Docker 29.9.3 on a busy
+disk array. So a Sandbox may write about 5 GiB past its limit on a fast disk before it
+ends, and all of a Host's Sandboxes together no more than its disk takes in 5 s, which the
+Host keeps free.
 What measuring leaves to the agent, such as `df` in the Sandbox showing the Host's disk and
 a write past the limit succeeding rather than failing as on a full disk, is
 [issue #152](https://github.com/AgentsLastExam/orbit/issues/152).

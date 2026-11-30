@@ -21,9 +21,11 @@ from orbit.core.errors import (
     SandboxHandOff,
 )
 from orbit.core.sandbox import (
+    SANDBOX_PIDS_LIMIT,
     ImageKind,
     ImageRef,
     PreparedTaskImage,
+    ResolvedImage,
     SandboxRequest,
     SandboxRole,
     snapshot_verifier_needs,
@@ -1611,3 +1613,58 @@ async def test_an_image_named_without_a_task_carries_the_nodes_openssh(monkeypat
     shape = dict(reference=recipe.reference, context=None, user=recipe.user, keep_alive=False)
     assert recipe.key == images.key("external-ref", **shape, multinode=True)
     assert recipe.key != images.key("external-ref", **shape, multinode=False)
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_holds_its_tasks_before_its_agent_is_elevated(monkeypatch):
+    """The Sentry's pids.max of each node's Sandbox is written through guestd, as root, before
+    the agent's elevation is set there, and so before anything of the Task runs."""
+    from orbit.run.providers.cluster import provider as cluster_provider
+
+    slurm = in_job()
+    held = chain(held_by=slurm)
+    order: list[tuple[str, ...]] = []
+
+    async def start(index, spec, *, nodes, timeout):
+        return [job_module.StepReady(image="i", devices=(), step="0", node=held.job.nodes[0])]
+
+    class Watcher:
+        async def close(self):
+            pass
+
+    async def watching(argv, counter):
+        return Watcher()
+
+    class Client:
+        async def health(self, timeout_sec):
+            return {"agent_home": "/home/user"}
+
+        async def exec(self, argv, **_):
+            order.append(tuple(argv))
+            return 0, "", "", False
+
+    async def guest(*_):
+        return Client()
+
+    async def elevated(*_):
+        order.append(("elevation",))
+
+    async def stop(*_):
+        raise RuntimeError("stopped after the elevation")
+
+    monkeypatch.setattr(held.job, "start", start)
+    monkeypatch.setattr(cluster_provider.memory.GuestEvents, "start", staticmethod(watching))
+    monkeypatch.setattr(cluster_provider, "_guest", guest)
+    monkeypatch.setattr(cluster_provider, "set_and_prove_elevation", elevated)
+    monkeypatch.setattr(cluster_provider, "_gpu_allocation", stop)
+    resolved = ResolvedImage(
+        kind=ImageKind.CONTAINER,
+        prepared_identity=PREPARED,
+        observed_identity=PREPARED,
+        observed_ref="i",
+    )
+    with pytest.raises(RuntimeError, match="stopped after the elevation"):
+        await slurm._start(held, "1", _snapshot_request(None), resolved, ["i"], [[]])
+    written = [step for step in order if gvisor.PIDS_MAX in step]
+    assert written and written[0][-1] == str(SANDBOX_PIDS_LIMIT)
+    assert order.index(written[0]) < order.index(("elevation",))
