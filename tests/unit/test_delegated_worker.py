@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,7 +58,11 @@ def test_lost_peer_releases_its_private_store_after_a_stale_exec_session(
     from orbit.run.providers.cluster import worker as runtime
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(runtime, "delegated", SimpleNamespace(rank=1, nodes=["n0", "n1"]))
+    cleanup = []
+    allocation = SimpleNamespace(drain_clients=lambda: cleanup.append("drain"))
+    monkeypatch.setattr(
+        runtime, "delegated", SimpleNamespace(rank=1, nodes=["n0", "n1"], allocation=allocation)
+    )
     monkeypatch.setattr(runtime, "this_node", lambda: "n1")
     private = str(tmp_path / "orbit-lsf-private")
     (Path(private) / "root").mkdir(parents=True)
@@ -65,6 +70,7 @@ def test_lost_peer_releases_its_private_store_after_a_stale_exec_session(
     attempts = []
 
     def remove(argv, check=False):
+        assert cleanup == ["drain"]
         assert argv == [*command, "rm", "-a", "-f", "-v", "-t", "1"]
         attempts.append(check)
         if check and retry_fails:
@@ -83,6 +89,22 @@ def test_lost_peer_releases_its_private_store_after_a_stale_exec_session(
         assert not (tmp_path / "cleanup-n1").exists()
     assert attempts == [False, True]
     assert released == [(command, private)]
+
+
+def test_store_command_cannot_reopen_a_released_rank_store(tmp_path, monkeypatch):
+    from orbit.run.providers.cluster import worker as runtime
+
+    closed_leaf = tmp_path / "closed"
+    store = tmp_path / "private"
+    monkeypatch.setattr(runtime, "delegated", SimpleNamespace(nodes=["n0", "n1"]))
+    monkeypatch.setattr(
+        runtime, "node_store", lambda: {"directory": str(store), "client_cgroup": str(closed_leaf)}
+    )
+    monkeypatch.setattr(sys, "argv", ["worker.py", "exec", "1", "true"])
+    with pytest.raises(FileNotFoundError) as caught:
+        runtime.main()
+    assert Path(caught.value.filename) == closed_leaf / "cgroup.procs"
+    assert not store.exists()
 
 
 def test_job_device_visibility(monkeypatch):

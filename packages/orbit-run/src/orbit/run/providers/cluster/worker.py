@@ -1043,11 +1043,14 @@ def hold_namespace(command: list[str], node_local_dir: Path) -> None:
 
 
 def clean(command: list[str], directory: str) -> None:
-    if delegated is not None and not (Path(directory) / "root").exists():
-        # Preflight may have rejected the node before Podman created a store.
-        shutil.rmtree(directory)
-        return
     try:
+        if delegated is not None:
+            if delegated.allocation is not None:
+                delegated.allocation.drain_clients()
+            if not (Path(directory) / "root").exists():
+                # Preflight may have rejected the node before Podman created a store.
+                shutil.rmtree(directory)
+                return
         remove = [*command, "rm", "-a", "-f", "-v", "-t", "1"]
         if delegated is not None and len(delegated.nodes) > 1:
             # A lost exec monitor can make Podman report a stale session as it clears it
@@ -1192,6 +1195,8 @@ def set_up(command: list[str], directory: str, spec: dict[str, object], rank: in
     if not version.endswith(f"+orbit.{spec['version']}.{spec['build']}"):
         raise RuntimeError(f"unexpected gVisor build {version} on {this_node()}")
     stored = dict(directory=directory, runsc=runsc)
+    if delegated is not None and delegated.allocation.clients is not None:
+        stored["client_cgroup"] = str(delegated.allocation.clients)
     if spec["gpus"]:
         supported = output(runsc, "nvproxy", "list-supported-drivers").split()
         for driver in {str(device["driver_version"]) for device in devices()}:
@@ -1789,6 +1794,13 @@ def main() -> None:
             raise
         return
     stored = node_store()
+    if delegated is not None and len(delegated.nodes) > 1:
+        # The engine can start this command outside the supervisor's process tree.
+        # Podman exec still writes its storage metadata as it exits. Join the worker's
+        # leaf before even constructing the Podman command, which touches its store.
+        clients = Path(stored["client_cgroup"])
+        (clients / "cgroup.procs").write_text(str(os.getpid()))
+        delegated.verify_process(os.getpid(), clients)
     command = podman(stored["directory"])
     if mode in ("block", "open", "exec"):
         # This node's part of the Sandbox: a Sandbox spans the job's first nodes.

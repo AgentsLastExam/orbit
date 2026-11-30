@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import fcntl
 import json
 import os
@@ -116,6 +117,7 @@ class Allocation:
         self.rank = rank
         self.group = group
         self.control = group / f"orbit-control-{os.getpid()}"
+        self.clients: Path | None = None
         self.enabled: set[str] = set()
         self.cpus = sorted(os.sched_getaffinity(0))
         self.gpus = gpu_ids
@@ -141,6 +143,10 @@ class Allocation:
                     " ".join("+" + name for name in sorted(needed))
                 )
                 self.enabled = needed
+            if self.nodes > 1:
+                clients = self.group / f"orbit-clients-{os.getpid()}"
+                clients.mkdir()
+                self.clients = clients
         except (OSError, RuntimeError) as exc:
             self.close()
             raise RuntimeError(
@@ -148,7 +154,28 @@ class Allocation:
                 f"for each Sandbox: {exc}"
             ) from exc
 
+    def drain_clients(self) -> None:
+        """Remove the control clients' leaf before releasing their Podman store.
+        Once rmdir succeeds, a late command cannot enter it or reopen that store."""
+        group = self.clients
+        if group is None:
+            return
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                group.rmdir()
+            except OSError as exc:
+                if exc.errno != errno.EBUSY or time.monotonic() >= deadline + 5:
+                    raise
+                if time.monotonic() >= deadline:
+                    (group / "cgroup.kill").write_text("1")
+                time.sleep(0.05)
+            else:
+                self.clients = None
+                return
+
     def close(self) -> None:
+        self.drain_clients()
         if not self.control.exists():
             return
         # Orbit owns the parent. Restore only controllers enabled by this worker.
