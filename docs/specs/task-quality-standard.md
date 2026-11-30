@@ -64,7 +64,7 @@ coverage or fairness.
 
 A result that depends on the machine, such as a time, a throughput, or the outcome of
 simulation or training on a GPU, is compared only with a reference measured on the same
-hardware and container runtime: verification measures that reference beside the candidate,
+hardware and runtime: verification measures that reference beside the candidate,
 alternating with it, so that the comparison holds on whichever machine verifies. A run that
 repeats exactly on one machine can still differ on another. A reference too costly to measure
 in every verification names the machine and runtime it was measured on.
