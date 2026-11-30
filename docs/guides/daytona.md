@@ -91,8 +91,10 @@ ORBIT_TEST_DAYTONA_GPU=1 uv run pytest -m needs_daytona tests/conformance/test_p
   in a shared organization, including ones that label their own sandboxes `ale.*`, are not
   affected.
 - **One registry entry**, `orbit-transient`, which Orbit keeps current so Daytona can build
-  from the images it pushes; leave it in place. Daytona removes pushed images on its own
-  schedule, and Orbit pushes again when one is gone.
+  from the images it pushes, and creates when it is missing; Orbit also keeps
+  `ale-transient` current while the organization has it, and writes no other entry. Leave
+  them in place. Daytona removes pushed images on its own schedule, and Orbit pushes again
+  when one is gone.
 
 Nothing else is created: no snapshots, so Daytona's snapshot quota is not used. Under
 `sandbox_retention.solver = "snapshot"` no solver goes to Daytona, nor a Task's solver or

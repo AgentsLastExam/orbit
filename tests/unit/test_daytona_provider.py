@@ -459,7 +459,7 @@ def gpu_request(gpus: int = 1, gpu_types: tuple[str, ...] = ("H100",)) -> Sandbo
 
 
 async def test_a_gpu_request_names_the_task_s_models_daytona_offers_and_is_never_spot() -> None:
-    published = PublishedImage(f"registry/orbit-task@{DIGEST}", DIGEST, "framed", DIGEST)
+    published = PublishedImage(f"registry/orbit-task@{DIGEST}", DIGEST, "framed", DIGEST, "")
     provider = DaytonaProvider()
     body = provider._body(gpu_request(2), published, "s", None)
     assert (body["gpu"], body["gpuType"], body["spot"]) == (2, ["H100"], False)
@@ -583,11 +583,11 @@ class FakeDocker:
 
 
 class FakeRegistryApi:
-    def __init__(self, existing: bool = False) -> None:
+    def __init__(self, existing: list[dict[str, Any]] | None = None) -> None:
         self.created: list[dict[str, Any]] = []
         self.updated: list[dict[str, Any]] = []
         self.minted = 0
-        self.existing = existing
+        self.existing = existing or []
 
     async def registry_push_access(self) -> dict[str, str]:
         self.minted += 1
@@ -600,7 +600,7 @@ class FakeRegistryApi:
         }
 
     async def registries(self) -> list[dict[str, Any]]:
-        return [{"id": "reg-1", "name": "orbit-transient"}] if self.existing else []
+        return self.existing
 
     async def create_registry(self, body: dict[str, Any]) -> dict[str, Any]:
         self.created.append(body)
@@ -642,20 +642,68 @@ async def test_a_published_image_is_not_pushed_again_until_it_is_lost(docker: Fa
     assert await publisher.publish(DIGEST) == first
     assert await publisher.lookup(DIGEST) == first
     assert docker.pushes == 1
-    await publisher.publish(DIGEST, force=True)
+    again = await publisher.publish(DIGEST, force=True)
     assert docker.pushes == 2
+    # Daytona answers a Dockerfile whose build failed with that failure, so the same bytes
+    # published again are built from another text.
+    assert again.ref == first.ref and again.dockerfile != first.dockerfile
+    for published in (first, again):
+        assert published.dockerfile.startswith(f"FROM {published.ref}\n#")
+    sandbox = {"buildInfo": {"dockerfileContent": again.dockerfile}}
+    assert daytona_module._from_reference(sandbox) == again.ref
+
+
+async def test_a_record_without_a_dockerfile_is_published_again(docker: FakeDocker) -> None:
+    publisher = ImagePublisher(FakeRegistryApi())  # type: ignore[arg-type]
+    first = await publisher.publish(DIGEST)
+    record = next((docker.tmp_path / "cache" / "daytona" / "images").glob("*.json"))
+    data = json.loads(record.read_text())
+    del data["dockerfile"]
+    record.write_text(json.dumps(data))
+    assert await publisher.lookup(DIGEST) is None
+    assert (await publisher.publish(DIGEST)).dockerfile != first.dockerfile
+
+
+async def test_an_image_pushed_earlier_is_built_with_credentials_that_last(
+    docker: FakeDocker,
+) -> None:
+    """Pushed by an earlier process, an image is used with credentials minted by this one."""
+    await ImagePublisher(FakeRegistryApi()).publish(DIGEST)  # type: ignore[arg-type]
+    later = FakeRegistryApi()
+    await ImagePublisher(later).publish(DIGEST)  # type: ignore[arg-type]
+    assert docker.pushes == 1
+    assert later.minted == 1 and later.created[0]["username"] == "robot-1"
 
 
 async def test_the_organization_registry_entry_is_updated_not_duplicated(
     docker: FakeDocker,
 ) -> None:
-    api = FakeRegistryApi(existing=True)
+    api = FakeRegistryApi([{"id": "reg-1", "name": "orbit-transient", "url": "cr.example.io"}])
     publisher = ImagePublisher(api)  # type: ignore[arg-type]
     await publisher.publish(DIGEST)
     assert api.created == [] and api.updated[0]["id"] == "reg-1"
     await publisher.refresh_access()
     await publisher.publish(DIGEST, force=True)
     assert api.minted == 2 and len(api.updated) == 2  # new credentials, same entry
+
+
+async def test_the_older_entry_daytona_pulls_with_is_refreshed_and_no_other(
+    docker: FakeDocker,
+) -> None:
+    """Daytona pulls with the oldest entry for a registry: the engine's from before its rename."""
+    api = FakeRegistryApi(
+        [
+            {"id": "reg-1", "name": "ale-transient", "url": "cr.example.io"},
+            {"id": "reg-2", "name": "another-tool", "url": "cr.example.io"},
+            {"id": "reg-3", "name": "orbit-transient", "url": "cr.example.io"},
+        ]
+    )
+    await ImagePublisher(api).publish(DIGEST)  # type: ignore[arg-type]
+    assert api.created == []
+    assert sorted((entry["id"], entry["name"], entry["username"]) for entry in api.updated) == [
+        ("reg-1", "ale-transient", "robot-1"),
+        ("reg-3", "orbit-transient", "robot-1"),
+    ]
 
 
 async def test_credentials_are_reused_while_they_last(docker: FakeDocker) -> None:
@@ -903,7 +951,7 @@ class StartingApi:
 
 class PublishedImages:
     async def publish(self, framed_id: str, *, force: bool = False) -> PublishedImage:
-        return PublishedImage(f"registry/orbit-task@{DIGEST}", DIGEST, framed_id, DIGEST)
+        return PublishedImage(f"registry/orbit-task@{DIGEST}", DIGEST, framed_id, DIGEST, "")
 
 
 def starting(api: StartingApi) -> DaytonaProvider:
@@ -911,6 +959,42 @@ def starting(api: StartingApi) -> DaytonaProvider:
     provider._api_client = api  # type: ignore[assignment]
     provider._images_client = PublishedImages()  # type: ignore[assignment]
     return provider
+
+
+class RefusingFirstApi:
+    """Daytona refusing the first sandbox's pull and starting the next."""
+
+    def __init__(self) -> None:
+        self.bodies: list[dict[str, Any]] = []
+        self.deleted: list[str] = []
+
+    async def create_sandbox(self, body: dict[str, Any]) -> dict[str, Any]:
+        self.bodies.append(body)
+        return {"id": f"sandbox-{len(self.bodies)}"}
+
+    async def wait_started(self, sandbox_id: str, *, timeout_sec: float) -> dict[str, Any]:
+        if sandbox_id == "sandbox-1":
+            raise ProviderStartError("Daytona sandbox entered build_failed: x: 401 Unauthorized")
+        return {"id": sandbox_id, "state": "started"}
+
+    async def delete_sandbox(self, sandbox_id: str) -> None:
+        self.deleted.append(sandbox_id)
+
+
+async def test_a_refused_pull_is_retried_from_a_dockerfile_daytona_has_not_seen(
+    docker: FakeDocker,
+) -> None:
+    """Daytona answers a Dockerfile whose build failed with that failure, so the retry's
+    sandbox is built from the new publication's own Dockerfile."""
+    api = RefusingFirstApi()
+    provider = DaytonaProvider()
+    provider._api_client = api  # type: ignore[assignment]
+    provider._images_client = ImagePublisher(FakeRegistryApi())  # type: ignore[arg-type]
+    published, daytona_id, _ = await provider._start(request(), DIGEST, "s", None)
+    first, retried = (body["buildInfo"]["dockerfileContent"] for body in api.bodies)
+    assert (daytona_id, api.deleted, docker.pushes) == ("sandbox-2", ["sandbox-1"], 2)
+    assert retried == published.dockerfile != first
+    assert first.startswith(f"FROM {published.ref}\n")
 
 
 @pytest.mark.parametrize("reply_delay", [0.0, 0.2], ids=["while-starting", "while-creating"])

@@ -169,3 +169,66 @@ other Provider's sandbox does, and Grok's build, which the Host decompresses, is
 **Decision.** Downloading in the sandbox, though a program of many small npm packages
 installs a few seconds slower: its cost is the registry's and stays per sandbox, while an
 upload's grows with every episode the Host runs at once.
+
+## Daytona pulls with the oldest registry entry for a URL
+
+**Problem.** From 2026-11-29 every Daytona sandbox failed to build with `401 Unauthorized`
+on the manifest of the image Orbit had pushed, though the Provider wrote fresh credentials
+into `orbit-transient` at every push.
+
+**Context.** Measured on Daytona's `us` region (November 2026):
+- The organization held two entries for `cr.app.daytona.io` with the same project:
+  `orbit-transient`, and the older `ale-transient`, which the engine wrote under its name
+  before the rename to Orbit. The failures began 28 hours after `ale-transient` was last
+  written and ended once it was written again.
+- With a wrong password in `orbit-transient` when Daytona dispatched the build, an image no
+  runner had pulled built and started: the build pulled with the other entry.
+- Daytona's source, public up to v0.190.0, gives a Dockerfile build every organization
+  registry, newest first, and its runner keys their credentials by URL, so a pull uses the
+  oldest entry's; neither an entry's name nor its project counts.
+- Each push access is a new account, and minting another revokes none. The registry gives
+  any credentials, or none, a token, so a refused pull reads `401` on the manifest whatever
+  was wrong.
+- Push access says it lasts an hour. Its credentials still read the registry twenty minutes
+  after that, but the day-old ones in `ale-transient` were refused. The Provider minted
+  credentials only to push, so an image pushed in an earlier run was built with whatever the
+  entries held.
+
+**Solution.**
+- `_register` in [image.py](image.py) keeps `orbit-transient` current and creates it when
+  it is missing, and keeps `ale-transient` current too, by name, while it exists. It writes
+  into no other entry.
+- `publish` mints and registers credentials before an image pushed earlier is used, as
+  before a push, so no sandbox is built with credentials past their stated hour.
+
+**Decision.** Orbit refreshes `ale-transient` until that entry is gone: it is the older
+entry, written by the engine before the rename, and Daytona pulls with it. This is the one
+piece of compatibility with that engine.
+
+## Daytona keeps a failed build
+
+**Problem.** Once a sandbox's build had failed to pull its image, every later sandbox of the
+same image failed within seconds with the same `401 Unauthorized` for hours, after the
+Provider had pushed the image again with new credentials and after every registry entry held
+credentials that read the image (November 2026).
+
+**Context.** Measured on Daytona's `us` region (November 2026):
+- A sandbox built from a Dockerfile carries a build record named by a hash of the
+  Dockerfile's text. The failing sandboxes shared one made four hours before.
+- The same `FROM` line followed by a comment, with the same digest and credentials, built
+  and started; the `FROM` line alone kept failing until Daytona dropped the failure, between
+  four and six hours after it was kept.
+- Daytona's source, public up to v0.190.0, fails a sandbox at once with the stored reason
+  when a runner's build of its Dockerfile is in error.
+- The image pushed again has the same digest, so the Provider's retry was built from the
+  very text that had failed.
+
+**Solution.** A publication in [image.py](image.py) records its own Dockerfile: `FROM` the
+digest, then a comment with a random name for the publication. Sandboxes of one publication
+share Daytona's build; the publication made after a failed pull has a new name, and Daytona
+builds it afresh.
+
+**Decisions.**
+- A comment, which changes nothing in the image: the sandbox runs the digest Orbit pushed.
+- A name per publication, not per sandbox: a Dockerfile per sandbox would make Daytona build
+  the image again for every sandbox.
