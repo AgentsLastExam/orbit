@@ -375,6 +375,19 @@ class Allocation:
         """Stage the directory with the worker's input ``spec`` and start the worker; what it
         reports once every node's store holds its seed."""
         self.stage(spec)
+        await self._start_worker()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + READY_TIMEOUT_SEC
+        while loop.time() < deadline:
+            if error := read(self.directory / "error"):
+                raise ProviderStartError(f"{self.job_label}'s worker could not start: {error}")
+            if ready := read(self.directory / "ready"):
+                return JobReady.model_validate_json(ready)
+            self.ensure_running()
+            await asyncio.sleep(0.5)
+        raise ProviderStartError(f"{self.job_label}'s worker was not ready in time")
+
+    async def _start_worker(self) -> None:
         with (self.directory / "job.log").open("ab") as log:
             # A session of its own: a signal to Orbit's process group is not the worker's,
             # whose stores Orbit removes by ``stop`` (:meth:`close`).
@@ -387,16 +400,6 @@ class Allocation:
                 env=without_credentials(),
                 start_new_session=True,
             )  # fmt: skip
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + READY_TIMEOUT_SEC
-        while loop.time() < deadline:
-            if error := read(self.directory / "error"):
-                raise ProviderStartError(f"{self.job_label}'s worker could not start: {error}")
-            if ready := read(self.directory / "ready"):
-                return JobReady.model_validate_json(ready)
-            self.ensure_running()
-            await asyncio.sleep(0.5)
-        raise ProviderStartError(f"{self.job_label}'s worker was not ready in time")
 
     async def start(
         self, index: str, spec: dict[str, object], *, nodes: int, timeout: int

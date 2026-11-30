@@ -1,5 +1,5 @@
-"""Jobs of workload managers that hold one node and delegate the job's cgroup to it rather
-than starting steps, as PBS Professional and Spectrum LSF do: submitted from a login node
+"""Jobs of workload managers that delegate cgroups to the job on each execution host,
+as PBS Professional and Spectrum LSF do: submitted from a login node
 with a script on standard input, and the one Orbit runs in, where the worker holds each
 Sandbox to its share of the job in a cgroup of its own. Each one's commands are its module's
 (``pbs``, ``lsf``)."""
@@ -26,6 +26,7 @@ from orbit.run.providers.cluster.job import (
     CurrentAllocation,
     Job,
     JobReady,
+    cache,
     command_line,
     read,
     remove_job_directory,
@@ -87,7 +88,7 @@ def granted(
 
 
 class DelegatedJob(Job):
-    """A single-node job, submitted with a script on standard input, whose ID the login node
+    """A batch job, submitted with a script on standard input, whose ID the login node
     records as it learns it, and finds by the job's unique name where the reply was lost."""
 
     partition: PBSQueue | LSFQueue
@@ -117,7 +118,7 @@ class DelegatedJob(Job):
         raise NotImplementedError
 
     def submission(
-        self, *, cpus: int, memory_mb: int, gpus: int, minutes: int, log: str
+        self, *, cpus: int, memory_mb: int, gpus: int, minutes: int, log: str, nodes: int = 1
     ) -> list[str]:
         """What submits the job, which reads its script on standard input."""
         raise NotImplementedError
@@ -148,8 +149,11 @@ class DelegatedJob(Job):
         nodes: int = 1,
         argv: Sequence[str],
     ) -> None:
-        if nodes != 1:
-            raise ProviderStartError(f"{self.workload_manager} jobs hold one node")
+        if not 1 <= nodes <= self.partition.max_nodes:
+            raise ProviderStartError(
+                f"{self.workload_manager} queue {self.partition.name} supports 1 to "
+                f"{self.partition.max_nodes} nodes per job, requested {nodes}"
+            )
         gpus = max(self.partition.min_gpus, gpus)
         held = granted(self.partition, cpus=cpus, memory_mb=memory_mb, gpus=gpus)
         # What the worker of an image's preparation holds.
@@ -161,6 +165,10 @@ class DelegatedJob(Job):
             "memory_mb": held[1],
             "gpus": held[2],
         }
+        if nodes > 1:
+            # The dispatcher can remove a lost episode's allocations once its whole
+            # job has ended on the scheduler. Retained snapshots live independently.
+            argv = ["env", f"ORBIT_BATCH_JOB_DIRECTORY={self.directory}", *argv]
         script = f"#!/bin/sh\n{command_line(self.directory, argv)}\n".encode()
         argv_ = self.submission(
             cpus=cpus,
@@ -168,6 +176,7 @@ class DelegatedJob(Job):
             gpus=gpus,
             minutes=minutes,
             log=str(self.directory / "batch.log"),
+            nodes=nodes,
         )
         with (self.directory / "submission").open("a") as lock:
             await acquire_lock(lock)
@@ -282,7 +291,7 @@ def delegate(group: Path, pid: int) -> Path:
 
 
 class DelegatedAllocation(Allocation):
-    """The single-node job Orbit runs in, as its Sandboxes' allocation: the worker holds
+    """The job Orbit runs in, as its Sandboxes' allocation: the worker holds
     each Sandbox to its share of the job in a cgroup of its own below the worker's subtree of
     the job's (:func:`delegate`)."""
 
@@ -319,6 +328,11 @@ class DelegatedAllocation(Allocation):
                     "memory_mb": self.current.memory_mb,
                     "gpus": self.current.gpus,
                     "cgroup": str(self.group),
+                    **(
+                        {"nodes": self.nodes, "job": self.id, "cache": str(cache(self.config))}
+                        if len(self.nodes) > 1
+                        else {}
+                    ),
                 }
             ).encode(),
         )

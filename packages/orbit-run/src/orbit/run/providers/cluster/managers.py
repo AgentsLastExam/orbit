@@ -37,6 +37,8 @@ def create_job(config: ClusterProviderConfig, partition: ClusterPartition) -> Jo
 
 def spans_nodes(config: ClusterProviderConfig) -> bool:
     """Whether one of the cluster's Sandboxes may span several nodes of its job."""
+    if isinstance(config, LSFProviderConfig):
+        return any(queue.max_nodes > 1 for queue in config.partitions)
     return JOBS[type(config)].spans_nodes
 
 

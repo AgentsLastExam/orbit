@@ -65,7 +65,7 @@ class PBSJob(DelegatedJob):
         return ("qstat", "-Q", queue)
 
     def submission(
-        self, *, cpus: int, memory_mb: int, gpus: int, minutes: int, log: str
+        self, *, cpus: int, memory_mb: int, gpus: int, minutes: int, log: str, nodes: int = 1
     ) -> list[str]:
         resources = {"ncpus": str(cpus), "mem": f"{memory_mb}mb", "ngpus": str(gpus)}
         select = ":".join(

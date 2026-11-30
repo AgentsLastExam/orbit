@@ -388,9 +388,8 @@ class PBSQueue(ClusterPartition):
 
 
 class LSFQueue(ClusterPartition):
-    """An LSF queue, whose jobs hold one node."""
+    """An LSF queue of homogeneous execution hosts, with capacities per host."""
 
-    max_nodes: Literal[1] = 1
     min_gpus: int = Field(default=0, ge=0)
     """Whole GPUs the queue charges each job, a CPU-only one's included."""
 

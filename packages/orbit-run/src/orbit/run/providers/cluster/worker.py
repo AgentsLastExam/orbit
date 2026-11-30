@@ -102,10 +102,15 @@ def output(*argv: str) -> str:
     return subprocess.check_output(argv, text=True).strip()
 
 
+def cache_dir() -> Path:
+    """Dispatched multi-host allocations live under their job; all access the same cache."""
+    return Path(delegated.cache) if delegated is not None and delegated.cache else Path.cwd().parent
+
+
 def job_nodes() -> list[str]:
     """The job's nodes, in the order Slurm lists them: a Sandbox of ``n`` spans the first."""
     if delegated is not None:
-        return [delegated.node]
+        return delegated.nodes
     return output("scontrol", "show", "hostnames", os.environ["SLURM_JOB_NODELIST"]).split()
 
 
@@ -130,6 +135,8 @@ def appeared(path: Path) -> bool:
 
 def node_address() -> str:
     """The address Slurm reaches this node at, which the other nodes reach it at too."""
+    if delegated is not None:
+        return socket.gethostbyname(this_node())
     shown = output("scontrol", "show", "node", "-o", this_node())
     fields = dict(part.partition("=")[::2] for part in shown.split() if "=" in part)
     return socket.gethostbyname(fields.get("NodeAddr") or this_node())
@@ -557,7 +564,7 @@ def load_layers(command: list[str], directory: str, layers: dict[str, str]) -> N
         (store / LAYERS / layer).mkdir()
         (store / LINKS / layer).symlink_to(f"../{LAYERS}/{layer}")
         subprocess.run(
-            [*command, "unshare", *TAR, "-xf", str(Path.cwd().parent / archive),
+            [*command, "unshare", *TAR, "-xf", str(cache_dir() / archive),
              "-C", str(store / LAYERS / layer)],
             check=True,
         )  # fmt: skip
@@ -771,6 +778,8 @@ def group_up(command: list[str], box: Path, index: str, rank: int, count: int, s
     )
     deadline = time.monotonic() + GROUP_TIMEOUT_SEC
     while not all(appeared(offers / f"{k}.json") for k in range(count)):
+        if delegated is not None and (appeared(box / "error") or read(box / "stop")):
+            raise RuntimeError("another rank ended during network setup")
         if time.monotonic() > deadline:
             raise RuntimeError("the Sandbox's other nodes did not offer their routers")
         time.sleep(0.5)
@@ -872,7 +881,7 @@ def alive(pid: int) -> bool:
 def runtime(command: list[str], version: str, build: str) -> Path:
     """Orbit's gVisor build ``build`` of ``version``, copied once from GHCR into the cache,
     which every node shares: the directory that holds its ``runsc``."""
-    cache = Path.cwd().parent
+    cache = cache_dir()
     name = f"gvisor-{version}.{build}-{platform.machine()}"
     found = cache / name
     with (cache / (name + ".lock")).open("a") as lock:
@@ -933,7 +942,7 @@ def load(command: list[str], archive: str, image: str) -> None:
     image, a separate verifier's, or of a snapshot an earlier job wrote out, may start
     after."""
     subprocess.run(
-        [*command, "load", "-q", "-i", str(Path.cwd().parent / archive)],
+        [*command, "load", "-q", "-i", str(cache_dir() / archive)],
         check=True,
         stdout=subprocess.DEVNULL,
     )
@@ -1040,7 +1049,12 @@ def clean(command: list[str], directory: str) -> None:
         subprocess.run([*command, "rm", "-a", "-f", "-v", "-t", "1"], check=True)
         release(command, directory)
     except Exception as exc:
-        write("cleanup-error", str(exc))
+        failure = (
+            f"cleanup-{this_node()}"
+            if delegated is not None and delegated.rank
+            else "cleanup-error"
+        )
+        write(failure, str(exc))
         raise
 
 
@@ -1070,7 +1084,7 @@ def prepare() -> None:
     recipe = json.loads(Path("recipe.json").read_text())
     framework = recipe["framework"]
     directory, command, node_local_dir = store(recipe)
-    archive = Path.cwd().parent / IMAGES / f"{recipe['key']}.tar.gz"
+    archive = cache_dir() / IMAGES / f"{recipe['key']}.tar.gz"
     job = delegated.job if delegated is not None else os.environ["SLURM_JOB_ID"]
     part = archive.with_name(f"{archive.name}.{job}.part")
     proxy = build_proxy()
@@ -1170,9 +1184,12 @@ def set_up(command: list[str], directory: str, spec: dict[str, object], rank: in
 def supervise() -> None:
     spec = json.loads(Path("allocation.json").read_text())
     nodes = job_nodes()
+    rank = delegated.rank if delegated is not None else 0
+    ranked = delegated is not None and len(nodes) > 1
     directory, command, node_local_dir = store(spec)
     steps: dict[str, subprocess.Popen[bytes]] = {}
     holders: subprocess.Popen[bytes] | None = None
+    bridge = None
     try:
         if delegated is not None:
             if "architecture" in spec:
@@ -1181,7 +1198,7 @@ def supervise() -> None:
             delegated.open(devices() if delegated.gpu_count else [])
             delegated.runtime_available(command)
         hold_namespace(command, node_local_dir)
-        if len(nodes) > 1:
+        if len(nodes) > 1 and delegated is None:
             # Every other node's store, held by a step there for as long as this one runs,
             # which loads its seed as this node loads its own.
             with open("hold.log", "wb") as log:
@@ -1192,38 +1209,72 @@ def supervise() -> None:
                      "python3", "-I", __file__, "hold"],
                     stdout=log, stderr=subprocess.STDOUT,
                 )  # fmt: skip
-        version = set_up(command, directory, spec, 0)
-        while not all(appeared(STORES / f"{node}.json") for node in nodes[1:]):
-            assert holders is not None
-            if holders.poll() is not None or read("error"):
-                raise RuntimeError(
-                    read("error") or "a node's store failed: " + read("hold.log")[-2000:]
-                )
-            time.sleep(0.5)
+        if rank:
+            endpoint = Path("workers") / this_node()
+            (endpoint / "sessions").mkdir(mode=0o700, parents=True)
+            bridge = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    str(Path(__file__).with_name("bridge.py")),
+                    "listen",
+                    str(endpoint),
+                ]
+            )
+        version = set_up(command, directory, spec, rank)
+        if rank == 0:
+            while not all(appeared(STORES / f"{node}.json") for node in nodes[1:]):
+                if (holders is not None and holders.poll() is not None) or read("error"):
+                    raise RuntimeError(
+                        read("error") or "a node's store failed: " + read("hold.log")[-2000:]
+                    )
+                if read("stop"):
+                    return
+                time.sleep(0.5)
         SANDBOXES.mkdir(exist_ok=True)
-        write("ready", dict(runtime=version, node=nodes[0], nodes=nodes))
+        if rank == 0:
+            write("ready", dict(runtime=version, node=nodes[0], nodes=nodes))
         while not read("stop"):
             for request in sorted(SANDBOXES.glob("*/request.json")):
                 index = request.parent.name
-                if index not in steps and not (request.parent / "done").exists():
-                    data = json.loads(request.read_text())
-                    if delegated is None:
-                        steps[index] = launch(index, data, nodes, gpus=bool(spec["gpus"]))
-                    else:
-                        try:
-                            with (request.parent / "step.log").open("wb") as log:
-                                steps[index] = delegated.allocation.launch(
-                                    index, data, __file__, log
-                                )
-                        except Exception as exc:
-                            write(request.parent / "error", str(exc))
-                            write(request.parent / "done", 1)
+                box = request.parent
+                if index in steps or appeared(box / "done"):
+                    continue
+                data = json.loads(request.read_text())
+                count = len(data["nodes"])
+                if ranked:
+                    if rank >= count:
+                        continue
+                    if appeared(box / NODES / str(rank) / "done"):
+                        if rank == 0 and (code := delegated.completion(box, count)) is not None:
+                            write(box / "done", code)
+                        continue
+                if delegated is None:
+                    steps[index] = launch(index, data, nodes, gpus=bool(spec["gpus"]))
+                else:
+                    try:
+                        logfile = box / ("step.log" if rank == 0 else f"step-{rank}.log")
+                        with logfile.open("wb") as log:
+                            steps[index] = delegated.allocation.launch(index, data, __file__, log)
+                    except Exception as exc:
+                        if ranked:
+                            delegated.step_failure(box, str(exc))
+                            delegated.done(box, 1)
+                        else:
+                            write(box / "error", str(exc))
+                            write(box / "done", 1)
             for index, step in list(steps.items()):
                 if (code := step.poll()) is not None:
+                    box = SANDBOXES / index
                     if delegated is not None:
-                        delegated.allocation.end(index, SANDBOXES / index / NODES / "0" / "memory")
-                    write(SANDBOXES / index / "done", code)
+                        delegated.allocation.end(index, box / NODES / str(rank) / "memory")
+                    if ranked:
+                        delegated.done(box, code)
+                    else:
+                        write(box / "done", code)
                     del steps[index]
+            if bridge is not None and bridge.poll() is not None and not read("stop"):
+                raise RuntimeError("the peer worker's control channel ended")
             if holders is not None and holders.poll() is not None:
                 raise RuntimeError("a node's store ended: " + read("hold.log")[-2000:])
             time.sleep(0.5)
@@ -1239,17 +1290,23 @@ def supervise() -> None:
                 step.kill()
                 step.wait()
             if delegated is not None:
-                delegated.allocation.end(index, SANDBOXES / index / NODES / "0" / "memory")
-            write(SANDBOXES / index / "done", step.returncode)
+                delegated.allocation.end(index, SANDBOXES / index / NODES / str(rank) / "memory")
+            if ranked:
+                delegated.done(SANDBOXES / index, step.returncode)
+            else:
+                write(SANDBOXES / index / "done", step.returncode)
         if holders is not None and not read("stop"):
             # Each removes its node's store once the job is stopped or released: a signal
             # would not let it, as srun turns SIGTERM into SIGKILL for its tasks.
             write("release", "1")
         # The batch step outlives each Sandbox's step, including an OOM that kills every
         # process there. Keep the job's counters before the allocation goes away.
+        if bridge is not None:
+            bridge.terminate()
+            bridge.wait()
         if delegated is None:
             Path("memory").write_text((job_cgroup() / "memory.events").read_text())
-        elif delegated.allocation is not None:
+        elif not rank and delegated.allocation is not None:
             Path("memory").write_text((delegated.allocation.group / "memory.events").read_text())
         try:
             clean(command, directory)
@@ -1286,7 +1343,7 @@ def start(index: str) -> None:
     its container; then hold it until it is saved or destroyed, measuring what
     it writes where it is held to ``storage_mb``."""
     box = SANDBOXES / index
-    rank = 0 if delegated is not None else int(os.environ["SLURM_PROCID"])
+    rank = delegated.rank if delegated is not None else int(os.environ["SLURM_PROCID"])
     own = box / NODES / str(rank)
     deadline = time.monotonic() + GROUP_TIMEOUT_SEC
     while not appeared(box / "request.json"):
@@ -1350,8 +1407,11 @@ def start(index: str) -> None:
             pods = [f"router-{index}", f"group-{index}"]
             pod = group_up(command, box, index, rank, count, spec["shm_mb"])
             sealing = output(*command, "pod", "inspect", "-f", "{{.InfraContainerID}}", pod)
-            hcas = infiniband()
-            flags += ["--pod", pod, f"--hostname=node{rank}", "--ulimit=memlock=-1:-1"]
+            # LSF granted slots and GPUs. RDMA devices need a separate allocation.
+            hcas = infiniband() if delegated is None else []
+            flags += ["--pod", pod, f"--hostname=node{rank}"]
+            if delegated is None:
+                flags.append("--ulimit=memlock=-1:-1")
             for device in hcas:
                 flags.extend(["--device", device])
             if hcas:
@@ -1363,7 +1423,7 @@ def start(index: str) -> None:
             # Every file there is the Sandbox's account's, whoever made it; on the host, the
             # job's account owns them all, as the shared file system lets it.
             given = dict(spec["shared"])  # type: ignore[call-overload]
-            shared = [str(Path.cwd().parent / str(given["path"]))]
+            shared = [str(cache_dir() / str(given["path"]))]
             owner = in_namespace(
                 command, "account", stored["directory"], node["image"], str(given["account"])
             )
@@ -1456,6 +1516,8 @@ def start(index: str) -> None:
                 return
             if order:
                 return
+            if delegated is not None and count > 1 and appeared(box / "error"):
+                raise RuntimeError("another Sandbox rank failed")
             if not alive(conmon):
                 raise RuntimeError(f"the sandbox image command exited on {this_node()}")
             if schedule and time.monotonic() >= due:
@@ -1585,7 +1647,7 @@ def export(
     its image, and each of its volumes' ``layers`` beside it, ``<destination
     stem>.<layer>.tar``. Neither is compressed, as one gzip process is the slowest part:
     see this Provider's AGENTS.md."""
-    path = Path.cwd().parent / destination
+    path = cache_dir() / destination
     path.parent.mkdir(mode=0o700, exist_ok=True)
     temporary = path.with_name(path.name + ".part")
     with temporary.open("wb") as file:
@@ -1622,7 +1684,9 @@ def main() -> None:
         try:
             supervise()
         except Exception as exc:
-            if not Path("ready").exists():
+            if delegated is not None and len(delegated.nodes) > 1:
+                delegated.fail(Path("error"), str(exc))
+            elif not Path("ready").exists():
                 write("error", str(exc))
             raise
         return
@@ -1659,7 +1723,7 @@ def main() -> None:
         return
     if mode == "copy":
         # A Sandbox's shared directory, below the cache, from a snapshot's.
-        copy_tree(str(Path.cwd().parent / args[0]), str(Path.cwd().parent / args[1]))
+        copy_tree(str(cache_dir() / args[0]), str(cache_dir() / args[1]))
         return
     if mode == "release":
         directory = Path(args[0]).resolve()
@@ -1675,7 +1739,10 @@ def main() -> None:
         try:
             start(args[0])
         except Exception as exc:
-            write(SANDBOXES / args[0] / "error", str(exc))
+            if delegated is not None and len(delegated.nodes) > 1:
+                delegated.step_failure(SANDBOXES / args[0], str(exc))
+            else:
+                write(SANDBOXES / args[0] / "error", str(exc))
             raise
         return
     stored = node_store()

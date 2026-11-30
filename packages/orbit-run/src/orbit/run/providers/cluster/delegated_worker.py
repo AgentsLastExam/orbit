@@ -7,12 +7,14 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import fcntl
+import json
 import os
 import platform
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -90,11 +92,28 @@ def allocated(devices: list[dict], count: int) -> list[dict]:
     )
 
 
+def local_node(nodes, hostname: str) -> str:
+    """Match the kernel's hostname to exactly one allocated short or fully qualified name."""
+    host = hostname.rstrip(".").lower()
+    matches = []
+    for node in nodes:
+        name = node.rstrip(".").lower()
+        if host == name or (
+            ("." not in host or "." not in name) and host.split(".")[0] == name.split(".")[0]
+        ):
+            matches.append(node)
+    if len(matches) != 1:
+        raise ValueError(f"hostname {hostname!r} does not identify one allocated host in {nodes}")
+    return matches[0]
+
+
 class Allocation:
     """The worker's subtree of the job's delegated cgroup v2 hierarchy, which Orbit made for
     it beside its own process's (``delegated.py``), and the Sandboxes reserved in it."""
 
-    def __init__(self, group: Path, gpu_ids: list[str]):
+    def __init__(self, group: Path, gpu_ids: list[str], *, nodes: int = 1, rank: int = 0):
+        self.nodes = nodes
+        self.rank = rank
         self.group = group
         self.control = group / f"orbit-control-{os.getpid()}"
         self.enabled: set[str] = set()
@@ -152,8 +171,8 @@ class Allocation:
         self.control.rmdir()
 
     def launch(self, index: str, request: dict, script: str, log):
-        if len(request["nodes"]) != 1:
-            raise RuntimeError("this batch allocation can start only a single-node Sandbox")
+        if not self.rank < len(request["nodes"]) <= self.nodes:
+            raise RuntimeError("this batch allocation cannot start the requested Sandbox nodes")
         taken_cpus = {cpu for _, cpus, _ in self.steps.values() for cpu in cpus}
         taken_gpus = {gpu for _, _, gpus in self.steps.values() for gpu in gpus}
         cpus = [c for c in self.cpus if c not in taken_cpus][: request["cpus"]]
@@ -214,8 +233,55 @@ class Delegated:
         #: allocation's Sandboxes; none for an image's preparation.
         self.cgroup = config.get("cgroup")
         self.node = socket.gethostname()
+        self.cache = config.get("cache")
+        self.nodes = config.get("nodes") or [self.node]
+        if "job" in config:
+            if config["job"] != self.job:
+                raise RuntimeError(f"expected LSF job {config['job']}, got {self.job}")
+            self.node = local_node(self.nodes, self.node)
+        self.rank = self.nodes.index(self.node)
+        if self.rank:
+            self.cgroup = os.environ.get("ORBIT_LSF_PEER_CGROUP")
         self.allocation: Allocation | None = None
         self.store_owner = None
+
+    def fail(self, path: Path, reason: str) -> None:
+        # Concurrent failures must preserve the first published cause. Publish the full
+        # diagnostic atomically before making it visible under the common failure name.
+        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as stream:
+            json.dump(f"rank {self.rank} on {self.node}: {reason}", stream)
+        try:
+            with contextlib.suppress(FileExistsError):
+                os.link(stream.name, path)
+        finally:
+            os.unlink(stream.name)
+
+    def step_failure(self, box: Path, message: str) -> None:
+        log = box / ("step.log" if self.rank == 0 else f"step-{self.rank}.log")
+        detail = ""
+        if log.is_file():
+            with log.open("rb") as stream:
+                stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, stream.tell() - 2000))
+                detail = stream.read().decode(errors="replace").strip()
+        self.fail(box / "error", f"{message}: {detail}" if detail else message)
+
+    def done(self, box: Path, code: int) -> None:
+        if code and not (box / "error").exists():
+            self.step_failure(box, f"Sandbox step exited {code}")
+        target = box / "nodes" / str(self.rank) / "done"
+        temporary = target.with_suffix(".tmp")
+        temporary.write_text(str(code))
+        temporary.replace(target)
+
+    def completion(self, box: Path, count: int) -> int | None:
+        codes = []
+        for rank in range(count):
+            directory = box / "nodes" / str(rank)
+            if "done" not in os.listdir(directory):
+                return None
+            codes.append(int((directory / "done").read_text()))
+        return next((code for code in codes if code), 0)
 
     native = staticmethod(native)
 
@@ -232,7 +298,9 @@ class Delegated:
         if not self.cgroup:
             raise RuntimeError("Orbit gave the worker no cgroup to hold Sandboxes in")
         gpus = allocated(visible, self.gpu_count)
-        allocation = Allocation(Path(self.cgroup), [gpu["id"] for gpu in gpus])
+        allocation = Allocation(
+            Path(self.cgroup), [gpu["id"] for gpu in gpus], nodes=len(self.nodes), rank=self.rank
+        )
         if self.cpu_count is not None:
             if len(allocation.cpus) < self.cpu_count:
                 raise RuntimeError(

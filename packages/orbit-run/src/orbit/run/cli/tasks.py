@@ -37,7 +37,13 @@ from orbit.core.config import (
     select_agent_name,
 )
 from orbit.core.episode import EpisodeContinuation
-from orbit.core.errors import ConfigError, OrbitError, ProviderCapabilityError, TaskDefinitionError
+from orbit.core.errors import (
+    ConfigError,
+    OrbitError,
+    ProviderCapabilityError,
+    ProviderStartError,
+    TaskDefinitionError,
+)
 from orbit.core.fleet import RunPlan
 from orbit.core.harness import EffectiveAgentResources, Harness
 from orbit.core.ids import content_hash, task_component
@@ -1569,17 +1575,20 @@ async def episode_job(directory: Path) -> int:
             timeouts=RunTimeouts.model_validate(spec.provenance["timeouts"]),
             validation_rounds=spec.validation_rounds,
         )
-        provider = ClusterProvider(
+        current = current_allocation(
             site,
-            current=current_allocation(
-                site,
-                cpus=spec.cpus,
-                memory_mb=spec.memory_mb,
-                gpus=spec.gpus,
-                walltime_minutes=spec.walltime_minutes,
-                started_at=started,
-            ),
+            cpus=spec.cpus,
+            memory_mb=spec.memory_mb,
+            gpus=spec.gpus,
+            walltime_minutes=spec.walltime_minutes,
+            started_at=started,
         )
+        if len(current.nodes) != spec.nodes:
+            raise ProviderStartError(
+                f"{site.workload_manager} job {current.job_id} received {len(current.nodes)} "
+                f"nodes, requested {spec.nodes}: {current.nodes}"
+            )
+        provider = ClusterProvider(site, current=current)
         # Sandboxes reach the Gateway through their control channel, which this process
         # opens: nothing outside the node needs to reach it.
         services = await _services(settings, authentication, None, [task], host="127.0.0.1")
