@@ -511,6 +511,9 @@ class Allocation:
         rests on."""
         return ""
 
+    def _cleanup_failure(self) -> str:
+        return read(self.directory / "cleanup-error")
+
     async def close(self) -> None:
         """Stop the worker, which ends what runs and removes every node's store, and remove
         the directory: what was written out of it, below the cache, stays. The job goes on,
@@ -534,7 +537,7 @@ class Allocation:
                     await worker.wait()
         if not self.directory.is_dir():
             return
-        if failure := read(self.directory / "cleanup-error"):
+        if failure := self._cleanup_failure():
             raise ProviderStartError(
                 f"{self.workload_manager} cleanup failed in {self.directory}: {failure}"
             )

@@ -462,7 +462,20 @@ async def test_lsf_launches_all_peers_once_and_reports_a_remote_cleanup_error(
         allocation.step("exec", "1", "cat", node="unallocated")
 
     # A grouped blaunch may return zero after only some peers successfully restored their site.
-    (allocation.directory / "closed-second").write_text(json.dumps(""))
+    class FailingPrimary:
+        returncode = None
+
+        async def wait(self):
+            # Behind the peer's exit, while the allocation waits for its primary.
+            (allocation.directory / "cleanup-error").write_text("could not release store")
+            self.returncode = 1
+            return self.returncode
+
+    allocation._worker = FailingPrimary()
+    (allocation.directory / "closed-second").write_text(json.dumps("could not drain clients"))
     (allocation.directory / "closed-third").write_text(json.dumps("could not restore job cgroup"))
-    with pytest.raises(ProviderStartError, match="third: could not restore job cgroup"):
+    with pytest.raises(ProviderStartError) as failed:
         await allocation.close()
+    assert "first: could not release store" in str(failed.value)
+    assert "second: could not drain clients" in str(failed.value)
+    assert "third: could not restore job cgroup" in str(failed.value)

@@ -192,6 +192,7 @@ class LSFAllocation(DelegatedAllocation):
         super().__init__(config, current)
         self._peers: asyncio.Task[int] | None = None
         self._peer_failure = ""
+        self._peer_cleanup_failure = ""
         if len(self.nodes) > 1:
             if path := os.environ.get("ORBIT_BATCH_JOB_DIRECTORY"):
                 parent = Path(path)
@@ -294,6 +295,12 @@ class LSFAllocation(DelegatedAllocation):
             )
         super().ensure_running()
 
+    def _cleanup_failure(self) -> str:
+        primary = super()._cleanup_failure()
+        if primary and len(self.nodes) > 1:
+            primary = f"{self.nodes[0]}: {primary}"
+        return "\n".join(filter(None, [primary, self._peer_cleanup_failure]))
+
     async def close(self) -> None:
         if self._peers is not None:
             # The primary may already have died. Keep its directory until blaunch
@@ -318,13 +325,11 @@ class LSFAllocation(DelegatedAllocation):
             if code:
                 failures.append(f"blaunch exited {code}")
             if failures:
-                # Wait for the primary as usual and report the peer's own diagnosis
-                # before the dispatcher reclaims this job's private directory.
-                primary = read(self.directory / "cleanup-error")
-                message = "\n".join(
-                    filter(None, [primary, *failures, tail(self.directory / "peers.log")])
+                # The primary still owns cleanup-error until its worker exits. Combine
+                # its final report with the peers' in _cleanup_failure after the wait.
+                self._peer_cleanup_failure = "\n".join(
+                    filter(None, [*failures, tail(self.directory / "peers.log")])
                 )
-                write(self.directory / "cleanup-error", message.encode())
         await super().close()
 
     def remote_step(self, *args: str, node: str) -> list[str]:
