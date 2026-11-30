@@ -41,6 +41,7 @@ is the one condition under which installs silently degrade to copies.
 |---|---|---|
 | Built wheels | `~/.cache/uv` (uv default) | shared by every tree; hardlinked in |
 | Task checkouts and guest disks | `~/.cache/orbit` (`ORBIT_CACHE_DIR`) | a new worktree can reuse operator-managed runtime artifacts |
+| Task image build logs | `images/`, `vm-builds/`, `gce-images/` and `macos-builds/` under `ORBIT_CACHE_DIR`, beside each prepared image's record | the latest build's output; a build that fails or times out names its log |
 | Task asset sync state | each Task repository's `.orbit-cache/` | generated commit/dirty marker; ignored by Git |
 | Task assets | each Task's [asset roots](../specs/task-assets.md) | direct development paths; explicit HF pull/push/status |
 | Secrets | checkout `.env` (`ORBIT_ENV_FILE` overrides) | `ORBIT_`-prefixed names from [`.env.example`](../../.env.example), and the [Task variables](../specs/task-authoring.md#variables) the selected Tasks refer to; provider and Judge keys stay on the Host Gateway |

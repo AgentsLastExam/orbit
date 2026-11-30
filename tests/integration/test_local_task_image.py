@@ -96,9 +96,11 @@ async def test_local_container_build_reuse_and_input_boundaries(
     commands: list[tuple[str, ...]] = []
     run = task_images._run
 
-    async def recording_run(*argv: str, timeout: float = 1800) -> tuple[int, str, str]:
+    async def recording_run(
+        *argv: str, timeout: float = 1800, log: Path | None = None
+    ) -> tuple[int, str, str]:
         commands.append(argv)
-        return await run(*argv, timeout=timeout)
+        return await run(*argv, timeout=timeout, log=log)
 
     monkeypatch.setattr(task_images, "_run", recording_run)
     reused = await prepare_task_image_result(load_tasks(task_path)[0], provider)
@@ -265,6 +267,9 @@ async def test_failed_linux_vm_build_leaves_no_partial_disk(
     root = isolated_orbit_cache / "vm-builds"
     assert not list(root.glob("*.qcow2"))
     assert not list(root.glob(".*-*"))
+    # What the script printed is kept, and the error above names where.
+    (log,) = root.glob("*.log")
+    assert log.read_text() == "the build broke\n"
 
 
 @pytest.mark.asyncio

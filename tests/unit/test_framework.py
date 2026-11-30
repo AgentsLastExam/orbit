@@ -107,8 +107,11 @@ async def test_the_layer_is_built_on_the_task_image(
         return {}
 
     async def run(*argv: str, timeout: float = 300) -> tuple[int, str, str]:
+        if argv[:3] == ("docker", "context", "show"):
+            return 0, "rootless\n", ""
         if argv[:3] == ("docker", "buildx", "build"):
             context = Path(argv[-1])
+            built["builder"] = argv[argv.index("--builder") + 1]
             built["context"] = argv[argv.index("--build-context") + 1]
             built["dockerfile"] = (context / "Dockerfile").read_text()
             built["files"] = sorted(path.name for path in context.rglob("*"))
@@ -132,6 +135,8 @@ async def test_the_layer_is_built_on_the_task_image(
         "RUN --mount=type=bind,from=python,target=/tmp/python " + json.dumps(setup)
     ) in dockerfile
     assert built["context"] == f"python={pythons / 'linux' / 'python'}"
+    # The daemon's own builder, the one that sees the Task image the daemon holds.
+    assert built["builder"] == "rootless"
     assert dockerfile.rstrip().splitlines()[-2] == "USER app"
     assert set(guestd.FILES) <= set(built["files"])
     # A container's guestd is started by its Provider; only a VM disk boots it.
@@ -161,6 +166,8 @@ async def test_a_kept_alive_layer_runs_harbor_s_command_and_stays_as_prepared(
         return {}
 
     async def run(*argv: str, timeout: float = 300) -> tuple[int, str, str]:
+        if argv[:3] == ("docker", "context", "show"):
+            return 0, "default\n", ""
         if argv[:3] == ("docker", "buildx", "build"):
             dockerfile = (Path(argv[-1]) / "Dockerfile").read_text()
             builds.append(dockerfile)

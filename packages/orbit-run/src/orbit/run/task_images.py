@@ -26,7 +26,14 @@ from orbit.core.errors import (
     TaskDefinitionError,
 )
 from orbit.core.ids import content_hash
-from orbit.core.sandbox import ImageRef, PreparedTaskImage, Provider, Sandbox, SandboxRequest
+from orbit.core.sandbox import (
+    ExecResult,
+    ImageRef,
+    PreparedTaskImage,
+    Provider,
+    Sandbox,
+    SandboxRequest,
+)
 from orbit.core.task import Task, TaskFolder
 from orbit.core.taskspec import (
     ImageKind,
@@ -38,7 +45,7 @@ from orbit.core.taskspec import (
     TaskSpec,
     VerificationMode,
 )
-from orbit.run.content import tree_digest
+from orbit.run.content import in_bytecode_cache, tree_digest
 from orbit.run.framework import (
     KEEP_ALIVE,
     QEMU_WINDOWS_PLATFORM,
@@ -55,11 +62,12 @@ from orbit.run.images import (
     BUILD_VM_MEMORY_MB,
     acquire_lock,
     classify_image,
+    daemon_builder,
     finished_layer,
     remove_disk,
-    resolve_loaded_image,
+    resolve_built_image,
 )
-from orbit.run.process import run
+from orbit.run.process import run, tail
 from orbit.run.providers.cluster import ClusterProvider
 from orbit.run.providers.cluster.images import Recipe, pin
 from orbit.run.providers.cluster.images import key as cluster_key
@@ -134,8 +142,8 @@ async def _stage[T](name: str, operation: Awaitable[T]) -> T:
         raise type(error)(f"{name}: {message}") from error
 
 
-async def _run(*argv: str, timeout: float = 1800) -> tuple[int, str, str]:
-    return await run(*argv, timeout=timeout)
+async def _run(*argv: str, timeout: float = 1800, log: Path | None = None) -> tuple[int, str, str]:
+    return await run(*argv, timeout=timeout, log=log)
 
 
 def _task_folder(task: Task) -> TaskFolder:
@@ -740,6 +748,7 @@ async def _on_gce(
     async def run_build(sandbox: Sandbox) -> None:
         root = cache_root() / "gce-images"
         root.mkdir(parents=True, exist_ok=True)
+        inputs = content_hash({"base": base.prepared_identity, "context": context_identity})
         with tempfile.TemporaryDirectory(prefix=".context-", dir=root) as temporary:
             staged = Path(temporary) / "context"
             await asyncio.to_thread(_stage_vm_context, context, staged)
@@ -749,6 +758,7 @@ async def _on_gce(
                 operating_system=operating_system,
                 timeout_sec=image.build_timeout_sec,
                 changed=lambda: _vm_context_identity(context) != context_identity,
+                log=root / f"{inputs.removeprefix('sha256:')}.log",
             )
 
     step = f"{operating_system.value}-build"
@@ -809,7 +819,8 @@ async def _prepare_local(
 
     The result is recorded under everything that goes into it: the build context, its
     asset inventory and the framework. An unchanged Task finds its image there and uses it
-    directly, without asking Docker to build or check anything.
+    directly, without asking Docker to build or check anything. The latest build's output
+    is kept beside the record.
     """
     context = dockerfile.parent
     key = content_hash(
@@ -838,6 +849,7 @@ async def _prepare_local(
                         source_digest=source_digest,
                         source=source,
                         timeout=build_timeout_sec,
+                        log=record.with_suffix(".log"),
                     ),
                 )
                 layered = await _stage(
@@ -863,7 +875,8 @@ async def _prepare_local(
 
 
 def _context_identity(context: Path, *, exclude: tuple[str, ...] = ()) -> str:
-    """What a build reads from its context, apart from the excluded directories.
+    """What a build reads from its context, apart from the excluded directories and its
+    bytecode caches.
 
     File contents are hashed. Assets are observed by path, size, modification time and
     mode, as asset dirtiness is, so finding an unchanged Task's image never re-reads them.
@@ -877,6 +890,7 @@ def _context_identity(context: Path, *, exclude: tuple[str, ...] = ()) -> str:
                 str(entry.relative_to(context))
                 for entry in context.rglob("*")
                 if entry.is_dir()
+                and not in_bytecode_cache(entry.relative_to(context))
                 and not any(entry == item or item in entry.parents for item in excluded)
             ),
             "assets": [
@@ -958,7 +972,8 @@ async def _prepare_qemu_image(
     framework and the build in it, as the Task's layer on the base.
 
     Linux and Windows build alike; only the script, where it runs and how its free space is
-    discarded differ. The base must already hold the Task's account.
+    discarded differ. The base must already hold the Task's account. The latest build's
+    output is kept beside the layer.
     """
     operating_system = task.spec.os
     context, context_identity = await _vm_build_context(task)
@@ -1018,6 +1033,7 @@ async def _prepare_qemu_image(
                         user=user,
                         timeout_sec=task.spec.image.build_timeout_sec,
                         changed=lambda: _vm_context_identity(context) != context_identity,
+                        log=layer.with_suffix(".log"),
                     )
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
@@ -1039,7 +1055,7 @@ async def _prepare_macos_image(
     """Run ``environment/build.sh`` as root in a VM of the framed base and keep its disk.
 
     The result is a local image on the worker; a sandbox frames it for the Task's account
-    when it first uses it.
+    when it first uses it. The latest build's output is kept beside its lock.
     """
     folder = _task_folder(task)
     if folder.build_script(OperatingSystem.MACOS) is None or task.image_source_digest is None:
@@ -1110,6 +1126,7 @@ async def _prepare_macos_image(
                         Path(staged) / "context",
                         user=user,
                         timeout_sec=task.spec.image.build_timeout_sec,
+                        log=root / f"{image.runtime_ref}.log",
                     )
                     if await asyncio.to_thread(_vm_context_identity, context) != context_identity:
                         raise TaskDefinitionError("macOS image inputs changed during build")
@@ -1122,7 +1139,7 @@ async def _prepare_macos_image(
 
 
 async def _build_macos_image(
-    sandbox: OrchardSandbox, context: Path, *, user: str, timeout_sec: float
+    sandbox: OrchardSandbox, context: Path, *, user: str, timeout_sec: float, log: Path
 ) -> None:
     """Run ``build.sh`` with ``ORBIT_HOME`` set to the home of the Task's account, as on Windows.
 
@@ -1132,16 +1149,18 @@ async def _build_macos_image(
     home = await sandbox.account_home(user) or f"/Users/{user}"
     target = "/opt/orbit/environment"
     await sandbox.upload_dir(str(context), target)
-    result = await sandbox.exec(
+    result = await _logged_exec(
+        sandbox,
         ["bash", "build.sh"],
         cwd=target,
         env={"ORBIT_HOME": home},
         timeout_sec=timeout_sec,
+        log=log,
     )
     if not result.ok:
         raise TaskDefinitionError(
-            f"environment/build.sh failed (exit={result.exit_code}, timeout={result.timed_out}): "
-            f"{result.stderr or result.stdout}"
+            f"environment/build.sh failed (exit={result.exit_code}, "
+            f"timeout={result.timed_out}); {tail(log)}"
         )
     built = await sandbox.account_home(user)
     if built is None:
@@ -1172,6 +1191,28 @@ async def _vm_build_context(task: Task) -> tuple[Path, str]:
     return context, await asyncio.to_thread(_vm_context_identity, context)
 
 
+async def _logged_exec(
+    sandbox: Sandbox,
+    argv: list[str],
+    *,
+    cwd: str,
+    env: dict[str, str],
+    timeout_sec: float,
+    log: Path,
+) -> ExecResult:
+    """``argv`` run in ``sandbox``, writing its output to ``log`` as it arrives, so a VM
+    build that fails or times out keeps what it printed, as a container build does."""
+    with log.open("wb") as output:
+
+        async def write(_stream: Literal["stdout", "stderr"], data: bytes) -> None:
+            output.write(data)
+            output.flush()
+
+        return await sandbox.exec(
+            argv, cwd=cwd, env=env, timeout_sec=timeout_sec, output_sink=write
+        )
+
+
 def _vm_context_entries(context: Path) -> list[Path]:
     """A VM build's context: ``environment/`` less ``setup/``, as for a Dockerfile."""
     return [
@@ -1186,7 +1227,7 @@ def _vm_context_identity(context: Path) -> str:
             "directories": sorted(
                 str(entry.relative_to(context))
                 for entry in _vm_context_entries(context)
-                if entry.is_dir()
+                if entry.is_dir() and not in_bytecode_cache(entry.relative_to(context))
             ),
         }
     )
@@ -1220,6 +1261,7 @@ async def _build_qemu_image(
     user: str,
     timeout_sec: float,
     changed: Callable[[], bool],
+    log: Path,
 ) -> str:
     """Run the build script in a VM whose overlay on the base is framed before it boots, and
     keep that overlay as ``layer``; the layer's identity. ``changed`` says whether the
@@ -1243,6 +1285,7 @@ async def _build_qemu_image(
             operating_system=operating_system,
             timeout_sec=timeout_sec,
             changed=changed,
+            log=log,
         )
         return await sandbox.save_image(layer)
     finally:
@@ -1256,10 +1299,12 @@ async def _run_vm_build(
     operating_system: OperatingSystem,
     timeout_sec: float,
     changed: Callable[[], bool],
+    log: Path,
 ) -> None:
     """Run a Task's build script in its build VM, whichever Provider runs it, before the VM
     is saved. ``context`` is ``environment/`` less ``setup/``, staged; ``changed`` says
-    whether the build's inputs changed meanwhile, which refuses it.
+    whether the build's inputs changed meanwhile, which refuses it; ``log`` keeps what the
+    script printed.
 
     The script runs as the framework's own account (root, or an administrator on Windows)
     in a copy of ``context`` only that account may read, with ``ORBIT_HOME`` set to the
@@ -1291,17 +1336,18 @@ async def _run_vm_build(
         build = ["bash", script]
         remove = ["rm", "-rf", target]
     await sandbox.upload_dir(str(context), target)
-    result = await sandbox.exec(
+    result = await _logged_exec(
+        sandbox,
         build,
         cwd=target,
         env={"ORBIT_HOME": sandbox.agent_home},
         timeout_sec=timeout_sec,
+        log=log,
     )
     if not result.ok:
         raise TaskDefinitionError(
             f"environment/{script} failed (exit={result.exit_code}, "
-            f"timeout={result.timed_out}): "
-            f"{result.stderr or result.stdout}"
+            f"timeout={result.timed_out}); {tail(log)}"
         )
     result = await sandbox.exec(remove, timeout_sec=60)
     if not result.ok:
@@ -1317,8 +1363,10 @@ async def _build_oci(
     source_digest: str,
     source: str,
     timeout: float,
+    log: Path,
 ) -> _OciBuild:
-    """Build ``dockerfile`` with its directory as context, less the excluded directories.
+    """Build ``dockerfile`` with its directory as context, less the excluded directories,
+    writing the build's output to ``log``.
 
     Exclusion uses a Dockerfile-specific ignore file beside a copy of the Dockerfile, which
     BuildKit reads instead of the context's own ``.dockerignore``; that one's rules come
@@ -1348,7 +1396,8 @@ async def _build_oci(
             "docker",
             "buildx",
             "build",
-            "--load",
+            "--builder",
+            await daemon_builder(run=_run),
             "--provenance=false",
             "--sbom=false",
             "--tag",
@@ -1358,6 +1407,7 @@ async def _build_oci(
             *file_arguments,
             str(context),
             timeout=timeout,
+            log=log,
         )
         if code != 0:
             raise TaskDefinitionError(f"Task image build failed: {stderr.strip()}")
@@ -1366,7 +1416,7 @@ async def _build_oci(
         except (OSError, json.JSONDecodeError) as exc:
             raise ProviderStartError(f"Buildx wrote invalid metadata: {exc}") from exc
 
-    image_id = await resolve_loaded_image(metadata, run=_run)
+    image_id = await resolve_built_image(metadata, run=_run)
     return _OciBuild(
         input_identity=input_identity,
         image_source_identity=source_digest,
@@ -1394,9 +1444,7 @@ def _solver_image_verifiers(task: Task) -> list[Resources]:
 
 
 def _input_identity(source: str, source_digest: str) -> str:
-    return content_hash(
-        {"source": source, "source_identity": source_digest, "build": {"load": True}}
-    )
+    return content_hash({"source": source, "source_identity": source_digest})
 
 
 async def _docker_image_identity(reference: str) -> str:

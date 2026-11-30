@@ -279,13 +279,16 @@ of these reaches an evaluated agent unless `tests/` validated its rounds, so cha
 verification, the reference solution or another calibration case keeps a retained solver
 reverifiable. `validation/` is part of the digest, because the agent receives its results.
 The asset roots and engine-owned `.orbit-cache` are excluded, so loading a Task never reads
-asset bytes. File timestamps do not enter this hash. Reverification requires this digest to
-match the source episode and the Task's asset observation to equal the source RunLock's: the
-same repository, Task path and commit, clean on both sides. Any outside change, any asset
-change (asset commits do not distinguish `tests/assets` from the other roots), or missing
-source evidence requires a fresh solver run, and so does a source whose rounds `tests/`
-validated once the Task has changed at all, since its agent received `tests/`'s results.
-This also protects direct CLI use.
+asset bytes. File timestamps do not enter this hash. Neither this digest nor any other
+source digest or build-context identity covers a `__pycache__/` directory outside the asset
+roots: Python rebuilds that bytecode from the source beside it, and a clean checkout of the
+Task's commit has none, so running the Task's code changes none of them. Reverification
+requires this digest to match the source episode and the Task's asset observation to equal
+the source RunLock's: the same repository, Task path and commit, clean on both sides. Any
+outside change, any asset change (asset commits do not distinguish `tests/assets` from the
+other roots), or missing source evidence requires a fresh solver run, and so does a source
+whose rounds `tests/` validated once the Task has changed at all, since its agent received
+`tests/`'s results. This also protects direct CLI use.
 
 When only verification changed, Orbit does not build or resolve the solver image again.
 It attaches the retained solver using the source RunLock's exact image identity, takes the
