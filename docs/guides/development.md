@@ -159,11 +159,10 @@ check as `check / check`; required-check rules must use that name when enabled.
 Updating the shared workflow affects each caller's next run, not already recorded runs.
 
 The shared workflow statically lints Tasks and compiles Python source on Python 3.12.
-It does not execute Task code, pull images, download assets, or call models. Brew
-Workers own actual submitted-Task calibration (`orbit calibrate`), beta review, and solver
-runs against the recorded source/assets revisions. Engine integration and Judge regression
-tests remain in this repository's `ci` workflow. A passing static check is not build
-evidence.
+It does not execute Task code, pull images, download assets, or call models, so it neither
+calibrates a Task (`orbit calibrate`) nor runs a solver against its source and asset
+revisions. Engine integration and Judge regression tests remain in this repository's `ci`
+workflow. A passing static check is not build evidence.
 
 ## Conventions
 

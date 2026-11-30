@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import shutil
@@ -19,6 +20,7 @@ from orbit.run.asset_git import (
     check_assets,
     checkpoint_assets,
     comment_asset_pr,
+    committed_executables,
     diff_assets,
     materialize_assets,
     publish_assets,
@@ -28,6 +30,7 @@ from orbit.run.asset_git import (
 from orbit.run.assets import (
     asset_status,
     ensure_asset_repository,
+    pull_assets,
     push_assets,
     select_asset_repositories,
 )
@@ -59,7 +62,7 @@ def asset_remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     original = asset_git._git
 
     def redirected(root: Path, *args: str) -> str:
-        if args[0] == "clone":
+        if args[0] in {"clone", "fetch"}:
             args = tuple(
                 str(remote) if value.startswith("https://huggingface.co/") else value
                 for value in args
@@ -82,15 +85,15 @@ def test_checkpoint_restore_and_isolated_task_worktrees(
         "tasks-example", tasks=("one", "two"), asset_roots=("environment/assets", "tests/assets")
     )
     one, two = (repository / f"tasks/{name}" for name in ("one", "two"))
-    first = checkpoint_assets(one, workspace=tmp_path / "assets-one", branch="brew/one")
+    first = checkpoint_assets(one, workspace=tmp_path / "assets-one", branch="jobs/one")
     check_assets(one, first)
     assert asset_status([one])[0].commit == first.commit
     assert git(asset_remote, "rev-parse", "main") == first.base_commit
     assert (
-        checkpoint_assets(one, workspace=first.workspace, branch="brew/one").commit == first.commit
+        checkpoint_assets(one, workspace=first.workspace, branch="jobs/one").commit == first.commit
     )
 
-    second = checkpoint_assets(two, workspace=tmp_path / "assets-two", branch="brew/two")
+    second = checkpoint_assets(two, workspace=tmp_path / "assets-two", branch="jobs/two")
     assert first.workspace != second.workspace
     assert git(first.workspace, "rev-parse", "--git-common-dir") == git(
         second.workspace, "rev-parse", "--git-common-dir"
@@ -98,7 +101,7 @@ def test_checkpoint_restore_and_isolated_task_worktrees(
     (one / "tests/assets/fixture.txt").write_text("changed verifier")
     with pytest.raises(AssetError, match="differ"):
         check_assets(one, first)
-    changed = checkpoint_assets(one, workspace=first.workspace, branch="brew/one")
+    changed = checkpoint_assets(one, workspace=first.workspace, branch="jobs/one")
     assert diff_assets(first, changed) == ["tests/assets/fixture.txt"]
     assert (second.workspace / "tasks/two/tests/assets/fixture.txt").read_text() == "tests/assets"
     assert "tasks/two" not in git(
@@ -128,7 +131,7 @@ def test_publish_keeps_exact_commit_and_resumes_same_draft(
     advance_main: bool,
 ) -> None:  # type: ignore[no-untyped-def]
     task = write_task_repo("tasks-example", asset_roots=("tests/assets",)) / "tasks/demo"
-    checkpoint = checkpoint_assets(task, workspace=tmp_path / "assets", branch="brew/demo")
+    checkpoint = checkpoint_assets(task, workspace=tmp_path / "assets", branch="jobs/demo")
     created: list[str] = []
     if advance_main:
         seed = tmp_path / "hf-seed"
@@ -192,7 +195,7 @@ def test_empty_assets_cli_stays_offline_and_writes_null_commit(
             "--workspace",
             str(tmp_path / "assets"),
             "--branch",
-            "brew/demo",
+            "jobs/demo",
             "--output",
             str(record),
         ],
@@ -221,7 +224,7 @@ def test_repository_name_uses_origin_and_main_worktree(write_task_repo, tmp_path
         "Tasks",
     )
     linked = tmp_path / "job-uuid"
-    git(repository, "worktree", "add", "-b", "brew/job", str(linked))
+    git(repository, "worktree", "add", "-b", "jobs/job", str(linked))
     assert select_asset_repositories([linked])[0].repository_name == "actual-tasks"
     git(repository, "remote", "add", "origin", "git@github.com:AgentsLastExam/canonical-tasks.git")
     assert select_asset_repositories([linked])[0].repository_name == "canonical-tasks"
@@ -311,9 +314,9 @@ def test_removed_assets_have_a_deletion_commit(
     write_task_repo, asset_remote: Path, tmp_path: Path
 ) -> None:  # type: ignore[no-untyped-def]
     task = write_task_repo(asset_roots=("tests/assets",)) / "tasks/demo"
-    first = checkpoint_assets(task, workspace=tmp_path / "assets", branch="brew/demo")
+    first = checkpoint_assets(task, workspace=tmp_path / "assets", branch="jobs/demo")
     shutil.rmtree(task / "tests/assets")
-    removed = checkpoint_assets(task, workspace=first.workspace, branch="brew/demo")
+    removed = checkpoint_assets(task, workspace=first.workspace, branch="jobs/demo")
     assert removed.commit != first.commit
     assert diff_assets(first, removed) == ["tests/assets/fixture.txt"]
     check_assets(task, removed)
@@ -338,13 +341,13 @@ def test_a_calibration_case_keeps_its_assets_until_the_case_goes(
 ) -> None:  # type: ignore[no-untyped-def]
     task = write_task_repo(asset_roots=("calibration/partial/assets",)) / "tasks/demo"
     _declare_case(task, "partial")
-    first = checkpoint_assets(task, workspace=tmp_path / "assets", branch="brew/demo")
+    first = checkpoint_assets(task, workspace=tmp_path / "assets", branch="jobs/demo")
     materialize_assets(first, tmp_path / "materialized")
     asset = "calibration/partial/assets/fixture.txt"
     assert (tmp_path / "materialized" / asset).read_text() == "calibration/partial/assets"
 
     _remove_case(task, "partial")
-    removed = checkpoint_assets(task, workspace=first.workspace, branch="brew/demo")
+    removed = checkpoint_assets(task, workspace=first.workspace, branch="jobs/demo")
     assert diff_assets(first, removed) == [asset]
     check_assets(task, removed)
 
@@ -375,6 +378,143 @@ def test_push_publishes_each_case_s_assets_and_status_reports_them(
     assert asset_status([task])[0].dirty
 
 
+def _lfs_object(remote: Path, revision: str, path: str) -> Path:
+    """The file the remote's commit holds at ``path``, behind its LFS pointer."""
+    oid = git(remote, "show", f"{revision}:{path}").split("oid sha256:", 1)[1].split()[0]
+    return remote / "lfs/objects" / oid[:2] / oid[2:4] / oid
+
+
+def _serve_pulls(remote: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Serve the remote's commits through the Hub client functions a pull calls."""
+
+    def repo_info(*args: object, revision: str, **kwargs: object) -> object:
+        return SimpleNamespace(sha=git(remote, "rev-parse", revision))
+
+    def snapshot_download(
+        *, revision: str, allow_patterns: list[str], local_dir: Path, **kwargs: object
+    ) -> str:
+        for path in git(remote, "ls-tree", "-r", "--name-only", revision).splitlines():
+            if any(fnmatch.fnmatch(path, pattern) for pattern in allow_patterns):
+                target = Path(local_dir) / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(_lfs_object(remote, revision, path), target)
+        return str(local_dir)
+
+    monkeypatch.setattr(
+        "huggingface_hub.HfApi", lambda *, token: SimpleNamespace(repo_info=repo_info)
+    )
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+
+
+def test_a_task_pushed_again_after_another_s_push_fast_forwards_main(
+    write_task_repo, asset_remote: Path, tmp_path: Path
+) -> None:  # type: ignore[no-untyped-def]
+    repository = write_task_repo(tasks=("one", "two"), asset_roots=("tests/assets",))
+    one, two = (repository / f"tasks/{name}" for name in ("one", "two"))
+    asset = "tests/assets/fixture.txt"
+    push_assets([one])
+    (second,) = push_assets([two])
+    (one / asset).write_text("changed")
+    (third,) = push_assets([one])
+    assert git(asset_remote, "rev-parse", "main") == third.commit
+    assert git(asset_remote, "rev-parse", "main^") == second.commit
+    assert _lfs_object(asset_remote, "main", f"tasks/one/{asset}").read_text() == "changed"
+    assert _lfs_object(asset_remote, "main", f"tasks/two/{asset}").read_text() == "tests/assets"
+    (status,) = asset_status([one])
+    assert (status.commit, status.dirty) == (third.commit, False)
+    # A Task without changes has nothing to push and keeps its recorded commit.
+    assert push_assets([two])[0].commit == second.commit
+    assert git(asset_remote, "rev-parse", "main") == third.commit
+
+    # A push that lands after the checkpoint fetched main is rejected, not overwritten...
+    (one / asset).write_text("raced")
+    workspace = repository / ".orbit-cache/asset-worktrees/tasks/one"
+    raced = checkpoint_assets(one, workspace=workspace, branch="manual/tasks/one", onto_main=True)
+    (two / asset).write_text("changed too")
+    (latest,) = push_assets([two])
+    with pytest.raises(AssetError, match="rejected"):
+        publish_assets(
+            raced, title="", description="", output=tmp_path / "raced.json", target_main=True
+        )
+    assert git(asset_remote, "rev-parse", "main") == latest.commit
+    # ...and pushing again publishes the change on top of the new main.
+    push_assets([one])
+    assert git(asset_remote, "rev-parse", "main^") == latest.commit
+    assert _lfs_object(asset_remote, "main", f"tasks/one/{asset}").read_text() == "raced"
+
+
+def test_a_push_never_replaces_newer_assets_of_the_same_task(
+    write_task_repo, asset_remote: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:  # type: ignore[no-untyped-def]
+    first = write_task_repo(tasks=("one", "two"), asset_roots=("tests/assets",))
+    (first / ".gitignore").write_text("**/assets/\n.orbit-cache/\n")
+    git(first, "add", "-A")
+    git(
+        first, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "Tasks"
+    )
+    asset = "tests/assets/fixture.txt"
+    initial = push_assets([first / "tasks"])
+
+    # Another checkout of the same Task repository pulls Task one, changes and pushes it.
+    second = tmp_path / "second" / first.name
+    git(tmp_path, "clone", "-q", str(first), str(second))
+    _serve_pulls(asset_remote, monkeypatch)
+    pull_assets([second / "tasks/one"])
+    (second / "tasks/one" / asset).write_text("from the second checkout")
+    (newer,) = push_assets([second / "tasks/one"])
+
+    # Here Task one is clean at its older commit: pushing the collection skips it.
+    (first / "tasks/two" / asset).write_text("two edited")
+    pushed = push_assets([first / "tasks"])
+    main = git(asset_remote, "rev-parse", "main")
+    assert [result.commit for result in pushed] == [initial[0].commit, main]
+    assert git(asset_remote, "rev-parse", "main^") == newer.commit
+    one = _lfs_object(asset_remote, "main", f"tasks/one/{asset}").read_text()
+    assert one == "from the second checkout"
+    assert _lfs_object(asset_remote, "main", f"tasks/two/{asset}").read_text() == "two edited"
+
+    # Changing the older copy is refused until it is pulled again.
+    (first / "tasks/one" / asset).write_text("edited from the older copy")
+    with pytest.raises(AssetError, match=r"newer assets for tasks/one.*pull them first"):
+        push_assets([first / "tasks/one"])
+    assert git(asset_remote, "rev-parse", "main") == main
+    pull_assets([first / "tasks/one"], force=True)
+    (first / "tasks/one" / asset).write_text("edited after pulling")
+    push_assets([first / "tasks/one"])
+    assert git(asset_remote, "rev-parse", "main^") == main
+
+
+def test_a_push_keeps_a_task_worktree_with_uncommitted_changes(
+    write_task_repo, asset_remote: Path
+) -> None:  # type: ignore[no-untyped-def]
+    repository = write_task_repo(asset_roots=("tests/assets",))
+    task = repository / "tasks/demo"
+    (pushed,) = push_assets([task])
+    workspace = repository / ".orbit-cache/asset-worktrees/tasks/demo"
+    leftover = workspace / "tasks/demo/tests/assets/fixture.txt"
+    leftover.write_text("half copied")
+    (task / "tests/assets/fixture.txt").write_text("changed")
+    with pytest.raises(AssetError, match="uncommitted changes"):
+        push_assets([task])
+    assert leftover.read_text() == "half copied"
+    assert git(asset_remote, "rev-parse", "main") == pushed.commit
+
+
+def test_committed_executables_are_read_from_the_commit_s_tree(
+    write_task_repo, asset_remote: Path
+) -> None:  # type: ignore[no-untyped-def]
+    repository = write_task_repo(tasks=("one", "two"), asset_roots=("environment/assets",))
+    for name in ("one", "two"):
+        wrapper = repository / f"tasks/{name}/environment/assets/run.sh"
+        wrapper.write_text("#!/bin/sh\n")
+        wrapper.chmod(0o755)
+    push_assets([repository / "tasks"])
+    commit = git(asset_remote, "rev-parse", "main")
+    assert committed_executables("agents-last-exam/tasks-example", commit, ["tasks/one"]) == {
+        "tasks/one/environment/assets/run.sh"
+    }
+
+
 def test_checkpoint_rejects_unsafe_task_path(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="relative"):
         AssetCheckpoint(repo_id="agents-last-exam/demo", task_path="../escape", workspace=tmp_path)
@@ -388,14 +528,14 @@ def test_partial_task_checkpoint_does_not_require_a_valid_manifest(
     repository = write_task_repo(asset_roots=("tests/assets",))
     task = repository / "tasks/demo"
     (task / "task.toml").write_text("invalid = [")
-    checkpoint = checkpoint_assets(task, workspace=tmp_path / "assets", branch="brew/demo")
+    checkpoint = checkpoint_assets(task, workspace=tmp_path / "assets", branch="jobs/demo")
     check_assets(task, checkpoint)
     executable = task / "tests/assets/fixture.txt"
     executable.chmod(0o755)
     with pytest.raises(AssetError, match="differ"):
         check_assets(task, checkpoint)
     executable_checkpoint = checkpoint_assets(
-        task, workspace=checkpoint.workspace, branch="brew/demo"
+        task, workspace=checkpoint.workspace, branch="jobs/demo"
     )
     assert executable_checkpoint.commit != checkpoint.commit
     assert diff_assets(checkpoint, executable_checkpoint) == ["tests/assets/fixture.txt"]
@@ -404,7 +544,7 @@ def test_partial_task_checkpoint_does_not_require_a_valid_manifest(
     missing = checkpoint_assets(
         repository / "tasks/not-created",
         workspace=tmp_path / "missing-assets",
-        branch="brew/missing",
+        branch="jobs/missing",
     )
     assert missing.commit is None
     check_assets(repository / "tasks/not-created", missing)
@@ -426,7 +566,7 @@ def test_checkpoint_rejects_symlinked_stages_before_any_upload(
         lambda *_: pytest.fail("unsafe Task contacted HF"),
     )
     with pytest.raises(AssetError, match="real directory"):
-        checkpoint_assets(task, workspace=tmp_path / "assets", branch="brew/demo")
+        checkpoint_assets(task, workspace=tmp_path / "assets", branch="jobs/demo")
     assert (outside / "assets/secret.txt").read_text() == "must remain outside"
 
 
@@ -439,7 +579,7 @@ def test_publication_retry_does_not_overwrite_an_updated_pr(
     from orbit.run import asset_git
 
     task = write_task_repo(asset_roots=("tests/assets",)) / "tasks/demo"
-    checkpoint = checkpoint_assets(task, workspace=tmp_path / "assets", branch="brew/demo")
+    checkpoint = checkpoint_assets(task, workspace=tmp_path / "assets", branch="jobs/demo")
     original = asset_git._git
 
     class Api:

@@ -74,8 +74,8 @@ a public, gated or private one alike. Commands pass `ORBIT_HF_TOKEN` from the ch
 `.env` explicitly to every Hugging Face call and Git request; without it they are anonymous,
 which is enough to pull a public dataset. The operator's own `HF_TOKEN` or cached Hugging
 Face login is never used, so the checkout alone decides which account Orbit acts as.
-Credentials never enter a remote Git URL or the Task definition. Git and Git LFS must be
-installed for local checkpoints and uploads. Pull does not read the collection.
+Credentials never enter a remote Git URL or the Task definition. Git must be installed to
+pull, and Git LFS too for local checkpoints and uploads. Pull does not read the collection.
 `ORBIT_ASSETS_COLLECTION` or `--collection`, when supplied for manual push, must identify
 the namespace's collection titled `assets`; otherwise it is discovered.
 
@@ -103,7 +103,7 @@ of a case the Task has but they are absent, the Task counts as dirty.
 The public CLI for an orchestrator is:
 
 ```bash
-orbit assets checkpoint TASK --workspace JOB_ASSET_WORKTREE --branch brew/JOB --output REF.json
+orbit assets checkpoint TASK --workspace JOB_ASSET_WORKTREE --branch jobs/JOB --output REF.json
 orbit assets check TASK --checkpoint REF.json
 orbit assets restore TASK --checkpoint REF.json
 orbit assets diff --before BEFORE.json --after AFTER.json
@@ -135,8 +135,14 @@ change and does create a deletion PR. Publication records include `repo_id`, `co
 `pr_number`, `pr_url`, and `status` (`no_assets`, `unchanged`, `pending`, or `published`).
 
 Manual `orbit assets push TASK` explicitly publishes selected assets to `main`, using the
-same local Git/LFS implementation and requiring a fast-forward. Brew uses `publish`
-instead, leaving both source and assets as draft PRs for administrator review.
+same local Git/LFS implementation and requiring a fast-forward. Each push moves the Task's
+worktree to the current `main` and copies the Task's asset roots in full over it, so pushes
+of different Tasks follow one another. A Task with no changes that `main` lacks has nothing
+to push and is skipped. One with changes is refused when `main` changed its assets since the
+commit the Task was pulled or pushed at, so an older copy never replaces newer assets; pull
+it again first. If another push lands between the checkpoint and the upload, the upload is
+rejected rather than overwriting it.
+`publish` instead leaves the assets in a draft PR for an administrator to review.
 
 ```bash
 orbit assets status TASK
@@ -147,6 +153,8 @@ orbit assets push TASK                       # explicit manual sync to main
 
 Pull refuses any existing selected asset root, including empty or clean roots;
 `--force` explicitly replaces them. A revision is resolved to an immutable SHA before downloading.
+Downloads carry no file mode, so pull reads the commit's Git tree, fetching only its trees,
+and gives each file the executable bit recorded there before marking the Task clean.
 Recovery, verification, and export from a recorded version must use that fixed SHA or
 the saved local checkpoint, never a moving branch name. The accepted asset commit also
 participates in completed-episode reuse identity; dirty assets cannot reuse an episode.

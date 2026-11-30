@@ -183,6 +183,8 @@ def pull_assets(
     from huggingface_hub import HfApi, snapshot_download
     from huggingface_hub.errors import HfHubHTTPError
 
+    from orbit.run.asset_git import committed_executables
+
     selections = select_asset_repositories(paths)
     if not force:
         for selection in selections:
@@ -218,6 +220,10 @@ def pull_assets(
                     ],
                     local_dir=downloaded,
                 )
+                executables = committed_executables(
+                    remote_repo_id, commit, [_task_path(task) for task in selection.tasks]
+                )
+                _restore_executable_bits(downloaded, selection.tasks, executables)
                 with _repository_lock(selection.repository_root, exclusive=True):
                     if not force:
                         _require_absent_assets(selection.tasks)
@@ -238,6 +244,20 @@ def pull_assets(
             )
         )
     return tuple(results)
+
+
+def _restore_executable_bits(
+    downloaded: Path, tasks: Sequence[AssetLocation], executables: set[str]
+) -> None:
+    """Give each downloaded asset file the executable bits of its commit, which a download
+    does not carry: as on a Git checkout, executable wherever readable, or not at all."""
+    for task in tasks:
+        for path in _regular_files(downloaded / _task_path(task)):
+            mode = path.stat().st_mode & 0o7777
+            if path.relative_to(downloaded).as_posix() in executables:
+                path.chmod(mode | ((mode & 0o444) >> 2))
+            else:
+                path.chmod(mode & ~0o111)
 
 
 def _require_absent_assets(tasks: Sequence[AssetLocation]) -> None:
@@ -267,6 +287,7 @@ def push_assets(
                 workspace=workspace,
                 branch=f"manual/{_task_path(task)}",
                 collection=collection,
+                onto_main=True,
             )
             if checkpoint.commit is None:
                 continue
