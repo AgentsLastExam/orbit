@@ -50,8 +50,15 @@ class Controller:
     """The local Orchard while the framed disk boots once: who is signed in, BTM, and what
     its disk holds."""
 
-    def __init__(self, *, consoles=("admin",), dumps=(SETTLED,), disk=b""):
-        self.consoles, self.dumps = list(consoles), list(dumps)
+    def __init__(
+        self,
+        *,
+        consoles=("admin",),
+        dumps=(SETTLED,),
+        disk=b"",
+        updates=OrchardExecResult(0, b"", b""),
+    ):
+        self.consoles, self.dumps, self.updates = list(consoles), list(dumps), updates
         #: What the disk measurement prints: a 50 GB disk with 16 GB free by default.
         self.disk = disk or json.dumps({"disk": 50 * 10**9, "free": 16 * 10**9}).encode()
         self.vm: dict | None = None
@@ -94,6 +101,8 @@ class Controller:
             return OrchardExecResult(0, console.encode() + b"\n", b"")
         if argv[:2] == ["/bin/sh", "-c"]:
             return OrchardExecResult(0, LABEL.encode() + b"\n", b"")
+        if argv[2:] == orchard_framing.NO_AUTOMATIC_UPDATES:
+            return self.updates
         if orchard_framing._DISMISS_NOTICES in argv or argv[2:] == orchard_framing.FORGET_DISPLAYS:
             return OrchardExecResult(0, b"", b"")
         if orchard_framing.DISK_SPACE in argv:
@@ -183,6 +192,8 @@ async def test_an_image_is_framed_offline_booted_once_and_then_reused():
     # 50 GB, 16 GiB, the reserve and 8 GiB take 76.0 GB of Tart's 77.
     assert vm["diskSize"] == 77
     assert local.saved == [(vm["name"], framed.name)]
+    # Automatic updates are turned off as root first, before macOS can start downloading one.
+    assert controller.execs[0] == ["sudo", "-n", *orchard_framing.NO_AUTOMATIC_UPDATES]
     # What its disk then holds is measured last, as the guest reads its APFS container.
     assert orchard_framing.DISK_SPACE in controller.execs[-1]
     assert framed.held_bytes == 34 * 10**9
@@ -327,6 +338,39 @@ async def test_a_first_login_whose_disk_cannot_be_read_keeps_nothing(printed, de
     with pytest.raises(ProviderStartError, match=detail):
         await orchard_framing.frame_image(local, IMAGE, user="admin")
     assert controller.deleted and not local.saved
+
+
+async def test_a_first_login_whose_updates_stay_on_keeps_nothing():
+    refused = OrchardExecResult(1, b"", b"sudo: a password is required")
+    controller = Controller(updates=refused)
+    local = Local(controller)
+    with pytest.raises(ProviderStartError, match="automatic macOS updates: sudo: a password"):
+        await orchard_framing.frame_image(local, IMAGE, user="admin")
+    assert controller.deleted and not local.saved
+
+
+@pytest.mark.parametrize("fails", [None, "ConfigDataInstall"])
+def test_automatic_downloads_are_turned_off_in_the_system_preferences(tmp_path, fails):
+    """Each switch macOS reads for its background downloads is written off, as root, to the
+    system's preferences; one that cannot be written fails the command."""
+    shell, flag, script = orchard_framing.NO_AUTOMATIC_UPDATES
+    assert (shell, flag) == ("/bin/sh", "-c")
+    calls = tmp_path / "calls"
+    defaults = tmp_path / "defaults"
+    refuse = f'[ "$3" != {fails} ] || exit 1; ' if fails else ""
+    defaults.write_text(f'#!/bin/sh\n{refuse}echo "$@" >> {calls}\n')
+    defaults.chmod(0o755)
+    done = subprocess.run(["sh", "-c", script.replace("/usr/bin/defaults", str(defaults))])
+    written = calls.read_text().splitlines()
+    domain = "/Library/Preferences/com.apple.SoftwareUpdate"
+    if fails:
+        assert done.returncode and written == [f"write {domain} AutomaticDownload -bool false"]
+        return
+    assert done.returncode == 0
+    assert written == [
+        f"write {domain} {key} -bool false"
+        for key in ("AutomaticDownload", "ConfigDataInstall", "CriticalUpdateInstall")
+    ]
 
 
 async def test_a_failed_framer_deletes_the_clone_and_keeps_nothing():

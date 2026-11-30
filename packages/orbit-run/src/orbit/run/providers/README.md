@@ -1869,7 +1869,11 @@ identity, whatever size Tart gives it, so every Sandbox would keep the first log
 does before its disk is kept: Orchard stops a VM with `tart stop --timeout 5`, which powers
 macOS off when its signed-in desktop does not shut down at once and loses what is still in
 memory. The stopped VM becomes the local Tart image `orbit-framed-<key>`; every Sandbox
-boots a clone of it, which on APFS copies no data.
+boots a clone of it, which on APFS copies no data. First in framing's boot,
+`AutomaticDownload`, `ConfigDataInstall` and `CriticalUpdateInstall` are written false in
+`/Library/Preferences/com.apple.SoftwareUpdate` as root, so that no VM of the image downloads
+updates or system data by itself
+([Orchard](orchard/AGENTS.md#macos-downloads-updates-by-itself)).
 
 In each Sandbox the agent works in, the Provider starts the Driver in the account's login
 session (`launchctl asuser`, then `open` so LaunchServices runs it under the identity the

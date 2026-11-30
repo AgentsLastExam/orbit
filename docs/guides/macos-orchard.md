@@ -75,7 +75,8 @@ The first time a VM runs an image for an account, Orbit frames it on this Mac: i
 image, installs the framework into the clone's disk without starting it (guestd, its own
 Python, and Cua Driver with the Screen Recording and Accessibility grants macOS otherwise
 takes only through System Settings), boots the clone once so macOS finishes the account's
-first login, and keeps the result as a local image that every later VM clones. Framing
+first login, and keeps the result as a local image that every later VM clones; that boot
+turns off macOS's background downloads of updates. Framing
 takes about two minutes and happens again only for a new image, account or framework.
 
 The image needs:

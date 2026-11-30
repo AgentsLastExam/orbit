@@ -48,6 +48,7 @@ from orbit.run.sources import cache_root
 __all__ = [
     "DISK_SPACE",
     "FORGET_DISPLAYS",
+    "NO_AUTOMATIC_UPDATES",
     "FramedImage",
     "at_resolution",
     "disk_gb",
@@ -78,6 +79,18 @@ _DISMISS_NOTICES = (
     '"DELETE FROM record; DELETE FROM delivered; DELETE FROM displayed;"; '
     "/usr/bin/pkill -9 -x usernoted || true"
 )
+#: Run as root first in the first login: macOS downloads its updates, and system data such
+#: as XProtect's, by itself, which would take a Sandbox's disk space and change its system
+#: during an episode; every later VM boots with these off. macOS still checks for updates:
+#: ``softwareupdate --schedule off`` changes nothing, and macOS deletes the
+#: ``AutomaticCheckEnabled`` preference as a legacy default (Orchard's AGENTS.md).
+NO_AUTOMATIC_UPDATES = [
+    "/bin/sh",
+    "-c",
+    "for key in AutomaticDownload ConfigDataInstall CriticalUpdateInstall; do "
+    "/usr/bin/defaults write /Library/Preferences/com.apple.SoftwareUpdate $key -bool false "
+    "|| exit; done",
+]
 #: Run as root before a disk is kept: forget the display mode its desktop saved. macOS
 #: restores it on a display of the same identity whatever size Tart gives that display, so a
 #: VM would otherwise keep that size rather than start at its own.
@@ -155,7 +168,13 @@ def _identity(image: PreparedTaskImage, *, user: str) -> str:
         {
             "image": image.prepared_identity,
             "framework": macos_framework_identity(user=user),
-            "first_login": [_DISMISS_NOTICES, _AGENT_LABELS, FORGET_DISPLAYS, DISK_SPACE],
+            "first_login": [
+                NO_AUTOMATIC_UPDATES,
+                _DISMISS_NOTICES,
+                _AGENT_LABELS,
+                FORGET_DISPLAYS,
+                DISK_SPACE,
+            ],
             "room": [DEFAULT_STORAGE_MB, RESERVE_MB, _DISK_MARGIN_BYTES],
         }
     )
@@ -305,6 +324,7 @@ async def _first_login(
         deadline = loop.time() + _SETTLE_TIMEOUT_SEC
         try:
             async with asyncio.timeout_at(deadline):
+                await _no_automatic_updates(client, owned.name, deadline)
                 await _settled(client, owned.name, user, home, uid, deadline)
                 held = await _held(client, owned.name, deadline)
         except TimeoutError:
@@ -321,6 +341,13 @@ async def _first_login(
                 await asyncio.shield(delete_owned(client, owned))
         finally:
             await client.close()
+
+
+async def _no_automatic_updates(client: OrchardClient, name: str, deadline: float) -> None:
+    turned_off = await client.exec(name, ["sudo", "-n", *NO_AUTOMATIC_UPDATES], deadline=deadline)
+    if turned_off.exit_code:
+        detail = turned_off.stderr.decode(errors="replace").strip()
+        raise ProviderStartError(f"could not turn off automatic macOS updates: {detail}")
 
 
 async def _held(client: OrchardClient, name: str, deadline: float) -> int:

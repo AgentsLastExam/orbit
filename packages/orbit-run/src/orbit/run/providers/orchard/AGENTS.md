@@ -85,25 +85,21 @@ in it, unused. A proxy that required authentication comes back without it, since
 `networksetup` sets one without credentials. Measured with Safari on the Tahoe base: the
 declared host loads and another is refused.
 
-## A Task's `storage_mb` could not be given
+## A macOS VM's disk
 
-**Problem.** The Provider sent `diskSize = storage_mb // 1024`, then required the root to total
-`storage_mb`, so every Task that named it was refused.
+**Decision.** Framing grows the image's disk and APFS container once for the default
+`storage_mb` and measures what the image holds; a VM's disk adds its `storage_mb`, the reserve
+and 8 GiB, grows at start only beyond that, and fails if short at ready. A snapshot records
+what it wrote since ready in `/opt/orbit/storage.json`. Why: macOS never grows its container,
+and a boot holds up to 2.8 GB more than framing measured; the sparse excess goes to the
+reserve, which guestd holds open since APFS frees a closed file's preallocated blocks.
 
-**Context.** Tart reads `diskSize` in decimal gigabytes and only grows a disk; macOS never
-grows its APFS container into it, which `diskutil repairDisk` then `diskutil apfs
-resizeContainer <store> 0` do live, as root, in 8 to 23 s. A Tahoe boot held up to 2.8 GB by
-ready beyond what framing measured, chiefly the icon cache macOS rebuilds. APFS allocates a
-hole's blocks without writing them, but gives them back minutes after the file's last close,
-and at every boot.
+## macOS downloads updates by itself
 
-**Decision.** Framing measures what the image holds once, in its first-login boot. A VM's disk
-is sized once: that, `storage_mb`, the reserve and an 8 GiB margin, in Tart's gigabytes and no
-less than the image's disk; the container is grown before any Task code runs. A VM whose free
-space at ready falls short of its room and the reserve fails; otherwise the reserve, which
-guestd holds open, takes all beyond `storage_mb`. A snapshot records in
-`/opt/orbit/storage.json` what it wrote since ready, which a VM booted from it has less of.
-Swap, caches and purging stay as macOS does them, so the limit is fuzzy by about a GiB.
+**Decision.** Framing writes `AutomaticDownload`, `ConfigDataInstall` and
+`CriticalUpdateInstall` false in `/Library/Preferences/com.apple.SoftwareUpdate`. Why: only
+they stop the background downloads that took a VM's disk and changed its system;
+`softwareupdate --schedule off` does nothing.
 
 ## A macOS VM that runs out of its memory
 
