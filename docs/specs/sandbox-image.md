@@ -171,7 +171,7 @@ itself changes, and any engine runs any version of it. A container runtime that 
 for Hosts to install depends on no engine either, and has its own version and build id.
 
 A Task may build from any image. Task repositories maintained with Orbit name an exact
-version of an Orbit base, such as `container-ubuntu22-base:0.1.1`, so that a Task keeps
+version of an Orbit base, such as `container-ubuntu22-base:0.1.3`, so that a Task keeps
 building from the same base until its author moves it; `orbit new-task` writes the base's
 current version.
 
@@ -181,7 +181,7 @@ A container image builds `environment/Dockerfile` with `environment/` as the sol
 Docker build context, less `setup/`:
 
 ```dockerfile
-FROM ghcr.io/agentslastexam/container-ubuntu22-base:0.1.1
+FROM ghcr.io/agentslastexam/container-ubuntu22-base:0.1.3
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends sqlite3 \

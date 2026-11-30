@@ -500,7 +500,7 @@ required by the Task. The Linux bases are:
 - VM: `ghcr.io/agentslastexam/vm-ubuntu24-base` (Ubuntu 24.04), a VM disk for
   `[environment].image`.
 
-Name an exact version, such as `:0.1.1`, never `latest`; `orbit new-task` writes the
+Name an exact version, such as `:0.1.3`, never `latest`; `orbit new-task` writes the
 container base's current version, and `orbit lint` warns about a registry `FROM` or `image`
 with no tag or `latest`. A Task keeps building from the version it names until its author
 moves it ([Sandbox image](sandbox-image.md#versions)).
@@ -515,7 +515,7 @@ excluded. Build-only large inputs can use read-only BuildKit mounts; runtime dat
 the image.
 
 ```dockerfile
-FROM ghcr.io/agentslastexam/container-ubuntu22-base:0.1.1
+FROM ghcr.io/agentslastexam/container-ubuntu22-base:0.1.3
 
 COPY --chmod=0755 install.sh /tmp/install.sh
 RUN /tmp/install.sh && rm /tmp/install.sh
