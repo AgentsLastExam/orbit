@@ -210,6 +210,11 @@ def provider_in_job(config: ClusterProviderConfig | None = None) -> ClusterProvi
         from orbit.run.providers.cluster.delegated import own_cgroup
 
         cpus = len(os.sched_getaffinity(0))
+        if job == "LSB_JOBID":
+            from orbit.run.providers.cluster.lsf import host_slots
+
+            if slots := host_slots():
+                cpus = min(cpus, *slots.values())
         limit = (own_cgroup() / "memory.max").read_text().strip()
         memory_mb = (
             int(limit) >> 20

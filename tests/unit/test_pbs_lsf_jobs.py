@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import shlex
+import socket
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from orbit.core.config import LSFProviderConfig, LSFQueue, PBSProviderConfig, PB
 from orbit.core.errors import ProviderStartError
 from orbit.run.providers.cluster import delegated
 from orbit.run.providers.cluster.job import Allocation, CurrentAllocation, JobReady
-from orbit.run.providers.cluster.lsf import LSFJob
+from orbit.run.providers.cluster.lsf import LSFAllocation, LSFJob
 from orbit.run.providers.cluster.pbs import PBSAllocation, PBSJob
 
 pytestmark = pytest.mark.unit
@@ -93,6 +94,67 @@ async def test_submit_records_the_allocation_and_forwards_script_safely(
     # A retry cannot double-submit after an ambiguous client outcome.
     with pytest.raises(ProviderStartError, match="already submitted"):
         await submitted.submit(cpus=2, memory_mb=1024, minutes=62, gpus=1, argv=argv)
+
+
+async def test_lsf_reserves_slots_memory_and_gpus_on_each_host(tmp_path, monkeypatch):
+    queue = LSFQueue(
+        name="two-host",
+        max_nodes=2,
+        max_cpus=8,
+        max_memory_mb=8192,
+        gpu_model={"name": "H100"},
+        max_gpus=2,
+        min_gpus=1,
+    )
+    config = LSFProviderConfig(shared_fs_dir=str(tmp_path), partitions=(queue,))
+    submitted = LSFJob(config, queue)
+    submitted.stage({})
+    calls = []
+
+    async def run(*args, **kwargs):
+        calls.append(args)
+        return 0, "Job <31> is submitted", ""
+
+    monkeypatch.setattr(delegated, "run", run)
+    await submitted.submit(cpus=4, memory_mb=4096, minutes=10, nodes=2, gpus=0, argv=["true"])
+    (args,) = calls
+    assert args[args.index("-n") + 1] == "8"
+    assert args[args.index("-R") + 1] == "span[ptile=4] rusage[mem=4096MB/host]"
+    assert args[args.index("-gpu") + 1] == "num=1/host:mode=shared:j_exclusive=yes"
+    assert args[args.index("-env") + 1] == "none"
+
+
+@pytest.mark.parametrize(
+    ("variable", "grant"),
+    [("LSB_MCPU_HOSTS", "cn1 2 cn2 2"), ("LSB_HOSTS", "cn1 cn1 cn2 cn2")],
+)
+def test_lsf_uses_the_granted_execution_hosts_in_rank_order(monkeypatch, variable, grant):
+    monkeypatch.delenv("LSB_MCPU_HOSTS", raising=False)
+    monkeypatch.delenv("LSB_HOSTS", raising=False)
+    monkeypatch.setenv(variable, grant)
+    monkeypatch.setattr(socket, "gethostname", lambda: "cn1.site")
+    queue = LSFQueue(name="cpu", max_nodes=2, max_cpus=4, max_memory_mb=8192)
+    nodes, cpus, memory, gpus = LSFAllocation.held(queue, "31", cpus=2, memory_mb=2048, gpus=0)
+    assert nodes == ("cn1", "cn2")
+    assert (cpus, memory, gpus) == (2, 2048, 0)
+
+
+@pytest.mark.parametrize(
+    "grant",
+    [
+        "cn1 2 cn2",
+        "cn1 2 cn2 0",
+        "cn1 2 cn2 1",
+        "cn1 2 cn1 2",
+        "cn2 2 cn1 2",
+    ],
+)
+def test_lsf_rejects_an_invalid_or_unusable_job_grant(monkeypatch, grant):
+    monkeypatch.setenv("LSB_MCPU_HOSTS", grant)
+    monkeypatch.setattr(socket, "gethostname", lambda: "cn1")
+    queue = LSFQueue(name="cpu", max_nodes=2, max_cpus=4, max_memory_mb=8192)
+    with pytest.raises(ProviderStartError):
+        LSFAllocation.held(queue, "31", cpus=2, memory_mb=2048, gpus=0)
 
 
 @pytest.mark.parametrize("scheduler", ["pbs", "lsf"])
@@ -347,3 +409,60 @@ async def test_the_job_orbit_runs_in_gives_its_worker_the_grant_and_the_cgroup(
     assert await allocation.step_accounting_state("1") == ""
     await allocation.close()
     assert not subtree.exists() and allocation.group is None
+
+
+async def test_lsf_launches_all_peers_once_and_reports_a_remote_cleanup_error(
+    tmp_path, monkeypatch
+):
+    queue = LSFQueue(name="parallel", max_nodes=3, max_cpus=4, max_memory_mb=8192)
+    config = LSFProviderConfig(shared_fs_dir=str(tmp_path), partitions=(queue,))
+    current = _current(job_id="31", nodes=("first", "second", "third"), partition=queue.name)
+    monkeypatch.delenv("ORBIT_BATCH_JOB_DIRECTORY", raising=False)
+    allocation = LSFAllocation(config, current)
+    allocation.directory.mkdir()
+    executable = tmp_path / "blaunch"
+    executable.touch(mode=0o755)
+    monkeypatch.setenv("LSF_BINDIR", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("LSB_MCPU_HOSTS", "first 4 second 4 third 4")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "leader-device")
+    monkeypatch.setenv("ORBIT_TEST_API_KEY", "local-test-value")
+    launches = []
+
+    async def primary(_):
+        pass
+
+    class Process:
+        returncode = None
+
+        async def wait(self):
+            return 0
+
+    async def launch(*argv, **kwargs):
+        launches.append(argv)
+        assert "CUDA_VISIBLE_DEVICES" not in kwargs["env"]
+        assert "ORBIT_TEST_API_KEY" not in kwargs["env"]
+        return Process()
+
+    monkeypatch.setattr(Allocation, "_start_worker", primary)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    await allocation._start_worker()
+    (args,) = launches
+    assert args[:5] == (str(executable), "-n", "-z", "second third", "-no-shell")
+    assert args[-2:] == ("orbit.run.providers.cluster.lsf_peer", str(allocation.directory))
+    stream = allocation.step("exec", "1", "cat", node="second")
+    assert stream[-5:] == [
+        "connect",
+        str(allocation.directory / "workers/second"),
+        "exec",
+        "1",
+        "cat",
+    ]
+    with pytest.raises(ProviderStartError, match="peer host"):
+        allocation.step("exec", "1", "cat", node="unallocated")
+
+    # A grouped blaunch may return zero after only some peers successfully restored their site.
+    (allocation.directory / "closed-second").write_text(json.dumps(""))
+    (allocation.directory / "closed-third").write_text(json.dumps("could not restore job cgroup"))
+    with pytest.raises(ProviderStartError, match="third: could not restore job cgroup"):
+        await allocation.close()

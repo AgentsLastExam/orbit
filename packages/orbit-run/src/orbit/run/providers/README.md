@@ -1276,11 +1276,10 @@ runs: `ORBIT_TEST_SLURM_CONFIG=run.toml uv run pytest -m needs_slurm tests`; the
 ### PBS Professional and Spectrum LSF
 
 Run Orbit on the submit host with `providers = ["pbs"]` or `["lsf"]` under `[sandbox]`. As
-on Slurm, each episode runs in a batch job of its own, which the submit host
-sizes for it, and Orbit runs the episode in the job, on its one node, where the Provider
-holds the job as the allocation of every Sandbox of the episode; images are prepared in
-batch jobs; the solver and verifiers run in rootless gVisor. A job holds one compute node
-or a share of one. The Task does not need a workload manager's commands or a site name.
+on Slurm, the submit host sizes a job for the episode. Orbit runs on its first execution
+host and runs the solver and verifiers in rootless gVisor. Images are prepared in
+single-host jobs. PBS uses one compute node per job. LSF can use several when a queue
+sets `max_nodes`. Tasks use the same SSH and `/shared` interfaces on Slurm and LSF.
 
 Describe a site's queues in preference order. A PBS site of ARM64 nodes of four GB200s
 each, which one queue shares one GPU at a time and another gives whole, for example:
@@ -1341,8 +1340,19 @@ Each queue declares its effective per-job CPU, memory and whole-GPU capacity. PB
 chunk; omit resource fields supplied by the queue itself, and the job holds, and Orbit
 admits Sandboxes to, the queue's whole of each one omitted. `min_gpus` declares GPUs the
 queue requires even for a CPU-only guest. Set `build_queue` and `build_gpus` when builds
-need a particular queue or GPU reservation. LSF uses one-host placement, and its jobs get
-none of the submit host's environment (`bsub -env none`).
+need a particular queue or GPU reservation. LSF submits with `bsub -env none`.
+
+For a parallel LSF queue, add `max_nodes = 2` (or the site's limit) to its partition.
+CPU, memory and whole GPUs are per host. A Task with `nodes = 2` and `gpus = 1` gets
+one GPU on each of two hosts. Orbit requests one host with `span[hosts=1]` or several
+with `span[ptile=…]`, and checks the host list and slot counts in the job's environment.
+One `blaunch -z` from the first host starts a worker on every other host in the allocation.
+The queue must support parallel jobs with job cgroup delegation on every execution host.
+All hosts need the same shared filesystem path, mutually reachable IPv4 addresses, pasta,
+catatonit, iproute2 and kernel WireGuard support. ARM64 pools also need the engine
+version's `orbit-multinode-ssh-arm64` image. On LSF hosts with NVIDIA driver `570.211.01`,
+the worker uses gVisor’s `570.195.03` ABI when that build lacks the exact driver version
+and lists the compatible ABI. [Upstream driver guidance](https://github.com/gvisor/gvisor/pull/12774#issuecomment-4113776813).
 
 The submit host needs the workload manager's commands. Each compute node needs Python 3.9 or newer,
 rootless Podman with its helpers on the job's PATH (or an absolute `podman` path), working
@@ -1369,6 +1379,15 @@ ORBIT_TEST_PBS_CONFIG=run.toml ORBIT_TEST_BATCH_GPUS=1 \
 Use four GPUs to exercise the whole-node queue. For LSF, set `ORBIT_TEST_LSF_CONFIG`
 to the site's Run TOML and select `-m needs_lsf`. The GPU test writes device memory
 and reads it back in both Sandboxes.
+
+To check multi-host LSF from the **submit host**, use the same site configuration. The test
+dispatches an oracle episode on two hosts and again on three when the queue allows it.
+It checks SSH and binary data transfer, then restores each rank's files in a CPU-only snapshot verifier. Set `ORBIT_TEST_BATCH_GPUS=1`
+to check a distinct whole GPU on each solver rank.
+
+```sh
+ORBIT_TEST_LSF_CONFIG=/absolute/path/to/run.toml uv run pytest -q tests/integration/test_lsf_nodes.py
+```
 
 ### Slurm compute nodes
 

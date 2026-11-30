@@ -5,10 +5,10 @@ Run's configuration selects (`slurm`, `pbs`, `lsf`), as everything but a job's c
 how a Sandbox is held to its share of the job is the same on each. A workload manager's
 module (`slurm.py`, `pbs.py`, `lsf.py`) says how a job is submitted, watched, found by its
 unique name and cancelled, and what in its environment names it; Slurm holds each Sandbox in
-a step of the job, and PBS and LSF, which start no steps, delegate the job's cgroup, which
+a step of the job, and PBS and LSF delegate each execution host's job cgroup, which
 `delegated.py` and the worker's `delegated_worker.py` split for Orbit and each Sandbox. A
 cluster's configuration names the same common settings whatever its workload manager, and
-adds only its own (Slurm's `qos`, `constraint` and nodes per job; PBS's select chunk), so
+adds only its own (Slurm's `qos` and `constraint`, PBS's select chunk, and the node limit on Slurm and LSF), so
 the Provider asks no question of which workload manager it serves.
 
 Decided: a Run is driven from a login node of the cluster, never from a machine that reaches
@@ -329,9 +329,11 @@ a second failure has another cause, which it reports.
 
 ## PBS and LSF jobs
 
-PBS and LSF jobs hold one node, so Orbit reaches the worker by commands of its own there and
-by nothing else. Without Slurm's steps, the worker holds each Sandbox to its CPUs, memory
-and no swap in a cgroup of its own, in the job's cgroup v2 hierarchy, which the workload
+Orbit reaches the worker on the job's first host by local commands. A multi-host LSF
+job starts a worker on each additional host with `blaunch`. Its peer worker provides
+bidirectional command streams over the private shared directory for the lifetime of the
+allocation. A new scheduler launch for every command would have to join the job's
+cgroup after the worker had already subdivided it. Each worker enforces its Sandboxes’ CPU, memory and zero-swap limits in a cgroup of its own, in the job's cgroup v2 hierarchy, which the workload
 manager must delegate to the job's account. Its batch script used to run the worker, which
 moved itself into a leaf of its own and enabled the controllers on the job's cgroup, which
 cgroup v2 allows only of a cgroup that holds no process itself, and killed whatever its
