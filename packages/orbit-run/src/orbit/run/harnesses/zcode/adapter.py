@@ -19,7 +19,6 @@ from orbit.run.harnesses._agent import (
     agent_env,
     agent_home,
     agent_path,
-    agent_python,
     is_windows,
 )
 from orbit.run.harnesses._install import (
@@ -37,6 +36,7 @@ from orbit.run.harnesses.base import (
     CliCommand,
     CliHarness,
     NativeResult,
+    guest_store_has,
     http_headers,
     install_skills,
     prompt_argument,
@@ -297,23 +297,10 @@ class ZCodeHarness(CliHarness):
     ) -> bool:
         # A session lives in ZCode's SQLite store; its own files appear only for
         # attachments or subagents, so the store is asked for the exact top-level ID.
-        script = (
-            "import pathlib, sqlite3, sys\n"
-            "uri = pathlib.Path(sys.argv[1]).as_uri() + '?mode=ro'\n"
-            "row = sqlite3.connect(uri, uri=True).execute(\n"
-            "    'select 1 from session where id = ? and parent_id is null', (sys.argv[2],)\n"
-            ").fetchone()\n"
-            "sys.exit(0 if row else 1)\n"
+        return await guest_store_has(
+            sandbox,
+            session,
+            str(agent_path(session.home) / trajectory.DB),
+            "select 1 from session where id = ? and parent_id is null",
+            session_id,
         )
-        result = await sandbox.exec(
-            [
-                agent_python(session.os),
-                "-c",
-                script,
-                str(agent_path(session.home) / trajectory.DB),
-                session_id,
-            ],
-            timeout_sec=60,
-            identity=Identity.AGENT,
-        )
-        return result.ok

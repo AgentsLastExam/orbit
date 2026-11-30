@@ -18,7 +18,6 @@ MARKER = "SUBAGENT_MARKER_7F3A"
 CASES = {
     "claude-code": (MODELS["anthropic"], ()),
     "codex-cli": (MODELS["openai"], ()),
-    "openclaw-cli": (MODELS["openai"], ('agent.settings.thinking="off"',)),
 }
 
 

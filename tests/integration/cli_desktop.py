@@ -156,8 +156,9 @@ CLIS: dict[type[CliHarness], Reach] = {
         models={"openai-responses": "muse-spark-1.3"},
         dotted_namespaces=True,
     ),
+    # OpenClaw defers MCP tools to its Tool Search catalog: dispatch_action calls one by ID.
     OpenClawCliHarness: Reach(
-        (("cua-desktop__screenshot", {}),),
+        (("dispatch_action", {"id": "mcp:cua-desktop:cua-desktop__screenshot", "args": {}}),),
         dialect="openai-responses",
         settings={"input": ["text", "image"]},
     ),

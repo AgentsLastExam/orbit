@@ -167,7 +167,10 @@ Command output at or below 16 KiB stays inline. Larger output becomes a text Blo
 Credentials, bearer tokens, provider keys, configured secrets and the credential variables
 of the Task and of the Run's `[agent.env]` are redacted before text reaches disk; mirrored
 native logs, copied while the agent runs, are redacted when the agent stops, before
-conversion. Timeouts kill the process group,
+conversion. A binary native log, such as a Harness's SQLite session store, whose large
+events are also compressed, is not; native logs are kept only under
+`logging.native_logs = "debug"`, and the trajectory converted from them is redacted.
+Timeouts kill the process group,
 drain both pipes, preserve received output with `complete=false`, and record a terminal
 command outcome. A host restart
 recovers deterministic `.partial` files as incomplete blobs. A torn JSONL suffix is

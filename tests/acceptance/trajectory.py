@@ -11,8 +11,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
+import zstandard
 
-from orbit.run.harnesses.base import STDOUT_PATH
+from orbit.run.harnesses import openclaw_cli
+from orbit.run.harnesses.base import STDOUT_PATH, mirrored_store
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.harnesses.codex_cli import CodexCliHarness
 from orbit.run.harnesses.grok_build import GrokBuildHarness
@@ -113,8 +115,15 @@ def artifact(episode: Path, source: str) -> Path:
 def native_session_file(
     logs: Path, harness: str, session_id: str, *, grok_file: str = "chat_history.jsonl"
 ) -> Path:
-    """Resolve the exact recorded session; a newer or child session cannot substitute."""
+    """Resolve the exact recorded session; a newer or child session cannot substitute.
+
+    OpenClaw keeps every session in one store, which must hold this one.
+    """
     assert session_id
+    if harness == "openclaw-cli":
+        store = logs / openclaw_cli.trajectory.DB
+        assert native_session_events(logs, harness, session_id), (harness, session_id)
+        return store
     adapter = next(item for item in SHIPPED if item.name == harness)
     matches = [
         path
@@ -126,6 +135,26 @@ def native_session_file(
     # OpenCode exports the whole session after every invocation; the newest export holds it.
     assert len(matches) == 1 or (harness == "opencode" and matches), (harness, session_id, matches)
     return max(matches)
+
+
+def native_session_events(logs: Path, harness: str, session_id: str) -> list[dict[str, Any]]:
+    """The exact recorded session's native events, in order."""
+    if harness != "openclaw-cli":
+        return jsonl(native_session_file(logs, harness, session_id))
+    with mirrored_store(logs / openclaw_cli.trajectory.DB) as connection:
+        rows = connection.execute(
+            "select event_json, event_zstd from transcript_events where session_id = ?"
+            " order by seq",
+            (session_id,),
+        ).fetchall()
+    return [
+        json.loads(
+            text
+            if packed is None
+            else zstandard.ZstdDecompressor().decompressobj().decompress(packed)
+        )
+        for text, packed in rows
+    ]
 
 
 def audit_episode(
@@ -146,7 +175,7 @@ def audit_episode(
     result = json.loads((episode / "result.json").read_text())
     logs = episode / "logs" / harness
     assert (logs / STDOUT_PATH).stat().st_size > 0
-    native = jsonl(native_session_file(logs, harness, trajectory["session_id"]))
+    native = native_session_events(logs, harness, trajectory["session_id"])
     lock = json.loads((episode / "lock.json").read_text())
 
     calls = [record for record in transport if record["kind"] == "call"]

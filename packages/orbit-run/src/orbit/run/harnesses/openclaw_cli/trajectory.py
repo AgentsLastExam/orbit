@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import base64
 import json
-from dataclasses import dataclass, replace
-from pathlib import Path, PurePosixPath
+import sqlite3
+from dataclasses import dataclass, field, replace
+from pathlib import PurePosixPath
 from typing import Any
+
+import zstandard
 
 from orbit.core.harness import TrajectoryParseContext
 from orbit.core.trajectory import (
@@ -27,41 +30,94 @@ from orbit.run.harnesses.base import (
     call_metrics,
     invocations,
     iso_time,
-    mirrored_files,
-    native_events,
+    mirrored_store,
     requested_session_id,
     token_count,
-    unconverted,
 )
 
-#: Orbit always runs OpenClaw as agent `main`.
-SESSIONS = ".openclaw-orbit/agents/main/sessions"
-#: OpenClaw's index of the sessions in `SESSIONS`, by session key.
-INDEX = f"{SESSIONS}/sessions.json"
+#: Orbit always runs OpenClaw as agent `main`, whose store holds every session it has.
+DB_DIR = ".openclaw-orbit/agents/main/agent"
+DB = f"{DB_DIR}/openclaw-agent.sqlite"
 #: The token counts of a native ``usage`` record; any native price report is ignored.
 _USAGE_KEYS = ("input", "cacheRead", "cacheWrite", "output")
 
 
 @dataclass(frozen=True)
 class _Session:
-    """What the session index says about one session key."""
+    """What the store's session index says about one session key."""
 
     session_id: str
     spawned_by: str | None
 
 
+@dataclass
+class _Store:
+    """The agent store's transcripts, by session ID, and its session index, by session key."""
+
+    transcripts: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    index: dict[str, _Session] = field(default_factory=dict)
+
+
 def is_session_file(path: PurePosixPath, session_id: str) -> bool:
-    return path == PurePosixPath(SESSIONS, f"{session_id}.jsonl")
+    """No file is one session's own: the agent's store holds them all."""
+    return False
 
 
-def _is_transcript(path: PurePosixPath) -> bool:
-    """A conversation, ``<session id>.jsonl``, rather than something OpenClaw keeps beside it.
+def _read_store(context: TrajectoryParseContext, issues: list[dict[str, Any]]) -> _Store:
+    """The mirrored store's transcript events in order, and its index of session keys.
 
-    The directory also holds the session index, a runtime trace and its pointer per session,
-    write locks and cached prompts. A transcript is append-only and carries its own
-    compaction summaries, so nothing else holds conversation.
+    A transcript is append-only and carries its own compaction summaries; OpenClaw writes a
+    large event compressed with zstd.
     """
-    return path.parent == PurePosixPath(SESSIONS) and path.suffixes == [".jsonl"]
+    path = context.logs_dir / DB
+    if not path.is_file():
+        return _Store()
+    with mirrored_store(path) as connection:
+        try:
+            # A damaged store can still answer queries, with rows missing.
+            (check,) = connection.execute("pragma quick_check").fetchone()
+            if check != "ok":
+                raise sqlite3.DatabaseError(f"quick_check: {check}")
+            rows = connection.execute(
+                "select session_id, seq, event_json, event_zstd from transcript_events"
+                " order by session_id, seq"
+            ).fetchall()
+            nodes = connection.execute(
+                "select session_key, current_session_id, spawned_by from session_nodes"
+            ).fetchall()
+        except sqlite3.Error as error:
+            issues.append(
+                {"source": DB, "reason": "native_store_unreadable", "detail": str(error)[:500]}
+            )
+            return _Store()
+    store = _Store()
+    for session_id, seq, text, packed in rows:
+        try:
+            raw = (
+                text
+                if packed is None
+                else zstandard.ZstdDecompressor().decompressobj().decompress(packed)
+            )
+            value = json.loads(raw)
+        except (zstandard.ZstdError, ValueError) as error:
+            issues.append(
+                {
+                    "source": DB,
+                    "reason": "malformed_json",
+                    "session_id": session_id,
+                    "seq": seq,
+                    "detail": str(error)[:500],
+                }
+            )
+            continue
+        if isinstance(value, dict):
+            store.transcripts.setdefault(str(session_id), []).append(value)
+    store.index = {
+        key: _Session(session_id, spawned_by if isinstance(spawned_by, str) else None)
+        for key, session_id, spawned_by in nodes
+        if isinstance(key, str) and isinstance(session_id, str)
+    }
+    return store
 
 
 def read_result(stdout: str) -> NativeResult:
@@ -85,30 +141,20 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
         ),
         None,
     )
-    files = mirrored_files(context, SESSIONS)
-    matches = [
-        path
-        for path in files
-        if expected
-        and is_session_file(PurePosixPath(path.relative_to(context.logs_dir).as_posix()), expected)
-    ]
-    events: list[dict[str, Any]] = []
     issues: list[dict[str, Any]] = []
-    consumed: set[Path] = set()
-    if len(matches) == 1:
-        events, issues = native_events(context, matches[0])
-        consumed.add(matches[0])
-    else:
+    store = _read_store(context, issues)
+    events = store.transcripts.get(expected, []) if expected else []
+    consumed: set[str] = {expected} if expected and events else set()
+    if not events:
         issues.append({"reason": "native_session_unavailable", "session_id": expected})
-    transcripts = {
-        path
-        for path in files
-        if _is_transcript(PurePosixPath(path.relative_to(context.logs_dir).as_posix()))
-    }
     # Without the root transcript no spawn can be found, so every child is left unconverted.
-    index = _session_index(context, issues) if events else {}
-    subagents, spawned = _subagents(context, expected, events, index, transcripts, issues, consumed)
-    issues.extend(unconverted(context, transcripts - consumed))
+    subagents, spawned = (
+        _subagents(context, expected, events, store, issues, consumed) if events else ([], {})
+    )
+    if left := sorted(set(store.transcripts) - consumed):
+        issues.append(
+            {"reason": "unconverted_native_sessions", "count": len(left), "session_ids": left[:10]}
+        )
     # Each native prompt is one invocation, in order; any invocation after the last one the
     # session holds is rebuilt from its own stdout.
     native_turns = max(
@@ -168,60 +214,53 @@ def _subagents(
     context: TrajectoryParseContext,
     session_id: str | None,
     events: list[dict[str, Any]],
-    index: dict[str, _Session],
-    transcripts: set[Path],
+    store: _Store,
     issues: list[dict[str, Any]],
-    consumed: set[Path],
+    consumed: set[str],
 ) -> tuple[list[AtifTrajectory], dict[str, list[AtifSubagentTrajectoryRef]]]:
     """The sessions ``session_id`` spawned, converted, with references keyed by spawning call.
 
-    The session index names each child's transcript and the session key that spawned it,
-    and the ``sessions_spawn`` result names the key of the child it started. A child that
-    no spawn result names is left unconverted with a parse issue.
+    The session index names each child's session and the session key that spawned it, and
+    the ``sessions_spawn`` result names the key of the child it started. A child that no
+    spawn result names is left unconverted with a parse issue.
     """
-    parents = {key for key, entry in index.items() if entry.session_id == session_id}
-    # Only a mirrored transcript is read, whatever session ID the index claims.
-    by_name = {path.name: path for path in transcripts}
+    parents = {key for key, entry in store.index.items() if entry.session_id == session_id}
     children = {
-        key: path
-        for key, entry in index.items()
+        key: entry.session_id
+        for key, entry in store.index.items()
         if entry.spawned_by in parents
-        and (path := by_name.get(f"{entry.session_id}.jsonl")) is not None
-        and path not in consumed
+        and entry.session_id in store.transcripts
+        and entry.session_id not in consumed
     }
     embedded: list[AtifTrajectory] = []
     refs: dict[str, list[AtifSubagentTrajectoryRef]] = {}
     for call_id, key in _spawn_results(events):
-        # Two keys may name one transcript; it is converted once.
-        if (path := children.pop(key, None)) is None or path in consumed:
+        # Two keys may name one session; it is converted once.
+        if (child_id := children.pop(key, None)) is None or child_id in consumed:
             continue
-        child_id = index[key].session_id
-        consumed.add(path)
-        child_events, child_issues = native_events(context, path)
+        consumed.add(child_id)
         child = _session_trajectory(
             replace(
                 context,
                 trajectory_id=f"{context.trajectory_id}-subagent-{child_id}",
                 session_id=child_id,
             ),
-            child_events,
-            index,
-            transcripts,
+            store.transcripts[child_id],
+            store,
             issues,
             consumed,
         )
         if child is None:
             # Spawned, but nothing of its conversation was recorded.
-            consumed.discard(path)
+            consumed.discard(child_id)
             continue
-        issues.extend(child_issues)
         embedded.append(child)
         refs.setdefault(call_id, []).append(
             AtifSubagentTrajectoryRef(trajectory_id=child.trajectory_id, session_id=child_id)
         )
     issues.extend(
-        {"reason": "unlinked_subagent", "source": path.relative_to(context.logs_dir).as_posix()}
-        for path in sorted(set(children.values()) - consumed)
+        {"reason": "unlinked_subagent", "session_id": child_id}
+        for child_id in sorted(set(children.values()) - consumed)
     )
     return embedded, refs
 
@@ -229,18 +268,15 @@ def _subagents(
 def _session_trajectory(
     context: TrajectoryParseContext,
     events: list[dict[str, Any]],
-    index: dict[str, _Session],
-    transcripts: set[Path],
+    store: _Store,
     issues: list[dict[str, Any]],
-    consumed: set[Path],
+    consumed: set[str],
 ) -> AtifTrajectory | None:
     """A spawned session's transcript, which no Orbit invocation or printed result describes.
 
     Its first user message is the task its parent delegated, as OpenClaw framed it.
     """
-    subagents, spawned = _subagents(
-        context, context.session_id, events, index, transcripts, issues, consumed
-    )
+    subagents, spawned = _subagents(context, context.session_id, events, store, issues, consumed)
     results = _results(events, context, spawned)
     builder = TrajectoryBuilder(
         trajectory_id=context.trajectory_id,
@@ -287,28 +323,6 @@ def _spawn_results(events: list[dict[str, Any]]) -> list[tuple[str, str]]:
     return found
 
 
-def _session_index(
-    context: TrajectoryParseContext, issues: list[dict[str, Any]]
-) -> dict[str, _Session]:
-    """``sessions.json``: each session key's transcript and, if spawned, its parent's key."""
-    path = context.logs_dir / INDEX
-    if not path.is_file():
-        return {}
-    try:
-        value = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except ValueError as exc:
-        issues.append({"source": INDEX, "reason": "malformed_json", "detail": str(exc)[:500]})
-        return {}
-    return {
-        key: _Session(
-            entry["sessionId"],
-            entry.get("spawnedBy") if isinstance(entry.get("spawnedBy"), str) else None,
-        )
-        for key, entry in (value.items() if isinstance(value, dict) else ())
-        if isinstance(entry, dict) and isinstance(entry.get("sessionId"), str)
-    }
-
-
 def _assistant_step(
     builder: TrajectoryBuilder,
     event: dict[str, Any],
@@ -339,12 +353,13 @@ def _assistant_step(
         elif kind in {"toolCall", "tool_use"}:
             call_id = str(block.get("id") or "")
             name = str(block.get("name") or "")
+            arguments = _arguments(block.get("arguments") or block.get("input"))
             calls.append(
                 AtifToolCall(
                     tool_call_id=call_id,
                     function_name=name,
-                    arguments=_arguments(block.get("arguments") or block.get("input")),
-                    extra=_mcp_extra(name),
+                    arguments=arguments,
+                    extra=_mcp_extra(name, arguments),
                 )
             )
             if call_id in results:
@@ -547,7 +562,14 @@ def _arguments(value: Any) -> dict[str, Any]:
     return {"value": value}
 
 
-def _mcp_extra(name: str) -> dict[str, Any] | None:
+def _mcp_extra(name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """The MCP tool a call ran: one called by name, or one ``dispatch_action`` ran from
+    OpenClaw's Tool Search catalog, whose ID is ``mcp:<server>:<server>__<tool>``."""
+    if name == "dispatch_action":
+        target = arguments.get("id")
+        if not isinstance(target, str) or not target.startswith("mcp:"):
+            return None
+        name = target.rpartition(":")[2]
     logical = name.removeprefix("mcp__")
     if "__" not in logical:
         return None

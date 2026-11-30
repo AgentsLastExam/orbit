@@ -24,7 +24,13 @@ from orbit.run.recording import EpisodeRecording
 from orbit.run.secrets import provider_credentials
 from tests.support import CONTAINER_BASE, prepare_reference
 
-from .trajectory import LIVE, MODELS, llm_audit_evidence, native_session_file
+from .trajectory import (
+    LIVE,
+    MODELS,
+    llm_audit_evidence,
+    native_session_events,
+    native_session_file,
+)
 
 pytestmark = [pytest.mark.needs_docker, pytest.mark.needs_llm, LIVE]
 
@@ -68,7 +74,10 @@ async def test_real_native_resume_keeps_exact_session_and_only_new_input(
             SandboxRequest(
                 episode_id=f"live-{harness.name}-resume",
                 prepared_image=prepared,
-                resources=Resources(cpus=1, memory_mb=2048),
+                # OpenClaw 2026.11.11 is OOM-killed in 2 GiB.
+                resources=Resources(
+                    cpus=1, memory_mb=4096 if harness.name == "openclaw-cli" else 2048
+                ),
                 network=NetworkPolicy(),
                 gateway_url=gateway.base_url,
             )
@@ -198,8 +207,7 @@ def _native_turns(harness: str, logs: Path, native_id: str) -> list[dict[str, st
                 }
             )
     elif harness == "openclaw-cli":
-        path = native_session_file(logs, harness, native_id)
-        events = [json.loads(line) for line in path.read_text().splitlines()]
+        events = native_session_events(logs, harness, native_id)
         session_id = next(
             (str(event.get("id")) for event in events if event.get("type") == "session"),
             "",

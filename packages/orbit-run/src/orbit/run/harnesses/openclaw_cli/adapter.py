@@ -18,6 +18,7 @@ from orbit.run.harnesses.base import (
     CliCommand,
     CliHarness,
     NativeResult,
+    guest_store_has,
     http_headers,
     install_skills,
 )
@@ -26,7 +27,7 @@ from orbit.run.tools import CUA_DESKTOP_NAME, stage_cua_desktop
 from . import trajectory
 from .settings import OpenClawCliSettings
 
-DEFAULT_CLI_VERSION = "2026.7.1"
+DEFAULT_CLI_VERSION = "2026.11.11"
 
 
 class OpenClawCliHarness(CliHarness):
@@ -36,10 +37,10 @@ class OpenClawCliHarness(CliHarness):
     package = "openclaw"
     binary = "openclaw"
     default_version = DEFAULT_CLI_VERSION
-    node = "24.15.0"
+    node = "24.22.3"
     settings_type = OpenClawCliSettings
     settings: OpenClawCliSettings
-    logs = (LOG_ROOT, trajectory.SESSIONS)
+    logs = (LOG_ROOT, trajectory.DB_DIR)
 
     async def install_resources(
         self,
@@ -50,10 +51,7 @@ class OpenClawCliHarness(CliHarness):
         state = agent_path(session.home) / ".openclaw-orbit"
         workspace = state / "workspace"
         skills_root = workspace / "skills"
-        await sandbox.exec(
-            ["mkdir", "-p", str(skills_root), str(agent_path(session.home) / trajectory.SESSIONS)],
-            identity=Identity.AGENT,
-        )
+        await sandbox.exec(["mkdir", "-p", str(skills_root)], identity=Identity.AGENT)
         await install_skills(sandbox, session, resources, skills_root)
 
         model_ref = f"{self.settings.provider}/{session.model}"
@@ -72,6 +70,8 @@ class OpenClawCliHarness(CliHarness):
         tools: dict[str, Any] = {
             "profile": self.settings.tool_profile,
             "deny": list(self.settings.tools_deny),
+            # Commands run without approval prompts: nobody is there to answer one.
+            "exec": {"mode": "full"},
         }
         if self.settings.tools_allow:
             tools["allow"] = list(self.settings.tools_allow)
@@ -81,12 +81,13 @@ class OpenClawCliHarness(CliHarness):
                     "workspace": str(workspace),
                     "skipBootstrap": True,
                     "model": {"primary": model_ref},
+                    "modelPolicy": {"allow": [model_ref]},
                     "models": {model_ref: model_entry},
                 }
             },
             "models": {
-                # OpenClaw would otherwise fetch price data; Orbit reports tokens only.
-                "pricing": {"enabled": False},
+                # OpenClaw would otherwise fetch its hosted model catalog and prices.
+                "catalogRefresh": {"enabled": False},
                 "providers": {
                     self.settings.provider: {
                         "baseUrl": session.gateway_url + "/v1",
@@ -129,26 +130,6 @@ class OpenClawCliHarness(CliHarness):
         await sandbox.write_file(
             state / "openclaw.json",
             (json.dumps(config, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode(),
-            identity=Identity.AGENT,
-        )
-        await sandbox.write_file(
-            state / "exec-approvals.json",
-            (
-                json.dumps(
-                    {
-                        "version": 1,
-                        "defaults": {
-                            "security": "full",
-                            "ask": "off",
-                            "askFallback": "full",
-                        },
-                        "socket": {},
-                        "agents": {},
-                    },
-                    sort_keys=True,
-                )
-                + "\n"
-            ).encode(),
             identity=Identity.AGENT,
         )
 
@@ -208,3 +189,16 @@ class OpenClawCliHarness(CliHarness):
 
     def parse_trajectory(self, context: TrajectoryParseContext) -> AtifTrajectory:
         return trajectory.parse_trajectory(context)
+
+    async def _session_exists(
+        self, sandbox: Sandbox, session: HarnessSession, session_id: str
+    ) -> bool:
+        # A session lives in OpenClaw's agent store, which resumes it by itself; the store is
+        # asked whether it holds the exact session, which OpenClaw would otherwise start anew.
+        return await guest_store_has(
+            sandbox,
+            session,
+            str(agent_path(session.home) / trajectory.DB),
+            "select 1 from transcript_events where session_id = ? limit 1",
+            session_id,
+        )
