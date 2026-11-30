@@ -14,6 +14,7 @@ from typing import Any
 from orbit.run.gateway.session import CallUsage
 
 __all__ = [
+    "MAX_REQUEST_BYTES",
     "extract_usage",
     "policy_body",
     "quota",
@@ -23,6 +24,9 @@ __all__ = [
     "usage_from_stream",
     "web_tools",
 ]
+
+#: The largest request body the Messages API accepts: 128 MB.
+MAX_REQUEST_BYTES = 128 * 1024 * 1024
 
 #: Server tool types that reach the network from the provider's side, by family: every
 #: version of web search and web fetch, such as ``web_search_20260209``, starts with its

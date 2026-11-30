@@ -778,7 +778,7 @@ def delegated_run(tmp_path: Path) -> TrajectoryParseContext:
 
 
 def test_native_subagent_is_linked_through_its_meta_file(tmp_path: Path) -> None:
-    """2.1.227 names the spawning call in ``agent-<id>.meta.json``, not on the events."""
+    """Claude Code names the spawning call in ``agent-<id>.meta.json``, not on the events."""
     trajectory = ClaudeCodeHarness().parse_trajectory(delegated_run(tmp_path))
     (subagent,) = trajectory.subagent_trajectories
     refs = {
@@ -868,6 +868,80 @@ def test_resumed_turns_stay_in_order_without_a_repeated_final_answer(tmp_path: P
         ("user", "second"),
         ("agent", "TWO"),
     ]
+
+
+def test_a_compacted_session_keeps_each_record_once(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    def record(uuid: str, kind: str, content: object, **extra: object) -> dict[str, object]:
+        message: dict[str, object] = {"role": kind, "content": content}
+        if kind == "assistant":
+            message["id"] = f"msg-{uuid}"
+        return {"type": kind, "uuid": uuid, "sessionId": "root", "message": message, **extra}
+
+    def call(call_id: str) -> list[dict[str, object]]:
+        return [{"type": "tool_use", "id": call_id, "name": "Bash", "input": {"command": "ls"}}]
+
+    def result(call_id: str) -> list[dict[str, object]]:
+        return [{"type": "tool_result", "tool_use_id": call_id, "content": f"out {call_id}"}]
+
+    before = [
+        record("u1", "user", "Do the task."),
+        record("a1", "assistant", call("call-1")),
+        record("r1", "user", result("call-1")),
+        record("a2", "assistant", call("call-2")),
+        record("r2", "user", result("call-2")),
+    ]
+    compaction = [
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": "boundary",
+            "sessionId": "root",
+            "content": "Conversation compacted",
+            "compactMetadata": {"trigger": "auto"},
+        },
+        record("summary", "user", "Summary of the work so far.", isCompactSummary=True),
+    ]
+    after = [
+        record("a3", "assistant", call("call-3")),
+        record("r3", "user", result("call-3")),
+        record("a4", "assistant", [{"type": "text", "text": "Done."}]),
+    ]
+    # Compaction writes the turn it kept, the last call and its result, a second time.
+    events = [*before, *compaction, *before[3:], *after]
+    native = tmp_path / ".claude-config/projects/project/root.jsonl"
+    native.parent.mkdir(parents=True)
+    native.write_text("".join(json.dumps(event) + "\n" for event in events))
+    stdout_log(tmp_path).write_text(
+        json.dumps(after[-1])
+        + "\n"
+        + json.dumps({"type": "result", "session_id": "root", "result": "Done."})
+        + "\n"
+    )
+
+    trajectory = ClaudeCodeHarness().parse_trajectory(
+        replace(parse_context(tmp_path), session_id="root")
+    )
+
+    assert trajectory.extra is None
+    assert [
+        (step.source, step.message, [call.tool_call_id for call in step.tool_calls or ()])
+        for step in trajectory.steps
+    ] == [
+        ("user", "Do the task.", []),
+        ("agent", "", ["call-1"]),
+        ("agent", "", ["call-2"]),
+        ("system", "Conversation compacted", []),
+        ("user", "Summary of the work so far.", []),
+        ("agent", "", ["call-3"]),
+        ("agent", "Done.", []),
+    ]
+    assert [
+        result.content
+        for step in trajectory.steps
+        for result in (step.observation.results if step.observation else ())
+    ] == ["out call-1", "out call-2", "out call-3"]
 
 
 def test_without_a_native_session_each_turn_starts_with_its_recorded_prompt(

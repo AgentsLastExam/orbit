@@ -174,6 +174,9 @@ provider:
   a quiet rewrite would hide it. A Judge's calls are exempt: a Judge is the Task's
   evaluator rather than the agent it evaluates, and refusing its tools only fails verdicts.
 
+  The RunLock records whether they were allowed as `agent.provider_web_tools`, beside the
+  `agent.settings` the Run asked for, which a closed network overrides.
+
 A policy refusal is recorded as a `refused` call naming the policy and, unlike a limit,
 does not end the episode. Each dialect's routes, authentication and policies are in the
 [Gateway README](../../packages/orbit-run/src/orbit/run/gateway/README.md).

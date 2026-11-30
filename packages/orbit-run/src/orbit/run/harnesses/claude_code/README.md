@@ -9,7 +9,9 @@ Claude Code sends the model every image, an MCP tool's included: it has no notio
 model without image input, and no setting for one.
 
 The parser follows the native session, which holds the prompts, and places the
-stream-only `result` events after the record that preceded them. A subagent session
+stream-only `result` events after the record that preceded them. Compacting a
+conversation can write earlier records into the session file again under the same `uuid`;
+the parser keeps the first. A subagent session
 `agent-<id>.jsonl` names the call that spawned it in the `toolUseId` of the
 `agent-<id>.meta.json` beside it.
 
@@ -26,9 +28,11 @@ but no usage.
 
 WebSearch runs Anthropic's `web_search` server tool in a request of its own, so unless
 the Task's network is `open` Orbit adds it to `--disallowedTools`. WebFetch fetches from
-inside the Sandbox and stays under its network policy.
+inside the Sandbox and stays under its network policy. Claude Code 2.1.326 defers both, and
+every MCP tool: the model loads one with `ToolSearch` before it can call it.
 
-Claude Code 2.1.227 sends a failed request again ten times, for a 408, 409, 429 or 5xx
-or a failed connection, waiting from 0.5 s doubling to 32 s: about three minutes in all. It
-would wait what `retry-after` names, up to 60 s, but the Gateway passes a failure on without
-it. It does not try a quota again, such as a credit balance too low.
+Claude Code 2.1.326 sends a failed request again ten times, for a 408, 409, 429 or 5xx
+or a failed connection, waiting from 0.5 s doubling to about 32 s: about three minutes in
+all. It waits at least what `retry-after` names, up to 60 s, and gives up at once on a
+longer one, but the Gateway passes a failure on without it. It does not try a quota again,
+such as a credit balance too low.

@@ -136,7 +136,14 @@ class Reach:
 
 #: How a model reaches the screenshot, for every CLI Harness.
 CLIS: dict[type[CliHarness], Reach] = {
-    ClaudeCodeHarness: Reach((("mcp__cua-desktop__screenshot", {}),), dialect="anthropic"),
+    # Claude Code defers MCP tools: ToolSearch loads one, which the model then calls.
+    ClaudeCodeHarness: Reach(
+        (
+            ("ToolSearch", {"query": "select:mcp__cua-desktop__screenshot"}),
+            ("mcp__cua-desktop__screenshot", {}),
+        ),
+        dialect="anthropic",
+    ),
     # Codex offers each MCP server's tools in a Responses namespace of its own.
     CodexCliHarness: Reach((("mcp__cua_desktop.screenshot", {}),), dialect="openai-responses"),
     # Muse offers a Meta model namespaced tools, and Meta's API names a call of one with

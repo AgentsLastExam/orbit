@@ -32,7 +32,7 @@ against that schema before atomic replacement:
   "trajectory_id": "trajectory-...",
   "agent": {
     "name": "claude-code",
-    "version": "2.1.227",
+    "version": "2.1.326",
     "model_name": "claude-opus-4-8"
   },
   "steps": [
@@ -110,11 +110,13 @@ Only the Gateway writes `trace.transport.jsonl`. Every complete line has
   `input_tokens` counts every input token in every dialect, and `cache_read_tokens` and
   `cache_write_tokens` say how many of them the provider's prompt cache served or stored.
   A refused call's `refusal_limit` names the ceiling, the request policy
-  (`web_tools`, `unsupported_method`) that refused it, or `session_suspended` for a call
-  made while its session was closed, as the agent's is between turns. A failed call's
-  `upstream_status` and `upstream_error` say how the model provider failed it:
-  `overloaded`, `rate_limited`, `server_error`, `unreachable` or `quota`, the account's own
-  limit; a 4xx that refuses the request itself has no `upstream_error`;
+  (`web_tools`, `unsupported_method`) that refused it, `request_bytes` for a body larger
+  than its dialect's provider accepts, whose size it records as `request_bytes`, or
+  `session_suspended` for a call made while its session was closed, as the agent's is
+  between turns. A failed call's `upstream_status` and `upstream_error` say how the model
+  provider failed it: `overloaded`, `rate_limited`, `server_error`, `unreachable` or
+  `quota`, the account's own limit; a 4xx that refuses the request itself has no
+  `upstream_error`;
 - `replay`: the original call ID, request digest, replay reason, and `charged=false`, since
   a replay counts toward neither usage nor limits;
 - `trajectory_link`: call ID, trajectory ID, and ATIF step ID.
