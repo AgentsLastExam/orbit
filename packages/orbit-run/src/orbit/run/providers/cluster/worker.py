@@ -1154,6 +1154,19 @@ def prepare() -> None:
         clean(command, directory)
 
 
+def nvproxy_abi(driver: str, supported: list[str], *, lsf: bool) -> str | None:
+    """Prefer the installed driver's ABI. LSF workers also allow the one
+    equivalent ABI confirmed by the upstream maintainer in google/gvisor#12774."""
+    if driver in supported:
+        return None
+    if lsf and driver == "570.211.01" and "570.195.03" in supported:
+        return "570.195.03"
+    raise RuntimeError(
+        f"the NVIDIA driver {driver} of {this_node()} is unsupported by this gVisor; "
+        "its nvproxy lists compatible versions with list-supported-drivers"
+    )
+
+
 def set_up(command: list[str], directory: str, spec: dict[str, object], rank: int) -> str:
     """Load node ``rank``'s seed into its store, and record the store and the runtime there
     for the node's steps; the runtime's version."""
@@ -1165,19 +1178,19 @@ def set_up(command: list[str], directory: str, spec: dict[str, object], rank: in
     version = output(runsc, "--version").splitlines()[0]
     if not version.endswith(f"+orbit.{spec['version']}.{spec['build']}"):
         raise RuntimeError(f"unexpected gVisor build {version} on {this_node()}")
+    stored = dict(directory=directory, runsc=runsc)
     if spec["gpus"]:
         supported = output(runsc, "nvproxy", "list-supported-drivers").split()
         for driver in {str(device["driver_version"]) for device in devices()}:
-            if driver not in supported:
-                raise RuntimeError(
-                    f"the NVIDIA driver {driver} of {this_node()} is not one gVisor {version} "
-                    "supports; its nvproxy lists them with list-supported-drivers"
-                )
+            abi = nvproxy_abi(
+                driver,
+                supported,
+                lsf=delegated is not None and delegated.workload_manager == "lsf",
+            )
+            if abi is not None:
+                stored["nvproxy_driver_version"] = abi
     STORES.mkdir(exist_ok=True)
-    write(
-        STORES / f"{this_node()}.json",
-        dict(directory=directory, runsc=runsc),
-    )
+    write(STORES / f"{this_node()}.json", stored)
     return version
 
 
@@ -1397,6 +1410,8 @@ def start(index: str) -> None:
     env = dict(spec["env"])
     if gpus:
         flags += ["--runtime-flag=nvproxy", "-e", "NVIDIA_VISIBLE_DEVICES=void"]
+        if abi := stored.get("nvproxy_driver_version"):
+            flags.append("--runtime-flag=nvproxy-driver-version=" + abi)
         for gpu in gpus:
             flags.extend(["--device", "nvidia.com/gpu=" + str(gpu["id"])])
     try:

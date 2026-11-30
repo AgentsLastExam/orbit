@@ -98,3 +98,18 @@ def test_compute_node_defaults_cannot_inject_scheduler_environment(tmp_path, mon
         ]
     finally:
         context.store_owner.close()
+
+
+def test_lsf_driver_override_requires_exact_upstream_abi_pair(monkeypatch):
+    from orbit.run.providers.cluster import worker as runtime
+
+    monkeypatch.setattr(runtime, "this_node", lambda: "worker-b")
+    assert runtime.nvproxy_abi("570.211.01", ["570.195.03"], lsf=True) == "570.195.03"
+    assert runtime.nvproxy_abi("570.211.01", ["570.211.01", "570.195.03"], lsf=True) is None
+    for driver, supported, lsf in (
+        ("570.211.01", ["570.195.03"], False),
+        ("570.211.02", ["570.195.03"], True),
+        ("570.211.01", ["570.195.04"], True),
+    ):
+        with pytest.raises(RuntimeError, match=f"{driver} of worker-b is unsupported"):
+            runtime.nvproxy_abi(driver, supported, lsf=lsf)
