@@ -63,8 +63,7 @@ this file. `AGENTS.md` is a symlink to this file so every coding agent sees one 
 - `packages/orbit-run/AGENTS.md` — runtime ownership and the episode path
 - `packages/orbit-run/src/orbit/run/harnesses/AGENTS.md` — native agent adapters
 - `packages/orbit-run/src/orbit/run/gateway/AGENTS.md` — model transport and credentials
-- `packages/orbit-run/src/orbit/run/providers/AGENTS.md` — Docker, QEMU, GCE, Daytona and
-  Orchard backends
+- `packages/orbit-run/src/orbit/run/providers/AGENTS.md` — the Sandbox backends
 - `packages/orbit-verify/AGENTS.md` — sandbox-local public verification API
 - `tests/AGENTS.md` — test taxonomy and infrastructure markers
 - `docs/AGENTS.md` — specifications and guides
