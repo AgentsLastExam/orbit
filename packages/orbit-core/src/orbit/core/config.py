@@ -526,7 +526,7 @@ class FleetConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     url: str = Field(default="", pattern=r"^(https?://.+)?$")
-    """The control plane, such as ``http://superserver:7470``."""
+    """The control plane, such as ``http://CONTROL:7470``."""
     token_env: str = Field(default="ORBIT_FLEET_TOKEN", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 

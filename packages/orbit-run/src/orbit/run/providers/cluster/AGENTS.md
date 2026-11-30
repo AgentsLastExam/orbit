@@ -19,26 +19,26 @@ whole, its protocol, Harness, Gateway and Sandboxes, holding the job as the allo
 every Sandbox: no control channel from the login node is needed, so PBS's and LSF's file
 bridge over the shared file system goes, and its latency with it, and the login node holds
 no long-lived process.
-OpenRSI's login nodes have no Docker, no Podman and no subordinate ID range for the account,
-so no container runs there, and images are prepared on the cluster. Measured on OpenRSI's
-compute nodes (Podman 4.9.3, Buildah 1.33.7): `COPY --chmod` and
+A cluster's login nodes may have no Docker, no Podman and no subordinate ID range for the
+account, so no container runs there, and images are prepared on the cluster. Measured on
+compute nodes of Podman 4.9.3 and Buildah 1.33.7: `COPY --chmod` and
 `RUN --mount=type=bind,from=<build context>`, which the framework layer uses, work, and a
 heredoc in `RUN`, which BuildKit reads, does not; none of the Task repositories'
 Dockerfiles, about 50, uses one. Tags are pinned by digest before the key is taken, since
 the cache keeps an image by its key and a moved tag is another image.
 
-The home is NFS (version 3, default attribute caching), whose client trusts its cached
-listing of a directory, so a file another machine just made can be missing to a lookup for
-up to a minute. Measured on the login node: a file a job wrote showed 20 s later to a plain
-lookup, and within the 0.5 s it was polled at once the directory was listed first, as
-opening a directory makes the client read it again. Every file Orbit waits for in a job's
-directory is therefore looked up after its directory is listed, and a preparation job's
-result, which it writes as it ends, is still read for 90 s after the job ends before its
-absence is a failure.
+A cluster's home is often NFS, whose client (version 3, default attribute caching) trusts
+its cached listing of a directory, so a file another machine just made can be missing to a
+lookup for up to a minute. Measured on the login node: a file a job wrote showed 20 s later
+to a plain lookup, and within the 0.5 s it was polled at once the directory was listed
+first, as opening a directory makes the client read it again. Every file Orbit waits for in
+a job's directory is therefore looked up after its directory is listed, and a preparation
+job's result, which it writes as it ends, is still read for 90 s after the job ends before
+its absence is a failure.
 
-OpenRSI's QoS wall times are 3 h (`short`), 6 h (`dev`, `mid`) and 12 h (`long`, `lowprio`),
-and the others preempt `lowprio` with 120 s of grace (`PreemptMode=REQUEUE`, which cancels
-Orbit's `--no-requeue` jobs). A job's deadline is the end Slurm states in its environment as
+A site's QoS levels bound a job's wall time, often to a few hours, and one may preempt
+another after a grace period (`PreemptMode=REQUEUE`, which cancels Orbit's `--no-requeue`
+jobs). A job's deadline is the end Slurm states in its environment as
 it starts (`SLURM_JOB_END_TIME`), else its start and wall time, less the drain, which the
 job itself computes, asking Slurm nothing; `--signal` is not used: everything before the
 save is Orbit's, in the job, and Slurm states the end exactly as the job starts, so a signal
@@ -48,18 +48,19 @@ own process with it, and the episode fails, to be retried from its start where t
 allows retries, rather than resumed from periodic write-outs, which would cost a whole
 image's `podman save` to NFS each time and lose the work since the last one all the same.
 
-Measured on OpenRSI (`cpu_1`, a 1-CPU Sandbox of `container-ubuntu22-base`, wall times of 10
-minutes, 2 of them to drain), with Orbit on the login node: an episode of 720 s of the
-agent's work ran in three allocations, on both nodes, each run cut 120 s before its
-allocation's deadline; saving the solver, writing it out, ending the allocation, queueing
-and booting it in the next took 140 s and 214 s, none of it the agent's.
+Measured on a cluster's CPU partition (a 1-CPU Sandbox of `container-ubuntu22-base`, wall
+times of 10 minutes, 2 of them to drain), with Orbit on the login node: an episode of 720 s
+of the agent's work ran in three allocations, on both of the partition's two nodes, each run
+cut 120 s before its allocation's deadline; saving the solver, writing it out, ending the
+allocation, queueing and booting it in the next took 140 s and 214 s, none of it the
+agent's.
 
-OpenRSI's H100 and B200 compute nodes run rootless Podman without a delegated user cgroup.
-Slurm owns resource enforcement: it limits each step of a job on its own, at
-`job_<id>/step_<n>/user` (memory, zero swap and a cpuset narrowed to the step), below the
-job's limit, and a step that asks for `--gres=gpu:0` in a GPU job sees no GPU. Bind each
-Sandbox's step to threads: Slurm can allocate both hardware threads of a core when one CPU
-is requested.
+Compute nodes may run rootless Podman without a delegated user cgroup, as H100 and B200
+nodes measured here did. Slurm owns resource enforcement: it limits each step of a job on
+its own, at `job_<id>/step_<n>/user` (memory, zero swap and a cpuset narrowed to the step),
+below the job's limit, and a step that asks for `--gres=gpu:0` in a GPU job sees no GPU.
+Bind each Sandbox's step to threads: Slurm can allocate both hardware threads of a core when
+one CPU is requested.
 
 One job serves its episode, a solver and every Sandbox booted from its snapshots, as the
 episode boots them one at a time: a validation round's verifier and next solver, or a
@@ -82,7 +83,7 @@ credentials, which reach the job with Orbit, as no process Orbit starts on the c
 `sbatch` and `srun` hand the environment they are given to the job's processes.
 
 A snapshot written out, the image's `podman save` archive and each volume layer's tar, is
-not compressed. Measured on OpenRSI (`cpu_1`, 8 CPUs, Podman 4.9.3) with a solver of
+not compressed. Measured on a CPU partition (8 CPUs, Podman 4.9.3) with a solver of
 `pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel` and 2 GiB of random data written in it, 15.5
 GB: committing it took 11 to 13 s; `podman save | gzip -1` to the shared home took 378 s for
 9.8 GB, as one gzip process writes 41 MB/s, and `podman load` of that took 321 s; `pigz -1`
@@ -108,17 +109,16 @@ left after its release, turns SIGTERM into an exit so that its cleanup runs, and
 starts, removes the stores on its node of this account's jobs that have ended, which each
 store names in its `job` file.
 
-OpenRSI's epilog (`/data/slurm/etc/epilog.d/70-dcgm_jobstats.epi.sh`) writes each GPU job's
-DCGM statistics as root into `<job id>.gpu_stats/` beside the job's Slurm output file, or in
-its working directory without one. In the job's directory on the shared home that directory
-stayed root's, and since the account cannot remove what it holds, Orbit could not remove the
-job's directory (`PermissionError`) after any GPU job. A job's Slurm output file and working
-directory are therefore on the node's `/tmp` (`/tmp/orbit-<account>.out`, which Slurm fills
-with nothing, as the job's command writes its own log), and Slurm's own messages about the
-job, such as its cancellation at its wall time, reach `job.log` as its error file. Measured
-on OpenRSI (November 2026): a GPU job cut at its wall time wrote that message into
-`job.log`, its directory held nothing else, and its statistics went to the node's `/tmp`,
-the account's.
+A site's epilog may write each GPU job's DCGM statistics as root into a directory of its
+own beside the job's Slurm output file, or in its working directory without one, as one
+measured did. In the job's directory on the shared home that directory stayed root's, and
+since the account cannot remove what it holds, Orbit could not remove the job's directory
+(`PermissionError`) after any GPU job. A job's Slurm output file and working directory are
+therefore on the node's `/tmp` (`/tmp/orbit-<account>.out`, which Slurm fills with nothing,
+as the job's command writes its own log), and Slurm's own messages about the job, such as
+its cancellation at its wall time, reach `job.log` as its error file. Measured on that site
+(November 2026): a GPU job cut at its wall time wrote that message into `job.log`, its
+directory held nothing else, and its statistics went to the node's `/tmp`, the account's.
 
 A commit chain of 200, each booted from the one before, worked under rootless Podman 4.9.3
 on Linux 6.8, which is the declared `max_saves`.
@@ -128,8 +128,8 @@ another image included, and a commit keeps no volume. A volume is therefore a la
 allocation's store: a Podman volume, which Podman fills from the image, or a plain
 directory, an overlay's upper layer or a copy of an engine's storage. A view is a kernel
 overlay that the step mounts with `podman unshare` in the allocation's own rootless
-namespace, which every step and container of the job shares: measured on OpenRSI (Linux
-6.8), an unprivileged overlay mounts there with `userxattr`, gVisor's gofer serves it to a
+namespace, which every step and container of the job shares: measured on Linux 6.8, an
+unprivileged overlay mounts there with `userxattr`, gVisor's gofer serves it to a
 container as any bound directory, a deletion through it is a whiteout that a later view
 honours, and a container sees the mount because Podman's containers start in that namespace.
 Each layer is named by a short link below the store, `l/<layer>`, and the overlay is mounted
@@ -150,11 +150,11 @@ that opened one by name, as Python's multiprocessing does in its spawn context, 
 the process that created it, nor was woken by it, and in a Task that serves a model with
 SGLang-Omni the server never became ready. A `--tmpfs` at `/dev/shm`, which replaces
 Podman's with a tmpfs of the Sentry and needs no patch, passes less than half as many
-samples. Measured on OpenRSI (Podman 4.9.3, Orbit's runsc 0.1.0 with and without patch 0015,
-gVisor release-20261116.0, November 2026), with PyTorch's DataLoader of 8 workers passing
-batches of 64 images of 3×224×224 float32 to the main process, which copies each to one
-H100, in a Sandbox of 16 CPUs with 8 GiB of `/dev/shm`, three passes of forked workers and
-one of spawned ones each, in both orders:
+samples. Measured on H100 nodes (Podman 4.9.3, Orbit's runsc 0.1.0 with and without patch
+0015, gVisor release-20261116.0, November 2026), with PyTorch's DataLoader of 8 workers
+passing batches of 64 images of 3×224×224 float32 to the main process, which copies each to
+one H100, in a Sandbox of 16 CPUs with 8 GiB of `/dev/shm`, three passes of forked workers
+and one of spawned ones each, in both orders:
 
 | `/dev/shm` | Samples per second, forked | Spawned |
 |---|---|---|
@@ -172,14 +172,15 @@ under `--shm-size` and `--tmpfs` alike.
 Decided: a Sandbox's processes keep the `oom_score_adj` they inherit, 0, rather than the 500
 Docker gives its gVisor containers (`gvisor.FLAGS`). With 500, every process's stub ranked
 above the Sentry, which stays at 0, for the Host's OOM killer, and killing a stub frees
-nothing, as the memory is the Sentry's. Measured on OpenRSI with the 400 processes of 16 MiB
-above and the Sandbox left alone for 20 s after its loss: with 500, its Sentry stopped
-answering in 12 of 21 runs, its threads all asleep and its log silent, while the Host's OOM
-killer went on taking stubs at the step's limit, so Podman's removal waited without end and
-the job held its node; with 0, the Host's OOM killer took the Sentry, the largest process,
-and the Sandbox ended as `MemoryExhaustedError` and was removed, in 10 of 10. One process
-past the memory still dies alone, to the Sentry's own OOM killer. Docker's gVisor Sandboxes
-left alone the same way all lived (6 of 6, rootful Docker), so Docker keeps 500.
+nothing, as the memory is the Sentry's. Measured on Slurm nodes with the 400 processes of
+16 MiB above and the Sandbox left alone for 20 s after its loss: with 500, its Sentry
+stopped answering in 12 of 21 runs, its threads all asleep and its log silent, while the
+Host's OOM killer went on taking stubs at the step's limit, so Podman's removal waited
+without end and the job held its node; with 0, the Host's OOM killer took the Sentry, the
+largest process, and the Sandbox ended as `MemoryExhaustedError` and was removed, in 10 of
+10. One process past the memory still dies alone, to the Sentry's own OOM killer. Docker's
+gVisor Sandboxes left alone the same way all lived (6 of 6, rootful Docker), so Docker keeps
+500.
 
 Podman uses NVIDIA CDI devices by UUID. Setting NVIDIA_VISIBLE_DEVICES to void disables
 the duplicate NVIDIA hook. Register the injected libraries inside the sandbox. For nested
@@ -192,7 +193,7 @@ output can wait for a newline in a protocol whose first frame contains none.
 
 Decided: a Sandbox of several nodes runs under gVisor, as one of a single node does, with
 gVisor's RDMA proxy (`--rdmaproxy`), not under a runtime that shares the node's kernel. On
-OpenRSI's H100 nodes (November 2026) gVisor kept up with the bare nodes on InfiniBand
+a cluster's H100 nodes (November 2026) gVisor kept up with the bare nodes on InfiniBand
 ([README](../README.md#slurm-nodes) gives the figures), and so did crun: `ib_write_bw` of
 1 MiB across the two nodes reached 385.9 Gb/s under crun, against 389.6 bare. Docker nested
 in a gVisor Sandbox ran containers on the nodes' network, and could not under crun, under
@@ -206,10 +207,10 @@ into a bind mount, while the RDMA proxy registers only the devices the OCI spec 
 patch 0012 takes such a bind mount as the device under `--rdmaproxy`. Its patch 0011
 backports upstream's acceptance of mlx5's data-direct calls, without which NCCL falls back
 to TCP in images whose rdma-core is newer. A node gives a Sandbox only the HCAs whose port
-is InfiniBand: OpenRSI's `mlx5_0` is the Ethernet NIC of the node's own network, through
+is InfiniBand: a node's `mlx5_0` may be the Ethernet NIC of the node's own network, through
 which RoCE traffic would leave past every filter. `rdma_cm` is not needed, and `umad` and
-`issm` are root's on the node. OpenRSI's InfiniBand ports are full members of partition
-`0x43df` and limited members of the default one; without `umad` a node cannot list the
+`issm` are root's on the node. A site's InfiniBand ports may be full members of its own
+partition and limited members of the default one; without `umad` a node cannot list the
 partition's other members.
 
 Decided: the nodes' network is a router namespace on each node, which the Sandbox never
@@ -261,24 +262,23 @@ leaves an account so, as in PyTorch's image, so the OpenSSH is built without sha
 passwords and never reads it.
 
 Decided: the nodes share `/shared`, a directory of the cache on the cluster's shared file
-system (OpenRSI's NFS home), rather than each
-node holding only its own disk: a program edited on node 0 and run on node 1 from a stale
-copy fails without a word, and data copied to every node takes each node's time. Measured on
-OpenRSI (NFSv3, 100 Gb/s), from a node: 0.7 GB/s writing and 3.0 GB/s reading one stream,
-2.9 GB/s writing and 7.1 GB/s reading eight, against the node's own disk's 0.7, 3.2, 0.9 and
-13.1; 1000 files of 1 KiB took 3.9 s against 0.03 s, so a venv or a build belongs on a
-node's own disk. A file another node creates appeared on a node already polling for it after
-10 to 25 s, in gVisor, crun and on the bare node alike (NFS's cached lookups); edits,
-renames and deletions were seen at once; of 400 lines appended to one file by both nodes at
-once, 238 to 360 were kept. gVisor needed two changes, patch 0013: NFS lets the job's
-account own files for itself alone, so gVisor's chown of a new file to the creating
-account's mapped uid failed (`Operation not permitted`, only root could create files), and a
-directory the Sandbox had listed stayed as listed, as gVisor reread it through a descriptor
-it kept open, which the NFS client answers from its cache (Python could not import a module
-another node added). Its snapshot keeps it, and a Sandbox that may change it gets a copy
-rather than the snapshot's own, so a snapshot stays what every Sandbox booted from it, and a
-failed move's retry, start from; a verifier gets it read-only, so that nothing it writes
-reaches the agent's next turn.
+system, such as an NFS home, rather than each node holding only its own disk: a program
+edited on node 0 and run on node 1 from a stale copy fails without a word, and data copied
+to every node takes each node's time. Measured on an NFSv3 home over 100 Gb/s, from a node:
+0.7 GB/s writing and 3.0 GB/s reading one stream, 2.9 GB/s writing and 7.1 GB/s reading
+eight, against the node's own disk's 0.7, 3.2, 0.9 and 13.1; 1000 files of 1 KiB took 3.9 s
+against 0.03 s, so a venv or a build belongs on a node's own disk. A file another node
+creates appeared on a node already polling for it after 10 to 25 s, in gVisor, crun and on
+the bare node alike (NFS's cached lookups); edits, renames and deletions were seen at once;
+of 400 lines appended to one file by both nodes at once, 238 to 360 were kept. gVisor needed
+two changes, patch 0013: NFS lets the job's account own files for itself alone, so gVisor's
+chown of a new file to the creating account's mapped uid failed (`Operation not permitted`,
+only root could create files), and a directory the Sandbox had listed stayed as listed, as
+gVisor reread it through a descriptor it kept open, which the NFS client answers from its
+cache (Python could not import a module another node added). Its snapshot keeps it, and a
+Sandbox that may change it gets a copy rather than the snapshot's own, so a snapshot stays
+what every Sandbox booted from it, and a failed move's retry, start from; a verifier gets it
+read-only, so that nothing it writes reaches the agent's next turn.
 
 Decided: a Sandbox that names `storage_mb` is measured by its own step on each node, which
 holds its store and so reads it at the disk's speed, rather than by Orbit's process, which
@@ -299,8 +299,8 @@ Each guest session, guestd's two, the memory watcher's and a node's Gateway tunn
 from Orbit's; on Orbit's own node it is `podman exec` alone, whose monitor no step holds.
 Podman runs a monitor, conmon, for the session in that step, which writes the session's exit
 code to a file below the container's directory as it ends. Killing the `srun` ends the step
-and the monitor with it, before that file is written: on OpenRSI (Podman 4.9.3, November
-2026) a Sandbox's container had four exec monitors on its node, and three 5 s after one
+and the monitor with it, before that file is written: under Podman 4.9.3 (November 2026) a
+Sandbox's container had four exec monitors on its node, and three 5 s after one
 session's `srun` was killed. `podman stop` then stops the container, but its cleanup waits 5
 s for that file and fails (`timed out waiting for file
 …/userdata/<session>/exit/<container>`, exit 125), and the save with it. Closing a tunnel

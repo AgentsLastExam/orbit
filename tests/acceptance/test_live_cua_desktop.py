@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+
+from orbit.run.harnesses.base import STDOUT_PATH
 
 from .trajectory import (
     LIVE,
-    WORKSPACE_ROOT,
     artifact,
     audit_episode,
+    jsonl,
     llm_audit_episode,
     native_mcp_pairs,
     run_task,
@@ -24,8 +28,7 @@ pytestmark = [
 
 def test_real_claude_uses_cua_desktop_to_solve_screen_task(tmp_path) -> None:
     task = task_path(
-        "ORBIT_LIVE_CUA_TASK",
-        WORKSPACE_ROOT / "ale-tasks-152/tasks/demo/screen_code",
+        "ORBIT_LIVE_CUA_TASK", Path(__file__).resolve().parents[1] / "fixtures/tasks/screen-code"
     )
     assert task.is_dir()
     episode = run_task(
@@ -52,7 +55,9 @@ def test_real_claude_uses_cua_desktop_to_solve_screen_task(tmp_path) -> None:
     assert "result" in pairs[screenshot["call"]["tool_call_id"]]
     normalized = screenshot["call"]["extra"]["orbit"]["normalized_action"]
     assert normalized["type"] == "screenshot"
-    init = next(event for event in native if event.get("subtype") == "init")
+    # Only the stream-json output reports what the session loaded.
+    stream = jsonl(episode / "logs/claude-code" / STDOUT_PATH)
+    init = next(event for event in stream if event.get("subtype") == "init")
     assert {"name": "cua-desktop", "status": "connected"} in init["mcp_servers"]
     assert artifact(episode, "/home/user/output/code.txt").read_text().strip()
     resource = next(item for item in lock["agent"]["resources"] if item["name"] == "cua-desktop")

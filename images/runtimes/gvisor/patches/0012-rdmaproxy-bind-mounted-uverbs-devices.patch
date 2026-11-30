@@ -25,7 +25,7 @@ get IB devices list: Function not implemented".
 Verified:
 - //runsc/specutils:specutils_test passes with the new tests of the
   conversion (TestUverbsMountsToDevices, TestReadSpecUverbsMounts).
-- On OpenRSI's H100 Slurm nodes, under rootless Podman 4.9.3 with
+- On a Slurm cluster's H100 nodes, under rootless Podman 4.9.3 with
   --rdmaproxy: Orbit's runsc 0.1.5, which carries this patch, gave a
   Sandbox of two nodes its InfiniBand devices, and NCCL all-reduced 1 GiB
   across their 16 H100s with GPUDirect RDMA at 412 GB/s. Before it, the

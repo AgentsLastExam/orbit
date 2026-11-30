@@ -314,8 +314,8 @@ covers the whole build and is keyed by base, framework, builder, and every file 
 there is no per-command cache or new recipe language. Authoring details belong to
 [Task authoring](task-authoring.md#environment).
 
-Windows 10 has no public ISO build path in Orbit. The current Windows base starts from the
-GCP image `agenthle-win10-base-0210`; the maintained `images/base/vm-windows10/prepare.ps1`
+Windows 10 has no public ISO build path in Orbit. The current Windows base starts from a
+Windows 10 Compute Engine image; the maintained `images/base/vm-windows10/prepare.ps1`
 recipe installs and pins Orbit's cross-platform components, and `compact.sh` checks the
 resulting qcow2 and rewrites it uncompressed. Episodes always cold-boot a fresh overlay or
 disk of their image, or of a retention snapshot when they continue one. Orbit creates no

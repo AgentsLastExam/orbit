@@ -155,12 +155,8 @@ def test_task_quality_standard_owns_only_semantic_quality() -> None:
     assert "Orbit scores only `reward`" in verification
 
 
-@pytest.mark.parametrize(
-    "repository",
-    (sibling_checkout("ale-tasks-base"), sibling_checkout("ale-tasks-152")),
-    ids=("base", "152"),
-)
-def test_maintained_tasks_use_the_current_configuration(repository: Path) -> None:
+def test_maintained_tasks_use_the_current_configuration() -> None:
+    repository = sibling_checkout("ale-tasks-base")
     if not repository.is_dir():
         pytest.skip(f"optional Task checkout not present: {repository.name}")
     for path in repository.glob("tasks/**/task.toml"):

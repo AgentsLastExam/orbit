@@ -1,6 +1,6 @@
 # Windows 10 base image
 
-Orbit's Windows base is a qcow2 derived from the GCP image `agenthle-win10-base-0210`: a
+Orbit's Windows base is a qcow2 derived from a Windows 10 image on Google Compute Engine: a
 cold-boot seed, not an ISO build. Orbit publishes it as a public image at
 `ghcr.io/agentslastexam/vm-windows10-base`. The repository keeps the repeatable Orbit
 post-processing recipe but not the disk, so a new version is published from a Host that has

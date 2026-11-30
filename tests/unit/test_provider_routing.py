@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from pydantic import ValidationError
-from tests.support import MemoryProvider, edit_task_config, write_task
+from tests.support import ENGINE_ROOT, MemoryProvider, edit_task_config, write_task
 from typer.testing import CliRunner
 
 from orbit.core.capability import CapabilityProfile, SandboxNeeds
@@ -973,7 +973,7 @@ async def test_retained_slurm_snapshots_are_found_in_the_cache_a_run_configurati
 
 
 @pytest.mark.asyncio
-async def test_flow2_uses_the_native_target_for_solver_and_snapshot_verifier(
+async def test_the_documented_pbs_site_uses_the_native_target_for_solver_and_snapshot_verifier(
     tmp_path: Path,
 ) -> None:
     from orbit.core.capability import Arch
@@ -981,17 +981,21 @@ async def test_flow2_uses_the_native_target_for_solver_and_snapshot_verifier(
     from orbit.run.providers.cluster.images import build_partition, key
     from orbit.run.providers.cluster.managers import create_job
 
-    preset = Path(__file__).resolve().parents[2] / "docs/guides/sites/flow2.toml"
+    # The Providers README's PBS example, so that the documented configuration stays tested.
+    readme = ENGINE_ROOT / "packages/orbit-run/src/orbit/run/providers/README.md"
+    blocks = (block.split("\n```", 1)[0] for block in readme.read_text().split("```toml\n")[1:])
+    preset = tmp_path / "site.toml"
+    preset.write_text(next(block for block in blocks if 'providers = ["pbs"]' in block))
     site = load_run_config(run_path=preset)
     registry = ProviderRegistry(site)
     pbs = registry.get("pbs")
     options = site.sandbox.pbs
-    assert build_partition(options).name == "t2-share" and options.build_gpus == 1
+    assert build_partition(options).name == "gpu-share" and options.build_gpus == 1
     profiles = await pbs.profiles()
     assert {profile.arch for profile in profiles} == {Arch.ARM64}
     assert {profile.max_nodes for profile in profiles} == {1}
 
-    for cards, queue in ((0, "t2-share"), (1, "t2-share"), (2, "t2-single"), (4, "t2-single")):
+    for cards, queue in ((0, "gpu-share"), (1, "gpu-share"), (2, "gpu-node"), (4, "gpu-node")):
         task = _task(
             tmp_path / f"cards-{cards}",
             {

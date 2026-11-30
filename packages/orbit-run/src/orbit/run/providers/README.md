@@ -311,9 +311,9 @@ Orbit closes the job's allocation.
 Compute nodes need, for a Sandbox of several nodes, pasta, catatonit for Podman's pods, and
 the kernel's WireGuard module ([Compute nodes](#slurm-compute-nodes)).
 
-Measured on OpenRSI (H100, Linux 6.8, Podman 4.9.3, NCCL 2.27.5, November 2026), each once,
-in gVisor containers on the network above, given their devices as patch 0012 gives them,
-against the same steps on the bare nodes:
+Measured on a Slurm cluster's H100 nodes (Linux 6.8, Podman 4.9.3, NCCL 2.27.5, November
+2026), each once, in gVisor containers on the network above, given their devices as patch
+0012 gives them, against the same steps on the bare nodes:
 
 | | gVisor | Bare node |
 |---|---|---|
@@ -357,7 +357,7 @@ the overlay's extended attributes, which that job unpacks into its stores with t
 before a Sandbox boots from it. The job is sized for the separate verifier too, and loads
 that verifier's image, prepared for the cluster as the solver's is, when it starts;
 destroying a snapshot removes its layers that no other snapshot and no running view
-stacks. Measured on OpenRSI (Linux 6.8, Podman, gVisor 0.1.4): a Podman volume
+stacks. Measured on a Slurm cluster (Linux 6.8, Podman, gVisor 0.1.4): a Podman volume
 filled from the image, a view of a stack of two layers, a deletion through it kept as a
 whiteout that the next view honours, and a container engine's images and deletions kept by a
 snapshot written out and loaded in another allocation.
@@ -1073,16 +1073,16 @@ shared_fs_dir = "/scratch/me/orbit"  # on the shared file system; ~/.cache/orbit
 node_local_dir = "/local/$USER"      # each node's own disk's; $SLURM_TMPDIR, else /tmp
 
 [[sandbox.slurm.partitions]]
-name = "cpu_1"
-qos = "cpu"
-max_cpus = 42
-max_memory_mb = 204800
+name = "cpu"
+qos = "normal"
+max_cpus = 64
+max_memory_mb = 262144
 
 [[sandbox.slurm.partitions]]
-name = "h100_1"
-qos = "short"
-max_cpus = 166
-max_memory_mb = 1593403
+name = "gpu"
+qos = "normal"
+max_cpus = 192
+max_memory_mb = 1572864
 gpu_model = { name = "NVIDIA H100 80GB HBM3", memory_mb = 81559 }
 max_gpus = 8
 max_nodes = 2
@@ -1109,8 +1109,8 @@ Sandboxes of several nodes, so it belongs on a shared file system with room, suc
 scratch one, rather than in a home with a small quota. `node_local_dir`, expanded on each
 node, is where on the node's own disk each job keeps its Podman store, its images and what
 its Sandboxes write. Slurm runs each job in the node's `/tmp`, from which the job moves to
-its directory, so what a site's epilog writes as root into the job's working directory, as
-OpenRSI's GPU statistics, stays out of the cache.
+its directory, so what a site's epilog writes as root into the job's working directory, such
+as a GPU job's statistics, stays out of the cache.
 
 Running jobs have a Slurm wall time even when Orbit is lost: `walltime_minutes`, within the
 QoS's limit, is each job's. The Provider in the job takes the job's end from Slurm's
@@ -1162,7 +1162,7 @@ Sandbox: node 1 wrote 4102 MiB over its image, past the 4096 MiB its Task declar
 measures as often as the room left asks ([`storage.py`](storage.py)), counting every node of
 the Sandbox as a writer of what it measures, as each writes the shared directory. A
 measurement took 0.02 s of a new Sandbox and 0.14 s with 100,000 files of 1 KiB, on a node's
-ext4 disk, and 0.32 s of a shared directory of 20,000 files (OpenRSI, November 2026).
+ext4 disk, and 0.32 s of a shared directory of 20,000 files on NFS (November 2026).
 
 Blocking drops packets on the sandbox's private tap outside gVisor. Opening removes the
 filters while the container keeps running. `allowlist` and `blocklist` use the same seal and
@@ -1198,15 +1198,43 @@ holds the job as the allocation of every Sandbox of the episode; images are prep
 batch jobs; the solver and verifiers run in rootless gVisor. A job holds one compute node
 or a share of one. The Task does not need a workload manager's commands or a site name.
 
-The [Flow2 configuration](../../../../../../docs/guides/sites/flow2.toml) targets ARM64
-GB200 nodes. It sends single-GPU jobs to `t2-share` and larger jobs, up to four GPUs, to
-`t2-single`. A shared job requests `select=1:ngpus=1`; a whole-node job requests `select=1`
-and the queue assigns four GPUs. Builds use one GPU in `t2-share`. From the checkout, run
-`uv run orbit prepare TASK --config docs/guides/sites/flow2.toml` before
-`uv run orbit run TASK --agent oracle --config docs/guides/sites/flow2.toml`. The Task image
-and any binaries it installs must run on ARM64.
+Describe a site's queues in preference order. A PBS site of ARM64 nodes of four GB200s
+each, which one queue shares one GPU at a time and another gives whole, for example:
 
-For another PBS or LSF site, describe queues in preference order. For example:
+```toml
+[sandbox]
+providers = ["pbs"]
+
+[sandbox.pbs]
+architecture = "arm64"
+shared_fs_dir = "/shared/${USER}/orbit"
+node_local_dir = "/tmp"
+build_queue = "gpu-share"
+build_gpus = 1
+
+[[sandbox.pbs.partitions]]
+name = "gpu-share"
+max_cpus = 36
+max_memory_mb = 221184
+gpu_model = { name = "NVIDIA GB200" }
+min_gpus = 1
+max_gpus = 1
+chunk_resources = ["ngpus"]
+
+[[sandbox.pbs.partitions]]
+name = "gpu-node"
+max_cpus = 144
+max_memory_mb = 884736
+gpu_model = { name = "NVIDIA GB200" }
+max_gpus = 4
+chunk_resources = []
+```
+
+A job of no GPU or one goes to `gpu-share` and requests `select=1:ngpus=1`; a larger one, up
+to four GPUs, goes to `gpu-node` and requests `select=1`, and the queue assigns the node's
+four GPUs. Builds use one GPU in `gpu-share`. Run `uv run orbit prepare TASK --config
+run.toml` before `uv run orbit run TASK --agent oracle --config run.toml`. The Task image
+and any binaries it installs must run on ARM64. An LSF site of one CPU queue:
 
 ```toml
 [sandbox]
@@ -1245,12 +1273,12 @@ gVisor. The worker checks these prerequisites before admitting a Sandbox. Regist
 use the site's proxy credentials. Image build commands receive credential-free proxy
 settings, and solver and verifier containers receive the environment declared by their
 image, Task and Orbit. A successful bare `runsc` probe alone does not validate a site's
-Podman or job cgroups. The Flow2 preset records queue policy; deployment must qualify these
-compute-node prerequisites. In a job of the site's, run the solver and its snapshot verifier
-with:
+Podman or job cgroups, and a Run configuration records only queue policy, so qualify these
+compute-node prerequisites in a job of the site's, running the solver and its snapshot
+verifier with:
 
 ```sh
-ORBIT_TEST_PBS_CONFIG=docs/guides/sites/flow2.toml ORBIT_TEST_BATCH_GPUS=1 \
+ORBIT_TEST_PBS_CONFIG=run.toml ORBIT_TEST_BATCH_GPUS=1 \
   uv run pytest -q -m needs_pbs tests/integration/test_batch_episodes.py
 ```
 
