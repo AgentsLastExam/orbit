@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import threading
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
@@ -53,6 +54,7 @@ __all__ = [
     "execution_logging",
     "install_execution_handler",
     "redact_files",
+    "trajectory_text_blobs",
 ]
 
 INLINE_TEXT_LIMIT = 16 * 1024
@@ -240,6 +242,39 @@ def copy_trajectory(source: Path, destination: Path) -> None:
         relative = PurePosixPath(reference["path"])
         blobs._publish(relative, (source / relative).read_bytes())
     shutil.copy2(trajectory, destination / "trajectory.json")
+
+
+def _trajectory_attachments(document: dict[str, Any]) -> Iterator[object]:
+    for step in document["steps"]:
+        results = (step.get("observation") or {}).get("results") or ()
+        for node in (step, *results):
+            orbit = (node.get("extra") or {}).get("orbit") or {}
+            yield from orbit.get("attachments") or ()
+    for child in document.get("subagent_trajectories") or ():
+        yield from _trajectory_attachments(child)
+
+
+def trajectory_text_blobs(trajectory: bytes, episode_dir: Path) -> Iterator[tuple[str, Path]]:
+    """Locate retained text in the episode root, including for nested validation records."""
+    root = episode_dir.resolve()
+    seen: set[str] = set()
+    for reference in _trajectory_attachments(json.loads(trajectory)):
+        path = reference.get("path") if isinstance(reference, dict) else None
+        if not isinstance(path, str) or not path.startswith("blobs/text/"):
+            continue
+        ref = BlobRef.model_validate(reference)
+        if ref.path in seen:
+            continue
+        seen.add(ref.path)
+        target = (root / ref.path).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise ValueError(f"missing or unsafe trajectory text blob: {ref.path}")
+        with target.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if size != ref.size_bytes or f"sha256:{digest}" != ref.sha256:
+            raise ValueError(f"trajectory text blob differs from its reference: {ref.path}")
+        yield ref.path, target
 
 
 class Redactor:

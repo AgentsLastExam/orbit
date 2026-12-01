@@ -158,9 +158,9 @@ of it, or up to the agent's last submission where it scores that one, and `orbit
 its source episode's.
 
 A `Trajectory` holds the ATIF v1.8 `document` and `incomplete`, which names why it is
-incomplete (`agent_interrupted`, `collection_failed` or `conversion_failed`) and is
-otherwise `None`, so a trajectory cut short is not taken for an agent that did little. Task
-code reads, filters or condenses the document as it sees fit and gives a Judge what it makes
+incomplete (`agent_interrupted`, `collection_failed`, `conversion_failed` or
+`unresolved_text_blob`) and is otherwise `None`, so a trajectory cut short is not taken for
+an agent that did little. Task code reads, filters or condenses the document and gives a Judge what it makes
 of it as any other input: in the prompt, as a reference or as a file, which an Agent Judge
 reads in pieces as it reads any file.
 
@@ -177,9 +177,18 @@ Path("/tmp/process.json").write_text(json.dumps(steps, indent=1))
 audit = judge("agent", "audit", prompt="Audit the process.", files=["/tmp/process.json"])
 ```
 
-The verifier receives `trajectory.json` alone. The images and audio it references stay in
-the episode's `blobs/` on the Host, since uploading every screenshot to every verification
-and validation round would cost time for Tasks that never read them.
+The verifier receives `trajectory.json` and its referenced text blobs at their
+episode-relative `blobs/text/*` paths beside `ORBIT_TRAJECTORY_PATH`.
+`load_trajectory()` expands retained long text in messages and tool results in its
+returned document, including embedded subagents. Readers of the staged JSON can follow
+the same paths during validation, final verification and reverification.
+The runner rejects missing or changed source blobs during staging. If a staged file is
+missing or its marker also appears as literal text in the same field and the occurrences
+cannot be distinguished, the helper keeps the marker and reports `unresolved_text_blob`
+unless the trajectory already has an incomplete reason.
+The images and audio it references stay in the episode's `blobs/` on the Host, since
+uploading every screenshot to every verification and validation round would cost time
+for Tasks that never read them.
 
 ## Judge records
 

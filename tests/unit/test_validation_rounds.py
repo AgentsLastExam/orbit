@@ -43,6 +43,7 @@ from orbit.core.harness import (
     AutonomousHarness,
     HarnessSession,
     ResumeSupport,
+    TrajectoryParseContext,
 )
 from orbit.core.lock import LimitTermination
 from orbit.core.result import ResultRecord
@@ -2014,6 +2015,86 @@ async def test_each_round_gets_the_trajectory_of_the_turns_so_far_and_records_it
     assert not (kept.extra or {}).get("orbit", {}).get("incomplete")
     assert result.lock is not None
     assert [judge.placement for judge in result.lock.judges] == ["validate", "validate"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("validation_dir", [True, False])
+async def test_each_verifier_receives_large_claude_text_at_its_referenced_paths(
+    tmp_path: Path,
+    verifiers: Verifiers,
+    monkeypatch: pytest.MonkeyPatch,
+    validation_dir: bool,
+) -> None:
+    from orbit.run.harnesses.base import STDOUT_PATH
+    from orbit_verify import load_trajectory
+
+    assistant = "Analysis:\n" + "computed result\n" * 2048 + "Final conclusion."
+    tool = "Test logs:\n" + "passed check\n" * 2048 + "Final result: 42."
+
+    class LargeTextHarness(TurnsHarness):
+        def parse_trajectory(self, context: TrajectoryParseContext) -> AtifTrajectory:
+            stdout = context.logs_dir / STDOUT_PATH
+            stdout.parent.mkdir(parents=True, exist_ok=True)
+            events = [
+                {
+                    "type": "assistant",
+                    "message": {
+                        "content": [
+                            {"type": "text", "text": assistant},
+                            {"type": "tool_use", "id": "check", "name": "Bash", "input": {}},
+                        ]
+                    },
+                },
+                {
+                    "type": "user",
+                    "message": {
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "check", "content": tool}
+                        ]
+                    },
+                },
+            ]
+            stdout.write_text("\n".join(json.dumps(event) for event in events) + "\n")
+            return ClaudeCodeHarness().parse_trajectory(context)
+
+    staged: list[str] = []
+    exec_ = MemorySandbox.exec
+
+    async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
+        if list(argv) == ["bash", "test.sh"]:
+            path = (options.get("env") or {})["ORBIT_TRAJECTORY_PATH"]
+            document = json.loads(self.files[path])
+            step = document["steps"][-1]
+            (assistant_ref,) = step["extra"]["orbit"]["attachments"]
+            (tool_ref,) = step["observation"]["results"][0]["extra"]["orbit"]["attachments"]
+            root = str(Path(path).parent)
+            assert self.files[f"{root}/{assistant_ref['path']}"] == assistant.encode()
+            assert self.files[f"{root}/{tool_ref['path']}"] == tool.encode()
+            # Present precisely the staged trajectory and its two referenced files to
+            # the public verifier API, using a fresh directory for each invocation.
+            directory = tmp_path / "verifier" / str(len(staged))
+            for relative in ("trajectory.json", assistant_ref["path"], tool_ref["path"]):
+                target = directory / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(self.files[f"{root}/{relative}"])
+            monkeypatch.setenv("ORBIT_TRAJECTORY_PATH", str(directory / "trajectory.json"))
+            loaded = load_trajectory()
+            assert loaded is not None and loaded.incomplete is None
+            message = loaded.document["steps"][-1]
+            assert message["message"] == assistant
+            assert message["observation"]["results"][0]["content"] == tool
+            staged.append(path)
+        return await exec_(self, argv, **options)
+
+    monkeypatch.setattr(MemorySandbox, "exec", exec)
+    task = _task(tmp_path, rounds=2, validation_dir=validation_dir)
+    result = await _run(tmp_path, RoundsProvider(), task, LargeTextHarness())
+
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    stage = "validation" if validation_dir else "tests"
+    assert staged == [f"/opt/orbit/{stage}/trajectory.json"] * 2 + [
+        "/opt/orbit/tests/trajectory.json"
+    ]
 
 
 @pytest.mark.asyncio
