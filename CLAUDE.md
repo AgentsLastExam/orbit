@@ -37,6 +37,9 @@ this file. `AGENTS.md` is a symlink to this file so every coding agent sees one 
   in a repository file.
 - Use a dedicated worktree for non-trivial changes. Review and run the checks below
   before merging the tested branch into `main`.
+- Commit messages and pull request descriptions carry no agent attribution: no
+  `Co-Authored-By` trailer for an agent, no "Generated with" line, no session link.
+  Commits are authored by the person who made the change.
 
 ## Contracts and decisions
 
