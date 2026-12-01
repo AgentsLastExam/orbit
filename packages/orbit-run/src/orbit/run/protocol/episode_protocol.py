@@ -137,11 +137,13 @@ from orbit.run.protocol.log_mirror import (
 from orbit.run.recording import (
     BlobStore,
     CommandRecorder,
+    RedactingBlobSink,
     Redactor,
     atomic_write_json,
     copy_trajectory,
     execution_logging,
     redact_files,
+    trajectory_text_blobs,
 )
 from orbit.run.verification import (
     install_agent_judge,
@@ -2539,9 +2541,11 @@ class EpisodeProtocol:
             )
         await sandbox.upload_dir(str(stage_dir), str(root))
         if trajectory is not None:
-            await sandbox.write_file(
-                str(layout.path(stage, "trajectory.json")), trajectory.read_bytes()
-            )
+            document = trajectory.read_bytes()
+            blobs = trajectory_text_blobs(document, ctx.run_dir, secrets=ctx.secrets)
+            for relative, source in blobs:
+                await sandbox.upload_file(str(source), str(root / relative))
+            await sandbox.write_file(str(layout.path(stage, "trajectory.json")), document)
         await sandbox.write_file(
             str(layout.path(stage, "instruction.md")), ctx.spec.instruction.encode("utf-8")
         )
@@ -3125,6 +3129,9 @@ class EpisodeProtocol:
             incomplete_reason = "agent_interrupted"
         elif collection_failed:
             incomplete_reason = "collection_failed"
+        blobs = ctx.blobs
+        if ctx.secrets:
+            blobs = RedactingBlobSink(blobs, Redactor(ctx.secrets, patterns=False))
         context = TrajectoryParseContext(
             episode_id=ctx.episode_id,
             trajectory_id=ctx.trajectory_id,
@@ -3133,7 +3140,7 @@ class EpisodeProtocol:
             logs_dir=ctx.run_dir / "logs" / self.harness.name,
             model=ctx.session.model,
             agent_version=ctx.agent_version or self.harness.version(),
-            blobs=ctx.blobs,
+            blobs=blobs,
             session_id=run.continuation.native_session_id if run and run.continuation else None,
             final_message=run.final_message if run else None,
             incomplete=incomplete_reason is not None,

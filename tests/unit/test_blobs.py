@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -12,9 +13,29 @@ from pydantic import ValidationError
 
 from orbit.core.blob import BlobRef, InlineText, MediaClass
 from orbit.run import recording
-from orbit.run.recording import INLINE_TEXT_LIMIT, BlobStore, EpisodeRecording, copy_trajectory
+from orbit.run.recording import (
+    INLINE_TEXT_LIMIT,
+    BlobStore,
+    EpisodeRecording,
+    RedactingBlobSink,
+    Redactor,
+    copy_trajectory,
+    trajectory_text_blobs,
+)
 
 pytestmark = pytest.mark.unit
+
+
+def test_trajectory_blob_sink_redacts_text_bytes_before_addressing_them(tmp_path: Path) -> None:
+    sink = RedactingBlobSink(BlobStore(tmp_path), Redactor(("fixture-token",), patterns=False))
+    data = b"entry\0fixture-token\xff"
+    expected = b"entry\0[REDACTED]\xff"
+    ref = sink.put(data, media_type="text/plain")
+    assert (tmp_path / ref.path).read_bytes() == expected
+    assert ref.sha256 == f"sha256:{hashlib.sha256(expected).hexdigest()}"
+    assert ref.size_bytes == len(expected)
+    binary = sink.put(data, media_type="application/octet-stream")
+    assert (tmp_path / binary.path).read_bytes() == data
 
 
 def test_blob_ref_rejects_unsafe_or_mismatched_paths() -> None:
@@ -231,3 +252,63 @@ def test_agent_paths_under_blobs_are_not_blob_references(tmp_path: Path) -> None
     (source.directory / image.path).unlink()
     with pytest.raises(ValueError, match="missing blob reference"):
         source.verify_blob_references()
+
+
+def _attached(*refs: BlobRef) -> dict:
+    return {"extra": {"orbit": {"attachments": [ref.model_dump() for ref in refs]}}}
+
+
+def test_verifier_stages_only_referenced_text_once_including_subagents(tmp_path: Path) -> None:
+    store = BlobStore(tmp_path)
+    log = store.put(b"output", media_type="text/plain")
+    report = store.put(b'{"ok": true}', media_type="application/json")
+    image = store.put(b"image", media_type="image/png")
+    unrelated = store.put(b"ignored", media_type="text/plain")
+    step = _attached(log, image)
+    step["extra"]["orbit"]["attachments"].extend([None, {}, {"path": 1}])
+    step["tool_calls"] = [{"arguments": unrelated.model_dump()}]
+    step["observation"] = {"results": [_attached(log)]}
+    child = {**_attached(report), "observation": {"results": None}}
+    doc = {"steps": [step], "subagent_trajectories": [{"steps": [child]}]}
+    assert list(trajectory_text_blobs(json.dumps(doc).encode(), tmp_path)) == [
+        (log.path, tmp_path / log.path),
+        (report.path, tmp_path / report.path),
+    ]
+
+
+def test_reverify_withholds_unsafe_text_even_at_a_shared_path(tmp_path: Path) -> None:
+    store = BlobStore(tmp_path)
+    # UTF-16LE ASCII also decodes as UTF-8 with embedded NULs.
+    data = "OK".encode("utf-16le")
+    plain = store.put(data, media_type="text/plain")
+    utf16 = store.put(data, media_type="text/plain; charset=utf-16le")
+    assert plain.path == utf16.path
+    invalid = store.put(b"unfinished: \xc3", media_type="text/plain")
+    # Both the credential and the multibyte character straddle a read boundary.
+    prefix = b"a" * (256 * 1024 - 1)
+    secret = "fixture-credential"
+    legacy = store.put(prefix + secret.encode(), media_type="text/plain")
+    valid = store.put(prefix + "é".encode(), media_type="text/plain")
+    doc = _trajectory(_attached(plain, legacy, valid), _attached(utf16, invalid)).encode()
+    assert list(trajectory_text_blobs(doc, tmp_path, secrets=(secret,))) == [
+        (valid.path, tmp_path / valid.path)
+    ]
+
+
+@pytest.mark.parametrize("defect", ["missing", "changed", "outside"])
+def test_verifier_refuses_missing_changed_or_external_text_blobs(
+    tmp_path: Path, defect: str
+) -> None:
+    episode = tmp_path / "episode"
+    output = BlobStore(episode).put(b"tool output", media_type="text/plain")
+    blob = episode / output.path
+    if defect == "changed":
+        blob.write_bytes(b"fake output")
+    elif defect == "outside":
+        outside = blob.rename(tmp_path / "outside")
+        blob.symlink_to(outside)
+    else:
+        blob.unlink()
+
+    with pytest.raises(ValueError, match="trajectory text blob"):
+        list(trajectory_text_blobs(_trajectory(_attached(output)).encode(), episode))
