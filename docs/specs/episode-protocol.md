@@ -108,7 +108,7 @@ as the Gateway saw ([Transport trace](trace.md#transport-trace)): the Episode en
 A Sandbox lost to memory or storage ends the Episode at once, without verification, unless
 what stopped the agent before stands as above. The loss is `MemoryExhaustedError` after an
 OOM kill in it, whether the Task's memory or the Host's ran out, and `StorageExhaustedError`
-after it wrote past its `storage_mb`. In the Sandbox the agent ran in, during its phase or
+once Orbit's write finds its disk full. In the Sandbox the agent ran in, during its phase or
 shared verification, that is the agent's own [final](trace.md#result-and-run-status) status,
 `memory_exhausted` or `storage_exhausted`, since what the agent left still holds memory and
 disk. In setup and in a separate or snapshot verifier it is the Task's: `task_error`. A

@@ -227,8 +227,8 @@ class ContainerFeature(StrEnum):
 
     A Run gives a Sandbox only a Provider that gives root in it every feature its Task asks
     for. A leaf may give a feature to every Sandbox, with no grant, as runc gives raw
-    sockets and Kata most of them, so a Sandbox that does not ask for one may have it or
-    not.
+    sockets and Firecracker most of them, so a Sandbox that does not ask for one may have it
+    or not.
     """
 
     NESTED_CONTAINERS = "nested_containers"

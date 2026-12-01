@@ -9,7 +9,7 @@ peculiar to it and what we decided.
 **Problem.** Only the leaf that saved a snapshot holds it, but placement took a Node's first
 profile that served a demand. A Sandbox that boots from a snapshot with other needs than the
 one saved, such as a continuation with other resources or container features, could match an
-earlier leaf of the same Node, which then refused it (`snapshot <id> is docker:kata's, not
+earlier leaf of the same Node, which then refused it (`snapshot <id> is docker:gvisor's, not
 docker:runc's`).
 
 **Decision.** Placement knows which leaf saved each snapshot a Node keeps and considers only

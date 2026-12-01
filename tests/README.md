@@ -18,9 +18,10 @@ just lint             # formatting, lint and import boundaries
 A unit test fails after 60 seconds, so one waiting for something its fake never does fails
 with the stack it was waiting in instead of blocking the suite. `just test-int` runs four
 test files at a time (`pytest -n 4 --dist loadfile`), so an integration test neither relies
-on what another file leaves behind nor assumes it is alone on the Host. The Kata and gVisor
-tests run only where that runtime is installed as the
-[Providers README](../packages/orbit-run/src/orbit/run/providers/README.md) describes.
+on what another file leaves behind nor assumes it is alone on the Host. The gVisor tests run
+only where that runtime is installed as the
+[Providers README](../packages/orbit-run/src/orbit/run/providers/README.md) describes, and
+the runc tests only under a rootful Docker daemon.
 `ORBIT_TEST_CLI_OS=macos just test-harnesses` runs the CLI installs in a macOS VM on a Mac
 with a local Orchard ([macOS guide](../docs/guides/macos-orchard.md)).
 

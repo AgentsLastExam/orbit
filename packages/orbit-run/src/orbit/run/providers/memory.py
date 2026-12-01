@@ -3,12 +3,11 @@ records.
 
 A cgroup counts in ``memory.events``, from its creation on, each time its memory reached its
 limit (``oom``) and each of its processes an OOM killer ended (``oom_kill``), whichever
-killer. Under Kata only the guest's kernel sees the container's processes; under gVisor the
-Sentry kills to keep the sandbox below its cgroup's limit on the Host and counts those kills
-in ``oom_kill`` of cgroup v1's ``memory.oom_control``, of which neither the Host's cgroup nor
-Docker learns; and on Daytona nothing outside the sandbox says why it was lost. There a
-watcher in the Sandbox reads that count at every change and writes it to a session of its
-own, whose last line Orbit keeps.
+killer. Under gVisor the Sentry kills to keep the sandbox below its cgroup's limit on the
+Host and counts those kills in ``oom_kill`` of cgroup v1's ``memory.oom_control``, of which
+neither the Host's cgroup nor Docker learns; and on Daytona nothing outside the sandbox says
+why it was lost. There a watcher in the Sandbox reads that count at every change and writes
+it to a session of its own, whose last line Orbit keeps.
 """
 
 from __future__ import annotations

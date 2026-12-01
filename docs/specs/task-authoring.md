@@ -270,7 +270,7 @@ so a GUI Task leaves an agent CLI room above the desktop.
   the verifier can write over the image together. A write past it fails with "No space left
   on device" and the Episode goes on, as on a full disk. A Sandbox booted from a snapshot
   counts what the snapshot holds, so a snapshot verifier's `storage_mb` covers what its
-  solver wrote. A Provider that can only measure writes ends the Sandbox past `storage_mb`
+  solver wrote
   ([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#writable-storage)).
 - `memory_mb` also holds files in memory, such as a tmpfs, and, under shared verification,
   the verifier. The Host's swap never adds to it, so a Task gets the same memory on every

@@ -45,37 +45,93 @@ def isolated_git_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def x86_host_without_gpus(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """A unit test runs as on an x86-64 Host with no GPU, which Orbit's Tasks and leaves
-    assume, whatever machine runs it; a test of another Host says so itself."""
+    assume, whatever machine runs it, and whose runsc supports the driver of any GPU a test
+    gives it; a test of another Host says so itself."""
     if request.node.get_closest_marker("unit") is None:
         return
 
     async def no_gpus(_provider: object) -> None:
         raise ProviderCapabilityError("nvidia-smi is not installed on the Docker host")
 
+    async def supported(_provider: object, _devices: object) -> list[str]:
+        return []
+
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
-    monkeypatch.setattr("orbit.run.providers.docker.provider.DockerProvider._host_gpus", no_gpus)
+    leaf = "orbit.run.providers.docker.provider.DockerProvider"
+    monkeypatch.setattr(f"{leaf}._host_gpus", no_gpus)
+    monkeypatch.setattr(f"{leaf}._unsupported_drivers", supported)
+
+
+class _UnitDisk:
+    """The disk of a unit test's Docker Sandbox: as large as the root its guestd shows,
+    ``_roomy``'s 32 GiB, and laid and removed with no daemon."""
+
+    kind = "loop"
+    size_mb = 32 << 10
+
+    def __init__(self, owner: str) -> None:
+        from orbit.run.providers.docker import disk
+
+        self.owner = owner
+        self.volume = f"{disk.DISK_PREFIX}{owner}"
+
+    def of(self, owner: str) -> _UnitDisk:
+        return _UnitDisk(owner)
+
+    def directory(self, name: str) -> str:
+        return f"/var/lib/docker/volumes/{self.volume}/_data/mnt/volumes/{name}"
+
+    def hold(self, name: str, *, copy: str = "", fill: str = "") -> str:
+        return self.directory(name)
+
+    def reads(self, *directories: str) -> None:
+        pass
+
+    async def found(self) -> bool:
+        return False
+
+    async def create(self) -> None:
+        pass
+
+    async def lay(self, container: str, room_mb: int) -> None:
+        pass
+
+    async def started(self, container: str) -> None:
+        pass
+
+    async def written_mb(self) -> int:
+        return 0
+
+    async def remove(self) -> None:
+        pass
 
 
 @pytest.fixture(autouse=True)
 def docker_daemon_without_disks(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A unit test's Docker leaf runs on a daemon whose Sandboxes get no disk of their own,
-    as a rootless one, and reaches no real daemon for one; a test of disks says so itself."""
+    """A unit test's Docker leaf runs on a rootful daemon whose Sandboxes' disks need no
+    daemon, and reaches no real daemon for one; a test of disks says so itself."""
     if request.node.get_closest_marker("unit") is None:
         return
 
-    async def no_store(_provider: object) -> None:
-        return None
+    async def quiet_disk(_provider: object, owner: str) -> _UnitDisk:
+        return _UnitDisk(owner)
+
+    async def layers(_provider: object) -> object:
+        from orbit.run.providers.docker import disk
+
+        return disk.Store(root="/var/lib/docker")
 
     async def no_daemon(*args: str, timeout: float = 120) -> tuple[int, str, str]:
         raise AssertionError(f"a unit test reached a Docker daemon: docker {' '.join(args)}")
 
-    async def rootless(_provider: object) -> bool:
-        return True
+    async def rootful(_provider: object) -> bool:
+        return False
 
-    monkeypatch.setattr("orbit.run.providers.docker.provider.DockerProvider._store", no_store)
-    monkeypatch.setattr("orbit.run.providers.docker.provider.DockerProvider._rootless", rootless)
+    monkeypatch.setattr("orbit.run.providers.docker.provider.DockerProvider._disk", quiet_disk)
+    monkeypatch.setattr("orbit.run.providers.docker.provider.DockerProvider._store", layers)
+    monkeypatch.setattr("orbit.run.providers.docker.provider.DockerProvider._rootless", rootful)
     monkeypatch.setattr("orbit.run.providers.docker.disk._docker", no_daemon)
 
 

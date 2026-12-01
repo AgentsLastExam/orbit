@@ -20,42 +20,25 @@ from orbit.run.gateway.proxy import EgressProxy
 from orbit.run.gateway.server import Gateway
 from orbit.run.gateway.session import GatewaySession, SessionRegistry
 from orbit.run.providers.docker import DockerProvider
-from tests.support import (
-    CONTAINER_BASE,
-    prepare_reference,
-    skip_without_gvisor,
-    skip_without_kata,
-)
+from tests.support import CONTAINER_BASE, docker_leaf, prepare_reference
 
 pytestmark = [pytest.mark.integration, pytest.mark.needs_docker]
 
 IMAGE = CONTAINER_BASE
 
 
-@pytest.fixture(
-    params=[
-        "runc",
-        pytest.param("kata", marks=pytest.mark.needs_kvm),
-        "gvisor",
-        "gvisor-nested",
-    ]
-)
+@pytest.fixture(params=["runc", "gvisor", "gvisor-nested"])
 def sandboxes(request: pytest.FixtureRequest) -> tuple[DockerProvider, Resources]:
     """Each Docker runtime, since each confines the sandbox its own way, and gVisor's for
     container engines, under which the Gateway test runs one that sets its rules in
     netstack's nf_tables: the leaf and what its Sandbox asks for."""
     runtime, _, engine = request.param.partition("-")
-    if runtime == "kata":
-        skip_without_kata()
-    if runtime == "gvisor":
-        skip_without_gvisor()
+    provider = docker_leaf(runtime)
     if not engine:
-        return DockerProvider(runtime=runtime), Resources(cpus=1, memory_mb=512)
+        return provider, Resources(cpus=1, memory_mb=512)
     # The engine installs and runs beside the sandbox's own processes.
     features = (ContainerFeature.NESTED_CONTAINERS,)
-    return DockerProvider(runtime=runtime), Resources(
-        cpus=1, memory_mb=2048, container_features=features
-    )
+    return provider, Resources(cpus=1, memory_mb=2048, container_features=features)
 
 
 #: Installs Docker from the image's distribution, starts it and runs a container that

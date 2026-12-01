@@ -334,9 +334,9 @@ async def test_one_provider_that_saves_snapshots_serves_both_solver_and_verifier
     # The first serves the solver, but not the verifier's container feature; the second
     # serves both; the third saves no snapshot.
     first = MemoryProvider("docker:runc", saves_snapshots=True)
-    second = Provider("docker:kata", container_features=frozenset({ContainerFeature.PERF}))
+    second = Provider("firecracker", container_features=frozenset({ContainerFeature.PERF}))
     await provider_registry(first, second, only=True).select([task])
-    assert (task.provider, task.verifier_provider) == ("docker:kata", "docker:kata")
+    assert (task.provider, task.verifier_provider) == ("firecracker", "firecracker")
 
     unsaved = MemoryProvider("docker:gvisor", container_features=frozenset(ContainerFeature))
     with pytest.raises(ProviderCapabilityError) as refused:
@@ -719,13 +719,13 @@ async def test_the_solver_of_a_snapshot_verifier_asks_for_a_leaf_that_saves_and_
     assert request.retention == "destroy" and request.needs.snapshot
     with pytest.raises(ProviderCapabilityError, match="saves and boots no snapshots"):
         await MemoryProvider("docker:runc").accepts(request)
-    small = Provider("docker:kata")
+    small = Provider("firecracker")
     small.max_cpus = 4
     with pytest.raises(
         ProviderCapabilityError, match="the verifier booted from its snapshot: 8 CPUs exceed"
     ):
         await small.accepts(request)
-    await Provider("docker:kata").accepts(request)
+    await Provider("firecracker").accepts(request)
 
 
 @pytest.mark.asyncio

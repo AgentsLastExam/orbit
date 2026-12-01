@@ -9,20 +9,19 @@ that bridge. Deny-all with a single controlled egress therefore falls out of the
 network's shape — there are no firewall rules to survive a daemon restart, and nothing
 inside the sandbox can lift them.
 
-Under the Kata runtime each container is a microVM, and under gVisor it runs on a kernel in
-user space with a network stack of its own; neither sees a network attached after it boots,
-nor lets the namespace's netfilter see its packets. There the sandbox boots on a bridge of
-its own that is not internal, and tc filters in its network namespace, outside the sandbox,
-seal it instead (``kata.py``, ``gvisor.py``). Each runtime's entry in :data:`RUNTIMES`
-holds all that differs between them: its grants, GPUs, size, ``docker run`` flags and
-confinement.
+Under gVisor a container runs on a kernel in user space with a network stack of its own,
+which sees no network attached after it boots and keeps its packets from the namespace's
+netfilter. There the sandbox boots on a bridge of its own that is not internal, and tc
+filters in its network namespace, outside the sandbox, seal it instead (``gvisor.py``). Each
+runtime's entry in :data:`RUNTIMES` holds all that differs between them: its grants, GPUs,
+size, ``docker run`` flags and confinement.
 
 A Sandbox takes its GPUs whole, or shares each with others by the device memory its Task
-names, admitted by what is free and watched while it lives (``gpu_sharing.py``). One that
-names ``storage_mb`` is measured while it lives, and stopped once it has written more
-(``storage.py``). Under rootless
-Docker, whose bridges are in a network namespace of rootlesskit's, a listener there relays
-each of its connections to the Host's Gateway and proxy (``rootless.py``).
+names, admitted by what is free and watched while it lives (``gpu_sharing.py``). Its root and
+its volumes share a disk of its own (``disk.py``), which a rootless daemon gives only a gVisor
+Sandbox. Under rootless Docker, whose bridges are in a network namespace of rootlesskit's, a
+listener there relays each of its connections to the Host's Gateway and proxy
+(``rootless.py``).
 """
 
 from __future__ import annotations
@@ -55,9 +54,9 @@ from orbit.core.config import GPU_MEMORY_MARGIN_MB
 from orbit.core.errors import (
     GuestUnreachableError,
     MemoryExhaustedError,
+    OrbitError,
     ProviderCapabilityError,
     ProviderStartError,
-    StorageExhaustedError,
 )
 from orbit.core.sandbox import (
     SANDBOX_GATEWAY_PORT,
@@ -97,9 +96,7 @@ from orbit.run.providers.docker import (
     disk,
     gpu_sharing,
     gvisor,
-    kata,
     rootless,
-    storage,
     subnets,
     tc,
     volumes,
@@ -116,8 +113,8 @@ __all__ = [
 _log = logging.getLogger(__name__)
 
 GUESTD_DIR = PurePosixPath("/opt/orbit/guestd")
-#: Any image with iptables, and tc for a Kata or gVisor sandbox, can apply a sandbox's host
-#: rules; Orbit's QEMU runner, which needs both for its own guest, is one.
+#: Any image with iptables, and tc for a gVisor sandbox, can apply a sandbox's host rules;
+#: Orbit's QEMU runner, which needs both for its own guest, is one.
 NETFILTER_IMAGE = orbit_image("orbit-qemu-runner")
 
 LABEL = "orbit.episode"
@@ -126,8 +123,8 @@ ROLE_LABEL = "orbit.role"
 RETENTION_LABEL = "orbit.retention"
 #: The network mode a container was started with, which reattaching confines it by.
 NETWORK_LABEL = "orbit.network"
-#: The MAC of the Host's end of a Kata or gVisor sandbox's own network, which its seal's
-#: filters match: read before the sandbox starts, and kept for a reattaching run.
+#: The MAC of the Host's end of a gVisor sandbox's own network, which its seal's filters
+#: match: read before the sandbox starts, and kept for a reattaching run.
 BRIDGE_MAC_LABEL = "orbit.bridge-mac"
 GPU_LABEL = "orbit.gpus"
 #: What a Sandbox that shares its GPUs reserved on each, in MiB.
@@ -161,9 +158,6 @@ COMMIT_PREFIX = "orbit-commit-"
 #: sandbox's own subnet. That is the provider's half of the deny-all bargain — no route
 #: off the host, and exactly one destination still reachable.
 HOST_ALIAS = "orbit-gateway.internal"
-
-
-_SHIM = re.compile(r"io\.containerd\.(\w+)\.(v\d+)")
 
 #: Prints the kernel log of the Sandbox it runs in (``syslog(SYSLOG_ACTION_READ_ALL)``), on
 #: the framework's Python, whatever the image has.
@@ -592,15 +586,12 @@ class _RuncConfinement:
         """Whether a sandbox found running is sealed: whether it is off the default bridge."""
         return "bridge" not in attached
 
-    async def seal_guest(self, client: GuestClient) -> None:
-        """Nothing in the guest: its internal network has no route off the Host to remove."""
-
-    async def open(self, container: str, client: GuestClient) -> None:
+    async def open(self, container: str) -> None:
         code, _, stderr = await _docker("network", "connect", "bridge", container)
         if code != 0 and "already exists" not in stderr:
             raise ProviderStartError(f"could not open egress: {stderr.strip()}")
 
-    async def close(self, container: str, client: GuestClient) -> None:
+    async def close(self, container: str) -> None:
         code, _, stderr = await _docker("network", "disconnect", "bridge", container)
         if code != 0 and "is not connected" not in stderr:
             # Loud, because the alternative is an agent measured with a network it was
@@ -616,13 +607,16 @@ class _RuncConfinement:
 _WRITE_RESOLV_CONF = "import sys; open('/etc/resolv.conf', 'w').write(sys.argv[1])"
 
 
-class _OnOwnBridge:
-    """A sandbox whose runtime takes its network at boot and keeps its packets from the
+class _GvisorConfinement:
+    """A sandbox under gVisor, which takes its network at boot and keeps its packets from the
     namespace's netfilter, so it boots on a bridge network of its own, which no other
-    container joins, and is sealed by tc filters outside it.
+    container joins, and is sealed by tc filters on its veth's egress while it is isolated.
 
-    The network is not internal: the runtime never sees a network attached later, so opening
-    egress removes the seal and the sandbox leaves through this network's NAT.
+    The network is not internal: gVisor never sees a network attached later, so opening
+    egress removes the seal and the sandbox leaves through this network's NAT. Orbit's chains
+    in its netstack route the Gateway and refuse what the filters drop, so that fails at once.
+    The sandbox's own processes lack ``CAP_NET_ADMIN`` there unless it runs a container
+    engine; the filters outside are what binds it.
     """
 
     def __init__(self, networks: _Networks, network: str, host_ip: str, host_mac: str) -> None:
@@ -633,6 +627,13 @@ class _OnOwnBridge:
         self.host_ip = host_ip
         self.host_mac = host_mac
         self._peers: tc.Peers | None = None
+        self._isolated = False
+        #: The Gateway's own port, when the fixed one is routed to it, and every port of
+        #: the Host's address an isolated sandbox reaches, as the wiring run asked.
+        self._gateway_port = ""
+        self._ports: list[str] = []
+        #: The seal a reattaching run found, until egress next changes.
+        self._found_sealed: bool | None = None
 
     @classmethod
     async def start(cls, sandbox_id: str, request: SandboxRequest, networks: _Networks) -> Self:
@@ -686,9 +687,8 @@ class _OnOwnBridge:
         default bridge's ``resolv.conf``; writing it needs no network.
 
         On any other network Docker names its embedded DNS server, ``127.0.0.11``, which it
-        serves through netfilter in the sandbox's namespace, out of reach of a VM's guest
-        and of netstack. Written in place, the file stays the container's own, as Docker's
-        is.
+        serves through netfilter in the sandbox's namespace, out of reach of netstack.
+        Written in place, the file stays the container's own, as Docker's is.
         """
         resolv_conf = await self.networks.resolv_conf()
         code, _, stderr = await _docker(
@@ -698,75 +698,6 @@ class _OnOwnBridge:
         )  # fmt: skip
         if code != 0:
             raise ProviderStartError(f"could not write the sandbox's resolv.conf: {stderr}")
-
-
-class _KataConfinement(_OnOwnBridge):
-    """A sandbox in a Kata microVM, sealed by tc filters outside the VM while it is
-    isolated.
-
-    The filters in its namespace drop every frame but its own to the Host's address and the
-    Host's to it. Its default route goes while it is sealed, so what they drop fails at
-    once.
-    """
-
-    def run_args(self, isolated: bool) -> list[str]:
-        # NET_ADMIN only to drop the guest's default route while it is sealed: what seals it
-        # is outside the VM, where the capability does not reach.
-        return super().run_args(isolated) + (["--cap-add", "NET_ADMIN"] if isolated else [])
-
-    async def wire(
-        self, container: str, request: SandboxRequest, *, reattached: bool = False
-    ) -> None:
-        """Route the fixed Gateway port to the Host and start an isolated sandbox sealed."""
-        routed = _sandbox_gateway(request.gateway_url) != request.gateway_url
-        commands = kata.filters(
-            await self.peers(container),
-            gateway_port=_url_port(request.gateway_url) if routed else "",
-            proxy_port=_url_port(request.proxy_url),
-            isolated=request.network.mode is not NetworkMode.OPEN,
-            reattached=reattached,
-        )
-        await _netfilter_helper(container, commands, "confine the Kata sandbox's network")
-        if not reattached:
-            await self._resolve(container)
-
-    async def sealed(self, container: str, attached: Mapping[str, object]) -> bool:
-        """Whether a sandbox found running is sealed: whether the seal's drop filter is on
-        the VM's tap."""
-        return await _shows_drop(container, kata.SEAL_PROBE)
-
-    async def seal_guest(self, client: GuestClient) -> None:
-        await kata.set_route(client, self.host_ip, present=False)
-
-    async def open(self, container: str, client: GuestClient) -> None:
-        peers = await self.peers(container)
-        await _netfilter_helper(container, kata.unseal(peers), "open egress")
-        await kata.set_route(client, self.host_ip, present=True)
-
-    async def close(self, container: str, client: GuestClient) -> None:
-        peers = await self.peers(container)
-        await _netfilter_helper(container, kata.seal(peers), "close egress")
-        await kata.set_route(client, self.host_ip, present=False)
-
-
-class _GvisorConfinement(_OnOwnBridge):
-    """A sandbox under gVisor, sealed by tc filters on its veth's egress while it is
-    isolated.
-
-    Orbit's chains in its netstack route the Gateway and refuse what the filters drop, so
-    that fails at once. The sandbox's own processes lack ``CAP_NET_ADMIN`` there unless it
-    runs a container engine; the filters outside are what binds it.
-    """
-
-    def __init__(self, networks: _Networks, network: str, host_ip: str, host_mac: str) -> None:
-        super().__init__(networks, network, host_ip, host_mac)
-        self._isolated = False
-        #: The Gateway's own port, when the fixed one is routed to it, and every port of
-        #: the Host's address an isolated sandbox reaches, as the wiring run asked.
-        self._gateway_port = ""
-        self._ports: list[str] = []
-        #: The seal a reattaching run found, until egress next changes.
-        self._found_sealed: bool | None = None
 
     async def wire(
         self, container: str, request: SandboxRequest, *, reattached: bool = False
@@ -802,17 +733,14 @@ class _GvisorConfinement(_OnOwnBridge):
             self._found_sealed = await _shows_drop(container, gvisor.SEAL_PROBE)
         return self._found_sealed
 
-    async def seal_guest(self, client: GuestClient) -> None:
-        """Nothing more: wiring sealed its netstack too."""
-
-    async def open(self, container: str, client: GuestClient) -> None:
+    async def open(self, container: str) -> None:
         self._found_sealed = None
         # The inside first, so its rules never refuse what the outside already passes.
         await self._netstack(container, sealed=False)
         unseal = gvisor.unseal(await self.peers(container))
         await _netfilter_helper(container, unseal, "open egress")
 
-    async def close(self, container: str, client: GuestClient) -> None:
+    async def close(self, container: str) -> None:
         self._found_sealed = None
         # The outside first, so the sandbox is never open while its rules say it is sealed.
         seal = gvisor.seal(await self.peers(container))
@@ -837,7 +765,7 @@ class _GvisorConfinement(_OnOwnBridge):
             )
 
 
-_Confinement = _RuncConfinement | _KataConfinement | _GvisorConfinement
+_Confinement = _RuncConfinement | _GvisorConfinement
 
 
 async def _shows_drop(container: str, probe: str) -> bool:
@@ -870,24 +798,16 @@ class Runtime:
 
     registered: str
     """The name Docker's daemon knows it by, which ``--runtime`` takes and
-    ``docker inspect`` reports as the container's. A containerd shim's name,
-    ``io.containerd.<shim>.<version>``, Docker also runs from its PATH as
-    ``containerd-shim-<shim>-<version>``."""
+    ``docker inspect`` reports as the container's."""
     grants: Mapping[ContainerFeature, Grant]
     """The container features it gives a Sandbox that asks for them, as measured (see the
     Providers README), each with what that Sandbox gets for it."""
-    gpus: bool
-    """Whether Docker's GPU injection reaches its Sandboxes."""
     confinement: type[_Confinement]
     """How its Sandboxes are kept to the Host's address while they are isolated."""
-    devices: tuple[str, ...] = ()
-    """The Host devices it needs."""
     memory_mb: Callable[[int], int] = _as_declared
     """The container memory that leaves a Sandbox's processes what its Task declared."""
-    pids_limit: Callable[[int], int] | None = _as_declared
-    """The container pids limit that leaves a Sandbox so many tasks, or None for a runtime
-    whose guest kernel in a VM keeps the Sandbox's tasks from the Host's process table and
-    which ``--pids-limit`` does not reach, as Kata's."""
+    pids_limit: Callable[[int], int] = _as_declared
+    """The container pids limit that leaves a Sandbox so many tasks."""
     hold_tasks: Callable[[GuestClient, int], Awaitable[None]] | None = None
     """For a runtime whose own kernel counts the Sandbox's tasks apart from the Host, as
     gVisor's Sentry does, what holds them to so many once guestd answers."""
@@ -908,14 +828,10 @@ class Runtime:
     banner: str = ""
     """What the kernel log of each of its Sandboxes starts with, which shows a Sandbox runs
     on it, together with Docker seeing what the Sandbox writes."""
-    guest_kernel: bool = False
-    """Whether each of its Sandboxes runs a kernel of its own in a VM, whose ``docker exec``
-    sessions outlive that VM killed from outside."""
     oom_kills: str = ""
     """For a runtime whose own kernel ends a Sandbox's processes for its memory without Docker
-    recording it, as Kata's guest and gVisor's Sentry do, the file in the Sandbox in which
-    that kernel counts them, ``oom_kill``, which a watcher there reads
-    ([memory](../memory.py))."""
+    recording it, as gVisor's Sentry does, the file in the Sandbox in which that kernel counts
+    them, ``oom_kill``, which a watcher there reads ([memory](../memory.py))."""
     oom_counter: str = ""
     """What keeps those counts, as the message of a Sandbox lost after one names it."""
     gpu_memory_flag: str = ""
@@ -939,8 +855,6 @@ class Runtime:
     @property
     def gpu_hold(self) -> GpuHold:
         """How a Sandbox of it that names ``gpu_memory_mb`` holds its GPUs."""
-        if not self.gpus:
-            return GpuHold.WHOLE
         return GpuHold.LIMIT if self.gpu_memory_flag else GpuHold.WATCHED
 
     def granted(self, features: Sequence[ContainerFeature]) -> tuple[str, Grant]:
@@ -970,37 +884,15 @@ class Runtime:
 
 
 #: Each Docker leaf's runtime, by the part of its provider id after ``docker:``. runc gives
-#: raw sockets to every container, as Docker does by default; Kata's microVM runs no seccomp
-#: filter, and ``mount`` adds ``CAP_SYS_ADMIN``. Docker's GPU injection does not reach a
-#: Kata microVM. gVisor runs a Sandbox that needs raw sockets, or that runs a container
-#: engine, under the runtime registered for it, with the engine's capabilities and its
-#: storage on volumes.
+#: raw sockets to every container, as Docker does by default. gVisor runs a Sandbox that
+#: needs raw sockets, or that runs a container engine, under the runtime registered for it,
+#: with the engine's capabilities and its storage on volumes.
 RUNTIMES: dict[str, Runtime] = {
     "runc": Runtime(
         "runc",
         {ContainerFeature.RAW_SOCKETS: Grant()},
-        gpus=True,
         confinement=_RuncConfinement,
         host_cpus=True,
-    ),
-    "kata": Runtime(
-        kata.RUNTIME,
-        {
-            ContainerFeature.PERF: Grant(),
-            ContainerFeature.BPF: Grant(),
-            ContainerFeature.IO_URING: Grant(),
-            ContainerFeature.RAW_SOCKETS: Grant(),
-            ContainerFeature.USER_NAMESPACES: Grant(),
-            ContainerFeature.MOUNT: Grant(capabilities=("SYS_ADMIN",)),
-        },
-        gpus=False,
-        confinement=_KataConfinement,
-        devices=("/dev/kvm",),
-        memory_mb=kata.memory_mb,
-        pids_limit=None,
-        guest_kernel=True,
-        oom_kills=kata.OOM_KILLS,
-        oom_counter="its cgroup",
     ),
     "gvisor": Runtime(
         gvisor.RUNTIME,
@@ -1015,7 +907,6 @@ RUNTIMES: dict[str, Runtime] = {
                 volumes=gvisor.ENGINE_STORAGE,
             ),
         },
-        gpus=True,
         confinement=_GvisorConfinement,
         memory_mb=gvisor.memory_mb,
         pids_limit=gvisor.pids_limit,
@@ -1065,8 +956,8 @@ class _Session(StdioTransport):
         self.container = container
         #: The memory its Task declares.
         self.memory_mb = memory_mb
-        #: Under a runtime whose own kernel kills in the Sandbox, Kata's guest or gVisor's
-        #: Sentry, what counts those OOM kills, which Docker does not record.
+        #: Under a runtime whose own kernel kills in the Sandbox, gVisor's Sentry, what counts
+        #: those OOM kills, which Docker does not record.
         self.watcher = watcher
         self.client = GuestClient(self)
         self._answered = False
@@ -1093,12 +984,6 @@ class _Session(StdioTransport):
         # end it causes is never taken for a death.
         self._closing = True
         await super().close()
-
-    def abandon(self) -> None:
-        """End the stream as its sandbox's death does, for a container that stopped while
-        its ``docker exec`` runs on."""
-        if self._proc is not None and self._proc.returncode is None:
-            self._proc.kill()
 
     async def explain(self, error: GuestUnreachableError) -> GuestUnreachableError:
         """A guestd that never answered failed to start, which its stderr, in ``error``,
@@ -1207,11 +1092,9 @@ class DockerSandbox(Sandbox):
         sealed: bool = False,
         watchdog: gpu_sharing.Watchdog,
         host_ports: rootless.HostPorts,
-        guest_kernel: bool = False,
+        sandbox_disk: disk.Disk,
         written: int = 0,
         mounts: tuple[volumes.Mount, ...] = (),
-        meter: storage.Meter | None = None,
-        sandbox_disk: disk.Disk | None = None,
         overlaid: bool = False,
     ) -> None:
         super().__init__(
@@ -1226,7 +1109,7 @@ class DockerSandbox(Sandbox):
         #: The container's full ID, by which the Host's cgroups name it.
         self.container_id = container_id
         #: How the sandbox is kept to the Host's address while it is sealed: an internal
-        #: network under runc, tc filters outside it under Kata and gVisor.
+        #: network under runc, tc filters outside it under gVisor.
         self.confinement = confinement
         self._client = session.client
         self._file_client = file_session.client
@@ -1239,23 +1122,18 @@ class DockerSandbox(Sandbox):
         #: The watchdog of its Provider, which watches it while it shares GPUs and this
         #: process drives it.
         self._watchdog = watchdog
-        #: What measures what it writes while it names ``storage_mb`` and this process drives
-        #: it.
-        self._storage: storage.Watch | None = None
         #: What the snapshot it booted from holds over its Task's image, in bytes, which its
         #: ``storage_mb`` counts as a disk of that size would; 0 for one of the image itself.
         self.written = written
         #: Set while it is committed as a snapshot: a commit cut short may have finished in
         #: the daemon, and destroying the Sandbox then removes the image it left.
         self._committing = False
-        #: Its volumes, and what measures what it writes, when it names ``storage_mb`` or has
-        #: volumes.
+        #: Its volumes.
         self.mounts = mounts
-        self._meter = meter
         #: The layer a snapshot exports of each volume gVisor overlays, by its path.
         self._exported: dict[str, str] = {}
-        #: Its disk of its own, under a rootful daemon, which its root and volumes share; None
-        #: where its leaf measures what it writes instead, or gVisor's overlay holds it.
+        #: Its disk of its own, which its root and volumes share: an image under a rootful
+        #: daemon, ptq's under a rootless one.
         self.disk = sandbox_disk
         #: Whether gVisor's own overlay of its root holds what it writes, under a rootless
         #: daemon: Docker sees none of it, so its snapshot exports the overlay's upper layer.
@@ -1264,35 +1142,18 @@ class DockerSandbox(Sandbox):
         #: The Host's ports of its Provider, of which it holds its own until it ends here.
         self._host_ports = host_ports
         #: The context of the phase that last ran a command in it, in which what the watchdog
-        #: and the storage watch do to it is logged, so that the episode's execution trace
-        #: records it.
+        #: does to it is logged, so that the episode's execution trace records it.
         self._context = contextvars.copy_context()
         self._sealed = sealed
         #: The loopback address guestd relays the agent to the egress proxy from, while sealed.
         self._relay: str | None = None
         self.state = SandboxState.READY
-        #: Under Kata a ``docker exec`` outlives a microVM killed from outside, as by the
-        #: Host's OOM killer, so the sessions end once the container has stopped.
-        self._stopping = asyncio.ensure_future(self._end_sessions()) if guest_kernel else None
-
-    async def _end_sessions(self) -> None:
-        while True:
-            try:
-                await _docker("wait", self.container, timeout=3600)
-                break
-            except ProviderStartError:
-                continue  # still running an hour later
-        for session in self._sessions:
-            session.abandon()
 
     async def _release(self) -> None:
         """Stop watching it and let go of the Host's ports, then end its sessions: Orbit's own
         end is no death."""
-        self._unwatch()
+        self._watchdog.unwatch(self.container_id)
         self._host_ports.release(self.container)
-        if self._stopping is not None:
-            self._stopping.cancel()
-            await asyncio.gather(self._stopping, return_exceptions=True)
         await asyncio.gather(
             self._client.close(), self._file_client.close(), return_exceptions=True
         )
@@ -1401,14 +1262,14 @@ class DockerSandbox(Sandbox):
         # Open, the account's programs go straight out again.
         await relay.stop(self._client, self.request)
         self._relay = None
-        await self.confinement.open(self.container, self._client)
+        await self.confinement.open(self.container)
         self._sealed = False
 
     async def close_egress(self) -> None:
         """Seal it again, leaving only the Gateway and the proxy on the Host's address."""
         if self.request.network.mode is NetworkMode.OPEN:
             return
-        await self.confinement.close(self.container, self._client)
+        await self.confinement.close(self.container)
         await self._start_relay()
         self._sealed = True
 
@@ -1422,60 +1283,18 @@ class DockerSandbox(Sandbox):
         )
 
     def watch(self) -> None:
-        """Have the watchdog watch what it uses of its GPUs, when it shares them, and measure
-        what it writes, when it names ``storage_mb``."""
+        """Have the watchdog watch what it uses of its GPUs, when it shares them."""
         gpu = self.allocation.gpu
         if gpu is not None and gpu.memory_mb is not None:
             self._watchdog.watch(
                 gpu_sharing.Watched(self.container_id, gpu.memory_mb, self.overran)
             )
-        if self._meter is not None:
-            # Its Task's storage_mb, against what it wrote and what the snapshot it booted
-            # from holds; its allocation records what that left it.
-            self._storage = storage.Watch(
-                self.container_id,
-                self.request.resources.storage_mb,
-                self.wrote_past,
-                measure=self._meter.written,
-                base=self.written,
-            )
-
-    def _unwatch(self) -> None:
-        self._watchdog.unwatch(self.container_id)
-        if self._storage is not None:
-            self._storage.stop()
 
     def _stop_for(self, reason: GuestUnreachableError) -> None:
         """Have every call from now on, and each that waits on it now, raise ``reason``:
         Orbit is about to stop the Sandbox."""
         for session in self._sessions:
             session.stopped = reason
-
-    async def wrote_past(self, written: int) -> None:
-        """Act on the storage watch's finding that it wrote more over its image than its
-        Task's ``storage_mb``: log so in the phase of the command that ran last, and kill it,
-        so that its next call, and one that waits on it now, raises
-        :class:`StorageExhaustedError`.
-
-        Logged before the kill, which ends the episode's command at once: the episode may
-        destroy the Sandbox before the kill returns.
-        """
-        storage_mb = self.request.resources.storage_mb
-        written_mb = -(-written >> 20)  # rounded up, so that it shows past the limit
-        writer = "it and the snapshot it booted from" if self.written else "it"
-        found = (
-            f"{writer} wrote {written_mb} MiB over its image, past the {storage_mb} MiB its "
-            "Task declares"
-        )
-        message = f"Orbit's storage watch stopped the Sandbox: {found}"
-        _log.info("%s: %s", self.container, message)
-        data = {"written_mb": written_mb, "storage_mb": storage_mb}
-        self._context.run(
-            logging.getLogger("orbit.execution").warning, message, extra={"orbit_data": data}
-        )
-        self._watchdog.unwatch(self.container_id)
-        self._stop_for(StorageExhaustedError(f"Orbit stopped the sandbox: {found}"))
-        await _docker("kill", self.container, timeout=60)
 
     async def overran(self, overrun: gpu_sharing.Overrun) -> None:
         """Act on the watchdog's finding that it uses more device memory on a GPU than it
@@ -1497,7 +1316,7 @@ class DockerSandbox(Sandbox):
             f"gpu_memory_mb of {gpu.memory_mb} MiB"
         )
         if gpu.hold is GpuHold.LIMIT:
-            self._unwatch()
+            self._watchdog.unwatch(self.container_id)
             self._stop_for(
                 GuestUnreachableError(
                     f"the sandbox itself died: Orbit's GPU memory watchdog stopped it: {found}, "
@@ -1556,21 +1375,6 @@ class DockerSandbox(Sandbox):
             roots[mount.path] = volumes.Root(uid, gid, mode)
         return roots
 
-    async def _written(self, layer: str | None) -> int | None:
-        """What it has written over its image, in bytes: what its disk holds over what it
-        held as it was laid, or what its meter counts, one made on its ``layer`` where it has
-        none; None once it is gone."""
-        if self.disk is not None:
-            return await self.disk.written_mb() << 20
-        meter = self._meter or await storage.Meter.start(
-            self.sandbox_id, self.container, layer, (), NETFILTER_IMAGE
-        )
-        try:
-            return await meter.written()
-        finally:
-            if meter is not self._meter:
-                await meter.stop()
-
     async def destroy(self) -> None:
         """Idempotent: teardown also runs on failure paths, sometimes twice."""
         if self.state is SandboxState.DESTROYED:
@@ -1594,15 +1398,12 @@ class DockerSandbox(Sandbox):
                 if code != 0 and "no such image" not in stderr.lower():
                     _log.warning("could not remove %s: %s", reference, stderr.strip())
             try:
-                if self._meter is not None:
-                    await self._meter.stop()
                 # What its snapshot keeps stays; so do the disks a snapshot or a view still uses.
                 freed = await volumes.remove(self.mounts) - {self.sandbox_id}
                 await volumes.collect(self._exported.values())
-                if self.disk is not None:
-                    await self.disk.remove()
-                    for owner in freed:
-                        await self.disk.of(owner).remove()
+                await self.disk.remove()
+                for owner in freed:
+                    await self.disk.of(owner).remove()
             except ProviderStartError as exc:
                 _log.warning("%s: %s", self.container, exc)
         finally:
@@ -1651,13 +1452,6 @@ class DockerSandbox(Sandbox):
         await relay.stop(self._client, self.request)
         self._relay = None
         await self._release()
-        # A Sandbox measured by no meter, nor held by a disk, gets one for the commit, on its
-        # layer as the daemon names it while it runs.
-        layer = (
-            await storage.layer(self.container)
-            if self._meter is None and self.disk is None and not self.overlaid
-            else None
-        )
         changes = [
             f"LABEL {RETENTION_LABEL}=snapshot",
             f'LABEL {GPU_LABEL}=""',
@@ -1665,7 +1459,6 @@ class DockerSandbox(Sandbox):
             f"LABEL {PREPARED_LABEL}={self.request.prepared_image.prepared_identity}",
         ]
         if self.overlaid:
-            assert self.disk is not None
             self._committing = True
             await self._save_root()
             # Measured while its disk's server, which ends with the container, still runs.
@@ -1677,10 +1470,7 @@ class DockerSandbox(Sandbox):
             raise ProviderStartError(f"could not stop {self.container}: {stderr.strip()}")
         if not self.overlaid:
             # What it holds over its Task's image: what it wrote, over what it booted from.
-            measured = await self._written(layer)
-            if measured is None:
-                raise ProviderStartError(f"{self.container} is gone; its disk cannot be saved")
-            written = self.written + measured
+            written = self.written + (await self.disk.written_mb() << 20)
         changes.append(f"LABEL {WRITTEN_LABEL}={written}")
         if self.mounts:
             label = await volumes.freeze(
@@ -2002,7 +1792,7 @@ class DockerProvider(Provider):
         #: Where the lock file of each Docker daemon's GPU admission is, which every user of
         #: the Host can lock.
         self.gpu_lock_dir = gpu_lock_dir
-        #: A key of :data:`RUNTIMES`: ``kata`` starts each sandbox in a microVM of its own.
+        #: A key of :data:`RUNTIMES`: ``gvisor`` starts each sandbox on a kernel of its own.
         self.runtime = runtime
         # An image's conformance cannot change while it is pinned to a digest, and the
         # check costs a container start — so a sweep of ten thousand episodes pays for it
@@ -2014,7 +1804,7 @@ class DockerProvider(Provider):
         #: Whether the daemon is rootless, where it keeps the writable layers its Sandboxes'
         #: disks are laid over, and, rootless, ptq's command and the daemon's socket.
         self._unprivileged: bool | None = None
-        self._disk_store: tuple[disk.Store | None] | None = None
+        self._disk_store: disk.Store | None = None
         self._ptq: tuple[tuple[str, ...], str] | None = None
         self._watchdog = gpu_sharing.Watchdog()
         self._host_ports = rootless.HostPorts(self._rootless_bridges)
@@ -2025,7 +1815,7 @@ class DockerProvider(Provider):
 
     async def profiles(self) -> tuple[CapabilityProfile, ...]:
         runtime = RUNTIMES[self.runtime]
-        models = await self._models() if runtime.gpus else ()
+        models = await self._models()
         profiles = []
         for features in runtime.feature_sets:
             profiles.append(
@@ -2048,14 +1838,24 @@ class DockerProvider(Provider):
 
     async def _models(self) -> tuple[GpuModel, ...]:
         """The models of the Host GPUs it may lease, read once: a Host's GPUs are a fact of
-        it, which a Run selects by. None where nvidia-smi finds no GPU. Each model's memory is
-        the most a shared Sandbox is admitted with on an empty GPU of it: its total less what
-        the driver reserves and the margin, so that selection accepts no need admission never
-        could."""
+        it, which a Run selects by. None where nvidia-smi finds no GPU, or where its runtime
+        proxies the NVIDIA driver and does not support theirs, which is logged: CPU Sandboxes
+        still run here, and GPU ones on another Provider. Each model's memory is the most a
+        shared Sandbox is admitted with on an empty GPU of it: its total less what the driver
+        reserves and the margin, so that selection accepts no need admission never could."""
         if self._gpu_models is None:
             try:
                 devices = await self._host_gpus()
             except ProviderCapabilityError:
+                devices = {}
+            if devices and (unsupported := await self._unsupported_drivers(devices)):
+                _log.warning(
+                    "%s attaches no GPU here: its runsc does not support NVIDIA driver %s, as "
+                    "`runsc %s` shows; GPU Tasks need another Provider or a driver it lists",
+                    self.id,
+                    ", ".join(unsupported),
+                    " ".join(RUNTIMES[self.runtime].drivers),
+                )
                 devices = {}
             indices = self.gpus or tuple(devices)
             self._gpu_models = tuple(
@@ -2066,6 +1866,22 @@ class DockerProvider(Provider):
                 )
             )
         return self._gpu_models
+
+    async def _unsupported_drivers(self, devices: Mapping[int, GpuDevice]) -> list[str]:
+        """The NVIDIA drivers of ``devices`` that its runtime, where it proxies the Host's
+        driver, does not list as supported; none when it cannot be asked, as when Docker does
+        not register it, which preflight reports."""
+        runtime = RUNTIMES[self.runtime]
+        if not runtime.drivers:
+            return []
+        try:
+            _, known, _ = await _docker("info", "--format", "{{json .Runtimes}}", timeout=30)
+            path = str(json.loads(known)[runtime.registered]["path"])
+            code, listed, _ = await run(path, *runtime.drivers, timeout=30)
+        except (OrbitError, OSError, LookupError, ValueError):
+            return []
+        drivers = {device.driver_version for device in devices.values()}
+        return sorted(drivers - set(listed.split())) if code == 0 else []
 
     def _most(self, device: GpuDevice) -> int | None:
         """The most a shared Sandbox is admitted with on ``device`` when nothing else uses it;
@@ -2078,25 +1894,24 @@ class DockerProvider(Provider):
     async def preflight(self, needs: Sequence[SandboxNeeds] = ()) -> SandboxCheck | None:
         """Find each registered name the Sandboxes of ``needs`` run under, every one its
         profile declares when none are given, registered with exactly the arguments the
-        runtime takes, and the leaf's devices. A runtime Orbit builds must be this engine's
-        build, and one that proxies the NVIDIA driver must support the Host's when GPUs may
-        be attached: a Sandbox needs them, or, with no needs, its profiles offer them. One
-        that limits a shared Sandbox's GPU memory must list the flag that does when a Sandbox
-        may share GPUs. What a Sandbox of it must show is returned as a check."""
+        runtime takes. A runtime Orbit builds must be this engine's build, and one that limits
+        a shared Sandbox's GPU memory must list the flag that does when a Sandbox may share
+        GPUs: one needs that, or, with no needs, its profiles offer GPUs. runc is refused
+        under a rootless daemon (:meth:`_diskless`), as a Node lends it. What a Sandbox of it
+        must show is returned as a check."""
         if shutil.which("docker") is None:
             raise ProviderStartError("docker is not installed — see `just doctor`")
         code, raw, stderr = await _docker("info", "--format", "{{json .Runtimes}}", timeout=30)
         if code != 0:
             raise ProviderStartError(f"docker daemon unreachable: {stderr.strip()}")
+        if why := await self._diskless():
+            raise ProviderCapabilityError(f"{self.id} {why}")
         await self._store()  # a rootful daemon must keep layers a disk can be laid over
         known: dict[str, dict[str, object]] = json.loads(raw)
         runtime = RUNTIMES[self.runtime]
         names = runtime.names(needs)
         for name in names:
-            shim = _SHIM.fullmatch(name)
-            if name not in known and not (
-                shim and shutil.which(f"containerd-shim-{shim[1]}-{shim[2]}")
-            ):
+            if name not in known:
                 raise ProviderStartError(
                     f"{self.id} needs the {name} runtime, which Docker does not have here; "
                     "see the Providers README"
@@ -2109,18 +1924,36 @@ class DockerProvider(Provider):
                     f"{' '.join(wanted)}, not {' '.join(given) or 'no arguments'}; see the "
                     "Providers README"
                 )
-        if missing := [device for device in runtime.devices if not Path(device).exists()]:
-            raise ProviderStartError(f"{self.id} needs {', '.join(missing)}, which is missing")
-        if runtime.build or runtime.drivers or runtime.gpu_memory_flag:
+        if runtime.build or runtime.gpu_memory_flag:
             offered = bool(await self._models()) if not needs else False
-            gpus = any(need.resources.gpus for need in needs) or offered
             shares = (
                 any(need.resources.gpus and need.resources.gpu_memory_mb for need in needs)
                 or offered
             )
             for path in sorted({str(known[name]["path"]) for name in names}):
-                await self._check_build(path, runtime, gpus=gpus, shares=shares)
+                await self._check_build(path, runtime, shares=shares)
         return self._shows_runtime if runtime.banner else None
+
+    async def unserved(
+        self, needs: SandboxNeeds, *, user: str, role: SandboxRole
+    ) -> tuple[str, ...]:
+        reasons = await super().unserved(needs, user=user, role=role)
+        with contextlib.suppress(OrbitError, OSError):  # its preflight says why Docker fails
+            if why := await self._diskless():
+                reasons += (why,)
+        return reasons
+
+    async def _diskless(self) -> str | None:
+        """Why runc serves no Sandbox under a rootless daemon, which can give it no disk of
+        its own: it mounts no disk image, and runc's root on a FUSE disk broke ``npm ci``
+        (Linux 6.12). Every Task names ``storage_mb``, so this leaf could hold none to it."""
+        if self.runtime == "runc" and await self._rootless():
+            return (
+                "gives a Sandbox no disk of its storage_mb, which every Task names, under a "
+                "rootless Docker daemon, which mounts no disk image for it: use docker:gvisor "
+                "here (see the Providers README)"
+            )
+        return None
 
     async def prepare_image(self, image: ImageRef | PreparedTaskImage) -> PreparedTaskImage:
         if image.kind is not ImageKind.CONTAINER:
@@ -2134,10 +1967,9 @@ class DockerProvider(Provider):
             )
         return prepared
 
-    async def _check_build(self, path: str, runtime: Runtime, *, gpus: bool, shares: bool) -> None:
-        """Check that the runtime Docker runs from ``path`` is Orbit's build of it, that it has
-        the flag that limits GPU memory when Sandboxes share GPUs, and, when they need GPUs,
-        that it supports the Host's NVIDIA driver."""
+    async def _check_build(self, path: str, runtime: Runtime, *, shares: bool) -> None:
+        """Check that the runtime Docker runs from ``path`` is Orbit's build of it, and that it
+        has the flag that limits GPU memory when Sandboxes share GPUs."""
         if runtime.build:
             try:
                 code, version, stderr = await run(path, "--version", timeout=30)
@@ -2159,17 +1991,6 @@ class DockerProvider(Provider):
                     f"{self.id} cannot hold a Sandbox to its gpu_memory_mb: `{path} flags` "
                     f"lists no -{runtime.gpu_memory_flag}; see the Providers README"
                 )
-        if not gpus or not runtime.drivers:
-            return
-        drivers = {device.driver_version for device in (await self._host_gpus()).values()}
-        code, listed, stderr = await run(path, *runtime.drivers, timeout=30)
-        if code != 0:
-            raise ProviderStartError(f"{path} {' '.join(runtime.drivers)} failed: {stderr.strip()}")
-        if unsupported := sorted(drivers - set(listed.split())):
-            raise ProviderCapabilityError(
-                f"{self.id} cannot attach GPUs here: {path} does not support NVIDIA driver "
-                f"{', '.join(unsupported)}"
-            )
 
     async def _shows_runtime(self, sandbox: Sandbox) -> None:
         """Check that ``sandbox`` runs on this leaf's runtime, as its kernel log says, and
@@ -2200,7 +2021,7 @@ class DockerProvider(Provider):
             )
 
     async def create(self, request: SandboxRequest) -> Sandbox:
-        await self.accepts(request)
+        await self.accepts(request)  # rootless runc's refusal among its reasons
         runtime = RUNTIMES[self.runtime]
         resources = request.resources
         candidates: tuple[str, ...] = ()
@@ -2246,38 +2067,33 @@ class DockerProvider(Provider):
         # holds, nothing where that holds it all, as on the disk the snapshot filled.
         snapshot_mb = -(-written >> 20)
         room = max(0, resources.storage_mb - snapshot_mb)
-        # A disk of its own, which its root and volumes share; none for a rootless daemon's runc
-        # Sandbox, which is measured. A rootless gVisor Sandbox's root and volumes are gVisor's
-        # own overlays, whose file stores are on its disk.
+        # A disk of its own, which its root and volumes share. A rootless daemon's gVisor
+        # Sandbox's root and volumes are gVisor's own overlays, whose file stores are on its disk.
         sandbox_disk = await self._disk(sandbox_id)
         overlaid = isinstance(sandbox_disk, disk.FuseDisk)
         engines = grant.volumes
-        if sandbox_disk is not None:
-            # A VOLUME the image declares would be an anonymous volume, which no snapshot
-            # keeps: one of the Sandbox's own instead, gVisor's overlay of what the image holds
-            # there as its candidates are, or on its disk, kept whole by a snapshot as an
-            # engine's storage is.
-            declared = await _declared_volumes(resolved_image.observed_ref)
-            if overlaid:
-                fresh = tuple(dict.fromkeys((*fresh, *declared))) if stacks is None else ()
-            else:
-                engines = tuple(dict.fromkeys((*engines, *declared)))
-            await sandbox_disk.create()
+        # A VOLUME the image declares would be an anonymous volume, which no snapshot keeps:
+        # one of the Sandbox's own instead, gVisor's overlay of what the image holds there as
+        # its candidates are, or on its disk, kept whole by a snapshot as an engine's storage
+        # is.
+        declared = await _declared_volumes(resolved_image.observed_ref)
+        if overlaid:
+            fresh = tuple(dict.fromkeys((*fresh, *declared))) if stacks is None else ()
+        else:
+            engines = tuple(dict.fromkeys((*engines, *declared)))
+        await sandbox_disk.create()
         try:
             mounts = await volumes.mount(
                 sandbox_id,
                 fresh=fresh,
                 engines=engines,
                 stacks=stacks,
-                helper=NETFILTER_IMAGE,
                 disk=sandbox_disk,
             )
         except BaseException:
-            if sandbox_disk is not None:
-                with contextlib.suppress(BaseException):
-                    await asyncio.shield(sandbox_disk.remove())
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(sandbox_disk.remove())
             raise
-        meter: storage.Meter | None = None
         # No swap: Docker's default lets a container swap as much again, as far as the Host's
         # swap reaches, so the memory a Task gets would vary from Host to Host.
         memory_limit = f"{runtime.memory_mb(resources.memory_mb)}m"
@@ -2297,13 +2113,11 @@ class DockerProvider(Provider):
             "--cpus", str(resources.cpus),
             "--memory", memory_limit,
             "--memory-swap", memory_limit,
-            # Kata ignores it: its guest's own /dev/shm already holds half the microVM.
             "--shm-size", f"{memory.shm_mb(resources.memory_mb)}m",
+            "--pids-limit", str(runtime.pids_limit(SANDBOX_PIDS_LIMIT)),
             "--runtime", registered,
             *runtime.flags,
         ]  # fmt: skip
-        if runtime.pids_limit is not None:
-            argv += ["--pids-limit", str(runtime.pids_limit(SANDBOX_PIDS_LIMIT))]
         if isinstance(sandbox_disk, disk.FuseDisk):
             overlay = [mount.path for mount in mounts if mount.overlaid]
             for annotation in gvisor.overlaid(sandbox_disk.files, overlay):
@@ -2371,10 +2185,9 @@ class DockerProvider(Provider):
                     *argv, resolved_image.observed_ref, timeout=_START_SEC
                 )
                 if code == 0:
-                    if sandbox_disk is not None:
-                        await sandbox_disk.lay(container, room)
+                    await sandbox_disk.lay(container, room)
                     code, _, stderr = await _docker("start", container, timeout=_START_SEC)
-                    if code == 0 and sandbox_disk is not None:
+                    if code == 0:
                         await sandbox_disk.started(container)
             if code != 0:
                 if resources.gpus:
@@ -2417,8 +2230,6 @@ class DockerProvider(Provider):
             client = session.client
             if runtime.hold_tasks is not None:
                 await runtime.hold_tasks(client, SANDBOX_PIDS_LIMIT)
-            if isolated:
-                await confinement.seal_guest(client)
             agent_home, has_desktop = await self._guest_contract(client)
             for mount in mounts:
                 if mount.root is not None:
@@ -2429,10 +2240,6 @@ class DockerProvider(Provider):
                     )  # fmt: skip
                     if code:
                         raise ProviderStartError(f"could not restore {mount.path}: {err.strip()}")
-            if sandbox_disk is None:
-                meter = await storage.Meter.start(
-                    sandbox_id, container, await storage.layer(container), mounts, NETFILTER_IMAGE
-                )
             await set_and_prove_elevation(client, request, agent_user)
             observed_gpu: tuple[GpuDevice, ...] = ()
             if admitted:
@@ -2446,17 +2253,15 @@ class DockerProvider(Provider):
             sessions.append(
                 await self._connect(container, agent_user, resources.memory_mb, watcher)
             )
-            free_mb = room
-            if sandbox_disk is not None:
-                total, _, free = await client.disk_usage("/")
-                _shows_disk(total >> 20, sandbox_disk)
-                if (free >> 20) < room + RESERVE_MB:
-                    raise ProviderStartError(
-                        f"the Sandbox's disk has {free >> 20} MiB free, short of "
-                        f"{room + RESERVE_MB} MiB"
-                    )
-                # What it may write, exactly: Orbit's reserve holds the rest.
-                free_mb = await client.reserve(room)
+            total, _, free = await client.disk_usage("/")
+            _shows_disk(total >> 20, sandbox_disk)
+            if (free >> 20) < room + RESERVE_MB:
+                raise ProviderStartError(
+                    f"the Sandbox's disk has {free >> 20} MiB free, short of "
+                    f"{room + RESERVE_MB} MiB"
+                )
+            # What it may write, exactly: Orbit's reserve holds the rest.
+            free_mb = await client.reserve(room)
         except BaseException:
             self._host_ports.release(container)
             await asyncio.gather(
@@ -2467,13 +2272,9 @@ class DockerProvider(Provider):
             with contextlib.suppress(BaseException):
                 await asyncio.shield(_docker("rm", "-f", "-v", container, timeout=_REMOVE_SEC))
             with contextlib.suppress(BaseException):
-                if meter is not None:
-                    await asyncio.shield(meter.stop())
-            with contextlib.suppress(BaseException):
                 await asyncio.shield(volumes.remove(mounts))
-            if sandbox_disk is not None:
-                with contextlib.suppress(BaseException):
-                    await asyncio.shield(sandbox_disk.remove())
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(sandbox_disk.remove())
             if confinement is not None:
                 with contextlib.suppress(BaseException):
                     await asyncio.shield(confinement.remove())
@@ -2517,11 +2318,9 @@ class DockerProvider(Provider):
             agent_home=agent_home,
             watchdog=self._watchdog,
             host_ports=self._host_ports,
-            guest_kernel=runtime.guest_kernel,
+            sandbox_disk=sandbox_disk,
             written=written,
             mounts=mounts,
-            meter=meter,
-            sandbox_disk=sandbox_disk,
             overlaid=overlaid,
         )
         sandbox.shown = request.shown is not None
@@ -2539,36 +2338,25 @@ class DockerProvider(Provider):
             self._unprivileged = "name=rootless" in options
         return self._unprivileged
 
-    async def _store(self) -> disk.Store | None:
+    async def _store(self) -> disk.Store:
         """Where the daemon keeps its writable layers, over which its Sandboxes get disks of
-        their own: a rootful daemon's, and a rootless one's gVisor Sandboxes'; None where a
-        rootless daemon's Sandboxes are measured instead. A daemon whose containers have no
-        writable layer of their own is refused."""
+        their own. A daemon whose containers have no writable layer of their own is
+        refused."""
         if self._disk_store is None:
             unprivileged = await self._rootless()
-            self._disk_store = (
-                None
-                if unprivileged and self.runtime != "gvisor"
-                else await disk.store(NETFILTER_IMAGE, rootless=unprivileged),
-            )
-            if unprivileged and (found := self._disk_store[0]) is not None:
+            self._disk_store = await disk.store(NETFILTER_IMAGE, rootless=unprivileged)
+            if unprivileged:
                 # ptq serves the disks' files from the daemon's volumes, which it must map.
-                check_block_map(Path(found.root) / "volumes", "the rootless daemon's data-root")
-        return self._disk_store[0]
+                check_block_map(
+                    Path(self._disk_store.root) / "volumes", "the rootless daemon's data-root"
+                )
+        return self._disk_store
 
-    async def _disk(self, owner: str, *, held: bool = False) -> disk.Disk | None:
-        """The disk the Sandbox ``owner`` has, or would have: an image under a rootful daemon,
-        a FUSE disk under a rootless one; none where it is measured instead, but one ``held``
-        already, as a rootless daemon's gVisor Sandbox's, which any of the daemon's leaves
-        removes: ``orbit sandbox destroy`` names none."""
+    async def _disk(self, owner: str) -> disk.Disk:
+        """The disk the Sandbox ``owner`` has, or would have, whichever of the daemon's leaves
+        made it: an image under a rootful daemon, a FUSE disk under a rootless one, which only
+        its gVisor Sandboxes have."""
         store = await self._store()
-        volume = f"{disk.DISK_PREFIX}{owner}"
-        if store is None and held and await self._rootless():
-            code, name, _ = await _docker("volume", "inspect", "--format", "{{.Name}}", volume)
-            if code == 0 and name.strip() == volume:
-                store = await disk.store(NETFILTER_IMAGE, rootless=True)
-        if store is None:
-            return None
         if not await self._rootless():
             return disk.Disk(owner, store, NETFILTER_IMAGE)
         if self._ptq is None:
@@ -2580,7 +2368,7 @@ class DockerProvider(Provider):
                 "context", "inspect", "--format", "{{.Endpoints.docker.Host}}", timeout=30
             )
             if code != 0 or not runsc:
-                raise ProviderStartError(
+                raise ProviderCapabilityError(
                     f"could not find the Docker daemon's runsc: {stderr.strip()}"
                 )
             # ptq ships beside runsc (images/runtimes/gvisor/README.md).
@@ -2593,10 +2381,11 @@ class DockerProvider(Provider):
         """The disk of the Sandbox ``owner``, whatever became of its container and whichever of
         the daemon's leaves made it, if it has one."""
         try:
-            own = await self._disk(owner, held=True)
+            own = await self._disk(owner)
         except ProviderCapabilityError:
-            return None  # a daemon whose layers are no overlay holds no disks
-        return own if own is not None and await own.found() else None
+            # A daemon whose layers are no overlay, or a rootless one without runsc, holds none.
+            return None
+        return own if await own.found() else None
 
     async def _rootless_bridges(self) -> rootless.Namespaces | None:
         """Where the daemon's bridges are when it is rootless and they are not in this
@@ -2938,7 +2727,6 @@ class DockerProvider(Provider):
         code, _, stderr = await _docker("rm", "-f", "-v", container, timeout=_REMOVE_SEC)
         if code != 0:
             raise ProviderStartError(f"could not destroy {handle}: {stderr.strip()}")
-        await storage.Meter(container.removeprefix("orbit-"), container).stop()
         freed = await volumes.remove(volumes.from_label(labels.get(volumes.MOUNTS_LABEL)))
         for owner in {container.removeprefix("orbit-"), *freed}:
             await self._remove_disk(owner)
@@ -3027,7 +2815,7 @@ class DockerProvider(Provider):
             await self._host_ports.hold(container, _ports_on_host(request))
             await confinement.wire(container, request, reattached=True)
             sealed = isolated and await confinement.sealed(container, attached)
-            sandbox_disk = await self._found_disk(container.removeprefix("orbit-"))
+            sandbox_disk = await self._disk(container.removeprefix("orbit-"))
             session = await self._connect(container, agent_user, memory_mb, watcher)
             agent_home, _ = await self._guest_contract(session.client)
             file_session = await self._connect(container, agent_user, memory_mb, watcher)
@@ -3053,13 +2841,9 @@ class DockerProvider(Provider):
             sealed=sealed,
             watchdog=self._watchdog,
             host_ports=self._host_ports,
-            guest_kernel=runtime.guest_kernel,
+            sandbox_disk=sandbox_disk,
             written=int(labels.get(WRITTEN_LABEL) or 0),
             mounts=volumes.from_label(labels.get(volumes.MOUNTS_LABEL)),
-            meter=storage.Meter(container.removeprefix("orbit-"), container)
-            if sandbox_disk is None
-            else None,
-            sandbox_disk=sandbox_disk,
             overlaid=isinstance(sandbox_disk, disk.FuseDisk),
         )
         sandbox.shown = labels.get(SHOWN_LABEL) == "true"

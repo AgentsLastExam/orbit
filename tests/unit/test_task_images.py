@@ -954,7 +954,7 @@ async def test_a_verifier_on_another_provider_runs_the_image_its_solver_ran(
         dockerfile=None,
     )
     task = _classified(load_tasks(repository / "tasks/demo")[0], ImageKind.CONTAINER)
-    task.provider, task.verifier_provider = "docker:kata", "docker:runc"
+    task.provider, task.verifier_provider = "firecracker", "docker:runc"
     task.prepared_image = _prepared(ImageKind.CONTAINER, "external-ref")
     runc = _Provider(ImageKind.CONTAINER)
     checked = await prepare_verifier_image_result(task, runc)  # type: ignore[arg-type]
@@ -1095,15 +1095,15 @@ async def test_an_image_is_prepared_once_for_each_provider_that_runs_it(
     }
     registry = _Registry()
     registry.settings = RunConfig.model_validate(
-        {"sandbox": {"providers": ["docker:runc", "docker:kata"]}}
+        {"sandbox": {"providers": ["docker:runc", "firecracker"]}}
     )
-    kata = _Provider(ImageKind.CONTAINER, frozenset({ContainerFeature.PERF}))
-    registry._instances["docker:kata"] = kata  # type: ignore[assignment]
+    firecracker = _Provider(ImageKind.CONTAINER, frozenset({ContainerFeature.PERF}))
+    registry._instances["firecracker"] = firecracker  # type: ignore[assignment]
     await _prepare_images(list(tasks.values()), registry)  # type: ignore[arg-type]
     plain, perf, checked = tasks["plain"], tasks["perf"], tasks["checked"]
-    assert (checked.provider, checked.verifier_provider) == ("docker:kata", "docker:runc")
+    assert (checked.provider, checked.verifier_provider) == ("firecracker", "docker:runc")
     reference = ImageRef(kind="container", reference="ghcr.io/acme/tool:1")
-    assert kata.inputs == [reference]
+    assert firecracker.inputs == [reference]
     assert checked.prepared_image is perf.prepared_image
     assert plain.prepared_image is not perf.prepared_image
     # The verifier runs the very image its solver runs, which its own Provider checks.

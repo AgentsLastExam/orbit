@@ -1,9 +1,8 @@
 """tc filters in a Docker sandbox's network namespace, as the network helper applies them.
 
-A runtime that keeps its sandbox's packets from the namespace's netfilter, Kata's microVM or
-gVisor's netstack, is confined by tc filters on the devices its frames cross instead. Each
-filter is a device, a hook (``ingress`` or ``egress``), a preference, lower running first,
-and what it matches and does.
+gVisor's netstack keeps a sandbox's packets from the namespace's netfilter, so the sandbox is
+confined by tc filters on the device its frames cross instead. Each filter is a device, a hook
+(``ingress`` or ``egress``), a preference, lower running first, and what it matches and does.
 """
 
 from __future__ import annotations
@@ -23,8 +22,8 @@ DROP_ALL = "protocol all flower action drop"
 @dataclass(frozen=True)
 class Peers:
     """A sandbox's addresses on its network, and the Host's there, which the filters that
-    pass frames between the sandbox and the Host match exactly: root in a sandbox that can
-    write any frame, a VM's or one with raw sockets, gets nothing else past them."""
+    pass frames between the sandbox and the Host match exactly: root in a sandbox with raw
+    sockets gets nothing else past them."""
 
     host_ip: str
     host_mac: str
@@ -32,7 +31,7 @@ class Peers:
     from."""
     ip: str
     mac: str
-    """The sandbox's, which Docker gave its veth and a Kata VM's guest takes (measured)."""
+    """The sandbox's, which Docker gave its veth."""
 
     @property
     def to_host(self) -> str:
@@ -43,17 +42,6 @@ class Peers:
     def arp(self) -> str:
         """The flower keys of the sandbox's own ARP for the Host's address."""
         return f"src_mac {self.mac} arp_sip {self.ip} arp_sha {self.mac} arp_tip {self.host_ip}"
-
-    @property
-    def from_host(self) -> str:
-        """The flower keys of an IP frame the Host sends the sandbox."""
-        return f"src_mac {self.host_mac} dst_mac {self.mac} src_ip {self.host_ip}"
-
-    @property
-    def host_arp(self) -> str:
-        """The flower keys of the Host's own ARP, whatever it is to: its requests are
-        broadcast."""
-        return f"src_mac {self.host_mac} arp_sip {self.host_ip} arp_sha {self.host_mac}"
 
 
 def replace(filters: Iterable[Filter]) -> list[str]:

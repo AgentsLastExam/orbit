@@ -64,7 +64,7 @@ def test_a_run_names_its_providers_in_order_by_their_ids() -> None:
     refused = {
         "names no Provider": [],
         "names qemu more than once": ["qemu", "docker:runc", "qemu"],
-        "docker:kata": ["docker:runsc"],
+        "docker:gvisor": ["docker:runsc"],
     }
     for reason, providers in refused.items():
         with pytest.raises(ValidationError, match=reason):
@@ -79,17 +79,22 @@ def test_a_run_names_its_providers_in_order_by_their_ids() -> None:
         with pytest.raises(ValidationError):
             RunConfig.model_validate(removed)
     # An override replaces the whole list, in its own order.
-    overridden = load_run_config(overrides=['sandbox.providers=["docker:kata", "qemu"]'])
-    assert overridden.sandbox.providers == ("docker:kata", "qemu")
+    overridden = load_run_config(overrides=['sandbox.providers=["docker:gvisor", "qemu"]'])
+    assert overridden.sandbox.providers == ("docker:gvisor", "qemu")
 
 
 def test_the_registry_builds_each_provider_by_its_id_when_first_asked() -> None:
-    registry = ProviderRegistry(_settings("docker:kata", "docker:runc", docker={"gpus": [1]}))
+    registry = ProviderRegistry(_settings("docker:gvisor", "docker:runc", docker={"gpus": [1]}))
     assert registry._instances == {}
-    kata = registry.get("docker:kata")
-    assert isinstance(kata, DockerProvider)
-    assert (kata.id, kata.name, kata.runtime, kata.gpus) == ("docker:kata", "docker", "kata", (1,))
-    assert registry.get("docker:kata") is kata
+    gvisor = registry.get("docker:gvisor")
+    assert isinstance(gvisor, DockerProvider)
+    assert (gvisor.id, gvisor.name, gvisor.runtime, gvisor.gpus) == (
+        "docker:gvisor",
+        "docker",
+        "gvisor",
+        (1,),
+    )
+    assert registry.get("docker:gvisor") is gvisor
     # One the list does not name, as a Sandbox it kept is reached through it.
     assert isinstance(registry.get("qemu"), QemuProvider)
     with pytest.raises(ProviderCapabilityError, match="names no leaf"):
@@ -129,17 +134,17 @@ async def test_each_sandbox_goes_to_the_first_provider_that_serves_it(tmp_path: 
         dockerfile=None,
     )
     tasks = [plain, perf, checked, machine, mac]
-    await ProviderRegistry(_settings("docker:runc", "docker:kata", "qemu", "orchard")).select(tasks)
+    await ProviderRegistry(_settings("docker:runc", "firecracker", "qemu", "orchard")).select(tasks)
     assert [(task.provider, task.verifier_provider) for task in tasks] == [
         ("docker:runc", None),
-        ("docker:kata", None),
-        ("docker:kata", "docker:runc"),
+        ("firecracker", None),
+        ("firecracker", "docker:runc"),
         ("qemu", None),
         ("orchard", None),
     ]
     # Of two that serve a Sandbox, the one named first takes it, whatever either's load.
-    await ProviderRegistry(_settings("docker:kata", "docker:runc")).select([plain])
-    assert plain.provider == "docker:kata"
+    await ProviderRegistry(_settings("firecracker", "docker:runc")).select([plain])
+    assert plain.provider == "firecracker"
 
 
 @pytest.mark.asyncio
@@ -223,17 +228,34 @@ async def test_a_run_any_sandbox_of_which_no_provider_serves_is_refused_whole(
 async def test_a_sandbox_that_names_storage_mb_goes_to_a_leaf_that_holds_it_to_that(
     tmp_path: Path,
 ) -> None:
-    """Every Docker leaf measures what a Sandbox writes, into its volumes too, a container
-    engine's storage among them."""
+    """Every Docker leaf gives a Sandbox a disk of its storage_mb, which its volumes share, a
+    container engine's storage among them."""
     sized = _task(tmp_path / "sized", {"environment": {"storage_mb": 4096}})
-    leaves = ("docker:runc", "docker:kata", "docker:gvisor")
-    for leaf in leaves:
+    for leaf in ("docker:runc", "docker:gvisor"):
         assert await ProviderRegistry(_settings(leaf, "firecracker")).select([sized]) == ()
         assert sized.provider == leaf
     engine = {"storage_mb": 4096, "memory_mb": 4096, "container_features": ["nested_containers"]}
     nested = _task(tmp_path / "nested", {"environment": engine})
     await ProviderRegistry(_settings("docker:gvisor", "daytona")).select([nested])
     assert nested.provider == "docker:gvisor"
+
+
+@pytest.mark.asyncio
+async def test_under_a_rootless_daemon_runc_passes_its_sandboxes_to_the_next_leaf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rootless daemon gives runc no disk, so selection, before any image is prepared,
+    passes a Run's Sandboxes from docker:runc to docker:gvisor listed after it."""
+
+    async def rootless(_provider: DockerProvider) -> bool:
+        return True
+
+    monkeypatch.setattr(DockerProvider, "_rootless", rootless)
+    task = _task(tmp_path / "plain")
+    assert await ProviderRegistry(_settings("docker:runc", "docker:gvisor")).select([task]) == ()
+    assert task.provider == "docker:gvisor"
+    with pytest.raises(ProviderCapabilityError, match="docker:runc: gives a Sandbox no disk"):
+        await ProviderRegistry(_settings("docker:runc")).select([task])
 
 
 @pytest.mark.asyncio
@@ -374,21 +396,21 @@ async def test_each_selected_leaf_is_checked_once_for_each_set_of_features_asked
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runc = _Leaf("docker:runc", "raw_sockets")
-    kata = _Leaf("docker:kata", "perf", "mount", "raw_sockets")
+    firecracker = _Leaf("firecracker", "perf", "mount", "raw_sockets")
     fleet = _Leaf("fleet", "perf")
     registry = ProviderRegistry(
-        _settings("docker:runc", "docker:kata", "fleet", fleet={"url": "http://control.invalid"})
+        _settings("docker:runc", "firecracker", "fleet", fleet={"url": "http://control.invalid"})
     )
-    registry._instances.update({leaf.id: leaf for leaf in (runc, kata, fleet)})
+    registry._instances.update({leaf.id: leaf for leaf in (runc, firecracker, fleet)})
     tasks = [
         _selected(_task(tmp_path / "plain"), "docker:runc"),
         _selected(
             _task(tmp_path / "perf", {"environment": {"container_features": ["perf"], "gpus": 1}}),
-            "docker:kata",
+            "firecracker",
         ),
         _selected(
             _task(tmp_path / "again", {"environment": {"container_features": ["perf"]}}),
-            "docker:kata",
+            "firecracker",
         ),
         _selected(
             _task(
@@ -398,7 +420,7 @@ async def test_each_selected_leaf_is_checked_once_for_each_set_of_features_asked
                     "verifier": {"environment_mode": "separate", "environment": {"cpus": 1}},
                 },
             ),
-            "docker:kata",
+            "firecracker",
             "docker:runc",
         ),
         # A scheduler's leaves are on machines it manages.
@@ -416,11 +438,11 @@ async def test_each_selected_leaf_is_checked_once_for_each_set_of_features_asked
     await registry.preflight(tasks)
     await registry.preflight(tasks)
 
-    assert [len(leaf.preflights) for leaf in (runc, kata, fleet)] == [1, 1, 0]
+    assert [len(leaf.preflights) for leaf in (runc, firecracker, fleet)] == [1, 1, 0]
     # Each with the needs of the Sandboxes it was selected for.
     ((plain, verifier),) = runc.preflights
     assert (plain.resources.container_features, verifier.network_mode) == ((), NetworkMode.OPEN)
-    assert [need.resources.container_features for need in kata.preflights[0]] == [
+    assert [need.resources.container_features for need in firecracker.preflights[0]] == [
         (ContainerFeature.PERF,),
         (ContainerFeature.PERF,),
         (ContainerFeature.MOUNT, ContainerFeature.PERF),
@@ -436,7 +458,7 @@ async def test_each_selected_leaf_is_checked_once_for_each_set_of_features_asked
     assert perf.role is SandboxRole.SHARED
     assert perf.network.mode is NetworkMode.BLOCK
     assert perf.resources.gpus == 0
-    assert kata.destroyed == [sandbox.sandbox_id for sandbox in kata.sandboxes]
+    assert firecracker.destroyed == [sandbox.sandbox_id for sandbox in firecracker.sandboxes]
 
 
 @pytest.mark.asyncio
@@ -447,12 +469,12 @@ async def test_feature_probe_keeps_gpus_when_the_leaf_requires_them(
         def refusals(self, needs, *, user, role):
             return () if needs.resources.gpus else ("this partition requires a GPU",)
 
-    leaf = GpuOnlyLeaf("docker:kata", "mount")
+    leaf = GpuOnlyLeaf("firecracker", "mount")
     registry = ProviderRegistry(_settings("docker:runc"))
-    registry._instances["docker:kata"] = leaf
+    registry._instances["firecracker"] = leaf
     task = _selected(
         _task(tmp_path / "gpu", {"environment": {"gpus": 2, "container_features": ["mount"]}}),
-        "docker:kata",
+        "firecracker",
     )
 
     async def probe(sandbox, features):
@@ -599,9 +621,9 @@ async def test_needs_whose_check_or_probe_failed_are_preflighted_again(
 async def test_a_feature_a_leaf_lacks_on_this_host_refuses_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    kata = _Leaf("docker:kata", "perf", "mount")
-    registry = ProviderRegistry(_settings("docker:kata"))
-    registry._instances[kata.id] = kata
+    firecracker = _Leaf("firecracker", "perf", "mount")
+    registry = ProviderRegistry(_settings("firecracker"))
+    registry._instances[firecracker.id] = firecracker
     task = _task(tmp_path / "perf", {"environment": {"container_features": ["perf", "mount"]}})
 
     async def probe(_sandbox: Sandbox, _features: object) -> dict[ContainerFeature, str]:
@@ -609,12 +631,12 @@ async def test_a_feature_a_leaf_lacks_on_this_host_refuses_the_run(
 
     monkeypatch.setattr("orbit.run.providers.missing_features", probe)
     with pytest.raises(ProviderCapabilityError) as refused:
-        await registry.preflight([_selected(task, "docker:kata")])
+        await registry.preflight([_selected(task, "firecracker")])
     assert str(refused.value) == (
         "on this Host, a Sandbox of each leaf below lacks container features its Tasks need:\n"
-        "  docker:kata: perf (perf_event_open EACCES)"
+        "  firecracker: perf (perf_event_open EACCES)"
     )
-    assert kata.destroyed == [kata.sandboxes[0].sandbox_id]
+    assert firecracker.destroyed == [firecracker.sandboxes[0].sandbox_id]
 
 
 def test_orbit_run_refuses_to_start_when_a_leaf_lacks_a_feature_here(
@@ -622,7 +644,7 @@ def test_orbit_run_refuses_to_start_when_a_leaf_lacks_a_feature_here(
 ) -> None:
     folder = scaffold_task(tmp_path / "perf")
     edit_task_config(folder, {"environment": {"container_features": ["perf"]}})
-    kata = _Leaf("docker:kata", "perf")
+    firecracker = _Leaf("firecracker", "perf")
     image = _request(ImageKind.CONTAINER).prepared_image
 
     async def prepare(task: ManifestTask, _provider: object) -> ImagePreparationResult:
@@ -636,18 +658,18 @@ def test_orbit_run_refuses_to_start_when_a_leaf_lacks_a_feature_here(
     async def episode(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("an episode started")
 
-    monkeypatch.setattr("orbit.run.providers.leaf", lambda _id, **settings: kata)
+    monkeypatch.setattr("orbit.run.providers.leaf", lambda _id, **settings: firecracker)
     monkeypatch.setattr("orbit.run.cli.tasks.prepare_task_image_result", prepare)
     monkeypatch.setattr("orbit.run.providers.missing_features", lacking)
     monkeypatch.setattr("orbit.run.cli.tasks.run_episode", episode)
     result = CliRunner().invoke(
         app,
-        ["run", str(folder), "--agent", "oracle", "--set", 'sandbox.providers=["docker:kata"]'],
+        ["run", str(folder), "--agent", "oracle", "--set", 'sandbox.providers=["firecracker"]'],
     )
     assert result.exit_code == 3, result.output
-    assert "docker:kata: perf (perf_event_open EACCES)" in result.output
-    assert len(kata.preflights) == 1
-    assert kata.destroyed == [kata.sandboxes[0].sandbox_id]
+    assert "firecracker: perf (perf_event_open EACCES)" in result.output
+    assert len(firecracker.preflights) == 1
+    assert firecracker.destroyed == [firecracker.sandboxes[0].sandbox_id]
 
 
 @pytest.mark.asyncio
@@ -754,12 +776,12 @@ class _Provider:
 @pytest.mark.asyncio
 async def test_a_lease_takes_each_sandbox_from_the_provider_selected_for_its_role() -> None:
     """The selection routes a request, not its image's kind: both are containers here."""
-    kata, runc = _Provider("docker"), _Provider("qemu")
-    registry = SimpleNamespace(get={"docker:kata": kata, "docker:runc": runc}.__getitem__)
+    firecracker, runc = _Provider("docker"), _Provider("qemu")
+    registry = SimpleNamespace(get={"firecracker": firecracker, "docker:runc": runc}.__getitem__)
     lease = _Lease(
         registry,  # type: ignore[arg-type]
         SandboxRetentionConfig(),
-        solver="docker:kata",
+        solver="firecracker",
         verifier="docker:runc",
     )
 
@@ -768,7 +790,7 @@ async def test_a_lease_takes_each_sandbox_from_the_provider_selected_for_its_rol
     await lease.release(solver)  # type: ignore[arg-type]
     await lease.release(verifier)  # type: ignore[arg-type]
 
-    assert [request.role for request in kata.requests] == [SandboxRole.SOLVER]
+    assert [request.role for request in firecracker.requests] == [SandboxRole.SOLVER]
     assert [request.role for request in runc.requests] == [SandboxRole.VERIFIER]
     assert {outcome.provider for outcome in lease.outcomes} == {"docker", "qemu"}
 

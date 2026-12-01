@@ -267,7 +267,7 @@ class TestRunLock:
         existing = make_lock()
         assert existing.resources is not None
         solver = existing.resources.effective.model_copy(
-            update={"provider": "fleet", "leaf": "docker:kata", "node": "gpu-1/docker:kata"}
+            update={"provider": "fleet", "leaf": "docker:gvisor", "node": "gpu-1/docker:gvisor"}
         )
         verifier = solver.model_copy(
             update={"provider": "docker:runc", "leaf": "docker:runc", "node": None}
@@ -316,8 +316,8 @@ class TestRunLock:
         effective = restored.resources.effective
         assert (effective.provider, effective.leaf, effective.node) == (
             "fleet",
-            "docker:kata",
-            "gpu-1/docker:kata",
+            "docker:gvisor",
+            "gpu-1/docker:gvisor",
         )
         checked = restored.verification.resources.effective
         assert (checked.provider, checked.leaf) == ("docker:runc", "docker:runc")

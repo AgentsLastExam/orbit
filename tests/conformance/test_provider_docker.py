@@ -4,22 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 import time
-from typing import Literal
 
 import pytest
-from tests.support import CONTAINER_BASE, skip_without_gvisor, skip_without_kata
+from tests.support import CONTAINER_BASE, docker_leaf, rootless_docker, skip_without_gvisor
 
-from orbit.core.errors import GuestUnreachableError, MemoryExhaustedError
+from orbit.core.errors import GuestUnreachableError, MemoryExhaustedError, ProviderCapabilityError
 from orbit.core.sandbox import SANDBOX_GATEWAY_PORT, Identity, ImageRef, SandboxRequest
 from orbit.core.taskspec import ContainerFeature, NetworkMode, NetworkPolicy, Resources
 from orbit.core.testkit import NESTED_CHECKS, ProviderConformance
 from orbit.run import guestd
 from orbit.run.framework import framework_identity
-from orbit.run.providers import missing_features, storage
-from orbit.run.providers.docker import gvisor, kata
+from orbit.run.providers import missing_features
+from orbit.run.providers.docker import gvisor
 from orbit.run.providers.docker.provider import (
     DockerProvider,
     DockerSandbox,
@@ -54,22 +52,10 @@ class TestDockerProvider(ProviderConformance):
     #: The base carries no framework; the Provider adds it.
     framework = framework_identity(user="user", vm=False)
     missing_features = staticmethod(missing_features)
-    #: A measurement after the write, and its kill, on a loaded Host.
-    storage_sec = storage.MIN_SEC + 15
-
-
-@pytest.mark.needs_kvm
-class TestDockerKataProvider(TestDockerProvider):
-    """The same suite with every sandbox in a Kata microVM, whose network the Provider
-    confines with tc filters rather than an internal bridge."""
-
-    provider = DockerProvider(runtime="kata")
-    #: The microVM's tasks are its kernel's, which ``--pids-limit`` does not reach.
-    pids_limit = None
 
     @pytest.fixture(autouse=True)
-    def _kata(self) -> None:
-        skip_without_kata()
+    def _leaf(self) -> None:
+        docker_leaf(self.provider.runtime)
 
 
 class TestDockerGvisorProvider(TestDockerProvider):
@@ -80,9 +66,26 @@ class TestDockerGvisorProvider(TestDockerProvider):
 
     provider = DockerProvider(runtime="gvisor")
 
-    @pytest.fixture(autouse=True)
-    def _gvisor(self) -> None:
-        skip_without_gvisor()
+
+@pytest.mark.asyncio
+async def test_runc_under_a_rootless_daemon_refuses_every_sandbox_for_want_of_a_disk() -> None:
+    """A rootless daemon mounts no disk for a runc Sandbox, which every Task's storage_mb
+    needs: runc's preflight and its Sandboxes are refused, naming docker:gvisor."""
+    if not rootless_docker():
+        pytest.skip("a rootful daemon gives runc a disk")
+    provider = DockerProvider()
+    with pytest.raises(ProviderCapabilityError, match=r"rootless.*docker:gvisor"):
+        await provider.preflight()
+    request = SandboxRequest(
+        episode_id="runc-rootless",
+        prepared_image=await provider.prepare_image(
+            ImageRef(kind="container", reference=CONTAINER_BASE)
+        ),
+        resources=Resources(cpus=1, memory_mb=512),
+        network=NetworkPolicy(mode=NetworkMode.BLOCK),
+    )
+    with pytest.raises(ProviderCapabilityError, match=r"rootless.*docker:gvisor"):
+        await provider.create(request)
 
 
 #: Allocates and touches memory 8 MiB at a time until the kernel kills it, printing the
@@ -150,76 +153,6 @@ async def _most_memory_mb(
         return int(result.stdout.split()[-1]), sandbox.allocation.runtime, kernel.stdout.strip()
 
 
-@pytest.mark.needs_kvm
-@pytest.mark.asyncio
-async def test_a_kata_sandbox_is_a_vm_whose_processes_get_the_declared_memory() -> None:
-    """The guest kernel's own memory is added to the VM, not taken from the Task's: a
-    process holds at least as much as on runc, with the same image and its desktop."""
-    skip_without_kata()
-    runc, recorded, host_kernel = await _most_memory_mb(DockerProvider())
-    in_vm, kata_recorded, kernel = await _most_memory_mb(DockerProvider(runtime="kata"))
-    assert (recorded, kata_recorded) == ("runc", kata.RUNTIME)
-    assert kernel != host_kernel == os.uname().release, "the Kata sandbox shares the Host's kernel"
-    # The guest kernel's work for the desktop is not charged to the container in a VM, so
-    # Kata leaves somewhat more: 312-320 MiB against 240-288 MiB on runc when measured.
-    assert runc - 32 <= in_vm <= runc + 160, f"runc held {runc} MiB, Kata {in_vm} MiB"
-
-
-@pytest.mark.needs_kvm
-@pytest.mark.asyncio
-async def test_a_kata_sandbox_can_mount_only_when_it_asked_to() -> None:
-    """Kata grants ``mount`` with a capability, which a Sandbox that did not ask lacks."""
-    skip_without_kata()
-    provider = DockerProvider(runtime="kata")
-    request = SandboxRequest(
-        episode_id="kata-unmounted",
-        prepared_image=await provider.prepare_image(
-            ImageRef(kind="container", reference=CONTAINER_BASE)
-        ),
-        resources=Resources(cpus=1, memory_mb=512),
-        network=NetworkPolicy(mode=NetworkMode.BLOCK),
-    )
-    async with await provider.create(request) as sandbox:
-        missing = await missing_features(sandbox, {ContainerFeature.MOUNT})
-    assert set(missing) == {ContainerFeature.MOUNT}, missing
-    asked = request.model_copy(
-        update={
-            "episode_id": "kata-mounted",
-            "resources": Resources(
-                cpus=1, memory_mb=512, container_features=(ContainerFeature.MOUNT,)
-            ),
-        }
-    )
-    async with await provider.create(asked) as sandbox:
-        assert await missing_features(sandbox, {ContainerFeature.MOUNT}) == {}
-
-
-@pytest.mark.needs_kvm
-@pytest.mark.asyncio
-async def test_a_kata_sandbox_resolves_names_while_open_and_fails_at_once_while_sealed() -> None:
-    """On its own network the guest resolves through the Host's upstream servers, which
-    Docker's embedded DNS server would keep out of its reach; sealed, a lookup fails at
-    once, as on runc, rather than after a timeout."""
-    skip_without_kata()
-    provider = DockerProvider(runtime="kata")
-    request = SandboxRequest(
-        episode_id="kata-names",
-        prepared_image=await provider.prepare_image(
-            ImageRef(kind="container", reference=CONTAINER_BASE)
-        ),
-        resources=Resources(cpus=1, memory_mb=512),
-        network=NetworkPolicy(mode=NetworkMode.BLOCK),
-    )
-    async with await provider.create(request) as sandbox:
-        await sandbox.open_egress()
-        lookup = await sandbox.exec(["getent", "hosts", "example.com"], identity=Identity.AGENT)
-        assert lookup.ok, "an open sandbox resolves no name"
-        await sandbox.close_egress()
-        started = time.monotonic()
-        lookup = await sandbox.exec(["getent", "hosts", "example.com"], identity=Identity.AGENT)
-        assert lookup.exit_code != 0 and time.monotonic() - started < 10
-
-
 async def _plain_request(
     provider: DockerProvider, episode: str, *features: ContainerFeature
 ) -> SandboxRequest:
@@ -245,27 +178,20 @@ print(json.dumps([int(nproc), os.cpu_count(), multiprocessing.cpu_count(), onlin
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "runtime", ["runc", "gvisor", pytest.param("kata", marks=pytest.mark.needs_kvm)]
-)
+@pytest.mark.parametrize("runtime", ["runc", "gvisor"])
 async def test_a_sandbox_counts_the_cpus_it_was_given(runtime: str) -> None:
     """The agent and the framework alike get the variables, and under runc, whose quota
     leaves the Host's online CPUs, the Provider's list; gVisor's kernel lists the quota's
-    CPUs, and a Kata VM, a vCPU more, its own."""
-    if runtime == "gvisor":
-        skip_without_gvisor()
-    elif runtime == "kata":
-        skip_without_kata()
-    provider = DockerProvider(runtime=runtime)
+    CPUs."""
+    provider = docker_leaf(runtime)
     request = (await _plain_request(provider, f"cpus-{runtime}")).model_copy(
         update={"resources": Resources(cpus=3, memory_mb=512)}
     )
-    listed = [3, 3, "0-2"] if runtime != "kata" else [4, 4, "0-3"]
     async with await provider.create(request) as sandbox:
         for identity in Identity:
             counted = await sandbox.exec(["python3", "-c", _COUNTS], identity=identity)
             assert counted.ok, counted.stderr
-            assert json.loads(counted.stdout) == [3, *listed, "3"], identity
+            assert json.loads(counted.stdout) == [3, 3, 3, "0-2", "3"], identity
 
 
 @pytest.mark.asyncio
@@ -277,7 +203,7 @@ async def test_processes_in_a_gvisor_sandbox_get_the_declared_memory(memory_mb: 
     to run."""
     skip_without_gvisor()
     runc, recorded, host_kernel = await _most_memory_mb(
-        DockerProvider(), quiet=True, memory_mb=memory_mb
+        docker_leaf(), quiet=True, memory_mb=memory_mb
     )
     on_gvisor, gvisor_recorded, kernel = await _most_memory_mb(
         DockerProvider(runtime="gvisor"), quiet=True, memory_mb=memory_mb
@@ -436,54 +362,21 @@ async def test_a_sealed_gvisor_sandbox_with_raw_sockets_forges_nothing_past_its_
         assert passed <= 2 and dropped >= 10, (passed, dropped)
 
 
-@pytest.mark.needs_kvm
 @pytest.mark.asyncio
-async def test_root_in_a_sealed_kata_vm_forges_nothing_past_its_seal() -> None:
-    """Root in the VM writes any frame: one from another address to the Gateway's port, one
-    to another MAC and an ARP reply claiming another address are dropped at the seal, while
-    the sandbox's own frames still pass."""
-    skip_without_kata()
-    provider = DockerProvider(runtime="kata")
-    request = (await _plain_request(provider, "kata-forge")).model_copy(
-        update={"gateway_url": "http://127.0.0.1:41999"}
-    )
-    async with await provider.create(request) as sandbox:
-        peers = await sandbox.confinement.peers(sandbox.container)
-        host, ip, mac = peers.host_ip, peers.ip, peers.mac
-        port = str(SANDBOX_GATEWAY_PORT)
-        forgeries = [
-            ("frame", peers.host_mac, mac, "172.17.255.250", host, port),
-            ("frame", "02:42:ac:11:00:fe", mac, ip, host, port),
-            ("arp", "ff:ff:ff:ff:ff:ff", mac, "172.17.0.254", host),
-        ]
-        for forgery in forgeries:
-            passed, dropped = await _forged_past(sandbox, kata.TAP, "ingress", *forgery)
-            assert passed <= 2 and dropped >= 10, (forgery, passed, dropped)
-        before = await _acted(sandbox.container, kata.TAP, "ingress")
-        await sandbox.exec(["python3", "-c", _DIAL], identity=Identity.AGENT)
-        after = await _acted(sandbox.container, kata.TAP, "ingress")
-        assert after.get(10, 0) > before.get(10, 0), "the sandbox's own frames no longer pass"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("runtime", [pytest.param("kata", marks=pytest.mark.needs_kvm), "gvisor"])
-async def test_a_sealed_sandbox_gets_nothing_a_neighbour_forges_as_the_host(
-    runtime: Literal["kata", "gvisor"],
-) -> None:
-    """A Kata or gVisor sandbox boots on a network of its own, so a container with raw
-    sockets on Docker's default bridge cannot reach its segment: a TCP SYN it writes as the
-    Host, from its own MAC or the Host's, to the sandbox's MAC or through the Host, and an
-    ARP reply that claims the Host's address never arrive, while the Host's own frames still
-    do. Counted by tc filters on the sandbox's veth, whose ingress sees every frame that
-    arrives there, whether or not netstack has read it."""
-    (skip_without_kata if runtime == "kata" else skip_without_gvisor)()
+async def test_a_sealed_gvisor_sandbox_gets_nothing_a_neighbour_forges_as_the_host() -> None:
+    """A gVisor sandbox boots on a network of its own, so a container with raw sockets on
+    Docker's default bridge cannot reach its segment: a TCP SYN it writes as the Host, from
+    its own MAC or the Host's, to the sandbox's MAC or through the Host, and an ARP reply that
+    claims the Host's address never arrive, while the Host's own frames still do. Counted by
+    tc filters on the sandbox's veth, whose ingress sees every frame that arrives there,
+    whether or not netstack has read it."""
+    provider = docker_leaf("gvisor")
     server = await asyncio.start_server(lambda _, writer: writer.close(), "0.0.0.0", 0)
     port = server.sockets[0].getsockname()[1]
-    provider = DockerProvider(runtime=runtime)
-    request = (await _plain_request(provider, f"{runtime}-from-host")).model_copy(
+    request = (await _plain_request(provider, "gvisor-from-host")).model_copy(
         update={"gateway_url": f"http://127.0.0.1:{port}"}
     )
-    forger = f"orbit-{runtime}-host-forger"
+    forger = "orbit-gvisor-host-forger"
     await _docker("rm", "-f", forger)
     code, _, stderr = await _docker(
         "run", "-d", "--name", forger, "--runtime", "runc", "--cap-add", "NET_RAW",
@@ -739,7 +632,7 @@ time.sleep(600)
 async def test_a_runc_sandbox_whose_processes_take_its_memory_dies_of_it() -> None:
     """The OOM killer ends its processes, largest first, up to the container's main process,
     and the sandbox goes. Docker records the kills."""
-    provider = DockerProvider()
+    provider = docker_leaf()
     async with await provider.create(await _plain_request(provider, "many-runc")) as sandbox:
         with pytest.raises(MemoryExhaustedError) as lost:
             await sandbox.exec(["python3", "-c", _MANY], identity=Identity.AGENT, timeout_sec=300)
@@ -752,8 +645,7 @@ async def test_a_runc_sandbox_whose_processes_take_its_memory_dies_of_it() -> No
 @pytest.mark.asyncio
 async def test_a_gvisor_sandbox_whose_processes_take_its_memory_loses_them_one_by_one() -> None:
     """The Sentry ends them one at a time below the container's limit on the Host, as a guest
-    kernel would, and counts each; the sandbox, guestd in it and the forking process live on,
-    as under Kata."""
+    kernel would, and counts each; the sandbox, guestd in it and the forking process live on."""
     skip_without_gvisor()
     provider = DockerProvider(runtime="gvisor")
     async with await provider.create(await _plain_request(provider, "many-gvisor")) as sandbox:
@@ -766,17 +658,12 @@ async def test_a_gvisor_sandbox_whose_processes_take_its_memory_loses_them_one_b
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("runtime", ["gvisor", "kata"])
-async def test_a_sandbox_that_fills_its_memory_with_a_tmpfs_dies_of_it(runtime: str) -> None:
-    """Under gVisor a tmpfs is the Sentry's memory, and under Kata the microVM's, which no
-    process's end frees: the kernel ends what it may until it reaches guestd or the sandbox,
-    and its count in the sandbox, which a watcher there reports, says so."""
-    if runtime == "gvisor":
-        skip_without_gvisor()
-    else:
-        skip_without_kata()
-    provider = DockerProvider(runtime=runtime)
-    request = await _plain_request(provider, f"{runtime}-tmpfs", ContainerFeature.MOUNT)
+async def test_a_gvisor_sandbox_that_fills_its_memory_with_a_tmpfs_dies_of_it() -> None:
+    """Under gVisor a tmpfs is the Sentry's memory, which no process's end frees: the Sentry
+    ends what it may until it reaches guestd or the sandbox, and its count in the sandbox,
+    which a watcher there reports, says so."""
+    provider = docker_leaf("gvisor")
+    request = await _plain_request(provider, "gvisor-tmpfs", ContainerFeature.MOUNT)
     fill = (
         "mkdir -p /mnt/fill && mount -t tmpfs -o size=4g none /mnt/fill && "
         "dd if=/dev/zero of=/mnt/fill/zeros bs=1M count=2048"
@@ -784,24 +671,19 @@ async def test_a_sandbox_that_fills_its_memory_with_a_tmpfs_dies_of_it(runtime: 
     async with await provider.create(request) as sandbox:
         with pytest.raises(MemoryExhaustedError) as lost:
             await sandbox.exec(["sh", "-c", fill], timeout_sec=120)
-    # The whole sandbox or only guestd first, as the kernel picks.
-    evidence = "its cgroup counted" if runtime == "kata" else "the Sentry counted"
+    # The whole sandbox or only guestd first, as the Sentry picks.
     assert "after an OOM kill in it (its Task declares 512 MiB): " in str(lost.value)
-    assert evidence in str(lost.value)
+    assert "the Sentry counted" in str(lost.value)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("runtime", ["runc", "gvisor", "kata"])
+@pytest.mark.parametrize("runtime", ["runc", "gvisor"])
 async def test_a_sandbox_lost_after_an_oom_kill_it_survived_is_lost_to_memory(
     runtime: str,
 ) -> None:
     """One process killed for the Sandbox's memory, the Sandbox answering after it, and then
     a kill from outside: an OOM kill since the Sandbox started counts."""
-    if runtime == "gvisor":
-        skip_without_gvisor()
-    elif runtime == "kata":
-        skip_without_kata()
-    provider = DockerProvider(runtime=runtime)
+    provider = docker_leaf(runtime)
     async with await provider.create(await _plain_request(provider, f"later-{runtime}")) as sandbox:
         allocated = await sandbox.exec(
             ["python3", "-c", _ALLOCATE], identity=Identity.AGENT, timeout_sec=300
@@ -819,15 +701,11 @@ async def test_a_sandbox_lost_after_an_oom_kill_it_survived_is_lost_to_memory(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("runtime", ["runc", "gvisor", "kata"])
+@pytest.mark.parametrize("runtime", ["runc", "gvisor"])
 async def test_a_docker_sandbox_killed_from_outside_says_so(runtime: str) -> None:
     """A kill from outside, with no OOM kill in the Sandbox before, is a lost Sandbox that
     says so: an environment error."""
-    if runtime == "gvisor":
-        skip_without_gvisor()
-    elif runtime == "kata":
-        skip_without_kata()
-    provider = DockerProvider(runtime=runtime)
+    provider = docker_leaf(runtime)
     async with await provider.create(
         await _plain_request(provider, f"killed-{runtime}")
     ) as sandbox:
@@ -848,7 +726,7 @@ async def test_blocked_network_has_no_route_off_the_host() -> None:
     from orbit.core.sandbox import SandboxRequest
     from orbit.core.taskspec import NetworkMode, NetworkPolicy, Resources
 
-    provider = DockerProvider()
+    provider = docker_leaf()
     prepared = await provider.prepare_image(
         ImageRef(
             kind="container",
@@ -876,7 +754,7 @@ async def test_blocked_network_has_no_route_off_the_host() -> None:
 
 @pytest.mark.asyncio
 async def test_proxy_only_sandbox_can_resolve_the_host_proxy() -> None:
-    provider = DockerProvider()
+    provider = docker_leaf()
     prepared = await provider.prepare_image(
         ImageRef(
             kind="container",
@@ -906,8 +784,9 @@ async def test_proxy_only_sandbox_can_resolve_the_host_proxy() -> None:
 async def test_prepared_task_image_starts_without_remote_resolution(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    provider = docker_leaf()
     task = load_tasks(scaffold_task(tmp_path / "task"))[0]
-    prepared = await prepare_task_image(task, DockerProvider())
+    prepared = await prepare_task_image(task, provider)
 
     async def remote_resolution_is_forbidden(*args: object, **kwargs: object) -> object:
         raise AssertionError("prepared Task images must not use remote resolution")
@@ -916,7 +795,6 @@ async def test_prepared_task_image_starts_without_remote_resolution(
         "orbit.run.providers.docker.provider.resolve_container_image",
         remote_resolution_is_forbidden,
     )
-    provider = DockerProvider()
     request = SandboxRequest(
         episode_id="prepared",
         prepared_image=prepared,

@@ -6,7 +6,6 @@ import http.server
 import json
 import os
 import shlex
-import shutil
 import subprocess
 import threading
 import tomllib
@@ -64,6 +63,7 @@ from orbit.run.tasksets.manifest import ManifestTask, load_tasks
 
 if TYPE_CHECKING:
     from orbit.run.providers.cluster import ClusterProvider
+    from orbit.run.providers.docker import DockerProvider
 
 ENGINE_ROOT = Path(__file__).resolve().parents[1]
 #: The current Orbit bases, for images a test builds or runs.
@@ -72,18 +72,6 @@ VM_BASE = orbit_image("vm-ubuntu24-base")
 #: What a Linux VM Task asks for. The VM base boots a GNOME desktop, which in a container
 #: Task's 512 MB spends its time paging and can miss a phase deadline.
 VM_RESOURCES: dict[str, Any] = {"cpus": 2, "memory_mb": 4096}
-
-
-def skip_without_kata() -> None:
-    """Skip unless this host starts Kata microVMs: KVM, and Kata's shim on Docker's PATH.
-
-    The shim is looked up on this process's PATH, which holds the same system directories
-    as the daemon's on a host that runs ``orbit`` beside its Docker daemon.
-    """
-    if not Path("/dev/kvm").exists():
-        pytest.skip("/dev/kvm is missing")
-    if shutil.which("containerd-shim-kata-v2") is None:
-        pytest.skip("Kata Containers is not installed (containerd-shim-kata-v2 not on PATH)")
 
 
 def skip_without_gvisor() -> None:
@@ -112,6 +100,30 @@ def skip_without_gvisor() -> None:
         pytest.skip(f"{path} does not run here: {error}")
     if gvisor.BUILD not in version.stdout:
         pytest.skip(f"{path} is not Orbit's build {gvisor.BUILD}: {version.stdout.strip()}")
+
+
+def rootless_docker() -> bool:
+    """Whether Docker here runs rootless, where a runc Sandbox gets no disk of its own."""
+    shown = subprocess.run(
+        ["docker", "info", "--format", "{{json .SecurityOptions}}"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return "name=rootless" in shown.stdout
+
+
+def docker_leaf(runtime: str = "runc") -> DockerProvider:
+    """The Docker leaf of ``runtime``: gVisor's only where Docker registers Orbit's build, and
+    runc's only under a rootful daemon, since a rootless one gives its Sandboxes no disk and
+    its preflight refuses it (the Docker conformance suite checks that refusal)."""
+    from orbit.run.providers.docker import DockerProvider
+
+    if runtime == "gvisor":
+        skip_without_gvisor()
+    elif rootless_docker():
+        pytest.skip("a rootless daemon gives docker:runc no disk (providers/README.md)")
+    return DockerProvider(runtime=runtime)
 
 
 def slurm_config() -> SlurmProviderConfig:

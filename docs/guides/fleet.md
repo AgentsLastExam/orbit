@@ -41,13 +41,13 @@ address works only when the control plane listens on loopback too.
 The agent lends each of `docker:runc`, `qemu` and `orchard` whose preflight passes, and
 offers the machine's CPUs and memory less `--reserve-cpus` (1) and `--reserve-memory-mb`
 (4096). `--provider` names the leaves to lend instead, most preferred first, and each must
-pass: `docker:runc`, `docker:kata`, `docker:gvisor`, `qemu` or `orchard`. Placement takes a
-Node's first leaf that serves a Sandbox, so this Node keeps Kata for the Tasks that need a
-container feature runc lacks:
+pass: `docker:runc`, `docker:gvisor`, `qemu` or `orchard`. Placement takes a Node's first
+leaf that serves a Sandbox, so this Node keeps gVisor for the Tasks that need a container
+feature runc lacks:
 
 ```bash
 uv run orbit-fleet node --control-plane http://CONTROL:7470 --address http://NODE:7471 \
-  --provider docker:runc --provider docker:kata --provider qemu
+  --provider docker:runc --provider docker:gvisor --provider qemu
 ```
 
 For its Docker leaves, `--gpu INDEX` (repeat) names the Host GPUs they may lease, all by

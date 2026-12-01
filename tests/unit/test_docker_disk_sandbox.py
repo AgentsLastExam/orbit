@@ -1,6 +1,6 @@
 """A Docker Sandbox on a disk of its own, as ``DockerProvider.create`` makes it under a rootful
 daemon, against scripted daemons: the disk goes on every failure, with its Sandbox and by its
-handle whatever became of its container; and a measured Sandbox booted from a snapshot."""
+handle whatever became of its container; and a Sandbox booted from a snapshot."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from tests.unit.test_docker_gpu import DIGEST, Daemon, _nothing, _ran, _request,
 
 from orbit.core.errors import ProviderStartError
 from orbit.core.taskspec import Resources
-from orbit.run.providers.docker import disk, rootless, storage
+from orbit.run.providers.docker import disk, rootless
 from orbit.run.providers.docker.provider import (
     PREPARED_LABEL,
     WRITTEN_LABEL,
@@ -24,8 +24,9 @@ from orbit.run.providers.docker.provider import (
 
 pytestmark = pytest.mark.unit
 
-#: The Provider's own ``_store``, which the suite's fixture stands in for.
+#: The Provider's own ``_store`` and ``_disk``, which the suite's fixture stands in for.
 _STORE = DockerProvider._store
+_DISK = DockerProvider._disk
 
 STORE = disk.Store(root="/var/lib/docker", layers="/var/lib/docker")
 LAYER = "/var/lib/docker/overlay2/l1"
@@ -84,6 +85,7 @@ def disks(monkeypatch: pytest.MonkeyPatch) -> Disks:
 
     monkeypatch.setattr(disk, "_docker", scripted)
     monkeypatch.setattr(DockerProvider, "_store", store)
+    monkeypatch.setattr(DockerProvider, "_disk", _DISK)
     monkeypatch.setattr(DockerProvider, "_rootless", rootful)
     monkeypatch.setattr("orbit.run.providers.docker.provider._declared_volumes", no_volumes)
     return scripted
@@ -197,11 +199,14 @@ async def test_a_disk_whose_container_is_gone_is_removed_by_its_handle(
 async def test_any_leaf_of_a_rootless_daemon_removes_a_gvisor_sandboxs_disk_by_its_handle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``orbit sandbox destroy`` names a runc leaf, to whose Sandboxes a rootless daemon gives no
-    disk: it still removes the disk a held gVisor Sandbox's container left."""
+    """``orbit sandbox destroy`` names a runc leaf, which a rootless daemon refuses to start a
+    Sandbox: it still removes the disk a held gVisor Sandbox's container left."""
     scripted = Disks()
     scripted.volumes.add("orbit-disk-e7-abc123")
     removed: list[str] = []
+
+    async def unprivileged(_provider: DockerProvider) -> bool:
+        return True
 
     async def gone(*argv: str, **_: object) -> tuple[int, str, str]:
         if argv[0] == "inspect":
@@ -224,40 +229,34 @@ async def test_any_leaf_of_a_rootless_daemon_removes_a_gvisor_sandboxs_disk_by_i
     monkeypatch.setattr(disk, "store", found)
     monkeypatch.setattr(rootless, "answering", lambda _endpoint: 4242)
     monkeypatch.setattr(disk.FuseDisk, "remove", remove)
+    monkeypatch.setattr(DockerProvider, "_rootless", unprivileged)
+    monkeypatch.setattr(DockerProvider, "_store", _STORE)
+    monkeypatch.setattr(DockerProvider, "_disk", _DISK)
+    monkeypatch.setattr("orbit.run.providers.docker.provider.check_block_map", lambda *_: None)
     await DockerProvider().destroy_retained("docker:orbit-e7-abc123")
     assert removed == ["orbit-disk-e7-abc123"]
 
 
 @pytest.mark.asyncio
-async def test_a_measured_sandbox_from_a_snapshot_is_held_to_its_tasks_storage(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_a_sandbox_from_a_snapshot_has_its_tasks_storage_less_what_the_snapshot_holds(
+    monkeypatch: pytest.MonkeyPatch, disks: Disks
 ) -> None:
-    """Under a rootless daemon its allocation is what its storage_mb leaves beside what the
-    snapshot holds, and its watch ends it once both pass the storage_mb, not before."""
+    """Its disk has room for the Task's storage_mb less what the snapshot holds, which its
+    allocation records."""
     Daemon(monkeypatch, starts=True)
-    _starts(monkeypatch, "runc")
+    _guest(monkeypatch, disks)
 
     async def record(_handle: str) -> tuple[dict[str, str], str]:
         return {PREPARED_LABEL: DIGEST, WRITTEN_LABEL: str(300 << 20)}, DIGEST
 
-    async def layer(_container: str) -> str:
-        return f"{LAYER}/diff"
-
-    async def meter(*_: object) -> storage.Meter:
-        return storage.Meter("e1", "orbit-e1")
-
     monkeypatch.setattr("orbit.run.providers.docker.provider._snapshot_record", record)
-    monkeypatch.setattr(storage, "layer", layer)
-    monkeypatch.setattr(storage.Meter, "start", meter)
     asked = _request(Resources(storage_mb=1024)).model_copy(
         update={"snapshot": "docker:snapshot:e0-abcdef"}
     )
     sandbox = await DockerProvider().create(asked)
     try:
         assert sandbox.allocation.storage_mb == 1024 - 300
-        sandbox.watch()
-        assert sandbox._storage is not None
-        assert (sandbox._storage.limit_mb, sandbox._storage.base) == (1024, 300 << 20)
+        assert sandbox.written == 300 << 20
     finally:
         await sandbox.destroy()
 

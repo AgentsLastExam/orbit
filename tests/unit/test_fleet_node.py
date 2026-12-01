@@ -277,7 +277,7 @@ class TestDeclaration:
             name="box",
             control_url="",
             address="http://box:7471",
-            providers=("docker:runc", "docker:kata", "docker:gvisor"),
+            providers=("docker:runc", "docker:gvisor"),
             state_dir=tmp_path,
             docker=DockerProviderConfig(gpus=(0, 1), gpu_memory_margin_mb=2048),
         )
@@ -287,29 +287,22 @@ class TestDeclaration:
             assert isinstance(leaf, DockerProvider)
             assert (leaf.gpus, leaf.gpu_memory_margin_mb) == ((0, 1), 2048)
         # gVisor lends a profile for raw sockets and one for a container engine.
-        runc, kata, gvisor, nested = declaration.profiles
-        assert (runc.provider, kata.provider, gvisor.provider, nested.provider) == (
+        runc, gvisor, nested = declaration.profiles
+        assert (runc.provider, gvisor.provider, nested.provider) == (
             "docker:runc",
-            "docker:kata",
             "docker:gvisor",
             "docker:gvisor",
         )
-        assert ContainerFeature.MOUNT in kata.container_features
         assert ContainerFeature.RAW_SOCKETS in gvisor.container_features
         assert ContainerFeature.NESTED_CONTAINERS in nested.container_features
         assert runc.container_features == {ContainerFeature.RAW_SOCKETS}
-        assert runc.volumes and kata.volumes and gvisor.volumes and nested.volumes
-        # Only a leaf that attaches GPUs offers the Node's, by their models and memory, and
-        # says how a Sandbox that shares one is held to its share.
+        assert runc.volumes and gvisor.volumes and nested.volumes
+        # A leaf that attaches GPUs offers the Node's, by their models and memory, and says how
+        # a Sandbox that shares one is held to its share.
         # 81559 MiB less the driver's 470 and the Node's margin of 2048.
         h100 = (GpuModel(name=H100, memory_mb=79041),)
         assert (runc.gpus, runc.gpu_models) == (gvisor.gpus, gvisor.gpu_models) == (True, h100)
-        assert (kata.gpus, kata.gpu_models) == (False, ())
-        assert [p.gpu_hold for p in (runc, kata, gvisor)] == [
-            GpuHold.WATCHED,
-            GpuHold.WHOLE,
-            GpuHold.LIMIT,
-        ]
+        assert [p.gpu_hold for p in (runc, gvisor)] == [GpuHold.WATCHED, GpuHold.LIMIT]
         # It lends the two GPUs its Docker leaves may lease, not every GPU of the Host.
         assert declaration.resources.gpus == (GpuPool(model=H100, count=2),)
         # And none starts a Sandbox larger than the Node lends in all.
@@ -317,7 +310,7 @@ class TestDeclaration:
         assert {(p.max_cpus, p.max_memory_mb) for p in declaration.profiles} == {
             (resources.cpus, resources.memory_mb)
         }
-        assert list(lent) == ["docker:runc", "docker:kata", "docker:gvisor"]
+        assert list(lent) == ["docker:runc", "docker:gvisor"]
         with pytest.raises(ProviderCapabilityError, match="cannot drive a 'docker' Provider"):
             await probe(dataclasses.replace(settings, providers=("docker",)))
         with pytest.raises(ProviderCapabilityError, match="cannot drive a 'firecracker'"):
@@ -353,11 +346,11 @@ class TestCreation:
     async def test_a_boot_from_a_snapshot_is_admitted_on_the_leaf_that_saved_it(
         self, tmp_path: Path, clock: Clock
     ) -> None:
-        """Lending runc before Kata, the Node still admits a boot from Kata's snapshot with
-        Kata's profile, though runc's would serve its demand first."""
+        """Lending runc before gVisor, the Node still admits a boot from gVisor's snapshot with
+        gVisor's profile, though runc's would serve its demand first."""
         leaves = {
             name: MemoryProvider(name, saves_snapshots=True)
-            for name in ("docker:runc", "docker:kata")
+            for name in ("docker:runc", "docker:gvisor")
         }
         settings = NodeSettings(
             name="box",
@@ -387,7 +380,7 @@ class TestCreation:
         agent.snapshots["sandbox-0001"] = node_module._Snapshot(
             holding=SnapshotHolding(
                 snapshot_id="sandbox-0001",
-                provider="docker:kata",
+                provider="docker:gvisor",
                 demand=demand.model_copy(update={"retention": "snapshot"}),
                 created_at=clock.now,
             ),
@@ -404,7 +397,7 @@ class TestCreation:
             expires_at=clock.now + 60,
         )
         _, profile = agent.admit(grant, boot)
-        assert profile.provider == "docker:kata"
+        assert profile.provider == "docker:gvisor"
 
     async def test_a_sandbox_tells_the_run_how_many_more_snapshots_it_saves(
         self,

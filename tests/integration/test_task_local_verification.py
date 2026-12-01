@@ -25,10 +25,9 @@ from tests.support import (
     CONTAINER_BASE,
     VM_PROVIDERS,
     VM_RESOURCES,
+    docker_leaf,
     edit_task_config,
     provider_registry,
-    skip_without_gvisor,
-    skip_without_kata,
     vm_provider,
     write_task,
 )
@@ -450,9 +449,9 @@ async def test_privileged_artifacts_glob_and_never_follow_links(tmp_path, mode):
 
 #: What a snapshot verifier checks of the Sandbox it boots in: the agent's file outside any
 #: declared artifact, the solver's account and no stage of the solver's; under runc, from
-#: its cgroups, and in a microVM, from its kernel, its own CPUs and memory (MiB, the second
-#: argument) rather than its solver's. It leaves a file of its own, which must not reach
-#: the solver.
+#: its cgroups, and in a microVM or under gVisor, from its kernel, its own CPUs and memory
+#: (MiB, the second argument) rather than its solver's. It leaves a file of its own, which
+#: must not reach the solver.
 _SNAPSHOT_VERIFY = """\
 import os
 import pwd
@@ -469,12 +468,14 @@ v['checkpoint'] = float(Path('/home/user/checkpoints/step-1000.bin').read_text()
 v['setup'] = float(not any(Path('/opt/orbit/setup').glob('*')))
 v['account'] = float(pwd.getpwnam('user').pw_dir == '/home/user')
 if runtime == 'runc':
-    v['cpus'] = float(cgroup('cpu.max') == ['200000', '100000'])
+    v['cpus'] = float(cgroup('cpu.max') == ['300000', '100000'])
     v['memory'] = float(int(cgroup('memory.max')[0]) == memory << 20)
-if runtime == 'firecracker':
-    v['cpus'] = float(os.cpu_count() == 2)
+else:
+    v['cpus'] = float(os.cpu_count() == 3)
+    # A microVM's kernel keeps some of its memory; gVisor's counts the container's limit,
+    # which adds the Sentry's allowance.
     total = next(line for line in open('/proc/meminfo') if line.startswith('MemTotal:'))
-    v['memory'] = float(memory - 512 < int(total.split()[1]) >> 10 <= memory)
+    v['memory'] = float(memory - 512 < int(total.split()[1]) >> 10 <= memory + 256)
 Path('/home/user/verifier-was-here').write_text('verifier')
 v['reward'] = sum(v.values()) / len(v.values())
 write(v)
@@ -487,23 +488,21 @@ write(v)
     [
         ("runc", "destroy"),
         ("runc", "snapshot"),
-        ("kata", "destroy"),
         ("gvisor", "destroy"),
+        ("gvisor", "snapshot"),
         pytest.param("firecracker", "destroy", marks=pytest.mark.needs_kvm),
     ],
 )
 async def test_a_snapshot_verifier_sees_the_solvers_disk_with_its_own_resources(
     tmp_path: Path, runtime: str, retention: str
 ) -> None:
-    if runtime == "kata":
-        skip_without_kata()
-    elif runtime == "gvisor":
-        skip_without_gvisor()
     provider: DockerProvider | FirecrackerProvider = (
-        FirecrackerProvider() if runtime == "firecracker" else DockerProvider(runtime=runtime)
+        FirecrackerProvider() if runtime == "firecracker" else docker_leaf(runtime)
     )
-    # A microVM's memory also holds its kernel, and the base starts a GNOME session.
-    memory = 2048 if runtime == "firecracker" else 512
+    # A microVM's memory also holds its kernel, and the base starts a GNOME session. The
+    # verifier gets twice the memory and 3 CPUs, so that neither count could be the solver's:
+    # gVisor counts at least 2 CPUs.
+    memory = 2048 if runtime == "firecracker" else 1024
     task = scaffold_task(tmp_path / f"snapshot-{runtime}-{retention}")
     edit_task_config(
         task,
@@ -512,7 +511,7 @@ async def test_a_snapshot_verifier_sees_the_solvers_disk_with_its_own_resources(
             "environment": {"cpus": 1, "memory_mb": memory},
             "verifier": {
                 "environment_mode": "snapshot",
-                "environment": {"cpus": 2, "memory_mb": 2 * memory},
+                "environment": {"cpus": 3, "memory_mb": 2 * memory},
             },
         },
     )
