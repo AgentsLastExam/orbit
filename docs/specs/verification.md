@@ -155,9 +155,12 @@ Path("/tmp/process.json").write_text(json.dumps(steps, indent=1))
 audit = judge("agent", "audit", prompt="Audit the process.", files=["/tmp/process.json"])
 ```
 
-The verifier receives `trajectory.json` alone; the images and audio it references stay in
-the episode's `blobs/` on the Host, since uploading every screenshot to every verification
-would cost time for Tasks that never read them.
+The verifier receives `trajectory.json` with its referenced text blobs at their
+`blobs/text/*` paths beside it. `load_trajectory()` expands retained messages and tool
+results in the returned document, including embedded subagents. If a staged text blob
+is missing or its marker is ambiguous, the helper preserves the marker and reports
+`unresolved_text_blob` unless the trajectory already has an incomplete reason. Images and
+audio stay in the episode's `blobs/` on the Host for Tasks that need them.
 
 ## Judge records
 

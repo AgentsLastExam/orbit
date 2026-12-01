@@ -142,6 +142,7 @@ from orbit.run.recording import (
     copy_trajectory,
     execution_logging,
     redact_files,
+    trajectory_text_blobs,
 )
 from orbit.run.verification import (
     install_agent_judge,
@@ -2539,9 +2540,10 @@ class EpisodeProtocol:
             )
         await sandbox.upload_dir(str(stage_dir), str(root))
         if trajectory is not None:
-            await sandbox.write_file(
-                str(layout.path(stage, "trajectory.json")), trajectory.read_bytes()
-            )
+            document = trajectory.read_bytes()
+            for relative, source in trajectory_text_blobs(document, ctx.run_dir):
+                await sandbox.upload_file(str(source), str(root / relative))
+            await sandbox.write_file(str(layout.path(stage, "trajectory.json")), document)
         await sandbox.write_file(
             str(layout.path(stage, "instruction.md")), ctx.spec.instruction.encode("utf-8")
         )

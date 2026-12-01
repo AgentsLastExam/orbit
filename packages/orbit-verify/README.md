@@ -1,8 +1,8 @@
 # orbit-verify
 
 Optional tools for Task-owned verification programs: Judges and checks return ordinary
-dictionaries, `load_trajectory()` returns the agent's trajectory, and `write` atomically
-saves the final result.
+dictionaries, `load_trajectory()` returns the agent's trajectory with retained long messages
+and tool results expanded in `.document`, and `write` atomically saves the final result.
 
 ```python
 from orbit_verify import checks, write
