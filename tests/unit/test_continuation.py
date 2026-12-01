@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,7 +13,12 @@ from tests.support import edit_task_config
 from tests.unit.test_runtime_contracts import DIGEST, make_lock
 
 from orbit.core.config import RunConfig, SandboxRetentionConfig
-from orbit.core.errors import ConfigError, ProviderCapabilityError, TaskDefinitionError
+from orbit.core.errors import (
+    ConfigError,
+    GuestUnreachableError,
+    ProviderCapabilityError,
+    TaskDefinitionError,
+)
 from orbit.core.harness import NativeContinuation
 from orbit.core.lock import ResourceProvenance, ResumedFrom, RunLock
 from orbit.core.result import ResultRecord, SandboxOutcome
@@ -35,7 +41,12 @@ from orbit.core.trajectory import (
     TrajectoryBuilder,
 )
 from orbit.core.verdict import Status
-from orbit.run.cli.tasks import _continuation, _continued, _prepare_images
+from orbit.run.cli.tasks import (
+    _continuation,
+    _continued,
+    _prepare_images,
+    _retained_source_episodes,
+)
 from orbit.run.episode import _Lease
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.protocol.episode_protocol import (
@@ -304,7 +315,8 @@ def _retention_context(
         home=home,
         episode_id="episode",
         sandboxes=SimpleNamespace(
-            mark_sanitized=lambda _, *, succeeded, reason=None: record.append((succeeded, reason))
+            mark_sanitized=lambda _, *, succeeded, reason=None: record.append((succeeded, reason)),
+            held=lambda sandbox: None,
         ),
     )
 
@@ -404,6 +416,46 @@ async def test_a_failed_stage_clearing_stops_retention_with_its_reason() -> None
     assert not await protocol._sanitize_for_retention(ctx, sandbox)  # type: ignore[arg-type]
     assert len(calls) == 1
     assert sanitized == [(False, "permission denied")]
+
+
+def _teardown_context(events: list[Any]) -> SimpleNamespace:
+    return SimpleNamespace(
+        execution=SimpleNamespace(append=lambda event, durable=False: events.append(event)),
+        episode_id="episode",
+        secrets=(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_teardown_goes_on_and_what_it_raises_is_logged() -> None:
+    """The episode does not wait for it, so its Sandboxes go at once; and what it raises is
+    no longer lost to "Task exception was never retrieved"."""
+    events: list[Any] = []
+    release = asyncio.Event()
+    ended: list[bool] = []
+
+    async def teardown() -> None:
+        await release.wait()
+        ended.append(True)
+        raise GuestUnreachableError("transport is not started")
+
+    protocol = EpisodeProtocol(ClaudeCodeHarness())
+    ctx = _teardown_context(events)
+    running = asyncio.ensure_future(protocol._shielded_teardown(ctx, teardown()))  # type: ignore[arg-type]
+    await asyncio.sleep(0.01)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert not ended and not events
+    release.set()
+    await asyncio.sleep(0.01)
+    assert ended
+    [logged] = events
+    assert logged.message == "teardown after the episode was cancelled failed"
+    assert logged.data == {
+        "error": "GuestUnreachableError",
+        "message": "transport is not started",
+    }
 
 
 # --- the trajectory segment ---
@@ -754,6 +806,26 @@ def test_a_validation_rounds_snapshot_that_outlived_its_episode_is_never_continu
     )
     with pytest.raises(TaskDefinitionError, match="left no retained solver"):
         _continued(episode, [task], RunConfig())
+
+
+def test_a_solver_kept_as_a_failed_stage_left_it_is_never_continued_or_reverified(
+    tmp_path: Path,
+) -> None:
+    """It holds the Task's stages, the verifier's output and the solution."""
+    held = SandboxOutcome(
+        roles=("solver", "verifier"),
+        requested="destroy",
+        outcome="retained",
+        provider="docker",
+        handle="docker:held",
+        reason="kept as tests/ left it, which ended in an error: tests/ failed with exit code 1",
+        unsanitized=True,
+    )
+    episode, task = _source(tmp_path, record={"sandboxes": (held,)})
+    with pytest.raises(TaskDefinitionError, match="as a failed verifier stage left it"):
+        _continued(episode, [task], RunConfig())
+    with pytest.raises(ValueError, match="kept its solver or a snapshot of it"):
+        _retained_source_episodes(episode)
 
 
 def test_the_fleet_checks_a_continued_sandboxs_image_by_its_key(tmp_path: Path) -> None:

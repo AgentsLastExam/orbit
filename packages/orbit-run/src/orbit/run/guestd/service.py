@@ -47,6 +47,8 @@ _CUA_DRIVER_ARGS = (
     f"serve --socket {CUA_DRIVER_PIPE} --permission-mode unrestricted "
     "--dangerously-bypass-approvals"
 )
+#: Cua Driver's settings, as ``gui.py`` gives each Driver it runs: no usage reports.
+_CUA_DRIVER_ENVIRONMENT = {"CUA_TELEMETRY_ENABLED": "false"}
 _SYSTEM, _ADMINISTRATORS, _USERS = "*S-1-5-18", "*S-1-5-32-544", "*S-1-5-32-545"
 
 #: The controls the service accepts (``SERVICE_ACCEPT_*``) and the codes the service control
@@ -228,9 +230,12 @@ class Service:
                 return
             running: dict[str, w.HANDLE] = {}
             try:
-                environment = self._environment(token, sudo)
+                environments = {
+                    guestd: self._environment(token, sudo),
+                    driver: self._environment(token, sudo, _CUA_DRIVER_ENVIRONMENT),
+                }
                 while not self.stopping.is_set():
-                    for command in (guestd, driver):
+                    for command, environment in environments.items():
                         if command not in running:
                             running[command] = self._start(token, command, environment)
                     if self._reap(running):
@@ -384,8 +389,11 @@ class Service:
             self.kernel.CloseHandle(full)
         return primary
 
-    def _environment(self, token: w.HANDLE, sudo: str) -> ctypes.Array[ctypes.c_wchar]:
-        """The agent's own environment, plus what guestd reads about the account."""
+    def _environment(
+        self, token: w.HANDLE, sudo: str, extra: dict[str, str] | None = None
+    ) -> ctypes.Array[ctypes.c_wchar]:
+        """The agent's own environment, plus what guestd reads about the account and any
+        ``extra`` settings of the program it is for."""
         block = w.LPVOID()
         self._check(self.profiles.CreateEnvironmentBlock(ctypes.byref(block), token, False))
         entries: list[str] = []
@@ -405,6 +413,7 @@ class Service:
             ORBIT_AGENT_USER=self.user,
             ORBIT_AGENT_HOME=values.get("USERPROFILE", ""),
             ORBIT_AGENT_SUDO=sudo,
+            **(extra or {}),
         )
         return ctypes.create_unicode_buffer(
             "\0".join(f"{key}={value}" for key, value in sorted(values.items())) + "\0"

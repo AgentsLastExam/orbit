@@ -117,6 +117,16 @@ class SandboxLease(Protocol):
         self, sandbox: Sandbox, *, succeeded: bool, reason: str | None = None
     ) -> None: ...
 
+    def hold(self, sandbox: Sandbox, reason: str) -> None:
+        """Keep ``sandbox`` as it is, unsanitized and whatever the Run's retention, for a
+        person to debug the verifier stage that failed in it, with the snapshot it booted
+        from, if any; of an episode's validation rounds, the first that fails alone."""
+        ...
+
+    def held(self, sandbox: Sandbox) -> str | None:
+        """Why ``sandbox`` is held, or None."""
+        ...
+
 
 class ArtifactSink(Protocol):
     """Collects files out of a sandbox into the episode's run directory."""

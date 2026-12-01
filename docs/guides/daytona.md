@@ -38,7 +38,7 @@ providers = ["daytona", "qemu", "orchard"]
 [sandbox.daytona]
 target = "us"                # Daytona region
 lifetime_hours = 24          # Daytona deletes a sandbox this long after creation
-retained_lifetime_hours = 72 # the same, for sandboxes kept with sandbox_retention
+retained_lifetime_hours = 72 # how long a kept sandbox lives once kept
 ```
 
 ```bash
@@ -86,6 +86,7 @@ ORBIT_TEST_DAYTONA_GPU=1 uv run pytest -m needs_daytona tests/conformance/test_p
 
 - **Sandboxes**, labeled `orbit.run.managed=true` with the episode, role and retention. They are
   deleted when the episode ends, and by Daytona after `lifetime_hours` if a run dies first.
+  One the episode keeps is relabeled kept and lives `retained_lifetime_hours` from then.
   A kept sandbox is listed by `orbit sandbox list` and removed by `orbit sandbox destroy
   daytona:<id>`; both touch only sandboxes carrying the `orbit.run.*` labels, so other tools
   in a shared organization, including ones that label their own sandboxes `ale.*`, are not

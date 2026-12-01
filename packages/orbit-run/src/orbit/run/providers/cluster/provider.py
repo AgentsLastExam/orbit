@@ -569,7 +569,12 @@ class ClusterSandbox(TunneledSandbox):
         )
         handle = _handle(self.chain.job, self.steps.index)
         self.provider.snapshots[handle] = snapshot
-        if self.request.retention == "snapshot" and not self.request.planned_saves:
+        # The final save its retention keeps: as asked, or as a moved solver's, which booted
+        # from a snapshot and is kept as one in place of running.
+        kept = self.request.retention == "snapshot" or (
+            self.request.retention == "keep" and self.request.snapshot is not None
+        )
+        if kept and not self.request.planned_saves:
             await self.provider.write_out(self.chain, snapshot)
         return RetainedSandbox(
             provider=self.provider.name,

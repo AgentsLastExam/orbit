@@ -1339,6 +1339,31 @@ async def test_feedback_that_is_too_large_or_not_text_fails_its_round(
     assert round_.failure is not None and problem in round_.failure.message
 
 
+@pytest.mark.asyncio
+async def test_the_first_round_that_fails_is_kept_and_every_one_leaves_its_logs(
+    tmp_path: Path, verifiers: Verifiers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exec_ = MemorySandbox.exec
+
+    async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
+        if list(argv) == ["bash", "test.sh"] and options.get("cwd") == "/opt/orbit/validation":
+            self.files["/logs/verifier/run/check.log"] = f"E   {self.sandbox_id}\n".encode()
+            return ExecResult(exit_code=1, stderr="validation crashed")
+        return await exec_(self, argv, **options)
+
+    monkeypatch.setattr(MemorySandbox, "exec", exec)
+    provider = RoundsProvider()
+    result = await _run(tmp_path, provider, _task(tmp_path, rounds=2), TurnsHarness())
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert [item.status for item in result.record.validation_rounds] == [Status.TASK_ERROR] * 2
+    for index in (1, 2):
+        log = result.run_dir / "validation" / str(index) / "logs/verifier/run/check.log"
+        assert log.read_text().startswith("E   ")
+    held = [item for item in result.record.sandboxes if item.unsanitized]
+    assert [(item.roles, item.outcome) for item in held] == [(("verifier",), "retained")]
+    assert (held[0].reason or "").startswith("kept as validation/ left it")
+
+
 # --- calibration ---
 
 

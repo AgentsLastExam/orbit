@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -327,3 +327,36 @@ def test_a_hibernated_disk_is_not_written_to(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(installer.subprocess, "run", hibernated)
     with pytest.raises(installer.Lacks, match="not shut down completely"):
         installer.guestfish(Path("/d.qcow2"), "ls /")
+
+
+def test_the_service_starts_cua_driver_alone_with_its_usage_reports_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
+    spec = importlib.util.spec_from_file_location("service", guestd.SOURCE / "service.py")
+    assert spec is not None and spec.loader is not None
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    service = object.__new__(script.Service)
+    service.stopping = threading.Event()
+    service._lock_down = service._open_port = lambda: None
+    service._sudo_granted = lambda: False
+    tokens = iter([1])
+    service._agent_token = lambda: next(tokens, None)
+    service._environment = lambda token, sudo, extra=None: dict(extra or {})
+    service._reap = lambda running: False
+    service.kernel = SimpleNamespace(TerminateProcess=lambda *_: None, CloseHandle=lambda *_: None)
+    started: dict[str, dict[str, str]] = {}
+
+    def start(token: int, command: str, environment: dict[str, str]) -> int:
+        started[command] = environment
+        if len(started) == 2:
+            service.stopping.set()
+        return len(started)
+
+    service._start = start
+    service._keep_up()
+    (guestd_command, guestd_environment), (driver, environment) = started.items()
+    assert "guestd" in guestd_command and "cua-driver.exe" in driver
+    assert environment == {"CUA_TELEMETRY_ENABLED": "false"}
+    assert guestd_environment == {}  # the agent's commands, which guestd starts, are not told

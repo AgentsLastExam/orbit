@@ -28,8 +28,13 @@ def driver_argv(agent_user: str, agent_uid: int) -> list[str]:
     """Open the Driver in the account's login session, as root.
 
     LaunchServices starts the app under its own identity, which the privacy grants name,
-    and with the serve options guestd gives Cua Driver on Linux.
+    and with the serve options and settings guestd gives Cua Driver on Linux.
     """
+    settings = [
+        option
+        for name, value in gui.DRIVER_ENVIRONMENT.items()
+        for option in ("--env", f"{name}={value}")
+    ]
     return [
         "/bin/launchctl",
         "asuser",
@@ -39,6 +44,7 @@ def driver_argv(agent_user: str, agent_uid: int) -> list[str]:
         agent_user,
         "/usr/bin/open",
         "-g",
+        *settings,
         "-a",
         MACOS_DRIVER_APP,
         "--args",

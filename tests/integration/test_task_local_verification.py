@@ -298,6 +298,8 @@ async def test_missing_requested_verify_asset_is_a_task_error_not_zero(
     assert result.verdict.status is Status.TASK_ERROR
     assert result.verdict.rewards is None
     assert "tests/ failed with exit code" in result.verdict.failure.message
+    # The failed stage keeps its Sandbox as it left it.
+    assert [item.outcome for item in result.record.sandboxes] == ["retained"]
 
 
 @pytest.mark.asyncio

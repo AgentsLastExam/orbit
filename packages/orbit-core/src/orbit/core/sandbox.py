@@ -579,6 +579,13 @@ class Sandbox(ABC):
         self, path: str, data: bytes, *, identity: Identity = Identity.FRAMEWORK
     ) -> None: ...
 
+    @abstractmethod
+    async def upload_file(
+        self, source: str, target: str, *, identity: Identity = Identity.FRAMEWORK
+    ) -> None:
+        """Write the Host file ``source`` to ``target`` as :meth:`write_file` writes its data,
+        streamed, so that the Host holds a bounded part of it whatever its size."""
+
     # File reads never follow links: a link the agent made can point at anything the
     # framework identity may read. They proceed while a command is running, so evidence
     # can be collected from a live agent.

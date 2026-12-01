@@ -324,7 +324,7 @@ class Handler:
         data = base64.b64decode(_require(params, "b64"))
         append = bool(params.get("append"))
         owner = _owner_of(params.get("run_as"))
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _make_parents(path, owner)
         try:
             with os.fdopen(_open_for_write(path, append=append), "wb") as handle:
                 handle.write(data)
@@ -719,6 +719,20 @@ def _clear_link(path: Path) -> None:
         os.rmdir(path)
     else:
         os.unlink(path)
+
+
+def _make_parents(path: Path, owner: tuple[int, int] | None) -> None:
+    """Create the missing directories above ``path``, each given to ``owner`` when there is
+    one: a directory made for the agent's file is the agent's, as an upload's are."""
+    missing = []
+    parent = path.parent
+    while not os.path.lexists(parent):
+        missing.append(parent)
+        parent = parent.parent
+    for directory in reversed(missing):
+        directory.mkdir(exist_ok=True)
+        if owner is not None:
+            os.chown(directory, *owner, follow_symlinks=False)
 
 
 def _open_for_write(path: Path, *, append: bool) -> int:

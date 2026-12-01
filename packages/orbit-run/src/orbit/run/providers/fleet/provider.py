@@ -1147,6 +1147,16 @@ class FleetSandbox(Sandbox):
             "PUT", "/files", params={"path": str(path), "identity": identity.value}, data=data
         )
 
+    async def upload_file(
+        self, source: str, target: str, *, identity: Identity = Identity.FRAMEWORK
+    ) -> None:
+        await self._call(
+            "PUT",
+            "/files",
+            lambda: _file_chunks(Path(source)),
+            params={"path": str(target), "identity": identity.value},
+        )
+
     async def read_file(self, path: str, *, offset: int = 0, length: int | None = None) -> bytes:
         params = {"path": str(path), "offset": str(offset)}
         if length is not None:

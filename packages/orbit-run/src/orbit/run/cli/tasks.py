@@ -918,6 +918,8 @@ def _retained_source_episodes(
                 if "solver" in sandbox.roles
                 and sandbox.outcome in {"retained", "snapshotted"}
                 and sandbox.handle is not None
+                # One kept as a failed stage left it holds the Task's stages and results.
+                and not sandbox.unsanitized
             ),
             None,
         )
@@ -986,6 +988,12 @@ def _continued(episode_dir: Path, tasks: list[ManifestTask], settings: RunConfig
     if result.continuation is None or retained is None or retained.handle is None:
         raise TaskDefinitionError(
             f"episode {result.episode_id} left no retained solver and native session"
+        )
+    if retained.unsanitized:
+        # It holds the Task's stages, the verifier's output and the solution.
+        raise TaskDefinitionError(
+            f"episode {result.episode_id} kept its solver as a failed verifier stage left it, "
+            "for debugging; no Run continues from it"
         )
     snapshot = tasks[0].spec.verify.environment_mode is VerificationMode.SNAPSHOT
     if retained.outcome == "retained" and (snapshot or tasks[0].validations):

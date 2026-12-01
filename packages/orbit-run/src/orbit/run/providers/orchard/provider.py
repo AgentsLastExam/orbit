@@ -438,6 +438,11 @@ class OrchardSandbox(Sandbox):
     ) -> None:
         await self._client.write_file(str(path), data, run_as=self._as(identity))
 
+    async def upload_file(
+        self, source: str, target: str, *, identity: Identity = Identity.FRAMEWORK
+    ) -> None:
+        await self._client.upload_file(source, str(target), run_as=self._as(identity))
+
     async def read_file(self, path: str, *, offset: int = 0, length: int | None = None) -> bytes:
         if offset < 0 or (length is not None and length < 0):
             raise ValueError("file offset and length must be nonnegative")

@@ -33,7 +33,9 @@ of the Task's own build or the image it names (the framework layer):
   tool, program installs and Harness helpers need no Python of the image's. The agent's
   PATH never includes it;
 - Cua Driver at a pinned version, the one desktop capture and input implementation, which
-  every account may run, because the agent's `cua-desktop` MCP server runs it too;
+  every account may run, because the agent's `cua-desktop` MCP server runs it too. No
+  Driver the framework starts or that server runs sends usage reports, since the Task never
+  asked for one to report on it;
 - for a VM, the boot-time unit that starts guestd: a systemd unit on Linux, a service on
   Windows that also starts Cua Driver in the agent's session; a macOS VM has none, since
   the Orchard Provider starts guestd through Orchard's exec for each connection;
@@ -437,9 +439,14 @@ Given a conforming image, the Docker Provider:
   RunLock records
   ([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#docker-runtimes));
 - labels every Orbit container with episode, physical role, requested retention, GPU
-  identity and, on a GPU it shares, the memory it reserved there;
+  identity and, on a GPU it shares, the memory it reserved there; the retention label is
+  `keep` for one a verifier stage runs in, since a failure of the stage keeps it and a
+  container's labels never change;
 - destroys by default, or after framework sanitation returns a retained handle or saves a
   snapshot.
+
+A Provider lists every Sandbox it retained, and destroys it by its handle, whatever
+retention it was created with.
 
 The QEMU Provider applies the same retention contract to its runner container and the
 episode qcow2 overlay mounted into it. `keep` leaves both alive and discoverable;
@@ -544,7 +551,10 @@ it writes, so they have one implementation rather than one per backend. Links ar
 links; a link or hard link already at a destination is replaced, never written through,
 because the writer is root. Single-file writes, `mkdirs` and `remove` treat a link at
 their path the same way and leave its target alone; their parents, like an upload's,
-are framework-chosen paths and resolve normally.
+are framework-chosen paths and resolve normally. A write for the agent's identity gives the
+agent each directory it creates, as an upload does: nothing the framework makes in the
+agent's home belongs to root, which would leave the agent a file or directory it cannot
+change.
 
 Solver and oracle use the image's agent account. Windows guestd runs elevated in that
 account's interactive session and launches agent commands with the desktop's limited
@@ -669,6 +679,7 @@ Task content (the engine).
 | Every sandbox runs the framework of the engine driving it, whatever image or disk it was handed | Provider in `create` | `test_a_sandbox_carries_the_engines_framework` |
 | Agent work runs as `[agent].user`, framework work as root or Administrator; the agent elevates exactly when `[agent].sudo` asks, whatever image or snapshot it starts from | Provider in `create`: set at every start of a Sandbox an agent runs in, then checked both directions | `test_the_agent_and_the_framework_are_different_accounts`, `test_storage_and_sudo_are_enforced_or_rejected`, `test_one_image_serves_an_agent_with_and_without_elevation`, `test_a_snapshot_boots_new_sandboxes_with_its_files` |
 | Uploads land with the fixed modes and owner of their identity | guestd `put_tree` (Windows: Provider ACL reset) | `test_uploads_ignore_host_modes_and_belong_to_their_identity` |
+| A Host file arrives whole over what was at its path, sent in pieces, so the Host's memory does not grow with its size, as a separate verifier's restored artifact can be gigabytes | the shared guest client and guestd `write_file` | `test_a_host_file_is_uploaded_whole_over_what_was_there` |
 | File reads, listings and digests proceed while a command runs and never pass through a link | a second guest connection from the Provider; guestd | `test_file_reads_progress_while_a_command_is_running` |
 | Replies of any size arrive whatever Python variables the image sets | the Provider starting guestd isolated; guestd writing each reply whole | `test_large_replies_arrive_whatever_python_the_image_configures` |
 | After `open_egress` a Sandbox has the network; after `close_egress` it reaches its Gateway (and, for `allowlist` or `blocklist`, the hosts the episode's egress session admits) and nothing else, whichever phase sealed it; sealing a sealed Sandbox and opening an open one leave it so; an `open` request is never sealed | Provider, outside the agent's reach | `test_a_sealed_sandbox_reaches_its_gateway_and_nothing_else`, `test_a_task_that_declared_open_is_never_sealed` |

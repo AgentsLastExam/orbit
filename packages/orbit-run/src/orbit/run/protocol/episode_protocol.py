@@ -27,6 +27,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any, Literal, cast
 
@@ -170,6 +171,10 @@ _AGENT_STOPS = (PhaseTimeoutError, BudgetExceededError, AgentError)
 
 #: Upper bound on the setup phase: a guard against a hung setup, not a scored budget.
 SETUP_TIMEOUT_SEC = 1800.0
+
+#: How much of each file in the verifier directory a verifier stage that ended in an error
+#: leaves in the episode's records: the end of it; its Sandbox, kept, holds the whole.
+MAX_VERIFIER_LOG_BYTES = 16 * 1024 * 1024
 
 #: Upper bound on waiting for room for the solver a validation round or a move boots, such as
 #: GPUs another Run took while the round's verifier ran, and how long it waits between tries;
@@ -715,6 +720,9 @@ class EpisodeProtocol:
     without it, and a new solver."""
 
     component = "episode-protocol"
+    #: The Sandbox and records of a verifier stage held as it failed, whose logs are copied
+    #: once its time is no longer running.
+    _failed_stage: tuple[Sandbox, Path] | None = None
 
     def __init__(
         self,
@@ -923,7 +931,8 @@ class EpisodeProtocol:
                 self._segment_ends(ctx, solver, budget)
             # Teardown runs on every path, including cancellation; one that hands the episode
             # off leaves its evidence as it is for the next process, which captures it.
-            await asyncio.shield(
+            await self._shielded_teardown(
+                ctx,
                 self._timed(
                     ctx,
                     Phase.TEARDOWN,
@@ -935,7 +944,7 @@ class EpisodeProtocol:
                         rounds=solver.held(),
                         capture=not handing_off,
                     ),
-                )
+                ),
             )
 
         ctx.verified_rewards = rewards
@@ -2145,15 +2154,21 @@ class EpisodeProtocol:
             if artifacts is not None:
                 await artifacts.restore(verifier)
                 await self._prune_views(ctx, verifier, views)
-            return await self._score(
-                task,
-                ctx,
-                verifier,
-                ctx.validation_stage,
-                directory,
-                phase=Phase.VALIDATE,
-                trajectory=trajectory,
-            )
+            try:
+                return await self._score(
+                    task,
+                    ctx,
+                    verifier,
+                    ctx.validation_stage,
+                    directory,
+                    phase=Phase.VALIDATE,
+                    trajectory=trajectory,
+                )
+            except PhaseTimeoutError:
+                raise
+            except Exception as error:
+                self._hold_failed_stage(ctx, verifier, ctx.validation_stage, directory, error)
+                raise
 
         outcome: tuple[float, str | None] | Exception
         for attempt in (1, 2):
@@ -2448,9 +2463,15 @@ class EpisodeProtocol:
         if trajectory is None:
             episode = ctx.run_dir / "trajectory.json"
             trajectory = episode if episode.is_file() else None
-        reward, _ = await self._score(
-            task, ctx, sandbox, Stage.TESTS, ctx.run_dir, trajectory=trajectory
-        )
+        try:
+            reward, _ = await self._score(
+                task, ctx, sandbox, Stage.TESTS, ctx.run_dir, trajectory=trajectory
+            )
+        except PhaseTimeoutError:
+            raise  # out of time, as a deadline that cancels it is: not a crash
+        except Exception as error:
+            self._hold_failed_stage(ctx, sandbox, Stage.TESTS, ctx.run_dir, error)
+            raise
         return {"reward": reward}
 
     async def _score(
@@ -2587,6 +2608,60 @@ class EpisodeProtocol:
             await self._read_feedback(ctx, sandbox, records) if phase is Phase.VALIDATE else None
         )
         return float(result["reward"]), feedback
+
+    def _hold_failed_stage(
+        self,
+        ctx: EpisodeContext,
+        sandbox: Sandbox,
+        stage: Stage,
+        records: Path,
+        error: Exception,
+    ) -> None:
+        """Hold ``sandbox`` as ``stage`` left it, a run of which ended in an error: a Task's to
+        debug, which needs the Sandbox and its logs, which :meth:`_with_deadline` copies once
+        the stage's time is no longer running."""
+        redactor = Redactor((*ctx.secrets, *ctx.verification_secrets))
+        reason = redactor(f"kept as {stage}/ left it, which ended in an error: {error}")[:500]
+        ctx.sandboxes.hold(sandbox, reason)
+        self._failed_stage = (sandbox, records)
+
+    async def _copy_failed_stage_logs(self, ctx: EpisodeContext) -> None:
+        """Copy the end of each file a held stage left in the verifier directory into its
+        records, under ``logs/verifier``."""
+        if self._failed_stage is None:
+            return
+        sandbox, records = self._failed_stage
+        self._failed_stage = None
+        redactor = Redactor((*ctx.secrets, *ctx.verification_secrets))
+        logger = logging.getLogger("orbit.execution")
+        directory = _verifier_dir(ctx.spec.os)
+        path_type = PureWindowsPath if ctx.spec.os is OperatingSystem.WINDOWS else PurePosixPath
+        target = records / "logs" / "verifier"
+        try:
+            files = await sandbox.list_files(str(directory))
+        except Exception as exc:
+            logger.warning(
+                "the verifier's logs could not be listed",
+                extra={"orbit_data": {"error": str(exc)}},
+            )
+            return
+        for item in files:
+            relative = path_type(item.path).relative_to(path_type(str(directory)))
+            try:
+                # The end of a long log is what tells why it ended.
+                start = max(0, item.size - MAX_VERIFIER_LOG_BYTES)
+                data = await sandbox.read_file(item.path, offset=start)
+            except Exception as exc:
+                logger.warning(
+                    "a verifier log could not be copied",
+                    extra={"orbit_data": {"path": item.path, "error": str(exc)}},
+                )
+                continue
+            # Bytes that are not text survive the round trip unchanged.
+            text = redactor(data.decode("utf-8", "surrogateescape"))
+            copy = target.joinpath(*relative.parts)
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy.write_bytes(text.encode("utf-8", "surrogateescape"))
 
     async def _stage_verification_config(
         self,
@@ -2859,6 +2934,34 @@ class EpisodeProtocol:
                 extra={"orbit_data": {"source": path, "name": name}},
             )
 
+    async def _shielded_teardown(self, ctx: EpisodeContext, teardown: Awaitable[None]) -> None:
+        """Run ``teardown``, shielded from a cancellation of the episode. Cancelled, the
+        episode does not wait for it, so the lease destroys its Sandboxes at once, within a
+        supervisor's grace; what the teardown raises then is logged when it ends, not lost."""
+        task = asyncio.ensure_future(teardown)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(partial(self._report_teardown, ctx))
+            raise
+
+    def _report_teardown(self, ctx: EpisodeContext, task: asyncio.Future[None]) -> None:
+        """Log what a teardown raised after its episode was cancelled, which has no result."""
+        if task.cancelled() or (error := task.exception()) is None:
+            return
+        assert ctx.execution is not None
+        with execution_logging(
+            ctx.execution,
+            episode_id=ctx.episode_id,
+            phase=Phase.TEARDOWN.value,
+            component=self.component,
+            secrets=ctx.secrets,
+        ):
+            logging.getLogger("orbit.execution").error(
+                "teardown after the episode was cancelled failed",
+                extra={"orbit_data": {"error": type(error).__name__, "message": str(error)}},
+            )
+
     async def _teardown(
         self,
         ctx: EpisodeContext,
@@ -2894,6 +2997,8 @@ class EpisodeProtocol:
     ) -> bool:
         """Leave only the agent's own state in a Sandbox that outlives its episode, or whose
         disk is saved ``for_snapshot`` verification, whatever its retention."""
+        if ctx.sandboxes.held(sandbox) is not None:
+            return False  # kept as a failed verifier stage left it, for a person to debug
         if sandbox.request.retention == "destroy" and not for_snapshot:
             ctx.sandboxes.mark_sanitized(sandbox, succeeded=True)
             return True
@@ -3273,7 +3378,11 @@ class EpisodeProtocol:
         return self.timeouts.verification(ctx.spec, validation=validation)
 
     async def _with_deadline(self, ctx, phase: Phase, seconds: float | None, coro):  # type: ignore[no-untyped-def]
-        return await self._timed(ctx, phase, coro, timeout_sec=seconds)
+        try:
+            return await self._timed(ctx, phase, coro, timeout_sec=seconds)
+        finally:
+            # Past the limit, so that a stage that failed near it is still its failure.
+            await self._copy_failed_stage_logs(ctx)
 
     async def _timed(
         self,

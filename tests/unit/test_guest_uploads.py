@@ -112,6 +112,16 @@ async def test_a_tree_arrives_intact_with_upload_modes(kind: str, tmp_path: Path
     assert stat.S_IMODE(target.stat().st_mode) == 0o755
 
 
+@pytest.mark.parametrize("size", SIZES)
+async def test_a_host_file_replaces_the_target_whole(size: int, tmp_path: Path) -> None:
+    source, target = tmp_path / "source.bin", tmp_path / "target.bin"
+    source.write_bytes(bytes(range(256)) * (size // 256) + b"x" * (size % 256))
+    target.write_bytes(b"older and longer" * (size // 8 + 1))
+    async with client("pipe") as guest:
+        await guest.upload_file(str(source), str(target))
+    assert target.read_bytes() == source.read_bytes()
+
+
 async def test_links_already_in_the_target_are_replaced_not_followed(tmp_path: Path) -> None:
     source, target, outside = tmp_path / "source", tmp_path / "target", tmp_path / "outside"
     (source / "sub").mkdir(parents=True)

@@ -145,6 +145,12 @@ class Api:
             if all((instance.get("labels") or {}).get(k) == v for k, v in labels.items())
         ]
 
+    async def set_instance_labels(
+        self, zone: str, name: str, labels: Mapping[str, str], *, fingerprint: str
+    ) -> None:
+        self.changes.append(("set_instance_labels", name, labels.get("orbit-run-retention", "")))
+        self.instances[(zone, name)]["labels"] = dict(labels)
+
     async def set_tags(self, zone: str, name: str, tags: list[str], *, fingerprint: str) -> None:
         self.changes.append(("set_tags", *tags))
         instance = self.instances[(zone, name)]
@@ -1348,6 +1354,20 @@ async def test_a_kept_sandbox_is_listed_attached_and_destroyed_by_its_handle(
     assert not api.instances
     with pytest.raises(ProviderStartError, match="does not exist"):
         await provider.destroy_retained(retained.handle)
+
+
+async def test_a_sandbox_created_to_be_destroyed_is_listed_once_kept(
+    provider: GceProvider, api: Api, guest: Guest
+) -> None:
+    """As one a verifier stage failed in is: relabeled kept, so `orbit sandbox list` and
+    `destroy` find it."""
+    sandbox = await started(provider, retention="destroy", role=SandboxRole.VERIFIER)
+    assert await provider.list_retained() == []
+    retained = await sandbox.retain(roles=("verifier",), reason="kept as tests/ left it")
+    assert ("set_instance_labels", sandbox.name, "keep") in api.changes
+    assert [record["handle"] for record in await provider.list_retained()] == [retained.handle]
+    await provider.destroy_retained(retained.handle)
+    assert not api.instances
 
 
 async def test_only_orbits_kept_instances_are_destroyed_by_handle(

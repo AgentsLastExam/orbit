@@ -80,7 +80,63 @@ def test_root_calls_the_driver_as_the_account_that_runs_it(
     options = gui._as_daemon_owner(str(socket))
     assert options["env"]["HOME"] == "/home/user" and callable(options["preexec_fn"])
     monkeypatch.setattr(gui.os, "geteuid", lambda: 1000)
-    assert gui._as_daemon_owner(str(socket)) == {}  # already that account
+    assert "preexec_fn" not in gui._as_daemon_owner(str(socket))  # already that account
+
+
+def test_root_runs_no_driver_before_the_agents_daemon_and_no_driver_reports_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cua Driver run as root with the image's HOME, the agent's, left a root-owned
+    ``~/.cua-driver`` there; and every Driver sends usage events unless told not to."""
+    import io
+    import pwd
+
+    socket = tmp_path / "driver.sock"
+    monkeypatch.setattr(gui.sys, "platform", "linux")
+    monkeypatch.setattr(gui.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(gui, "_LINUX_SOCKET", str(socket))
+    monkeypatch.setattr(gui, "_server", None)
+    monkeypatch.delenv("ORBIT_CUA_DRIVER_SOCKET", raising=False)
+    monkeypatch.setattr(gui.shutil, "which", lambda name: "/usr/bin/cua-driver")
+    monkeypatch.setattr(gui, "open", lambda *_: io.BytesIO(), raising=False)  # the server log
+    agent = pwd.struct_passwd(("user", "x", 1000, 1000, "", "/home/user", "/bin/sh"))
+    real_stat = gui.os.stat
+
+    def stat(path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        info = real_stat(path, *args, **kwargs)  # a missing socket still raises
+        return type("Stat", (), {"st_uid": 1000})() if str(path) == str(socket) else info
+
+    monkeypatch.setattr(gui.os, "stat", stat)
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: agent)
+    monkeypatch.setattr(gui, "session", lambda: (agent, {"HOME": agent.pw_dir, "DISPLAY": ":1"}))
+    servers: list[dict[str, str]] = []
+    clients: list[dict[str, object]] = []
+
+    class Server:
+        def __init__(self, command: list[str], **kwargs: object) -> None:
+            assert command[1] == "serve"
+            servers.append(kwargs["env"])  # type: ignore[arg-type]
+            socket.write_text("")  # the agent's daemon listens now
+
+        def poll(self) -> None:
+            return None
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        clients.append(kwargs)
+        result = {"structuredContent": {"width": 2, "height": 1}}
+        reply = {"jsonrpc": "2.0", "id": 1, "result": result}
+        return subprocess.CompletedProcess(command, 0, json.dumps(reply) + "\n", "")
+
+    monkeypatch.setattr(gui.subprocess, "Popen", Server)
+    monkeypatch.setattr(gui.subprocess, "run", run)
+    assert gui.screen_size() == (2, 1)
+    # The only client call came once the daemon was there, as the account that runs it.
+    [client] = clients
+    assert callable(client["preexec_fn"])
+    assert client["env"]["HOME"] == agent.pw_dir  # type: ignore[index]
+    [server] = servers
+    for env in (client["env"], server):
+        assert env["CUA_TELEMETRY_ENABLED"] == "false"  # type: ignore[index]
 
 
 def test_drag_without_a_start_begins_at_the_cursor(monkeypatch):

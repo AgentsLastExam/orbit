@@ -365,6 +365,18 @@ class GceApi:
             if not exc.not_found:
                 raise
 
+    async def set_instance_labels(
+        self, zone: str, name: str, labels: Mapping[str, str], *, fingerprint: str
+    ) -> None:
+        """Replace the instance's labels. ``fingerprint`` is its ``labelFingerprint`` as read;
+        GCE refuses the change (412) once another changed them since."""
+        await self._change(
+            "POST",
+            f"/zones/{zone}/instances/{name}/setLabels",
+            body={"labels": dict(labels), "labelFingerprint": fingerprint},
+            timeout_sec=120,
+        )
+
     async def list_instances(self, labels: Mapping[str, str]) -> list[dict[str, Any]]:
         """Every instance of the project carrying all of ``labels``, in every zone."""
         return await self._list("/aggregated/instances", labels)

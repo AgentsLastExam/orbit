@@ -18,6 +18,7 @@ import tempfile
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from pathlib import Path, PurePosixPath
+from typing import Literal
 from urllib.parse import urlsplit
 
 import pytest
@@ -283,6 +284,17 @@ assert os.readlink(os.path.join(root, "link")) == "assets/data.txt"
 """
 
 
+async def _lists(provider: Provider, handle: str, *, listed: bool = True) -> bool:
+    """Whether ``provider`` lists ``handle`` among its retained Sandboxes, waiting up to a
+    minute for it to be ``listed`` as asked: a Provider may list a change a moment later."""
+    deadline = asyncio.get_running_loop().time() + 60
+    while True:
+        found = handle in {record["handle"] for record in await provider.list_retained()}
+        if found is listed or asyncio.get_running_loop().time() > deadline:
+            return found
+        await asyncio.sleep(1)
+
+
 @contextlib.asynccontextmanager
 async def _host_services() -> AsyncIterator[tuple[int, int]]:
     """A stand-in Gateway answering HTTP, and another Host service that must stay unseen."""
@@ -441,6 +453,22 @@ class ProviderConformance:
             payload = b"\x00binary\xffdata"
             await sandbox.write_file(path, payload)
             assert await sandbox.read_file(path) == payload
+
+    @pytest.mark.asyncio
+    async def test_a_host_file_is_uploaded_whole_over_what_was_there(self) -> None:
+        async with await self.provider.create(await self.request()) as sandbox:
+            path = str(PurePosixPath(sandbox.agent_home) / "uploaded.bin")
+            # More than two of the pieces a guest message carries, and not a whole number.
+            payload = bytes(range(256)) * (9 * 4096) + b"tail"
+            await sandbox.write_file(path, b"older and longer" * (len(payload) // 8))
+            with tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / "source.bin"
+                source.write_bytes(payload)
+                await sandbox.upload_file(str(source), path)
+                assert await sandbox.read_file(path) == payload
+                source.write_bytes(b"")
+                await sandbox.upload_file(str(source), path)
+                assert await sandbox.read_file(path) == b""
 
     @pytest.mark.asyncio
     async def test_large_replies_arrive_whatever_python_the_image_configures(self) -> None:
@@ -752,22 +780,30 @@ class ProviderConformance:
             assert reached[f"tcp={INTERNET}"], "an open task lost its network"
 
     @pytest.mark.asyncio
-    async def test_a_retained_sandbox_can_be_listed_and_destroyed(self) -> None:
-        sandbox = await self.provider.create(await self.request(retention="keep"))
+    @pytest.mark.parametrize(
+        ("retention", "role"), [("keep", SandboxRole.SOLVER), ("destroy", SandboxRole.VERIFIER)]
+    )
+    async def test_a_retained_sandbox_can_be_listed_and_destroyed(
+        self, retention: Literal["keep", "destroy"], role: SandboxRole
+    ) -> None:
+        """Whatever it was created to be: one a verifier stage failed in was created to be
+        destroyed, and once retained it is listed, and destroyed by its handle."""
+        sandbox = await self.provider.create(await self.request(retention=retention, role=role))
+        roles: tuple[Literal["solver", "verifier"], ...] = (
+            ("verifier",) if role is SandboxRole.VERIFIER else ("solver",)
+        )
         try:
-            retained = await sandbox.retain(roles=("solver",), reason="conformance")
+            retained = await sandbox.retain(roles=roles, reason="conformance")
         except ProviderCapabilityError:
             await sandbox.destroy()
             pytest.skip(f"{self.provider.name} does not retain sandboxes")
         try:
             assert retained.provider == self.provider.name
             assert retained.handle.startswith(f"{self.provider.name}:")
-            listed = {record["handle"] for record in await self.provider.list_retained()}
-            assert retained.handle in listed
+            assert await _lists(self.provider, retained.handle)
         finally:
             await self.provider.destroy_retained(retained.handle)
-        listed = {record["handle"] for record in await self.provider.list_retained()}
-        assert retained.handle not in listed
+        assert not await _lists(self.provider, retained.handle, listed=False)
 
     @pytest.mark.asyncio
     async def test_a_reattached_sandbox_reaches_a_later_gateway_at_the_same_address(

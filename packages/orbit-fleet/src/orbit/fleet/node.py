@@ -309,6 +309,9 @@ class _Held:
     entry: _Entry | None = None
     retained: RetainedSandbox | None = None
     """How its Provider names it as a retained Sandbox, once the episode kept it."""
+    kept: Sandbox | None = None
+    """The Sandbox its episode kept, which holds what admitted it, such as its GPUs, until
+    it is destroyed."""
     notices: list[SandboxNotice] = field(default_factory=list)
     """What its leaf logged to the execution trace in a command's context, which its Run has
     not taken yet."""
@@ -888,6 +891,8 @@ class NodeAgent:
         except Exception:
             _log.exception("destroying %s failed", sandbox_id)
         finally:
+            if held.kept is not None:
+                held.kept.release_resources()
             self.held.pop(sandbox_id, None)
             self._forget(sandbox_id)
             await self._forget_run(held.grant.run_id)
@@ -913,8 +918,8 @@ class NodeAgent:
         sandbox = self.ready(sandbox_id)
         assert held is not None and held.entry is not None
         retained = await sandbox.retain(roles=retention.roles, reason=retention.reason)
-        sandbox.release_resources()
         held.state, held.sandbox, held.retained = "retained", None, retained
+        held.kept = sandbox
         held.entry.retained = retained
         self._write(held)
         _log.info("keeps %s, which its episode retained", sandbox_id)
@@ -1238,10 +1243,15 @@ class _Api:
         return web.Response(body=data, content_type="application/octet-stream")
 
     async def write_file(self, request: web.Request) -> web.Response:
+        """Write the body to the Sandbox's file, kept on disk on its way, as a local Run would
+        upload a file, so that the Node holds a bounded part of it whatever its size."""
         sandbox = self.agent.ready(request.match_info["id"])
-        await sandbox.write_file(
-            request.query["path"], await request.read(), identity=_identity(request)
-        )
+        with tempfile.TemporaryDirectory(dir=self.agent._scratch) as scratch:
+            body = Path(scratch) / "file"
+            with body.open("wb") as handle:
+                async for chunk in request.content.iter_chunked(2**20):
+                    await asyncio.to_thread(handle.write, chunk)
+            await sandbox.upload_file(str(body), request.query["path"], identity=_identity(request))
         return web.Response(status=204)
 
     async def list_files(self, request: web.Request) -> web.Response:

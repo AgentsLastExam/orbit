@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer, unused_port
-from tests.support import MemoryProvider, TraceSink, edit_task_config
+from tests.support import MemoryProvider, MemorySandbox, TraceSink, edit_task_config
 
 from orbit.core.config import RunConfig
 from orbit.core.errors import (
@@ -747,6 +747,26 @@ async def handing_over(agent: NodeAgent, sandbox_id: str) -> None:
 
 
 class TestRetention:
+    async def test_a_kept_sandbox_holds_what_admitted_it_until_it_is_destroyed(
+        self,
+        fleet: Fleet,
+        provider: FleetProvider,
+        image: PreparedTaskImage,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Its GPUs, say, which no later Sandbox on the Node is given while it runs."""
+        released: list[str] = []
+        monkeypatch.setattr(
+            MemorySandbox, "release_resources", lambda self: released.append(self.sandbox_id)
+        )
+        await fleet.add_node("node-a")
+        sandbox = await provider.create(request(image, retention="keep"))
+        retained = await sandbox.retain(roles=("solver",), reason="kept")
+        assert released == []
+        await settle(fleet, asyncio.ensure_future(provider.destroy_retained(retained.handle)))
+        assert fleet.providers["node-a"].destroyed == ["episode-1"]
+        assert released == ["episode-1"]
+
     async def test_a_kept_sandbox_outlives_its_run_and_a_later_run_continues_in_it(
         self, fleet: Fleet, provider: FleetProvider, image: PreparedTaskImage
     ) -> None:

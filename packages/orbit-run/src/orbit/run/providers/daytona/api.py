@@ -222,6 +222,14 @@ class DaytonaApi:
                 ) from exc
             raise
 
+    async def replace_labels(self, sandbox_id: str, labels: dict[str, str]) -> None:
+        """Replace a sandbox's labels with ``labels``."""
+        await self.request("PUT", f"/sandbox/{sandbox_id}/labels", body={"labels": labels})
+
+    async def set_lifetime(self, sandbox_id: str, *, minutes: int) -> None:
+        """Have Daytona delete the sandbox ``minutes`` from now, whatever its state."""
+        await self.request("POST", f"/sandbox/{sandbox_id}/ttl/{minutes}")
+
     # --- registries ------------------------------------------------------------
 
     async def registry_push_access(self) -> dict[str, Any]:

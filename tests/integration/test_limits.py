@@ -148,6 +148,8 @@ async def test_a_failed_verification_leaves_the_agents_stop_as_the_outcome(
     assert result.verdict.status is Status.TIMEOUT
     assert result.verdict.failure.phase == "agent"
     assert result.verdict.rewards is None
+    # The failed stage keeps its Sandbox even after an agent timeout.
+    assert [item.outcome for item in result.record.sandboxes] == ["retained"]
 
 
 @pytest.mark.asyncio

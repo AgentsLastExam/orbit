@@ -31,7 +31,11 @@ uv run orbit calibrate TASK
 uv run orbit lint TASK
 uv run orbit prepare TASK
 uv run orbit sandbox list
+uv run orbit sandbox destroy HANDLE
 ```
+
+A Sandbox a `tests/` or `validation/` run failed in is kept as it is for debugging, whatever
+the retention; `orbit sandbox list` lists it with the other kept ones.
 
 Configuration is layered as CLI overrides, run TOML, Harness preset and model defaults.
 For `run`, `calibrate`, `prepare`, and `reverify`, `ORBIT_RUN_CONFIG` selects the default

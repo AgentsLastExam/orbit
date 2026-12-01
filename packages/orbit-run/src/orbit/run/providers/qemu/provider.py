@@ -371,6 +371,11 @@ class QemuSandbox(Sandbox):
     ) -> None:
         await self._client.write_file(str(path), data, run_as=self._as(identity))
 
+    async def upload_file(
+        self, source: str, target: str, *, identity: Identity = Identity.FRAMEWORK
+    ) -> None:
+        await self._client.upload_file(source, str(target), run_as=self._as(identity))
+
     async def read_file(self, path: str, *, offset: int = 0, length: int | None = None) -> bytes:
         return await self._file_client.read_file(str(path), offset=offset, length=length)
 
@@ -942,7 +947,11 @@ class QemuProvider(Provider):
             "--label", f"{MANAGED_LABEL}=true",
             "--label", f"{EPISODE_LABEL}={request.episode_id}",
             "--label", f"{ROLE_LABEL}={request.role.value}",
-            "--label", f"{RETENTION_LABEL}={request.retention}",
+            # A verifier stage that fails keeps the Sandbox it ran in whatever its retention,
+            # and a container's labels never change: one is labelled kept from the start.
+            "--label",
+            f"{RETENTION_LABEL}="
+            + ("keep" if request.role is not SandboxRole.SOLVER else request.retention),
             "--label", f"{STORAGE_LABEL}={storage.resolve()}",
             "--device=/dev/kvm",
             # The runner builds and confines the guest network itself, which needs this

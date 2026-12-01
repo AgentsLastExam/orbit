@@ -332,6 +332,11 @@ class TunneledSandbox(Sandbox):
     ) -> None:
         await self._client.write_file(str(path), data, run_as=self._as(identity))
 
+    async def upload_file(
+        self, source: str, target: PurePosixPath | str, *, identity: Identity = Identity.FRAMEWORK
+    ) -> None:
+        await self._client.upload_file(source, str(target), run_as=self._as(identity))
+
     # File reads have their own guestd session, so they proceed while a command runs.
 
     async def read_file(

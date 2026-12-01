@@ -204,10 +204,11 @@ Run's own machine; the agent only carries the calls.
 - **The Sandbox API** mirrors the Sandbox contract. A command streams its output while it
   runs and is cancelled in the Sandbox when its caller goes away. A Run's directory arrives
   as a tar stream that keeps its links, and the Node's Sandbox uploads it, so upload
-  semantics stay the guest service's. What the Node's leaf logs to the execution trace for a
-  command, during it or after it ended, comes back to the Run with a later command's reply,
-  or before the Run lets go of the Sandbox, and the Run records it in the phase that ran the
-  command, as it records a leaf of its own.
+  semantics stay the guest service's; a file streams to the Node's disk and its Sandbox
+  writes it from there, so the Node holds no file whole in memory. What the Node's leaf logs
+  to the execution trace for a command, during it or after it ended, comes back to the Run
+  with a later command's reply, or before the Run lets go of the Sandbox, and the Run
+  records it in the phase that ran the command, as it records a leaf of its own.
 - **Leases.** Each Run renews its Sandboxes' leases with the agent. A Sandbox whose lease ran
   out is destroyed, and a stopping agent destroys every Sandbox it holds apart from retained
   ones: an operator stops an agent to take its Node out of service, so it leaves nothing

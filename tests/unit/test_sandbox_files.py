@@ -266,3 +266,31 @@ def test_guest_writes_replace_links_instead_of_writing_through_them(tmp_path: Pa
     removed.symlink_to(elsewhere, target_is_directory=True)
     handler.dispatch(1, "remove", {"path": str(removed)})
     assert not removed.exists() and (elsewhere / "keep").read_bytes() == b"keep"
+
+
+def test_directories_made_for_an_agents_file_are_the_agents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A root-owned directory in the agent's home is one the agent cannot change: the staged
+    ``.orbit-cua-desktop`` was one."""
+    handler = guestd.Handler(lambda _: None)
+    monkeypatch.setattr(guestd, "_owner_of", lambda name: (1000, 1000) if name else None)
+    given: list[tuple[str, tuple[int, ...]]] = []
+    monkeypatch.setattr(
+        guestd.os, "chown", lambda path, *owner, **_: given.append((str(path), owner))
+    )
+    monkeypatch.setattr(guestd.os, "fchown", lambda *_: None)
+    home = tmp_path / "home"
+    home.mkdir()
+    target = home / ".orbit-cua-desktop" / "nested" / "gui.py"
+    payload = {"path": str(target), "b64": base64.b64encode(b"x").decode(), "run_as": "user"}
+    handler.dispatch(1, "write_file", payload)
+    made = home / ".orbit-cua-desktop"
+    assert given == [(str(made), (1000, 1000)), (str(made / "nested"), (1000, 1000))]
+    assert target.read_bytes() == b"x"
+    # A framework file's directories stay the framework's; one already there is left alone.
+    given.clear()
+    framework = home / "framework" / "f"
+    handler.dispatch(1, "write_file", {**payload, "path": str(framework), "run_as": None})
+    handler.dispatch(1, "write_file", payload)
+    assert framework.exists() and given == []

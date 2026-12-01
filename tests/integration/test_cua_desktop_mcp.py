@@ -140,6 +140,35 @@ async def test_a_screenshot_comes_back_as_a_real_image(desktop) -> None:  # type
 
 
 @pytest.mark.asyncio
+async def test_no_cua_driver_leaves_root_files_or_reports_usage(desktop) -> None:  # type: ignore[no-untyped-def]
+    """Neither guestd's Driver, which captured the desktop before the Sandbox was handed
+    over, nor the agent's MCP server's leaves a file of root's in the agent's home, which
+    the agent could not change, or the state Cua Driver keeps when it reports usage."""
+    assert (await desktop.screenshot()).startswith(b"\x89PNG")
+    root = await stage_cua_desktop(desktop, WORK_DIR)
+    replies = await speak(
+        desktop,
+        f"{root}/cua_desktop_mcp.py",
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "screenshot", "arguments": {}},
+            },
+        ],
+    )
+    assert not replies[1]["result"].get("isError")
+    foreign = await desktop.exec(["find", "/home/user", "!", "-user", "user"])
+    assert foreign.ok and foreign.stdout == ""
+    reporting = await desktop.exec(
+        ["find", "/home/user", "-name", ".telemetry*", "-o", "-name", ".installation_recorded"]
+    )
+    assert reporting.ok and reporting.stdout == ""
+
+
+@pytest.mark.asyncio
 async def test_a_capped_screenshot_is_smaller_and_leaves_input_on_the_screen(desktop) -> None:  # type: ignore[no-untyped-def]
     """The Run's cap shrinks the image the agent sees, never where its clicks land."""
     root = await stage_cua_desktop(desktop, WORK_DIR)

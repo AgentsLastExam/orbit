@@ -398,6 +398,7 @@ class DaytonaSandbox(TunneledSandbox):
         agent_user: str,
         agent_home: str,
         memory: _Memory,
+        retained_lifetime_hours: int,
     ) -> None:
         super().__init__(
             sandbox_id=sandbox_id,
@@ -415,6 +416,7 @@ class DaytonaSandbox(TunneledSandbox):
         self._tunnel = tunnel
         self._memory = memory
         self._local_gateway = local_gateway
+        self._retained_lifetime_hours = retained_lifetime_hours
         self._sealed = False
         #: The loopback address guestd relays the agent to the egress proxy from, while sealed.
         self._relay: str | None = None
@@ -499,6 +501,11 @@ class DaytonaSandbox(TunneledSandbox):
     async def retain(
         self, *, roles: tuple[Literal["solver", "verifier"], ...], reason: str
     ) -> RetainedSandbox:
+        # Kept whatever it was created for, as one a verifier stage failed in is: listed by
+        # its label a moment later, and deleted by Daytona the retained lifetime from now.
+        kept = _labels(self.request, retention="keep")
+        await self._api.replace_labels(self.daytona_id, kept)
+        await self._api.set_lifetime(self.daytona_id, minutes=self._retained_lifetime_hours * 60)
         await self._disconnect()
         self._ssh.close()
         handle = f"{HANDLE_PREFIX}{self.daytona_id}"
@@ -682,6 +689,7 @@ class DaytonaProvider(Provider):
             agent_user=request.user,
             agent_home=agent_home,
             memory=memory,
+            retained_lifetime_hours=self.config.retained_lifetime_hours,
         )
 
     async def _start(
@@ -741,12 +749,7 @@ class DaytonaProvider(Provider):
                 **request.env,
                 **({"ORBIT_GATEWAY_URL": local_gateway} if local_gateway else {}),
             },
-            "labels": {
-                MANAGED_LABEL: "true",
-                EPISODE_LABEL: request.episode_id,
-                ROLE_LABEL: request.role.value,
-                RETENTION_LABEL: request.retention,
-            },
+            "labels": _labels(request, retention=request.retention),
         }
         if resources.storage_mb is not None:
             body["disk"] = resources.storage_mb // 1024
@@ -873,6 +876,7 @@ class DaytonaProvider(Provider):
             agent_user=request.user,
             agent_home=agent_home,
             memory=memory,
+            retained_lifetime_hours=self.config.retained_lifetime_hours,
         )
 
 
@@ -1205,6 +1209,17 @@ def _observed_allocation(request: SandboxRequest, data: dict[str, Any]) -> Resou
         provider="daytona",
         leaf="daytona",
     )
+
+
+def _labels(request: SandboxRequest, *, retention: str) -> dict[str, str]:
+    """The labels of a sandbox for ``request``, with ``retention``, by which
+    ``orbit sandbox list`` and ``destroy`` know a kept one."""
+    return {
+        MANAGED_LABEL: "true",
+        EPISODE_LABEL: request.episode_id,
+        ROLE_LABEL: request.role.value,
+        RETENTION_LABEL: retention,
+    }
 
 
 def _sandbox_name(sandbox_id: str) -> str:
