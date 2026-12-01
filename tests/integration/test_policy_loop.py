@@ -27,7 +27,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.needs_docker, pytest.mark.nee
 
 
 class FixedRewardProtocol(EpisodeProtocol):
-    async def _verify(self, task, ctx, sandbox):  # type: ignore[no-untyped-def]
+    async def _verify(self, task, ctx, sandbox, *, trajectory=None):  # type: ignore[no-untyped-def]
         return {"reward": 0.0}
 
 

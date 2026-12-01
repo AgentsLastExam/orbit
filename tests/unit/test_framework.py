@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import tarfile
 import zipfile
 from pathlib import Path
@@ -458,6 +459,33 @@ async def test_docker_frames_an_image_unless_it_carries_exactly_this_framework(
     assert await provider._framed(resolved, request) == resolved  # type: ignore[arg-type]
     reframed = await provider._framed(resolved, request)  # type: ignore[arg-type]
     assert (reframed.observed_identity, reframed.observed_ref) == (framed, framed)
+
+
+@pytest.mark.asyncio
+async def test_a_disk_is_framed_on_its_base_through_a_cache_behind_a_symlink(
+    tmp_path: Path, framing: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache reached through a symlink, as a home's ``~/.cache`` kept on another file
+    system, frames a disk on the base it pulled there, named by its resolved path: the
+    overlay names its base relative to the directory the overlay is really in, as the
+    kernel resolves the overlay's ``..``."""
+    real = tmp_path / "pool" / "account" / "home" / "cache"
+    real.mkdir(parents=True)
+    (tmp_path / "home").mkdir()
+    (tmp_path / "home" / "cache").symlink_to(real)
+    monkeypatch.setenv("ORBIT_CACHE_DIR", str(tmp_path / "home" / "cache"))
+    identity = "sha256:" + "d" * 64
+    source = write_qcow2(real / "vm-images" / "base" / "disk.qcow2", data=b"disk")
+    source.with_suffix(".json").write_text(json.dumps({"parent": None, "identity": identity}))
+    framed, _ = await framed_disk(
+        _external_disk(str(source), identity),
+        operating_system=OperatingSystem.LINUX,
+        user="user",
+        windows_platform=QEMU_WINDOWS_PLATFORM,
+    )
+    backing = FakeQemuImg.backing(Path(framed.runtime_ref))
+    assert isinstance(backing, str)
+    assert Path(os.path.realpath(tmp_path / "home" / "cache" / "vm-builds" / backing)) == source
 
 
 @pytest.mark.asyncio

@@ -493,9 +493,12 @@ async def framed_disk(
             await remove_disk(disk)
             partial = disk.with_suffix(".partial")
             try:
+                # Relative to where the overlay really is, as the kernel resolves its
+                # ``..``: the cache may be reached through a symlink.
                 code, _, stderr = await _run(
                     "qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
-                    "-b", os.path.relpath(base, root), str(partial), timeout=60,
+                    "-b", os.path.relpath(base.resolve(), root.resolve()), str(partial),
+                    timeout=60,
                 )  # fmt: skip
                 if code != 0:
                     raise ProviderStartError(
