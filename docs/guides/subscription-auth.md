@@ -1,99 +1,71 @@
 # Subscription authentication
 
-Claude Code, Codex CLI and Grok Build can use an existing consumer subscription for
-non-interactive Task runs. Login state belongs to this Orbit checkout, not to the user's
-ordinary `~/.claude`, `~/.codex` or `~/.grok` profile.
+Claude Code, Codex CLI and Grok Build can run Tasks on an existing consumer subscription
+instead of an API key; no other Harness can. Orbit uses a login of its own, kept in
+`.orbit/auth/<harness>/` beside the `.env` it reads (the checkout's, or the one
+`ORBIT_ENV_FILE` names), and never reads or changes your ordinary `~/.claude`, `~/.codex`
+or `~/.grok` profile. `.orbit/` and `.env` are gitignored.
 
-## Login once
+## Log in once
 
-Run these commands from the Orbit repository root. `.orbit/` and `.env` are gitignored.
+From the checkout's root:
 
-### Claude Code
+```bash
+mkdir -p .orbit/auth/claude-code .orbit/auth/codex-cli .orbit/auth/grok-build
+```
 
-Create a dedicated setup token without touching the ordinary Claude profile:
+Claude Code: make a setup token, then put it in `.env` under the `ORBIT_` name, so that it
+never collides with a `CLAUDE_CODE_OAUTH_TOKEN` your own Claude Code reads.
 
 ```bash
 CLAUDE_CONFIG_DIR="$PWD/.orbit/auth/claude-code" claude setup-token
 ```
 
-Put the returned value in the checkout's `.env`, under the `ORBIT_` name so it never
-collides with a `CLAUDE_CODE_OAUTH_TOKEN` that your own Claude Code reads:
-
 ```dotenv
 ORBIT_CLAUDE_CODE_OAUTH_TOKEN=...
 ```
 
-### Codex CLI
+Codex CLI, with a ChatGPT login, and Grok Build:
 
 ```bash
 CODEX_HOME="$PWD/.orbit/auth/codex-cli" codex login
-chmod 0600 .orbit/auth/codex-cli/auth.json
-```
-
-### Grok Build
-
-```bash
 GROK_HOME="$PWD/.orbit/auth/grok-build" grok login
-chmod 0600 .orbit/auth/grok-build/auth.json
+chmod 0600 .orbit/auth/codex-cli/auth.json .orbit/auth/grok-build/auth.json
 ```
 
-Orbit checks that JSON profiles are regular files owned by the current user with mode
-`0600`. It reads and refreshes only these checkout-local profiles. Ordinary Host agent
-profiles are never discovered, changed or logged out.
+Orbit refuses an `auth.json` that is a symbolic link, belongs to another user, or gives the
+group or others any access. It refreshes the Codex and Grok tokens in that file when they
+near expiry or are rejected, so concurrent episodes and Runs can share one login. A Claude
+Code setup token is not refreshed: make a new one when it is revoked or expires.
 
 ## Run Tasks
 
-Select subscription mode explicitly:
-
 ```bash
 uv run orbit run TASK --agent claude-code --auth subscription
-uv run orbit run TASK --agent codex-cli --auth subscription --model gpt-5.6-luna
-uv run orbit run TASK --agent grok-build --auth subscription --model grok-4.5
-```
-
-Harness presets default to `auto`: use the checkout-local subscription when present,
-otherwise use the preset provider's `ORBIT_<PROVIDER>_API_KEY`. `--auth api-key` always
-selects API-key billing. Once subscription mode is selected, authentication or entitlement
-failure is reported; Orbit never silently falls back to an API key or another model.
-
-Episodes may run concurrently:
-
-```bash
 uv run orbit run TASK --agent codex-cli --auth subscription -n 4 --concurrency 4
 ```
 
-Normal calls share the current access token without a profile lock. Codex/Grok token
-refresh takes a short cross-process lock and atomically replaces the checkout-local
-`auth.json`, preventing concurrent refresh-token rotation from corrupting the profile.
+`--auth` sets `agent.authentication`, which is `auto` by default: the subscription when its
+login is present, otherwise the preset provider's `ORBIT_<PROVIDER>_API_KEY`. `api-key`
+always bills the API key. Under `subscription`, a missing or unusable login refuses the Run
+before it starts, and a login the provider rejects or a model the subscription does not
+include ends the episode `env_error`; Orbit never falls back to an API key or another model.
+Each episode's `lock.json` records the mode used as `agent.authentication.effective`.
 
-## What Orbit does
-
-The official CLI still runs inside each Task Sandbox. API-key and subscription runs use
-the same Sandbox-side path:
-
-```text
-official CLI → episode Gateway URL + episode token → Host Orbit Gateway → provider
-```
-
-The Sandbox never receives the provider access token, refresh token or `auth.json`.
-Only the Host Gateway's upstream URL and authorization headers change. A subscription
+The CLI in the Sandbox still talks only to the episode's Gateway, and the subscription's
+credential stays on the Host
+([Security](../specs/security.md#3-provider-credentials-stay-on-the-host)). A subscription
 always goes to the provider's own subscription endpoint, never to an
-`ORBIT_<PROVIDER>_BASE_URL` set for API-key runs. Model authority, request coalescing,
-configured limits, usage accounting and Transport Trace stay common.
+`ORBIT_<PROVIDER>_BASE_URL`.
 
 ## Limits
 
-- Provider subscription quota, billing and account concurrency remain provider-owned.
-- Orbit refreshes a rejected subscription token once. A usage limit is not tried again
-  ([Gateway README](../../packages/orbit-run/src/orbit/run/gateway/README.md#provider-failures)) and
-  an agent whose CLI stops on one ends `env_error`, unscored.
-- Codex's subscription endpoint rejects `max_output_tokens`. Orbit records completed usage
-  and refuses later calls after a ceiling, but cannot hard-cap that current response with
-  the public Responses field.
-- Codex/Grok private subscription endpoints, headers, JSON fields and refresh behavior
-  are compatibility surfaces pinned to the shipped CLI versions.
-- File-backed Linux profiles are implemented. macOS Keychain and Windows Credential
-  Manager profiles are not yet supported.
-
-Repeat login only when the dedicated credential is revoked, malformed or no longer
-refreshable.
+- Quota, billing and account concurrency are the provider's. A usage limit is not tried
+  again, and an agent whose CLI stops on one ends `env_error`, unscored
+  ([Gateway](../../packages/orbit-run/src/orbit/run/gateway/README.md#provider-failures)).
+- Codex's subscription endpoint takes no `max_output_tokens`: a token ceiling refuses the
+  next call but cannot cut the current response short.
+- The Codex and Grok subscription endpoints are private and matched to the CLI version
+  Orbit pins; another `agent.version` may fail with a compatibility error.
+- Orbit reads only the files above, never a login a CLI keeps in the macOS Keychain or the
+  Windows Credential Manager.

@@ -54,10 +54,11 @@ artifacts, configuration, and framework state needed to reproduce or meaningfull
 compare it. Mutable references used during execution MUST be resolved to immutable
 identities in provenance.
 
-An outcome with missing required provenance, an incomplete execution stage, or a
-failed measurement component MUST NOT be represented as a successful result. Resume,
-deduplication, and cache identity MUST use stable content or execution identities
-rather than display names, directories, or timestamps alone.
+An outcome with missing required provenance MUST NOT be represented as reportable, and
+one with an incomplete execution stage or a failed measurement component MUST NOT be
+represented as a successful result. Resume, deduplication, and cache identity MUST use
+stable content or execution identities rather than display names, directories, or
+timestamps alone.
 
 Rationale: a score without traceable inputs is not durable evidence. Provenance must
 describe what actually ran, including failure, rather than what was intended to run.
@@ -73,7 +74,7 @@ behavior. Credential confidentiality from evaluated code is not a constitutional
 guarantee. Framework-authored metadata MUST exclude raw sensitive values; Task- and
 agent-authored output is not guaranteed to be secret-free.
 
-Infrastructure, setup, verifier, judge, timeout, and contract failures MUST be
+Infrastructure, setup, verifier, judge, and contract failures MUST be
 reported explicitly and MUST NOT be converted into a valid low score or silently
 ignored. Security-sensitive paths MUST fail closed when their required guarantees
 cannot be established.
@@ -118,21 +119,14 @@ at the correct level of authority.
 
 ## Governance
 
-- Authority: this constitution supersedes ad-hoc practice across Orbit engine and task
-  repositories. Normative specifications MAY impose stronger local
-  requirements but MUST NOT weaken these principles.
-- Amendments: a constitutional amendment MUST change a durable project-wide principle,
-  the scope rule, or governance itself. Concrete implementation decisions MUST instead
-  update their owning specification. Every amendment MUST include a Sync Impact
-  Report and approval from the central maintainer.
-- Versioning: MAJOR removes or redefines a principle or governance guarantee; MINOR
-  adds a principle or materially expands governance; PATCH clarifies wording without
-  changing obligations.
-- Compliance: every feature plan MUST check the current principles before
-  implementation and again after design. A conflict requires either changing the
-  design or explicitly amending this constitution; it MUST NOT be waived silently.
-- Review: repository reviews MUST verify applicable constitutional principles and the
-  current normative specs independently. Compliance with one does not imply compliance
-  with the other.
+- Authority: this constitution supersedes ad-hoc practice across the Orbit engine and Task
+  repositories. Specifications MAY impose stronger local requirements but MUST NOT weaken
+  these principles.
+- Amendments: an amendment changes a durable project-wide principle, the scope rule or
+  governance itself, and needs the central maintainer's approval. A concrete
+  implementation decision updates its owning specification instead.
+- Review: a change that conflicts with a principle changes the design or amends this
+  constitution, never waives it silently. Compliance with the constitution and with the
+  specifications are checked independently.
 
-**Version**: 4.0.2 | **Ratified**: 2026-07-24 | **Last Amended**: 2026-11-17
+**Ratified**: 2026-07-24 | **Last Amended**: 2026-11-30

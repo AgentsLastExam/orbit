@@ -14,7 +14,8 @@ uv run orbit --help
 
 Copy `.env.example` to `.env` and fill the key of the provider you use. Each Harness
 calls its preset's provider with `ORBIT_<PROVIDER>_API_KEY`, at `ORBIT_<PROVIDER>_BASE_URL`
-when set and the provider's own API otherwise:
+when set and the provider's own API otherwise, unless a
+[subscription login](docs/guides/subscription-auth.md) is set up for it:
 
 ```bash
 uv run orbit run /path/to/task --agent claude-code --model claude-sonnet-5
@@ -23,13 +24,13 @@ uv run orbit run /path/to/task --agent claude-code --model claude-sonnet-5
 For a one-off endpoint, name the `.env` variable holding its key:
 
 ```bash
-uv run orbit run /path/to/task --agent claude-code \
+uv run orbit run /path/to/task --agent claude-code --auth api-key \
   --model qwen3.7-max \
   --base-url https://dashscope.aliyuncs.com/apps/anthropic \
   --api-key-env ORBIT_QWEN_API_KEY
 ```
 
-Or exercise the complete pipeline without a model credential:
+Or exercise the complete pipeline without a model credential, for a Task without Judges:
 
 ```bash
 uv run orbit run /path/to/task --agent oracle
@@ -45,7 +46,7 @@ uv run orbit run /path/to/task --agent nop
 | Write verification code | [`packages/orbit-verify/README.md`](packages/orbit-verify/README.md) |
 | Configure subscription login | [`docs/guides/subscription-auth.md`](docs/guides/subscription-auth.md) |
 | Design and author a Task | [`docs/specs/task-quality-standard.md`](docs/specs/task-quality-standard.md), [`docs/specs/task-authoring.md`](docs/specs/task-authoring.md) |
-| Navigate specifications and decisions | [`docs/README.md`](docs/README.md) |
+| Navigate specifications and guides | [`docs/README.md`](docs/README.md) |
 | Run macOS Tasks | [`docs/guides/macos-orchard.md`](docs/guides/macos-orchard.md) |
 | Develop Orbit | [`docs/guides/development.md`](docs/guides/development.md) |
 
@@ -54,9 +55,10 @@ uv run orbit run /path/to/task --agent nop
 ```text
 packages/orbit-core/    public contracts and interfaces
 packages/orbit-run/     orchestration, providers, harnesses, Gateway and CLI
+packages/orbit-fleet/   the Fleet's control plane and node agent
 packages/orbit-verify/  sandbox-local verification library
 images/                 Sandbox bases, image builders and Provider runtimes
-docs/                   maintained specifications, decisions and guides
+docs/                   maintained specifications and guides
 tests/                  engine unit, conformance, integration and live acceptance tests
 ```
 

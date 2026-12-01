@@ -17,48 +17,46 @@ framework/
 └── multinode-ssh/       static OpenSSH for the nodes of a Sandbox of several
 ```
 
-Task repositories extend or reference only entries under `base/`. The VM bases are disks:
-a VM Task names one as its `[environment].image`, its `environment/build.sh` (`build.ps1`
-on Windows) builds the Task's layer on it, and the QEMU runner boots the result. The VM
-builder makes the Linux base's disk from `vm-ubuntu24`'s Dockerfile once per version.
-The Firecracker runner takes a container Task's prepared image instead: it converts the
-image's filesystem into an ext4 disk once and boots it with its own kernel.
-The gVisor image only carries files: an operator copies its runsc onto the Host and
-registers it with Docker. It has a version of its own
-([`runtimes/gvisor/`](runtimes/gvisor/README.md)).
-macOS Tasks name a Tart image of their own; the Orchard and Tart that run it come from
-`scripts/setup_macos.py`, not from this directory.
-
-The image contract and identity rules are defined in
+Task repositories extend or reference only entries under `base/`. A VM Task names a VM
+base disk as its `[environment].image` and builds its own layer on it with
+`environment/build.sh` (`build.ps1` on Windows); the QEMU runner boots the result. The
+Firecracker runner boots a container Task's prepared image as a microVM instead. The gVisor
+image only carries files, which an operator installs on the Host
+([`runtimes/gvisor/`](runtimes/gvisor/README.md#install-on-a-host)). macOS Tasks name a Tart
+image of their own, run by the Orchard that `scripts/setup_macos.py` sets up. The image
+contract and identity rules are in
 [`../docs/specs/sandbox-image.md`](../docs/specs/sandbox-image.md).
 
 Every image but the gVisor runtime, which
-[its README](runtimes/gvisor/README.md#the-image) covers, is published once per version
-and never overwritten. The builder and runners run the engine's own logic, and
-`framework/` holds pieces of the framework layer, so they share the engine's version
-(`packages/orbit-run/pyproject.toml`) and a changed one ships with the next engine version.
-A base carries no part of the framework and has its own version: the Linux bases' are in
-`BASES` in `packages/orbit-run/src/orbit/run/__init__.py`, the Windows base's in its README.
-Raise a base's version to publish it changed.
+[its README](runtimes/gvisor/README.md#the-image) covers, is published once per version and
+never overwritten. The builder, the runners and `framework/` run the engine's own logic, so
+they share the engine's version (`packages/orbit-run/pyproject.toml`). A base carries no
+part of the framework and has its own version: the Linux bases' in `BASES` in
+`packages/orbit-run/src/orbit/run/__init__.py`, the Windows base's in its README. Raise a
+base's version to publish it changed.
 
 ```bash
-just images                                    # pull published images, build unpublished ones
+just images                                    # pull published images, build the rest
 images/build.sh orbit-qemu-runner              # one image
 ```
 
+The Linux VM base is the exception: a published one is not pulled, since Orbit downloads it
+when a Task first names it, and an unpublished one is built into Orbit's cache, where a Task
+names it by path.
+
 `.github/workflows/images.yml` publishes each version once, and the gVisor runtime as its
-build id changes; its manual `promote` input
-gives an already-published image a version without rebuilding it. It pushes with this
-repository's workflow token, so each GHCR package must grant `AgentsLastExam/orbit` write
-access in its package settings (Manage Actions access); a package first pushed by hand has
-none, and its pushes fail with `permission_denied: write_package`. It publishes the Linux
-VM base, a disk, with these two commands; `images/build.sh` builds an unpublished one into
-Orbit's cache instead, where a Task names it by path:
+build id changes; run manually with `promote_repository`, `promote_source` and
+`promote_version`, it gives an already-published image a version without rebuilding it. It
+pushes with this repository's workflow token, so each GHCR package must grant
+`AgentsLastExam/orbit` write access (package settings, Manage Actions access); otherwise
+pushes fail with `permission_denied: write_package`. VM base disks are published with
+`orbit vm-image push`:
 
 ```bash
 images/base/vm-ubuntu24/build.sh disk.qcow2
 uv run orbit vm-image push disk.qcow2 ghcr.io/agentslastexam/vm-ubuntu24-base:VERSION
 ```
 
-The Windows base's disk is not in the repository, so it is published from a Host that
-has it, with `orbit vm-image push`. Do not add Task content or Provider credentials here.
+The Windows base's disk is not in the repository, so it is published from a Host that has
+it ([`base/vm-windows10/`](base/vm-windows10/README.md)). Do not add Task content or
+Provider credentials here.

@@ -3,7 +3,8 @@
 This package is copied into the verification Sandbox and is a Task-author-facing public
 API. Read [`README.md`](README.md) and `../../docs/specs/verification.md` first.
 
-- Keep runtime dependencies small, pure Python and explicitly staged and never import `orbit.core` or `orbit.run`.
+- Keep runtime dependencies small, pure Python and explicitly staged, and never import
+  `orbit.core` or `orbit.run`.
 - Public names are exported from `orbit_verify`; underscore modules are implementation.
 - Judge calls persist request and response events independently of task results.
 - Judge transport/configuration failure is not a score and must remain an explicit

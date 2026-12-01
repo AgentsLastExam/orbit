@@ -2,9 +2,25 @@
 
 Orbit's Windows base is a qcow2 derived from a Windows 10 image on Google Compute Engine: a
 cold-boot seed, not an ISO build. Orbit publishes it as a public image at
-`ghcr.io/agentslastexam/vm-windows10-base`. The repository keeps the repeatable Orbit
-post-processing recipe but not the disk, so a new version is published from a Host that has
-the disk, with `orbit vm-image push`.
+`ghcr.io/agentslastexam/vm-windows10-base`. The repository keeps the recipe that turns the
+seed into the base, not the disk, so a new version is published from a Host that has the
+disk. What a Windows image gives a Task, and what Orbit adds to it, is in the
+[image contract](../../../docs/specs/sandbox-image.md#what-a-windows-image-needs).
+
+## What the base provides
+
+- The agent account `user`, signed in automatically by Winlogon (`AutoAdminLogon` and
+  `DefaultUserName`, which the seed must have) with UAC on; Orbit checks both before it
+  installs anything.
+- Python 3.12 for all users, and pinned WinGet, Chocolatey, Node.js with npm, and Git Bash,
+  for Tasks and agents. CLI Harnesses launch through Git Bash and run on the framework's own
+  Python, not the base's
+  ([Autonomous Harness](../../../docs/specs/autonomous-harness.md#shipped-integrations)).
+- en-US and UTC; no update, rollback, recovery, Reserved Storage, sleep, hibernation, Fast
+  Startup, automatic maintenance or background prompts; a page file zeroed at every
+  shutdown, so no image saved from the base stores its contents.
+- No part of Orbit's framework, no GCP or VMware integration, and none of the seed user's
+  credentials, history or caches.
 
 ## Prepare the seed
 
@@ -17,74 +33,33 @@ the disk, with `orbit vm-image push`.
 .\prepare.ps1 -AgentUser user
 ```
 
-The recipe installs pinned Python, WinGet, Chocolatey, Node.js/npm and Git Bash. It
-removes GCP/VMware integration and inherited domain applications, cleans their stale data
-and uninstall inventory, and cleans stable system state. The recipe fixes the system at
-en-US and UTC; disables update, rollback, recovery, Reserved Storage, sleep, hibernation,
-automatic maintenance and background prompt paths; and clears the seed user's credentials,
-profiles,
-history, caches, stale startup tasks, window placement and its own per-user Python. The
-page file is zeroed at every shutdown, so neither the base nor a Task image saved from it
-stores its contents. The recipe installs no part of Orbit's framework, and removes what an
-earlier recipe installed. Shut the guest down completely (Fast Startup is off) before
-exporting the disk: Orbit edits the disk offline and cannot write to one left hibernated.
+Re-running `prepare.ps1` updates an existing seed; after a reboot, `tools.ps1 -CheckOnly`
+checks the package managers, Python, Node.js with npm, and Git Bash. Shut the guest down
+completely before exporting the disk: Orbit edits it offline and cannot write to one left
+hibernated.
 
-Back on the Host, finish and compact the prepared disk. `compact.sh` runs `finalize.py`
-in Orbit's VM builder, which edits the disk in place while Windows is off: it disables
-Defender and the Security Center that would warn about it (Tamper Protection keeps them on
-while Windows runs), deletes their data, the last cumulative update's unpacked copy under
-`servicing\LCU` and the page file; deletes the recovery partition a cloud image keeps after C:
-and shrinks C: to what it holds and 4 GiB, ending the disk 1 MiB after it with the GPT's
-backup there, so that a Sandbox's disk can extend C: (`ntfsresize`'s check-at-boot mark is
-cleared; Reserved Storage must be off, or Windows stopped at sign-in); and zeroes free space.
-Then it rewrites the disk
-uncompressed and without the zeroed clusters. The registry carries it compressed in chunks,
-and a Host builds Task layers on the disk it pulled, where compressed clusters would slow
-every read:
+## Finish and publish
+
+On the Host, `compact.sh` finishes the disk offline in Orbit's VM builder (`finalize.py`),
+since Windows holds these parts while it runs: it turns off Defender, which Tamper
+Protection keeps on, deletes the page file and the recovery partition a cloud image keeps
+after C:, shrinks C: so that a Sandbox's disk can extend it, and zeroes free space. It then
+rewrites the disk uncompressed and without the zeroed clusters: the registry carries it
+compressed in chunks, and a Host builds Task layers on the disk it pulled, where compressed
+clusters would slow every read.
 
 ```bash
 uv run images/base/vm-windows10/compact.sh input.qcow2 output.qcow2
 ```
 
-Every episode cold-boots a fresh qcow2 overlay; Orbit does not create ready snapshots or a
-warm pool. Publish the resulting disk under a new version after `docker login ghcr.io`;
-`orbit vm-image push` refuses a version that exists, and the
-[Providers README](../../../packages/orbit-run/src/orbit/run/providers/README.md#registry-disks)
-describes how it travels.
+Qualify the disk with a real visual agent, as the image contract requires of a GUI base,
+then publish it under a new version after `docker login ghcr.io`; `orbit vm-image push`
+refuses a version that exists. How a disk travels is in
+[Registry disks](../../../packages/orbit-run/src/orbit/run/providers/README.md#registry-disks).
 
 ```bash
-uv run orbit vm-image push output.qcow2 ghcr.io/agentslastexam/vm-windows10-base:0.1.5
-uv run orbit vm-image pull ghcr.io/agentslastexam/vm-windows10-base:0.1.5 output.qcow2
+uv run orbit vm-image push output.qcow2 ghcr.io/agentslastexam/vm-windows10-base:<version>
+uv run orbit vm-image pull ghcr.io/agentslastexam/vm-windows10-base:0.1.5 base.qcow2
 ```
 
-A GUI base is not qualified by an oracle-only Task. Before publication, run a real visual
-agent against screen-only information and inspect its canonical trajectory, screenshot
-blobs, desktop actions, final artifact, and reward. Oracle runs remain useful for the
-deterministic setup/verify and cross-OS protocol checks, but cannot prove that an agent can
-see or control the desktop.
-
-## Guest contract
-
-- Task configuration: `[environment].os = "windows"`.
-- Stage entries: `environment/setup/setup.ps1`, `solution/solve.ps1`, and
-  `tests/test.ps1`.
-- Framework root: `C:\ProgramData\Orbit`; agent home: `C:\Users\user`.
-- The base signs the agent account in automatically (Winlogon `AutoAdminLogon` and
-  `DefaultUserName`) and keeps UAC on. Orbit checks those, and that the agent account
-  exists, before it installs anything.
-- The base carries no guestd, Cua Driver or startup task. Orbit installs them into a layer
-  on the disk offline, with its own Python and a boot service on it that starts guestd and
-  Cua Driver elevated in the agent's session; guestd then provides exec, file transfer,
-  health, lifecycle, and the shared Sandbox protocol. Agent commands use the limited desktop
-  token unless `[agent].sudo` grants Administrator access.
-- Cua Driver exclusively provides screenshots and desktop input.
-- The all-users Python 3.12 the base installs is for Tasks and agents; verification uses it
-  when it can, since Task packages are installed there.
-
-Autonomous CLI Harnesses use Git Bash and the framework's Python, not the base's Python or
-Node.js ([Autonomous Harness](../../../docs/specs/autonomous-harness.md#shipped-integrations)),
-and model credentials stay on the Host Gateway.
-
-Re-run `prepare.ps1` to update an existing Orbit seed. After reboot, run `tools.ps1 -CheckOnly`
-to check package managers, Python, Node.js/npm and Git Bash. Task-specific software belongs
-in the Task's `environment/build.ps1`.
+Task-specific software belongs in the Task's `environment/build.ps1`.
