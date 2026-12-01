@@ -271,8 +271,8 @@ root, the Host's overlayfs, refuses to create.
 **Decision.** A Sandbox that asks for `nested_containers` runs under `runsc-nested`,
 registered with `--TESTONLY-nftables` and without `--net-raw`, with `--cap-add NET_ADMIN`,
 `SYS_ADMIN` and `SYS_RESOURCE`, and with a Docker volume of its own on each of
-`/var/lib/docker`, `/var/lib/containerd` and `/var/lib/containers` (`gvisor.py`). Patches
-0006 to 0008 close netstack's gaps.
+`/var/lib/docker`, `/var/lib/containerd` and `/var/lib/containers` (`gvisor.py`). Orbit's
+gVisor closes netstack's gaps.
 - nf_tables in the Sentry rather than iptables-legacy in the Sandbox: it holds for any
   distribution and for Docker however it is installed and started, where switching to
   iptables-legacy misses an init script that sets its own PATH, an engine set to nftables,
@@ -290,8 +290,8 @@ registered with `--TESTONLY-nftables` and without `--net-raw`, with `--cap-add N
 - Volumes rather than a tmpfs, which would charge every image layer to the Sandbox's memory.
   A snapshot keeps them as volumes, since an engine's whiteouts cannot be part of an image's
   layer ([Volumes](#volumes)).
-- gVisor's own gaps are closed as Orbit patches that do what Linux does, so that a Task
-  needs nothing for gVisor.
+- gVisor's own gaps are closed by commits in Orbit's fork that do what Linux does, so that a
+  Task needs nothing for gVisor.
 - Orbit's chains stay in iptables rather than move to nf_tables, whose gVisor implementation
   has no `REJECT`.
 - Podman's own networks are not offered: gVisor refuses the recursive bind of a namespace
@@ -334,13 +334,13 @@ returns once the container has stopped, which took up to 10.5 s after the sessio
 a loaded rootless daemon.
 
 **Decision.** Orbit's runtime keeps a sandbox's memory below its cgroup's limit and kills in
-the Sentry, one process at a time, as a guest kernel would (patch 0009), and a watcher
+the Sentry, one process at a time, as a guest kernel would, and a watcher
 reports those kills ([below](#a-sandbox-that-runs-out-of-its-memory)). The Provider adds the
 Sentry's memory to `--memory` (`gvisor.memory_mb`), passes `--oom-score-adj 500` for the
 Host's OOM killer, which still acts on memory the Sentry does not see, and, on every Docker
 leaf, waits on a container whose guestd session ended unasked and reports from its state why
 the sandbox died.
-- A patch to the Sentry, not swap: swap only delays the same loss until it fills, and makes
+- A change to the Sentry, not swap: swap only delays the same loss until it fills, and makes
   a Task's memory depend on the Host ([A Sandbox's swap](#a-sandboxs-swap)).
 - The Sentry kills rather than releases a stub's memory faster after the Host's kill: the
   Sentry itself allocates while it handles the death, and that charge takes the next
@@ -461,7 +461,7 @@ samples/s in a 16 GiB Sandbox (8 GiB of `/dev/shm`) and 2745 in a 4 GiB one (2 G
 Under gVisor, a Sandbox's IPC namespace is shareable (`--ipc=shareable`): Docker then mounts
 its `/dev/shm` as a tmpfs on the Host, which runsc reaches through its gofer, rather than a
 private namespace's tmpfs in the Sentry. What it holds is the container's memory either way,
-and a POSIX semaphore there works between processes with patch 0015.
+and a POSIX semaphore there works between processes under Orbit's runsc.
 
 **Decisions.**
 - Half the memory, not a fixed size: what `/dev/shm` holds is the Sandbox's memory either
@@ -577,8 +577,8 @@ unprivileged user, every user's compute processes by Host PID (driver 570, Novem
 PID's cgroup names its container. Under runc each CUDA process is a row; under gVisor the
 whole sandbox is one, its Sentry, whose memory is nvproxy's count. Other tenants allocate up
 front, grow in steps and start or stop in larger ones (the README's admission has the
-measures). Under rootful Docker Orbit's user cannot signal a container's processes. runsc
-with patch 0004 limits a sandbox's device memory on each GPU by an annotation; nothing
+measures). Under rootful Docker Orbit's user cannot signal a container's processes. Orbit's
+runsc limits a sandbox's device memory on each GPU by an annotation; nothing
 limits a runc container's.
 
 **Solution.** [GPU memory](../README.md#gpu-memory): `gpu_memory_mb` shares a GPU among the
@@ -682,7 +682,7 @@ account, so a request it resolved wrongly would reach the Host's files.
 **Decision.** ptq runs only in an unprivileged user namespace, whose limits on it the
 [runtime's README](../../../../../../../images/runtimes/gvisor/README.md#ptq) lists, and its
 directory changes only through its mount. Its patch of libfuse's `passthrough_hp`,
-[`ptq.patch`](../../../../../../../images/runtimes/gvisor/patches/ptq.patch), resolves each
+[`ptq.patch`](../../../../../../../images/runtimes/gvisor/ptq.patch), resolves each
 request's one name, never `/`, `.` or `..`, against a descriptor inside the directory, where
 upstream resolved an `O_TMPFILE`'s `/` from the Host's root; its header lists the rest.
 
@@ -745,12 +745,13 @@ descriptor in ptq for every file it reached, and on Linux 6.12 a clone or `npm c
 could fail or leave a damaged tree.
 
 **Decision.** Every volume but an engine's storage is overlaid by gVisor itself
-(`--overlay2=all`, limited to the volumes by patch 0019), its file store on the Sandbox's
-disk beside the root's, over the volume Docker fills or over a read-only view of its layers.
-A snapshot exports each overlay's upper layer (patch 0018) into a layer of its own.
+(`--overlay2=all`, limited to the volumes by Orbit's annotation), its file store on the
+Sandbox's disk beside the root's, over the volume Docker fills or over a read-only view of
+its layers. A snapshot exports each overlay's upper layer (Orbit's `runsc tar rootfs-upper
+--mount`) into a layer of its own.
 - gVisor's overlay rather than a kernel overlay over FUSE: ptq then serves a few file stores
   per Sandbox, not every file of a view, and nothing races in the Host's overlayfs.
-- Disk space is reserved in 4 MiB blocks (patch 0017): one `fallocate` per block keeps small
+- Orbit's gVisor reserves disk space in 4 MiB blocks: one `fallocate` per block keeps small
   files as fast as without reservations.
 - An engine's storage is not overlaid: an inner engine needs a filesystem it can overlay and
   whiteout in itself.

@@ -465,6 +465,9 @@ Daytona mounts its Host's whole driver into a GPU sandbox, as the CDI path does,
 Vulkan load nothing until the Provider runs `ldconfig` as root, which it does before it
 reads the GPUs.
 
+Under gVisor nvproxy serves the same files, and rendering gives frames identical to runc's;
+NVIDIA OVRTX takes up to about twice as long as under runc.
+
 A GCE VM's driver is the guest's own, which the Provider installs into a GPU Sandbox's image
 before the Task's build runs ([GCE images](#gce-images)): on Windows NVIDIA's whole GRID
 driver; on Linux the kernel modules, `nvidia-smi`, and the compute, graphics and video codec

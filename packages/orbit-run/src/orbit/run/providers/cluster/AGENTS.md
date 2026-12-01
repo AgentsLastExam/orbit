@@ -110,12 +110,12 @@ step), below the job's limit, and a step that asks for no GPU in a GPU job sees 
 **Decision.** The worker, not Orbit, starts each Sandbox's step (`srun --exact`), which
 Slurm holds to its resources, bound to threads, since Slurm can give a request of one CPU
 both hardware threads of a core. runsc runs with `--ignore-cgroups` and reads the limit of
-the nearest cgroup above it that has a `memory.max` (patch 0010), without joining or
-changing it: with `--ignore-cgroups` alone, one allocating process could take down the whole
-Sentry. Each job has private XDG, graph, run and temporary directories, and the worker holds
-Podman's pause namespace through cleanup, so concurrent jobs of one account end
-independently. A guest session's step on another node is unbuffered, as `srun` otherwise
-passes output on at newlines, which a binary protocol's frames need not hold.
+the nearest cgroup above it that has a `memory.max` (Orbit's `--enclosing-memory-cgroup`),
+without joining or changing it: with `--ignore-cgroups` alone, one allocating process could
+take down the whole Sentry. Each job has private XDG, graph, run and temporary directories,
+and the worker holds Podman's pause namespace through cleanup, so concurrent jobs of one
+account end independently. A guest session's step on another node is unbuffered, as `srun`
+otherwise passes output on at newlines, which a binary protocol's frames need not hold.
 
 ## A job's store outlives it
 
@@ -151,13 +151,14 @@ PyTorch's DataLoader with 8 workers dies at its first batch.
 
 **Background.** Podman's `--shm-size` makes it a tmpfs on the node bound into the container,
 which runsc reaches through its gofer, its pages charged to the step's cgroup. A POSIX
-semaphore there wakes a process that opened it by name only with Orbit's gVisor patch 0015;
-without it, a Task that served a model with SGLang-Omni never became ready. A `--tmpfs`, the
-Sentry's own, needs no patch but passed less than half as many DataLoader samples (about
-2,100 a second against 4,700 on H100 nodes).
+semaphore there wakes a process that opened it by name only with Orbit's gVisor, which
+gives the gofer's file one mappable; without that, a Task that served a model with
+SGLang-Omni never became ready. A `--tmpfs`, the Sentry's own, needs no change but passed
+less than half as many DataLoader samples (about 2,100 a second against 4,700 on H100
+nodes).
 
 **Decision.** A Sandbox's `/dev/shm` is Podman's `--shm-size` of half its Task's memory
-([`memory.shm_mb`](../memory.py)), with patch 0015.
+([`memory.shm_mb`](../memory.py)), under Orbit's gVisor.
 
 ## A Sandbox's processes keep `oom_score_adj` 0
 
@@ -195,7 +196,7 @@ container engine's storage is a plain directory of the disk, as an inner engine 
 - No kernel overlay has a FUSE layer, so a volume's lowers stay on the node's own
   filesystem: a kernel overlay whose upper was on ptq held a descriptor in ptq for every
   file it had seen, until every operation on the disk failed with EMFILE.
-- gVisor reserves its file store in blocks of 4 MiB (patch 0017), as finer ones cost a FUSE
+- Orbit's gVisor reserves its file store in blocks of 4 MiB, as finer ones cost a FUSE
   round trip each; one large write still passes through ptq, at 2.5 to 3.5 times a plain
   disk's time.
 - A Sandbox's step unmounts its disk as it ends, and `Allocation.end` waits ten minutes:
@@ -225,8 +226,8 @@ with gVisor's RDMA proxy (`--rdmaproxy`), not under a runtime that shares the no
 on H100 nodes gVisor kept up with the bare nodes on InfiniBand ([Slurm
 nodes](../README.md#slurm-nodes) gives the figures), and Docker nested in a gVisor Sandbox
 ran containers on the nodes' network, which it could not under crun or runc, nor rootless:
-Slurm's cgroups are read-only to it. Orbit's gVisor patches 0011 and 0012 make the RDMA
-proxy work under rootless Podman and with a newer rdma-core
+Slurm's cgroups are read-only to it. Orbit's gVisor makes the RDMA proxy work under
+rootless Podman and with a newer rdma-core
 ([gVisor](../../../../../../../images/runtimes/gvisor/README.md)). A node gives a Sandbox
 only the HCAs whose port is InfiniBand: a node's `mlx5_0` may be the Ethernet NIC of the
 node's own network, through which RoCE traffic would leave past every filter.
@@ -274,8 +275,8 @@ run on node 1 from a stale copy fails without a word, and data copied to every n
 each node's time. Its costs: on an NFSv3 home, 1000 files of 1 KiB took 3.9 s to write
 against 0.03 s on a node's own disk, so a venv or a build belongs on the node's disk, and a
 file another node creates appeared on a node already polling for it only after 10 to 25 s,
-in gVisor or not, though edits, renames and deletions showed at once. gVisor needed patch
-0013 to let the agent create files there and to see what other nodes add.
+in gVisor or not, though edits, renames and deletions showed at once. gVisor needed Orbit's
+`--shared-mount` to let the agent create files there and to see what other nodes add.
 - A snapshot keeps it, and a Sandbox booted from the snapshot that may change it gets a
   copy, so a snapshot stays what every Sandbox booted from it, and a failed move's retry,
   start from; a verifier gets it read-only, so nothing it writes reaches the agent's next

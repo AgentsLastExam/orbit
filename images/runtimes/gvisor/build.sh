@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build Orbit's gVisor runtime image: runsc, its containerd shim and its gvisor-bin/
-# sidecars from an official gVisor release tag with Orbit's patches (patches/[0-9]*.patch)
-# applied in order, built by gVisor's own Bazel build the way gVisor builds its release
-# tarball, and ptq, built from libfuse with patches/ptq.patch by the Dockerfile.
+# sidecars from Orbit's gVisor fork at GVISOR_TAG, Orbit's commits on a gVisor release
+# (README.md#the-fork), built by gVisor's own Bazel build the way gVisor builds its release
+# tarball, and ptq, built from libfuse with ptq.patch by the Dockerfile.
 #
 #   images/runtimes/gvisor/build.sh WORKDIR
 #   images/runtimes/gvisor/build.sh --id      prints the build's id
@@ -16,18 +16,18 @@ set -euo pipefail
 # This image's own version, which stays 0.1.0 while Orbit is in development: a changed
 # build is published under it again, and the build's id tells the builds apart.
 VERSION=0.1.0
-GVISOR_TAG=release-20261116.0
-GVISOR_COMMIT=89cacadae21eca4270a8f7c79281d0426d33ac5f
+GVISOR_TAG=release-20261123.2-orbit.2
+GVISOR_COMMIT=2951d2cd1ed7ca6ebcce8c721f69b03fdea636ce
 
 here=$(cd "$(dirname "$0")" && pwd)
-# What goes into the build: the release, each patch's change in name order (not its header)
-# and this Dockerfile's instructions (not its comments), libfuse's release and ptq's patch
-# among them. BUILD_ID in packages/orbit-run/src/orbit/run/providers/docker/gvisor.py
-# names it too, which its unit test checks.
+# What goes into the build: the fork's commit, ptq's patch (not its header) and this
+# Dockerfile's instructions (not its comments), libfuse's release among them. BUILD_ID in
+# packages/orbit-run/src/orbit/run/providers/docker/gvisor.py names it too, which its unit
+# test checks.
 build_id() {
     {
         echo "$GVISOR_COMMIT"
-        for patch in "$here"/patches/*.patch; do sed -n '/^diff --git /,$p' "$patch"; done
+        sed -n '/^diff --git /,$p' "$here/ptq.patch"
         grep -v '^[[:space:]]*#' "$here/Dockerfile"
     } | sha256sum | cut -c1-12
 }
@@ -46,28 +46,23 @@ out=$work/out
 image=ghcr.io/agentslastexam/orbit-gvisor:$VERSION
 id=$(build_id)
 # runsc reports this as its version: the upstream release, then Orbit's build of it.
-stamp=$GVISOR_TAG+orbit.$VERSION.$id
+stamp=${GVISOR_TAG%-orbit.*}+orbit.$VERSION.$id
 
 if docker buildx imagetools inspect "$image" >/dev/null 2>&1; then
     echo "WARNING: $image is published; this build replaces it in the local Docker only." >&2
 fi
 
-echo ">> checking out gVisor $GVISOR_TAG"
+echo ">> checking out $GVISOR_TAG of Orbit's gVisor fork"
 rm -rf "$src" "$out"
 git clone --quiet --depth 1 --branch "$GVISOR_TAG" \
-    https://github.com/google/gvisor.git "$src"
+    https://github.com/AgentsLastExam/gvisor.git "$src"
 [[ $(git -C "$src" rev-parse HEAD) == "$GVISOR_COMMIT" ]] || {
-    echo "ERROR: $GVISOR_TAG no longer names $GVISOR_COMMIT" >&2
+    echo "ERROR: $GVISOR_TAG names $(git -C "$src" rev-parse HEAD), not $GVISOR_COMMIT" >&2
     exit 1
 }
 
-for patch in "$here"/patches/[0-9]*.patch; do
-    echo ">> applying ${patch##*/}"
-    git -C "$src" apply "$patch"
-done
-
-# gVisor stamps the output of tools/workspace_status.sh into every binary; a patched tree
-# would read as "$GVISOR_TAG-dirty".
+# gVisor stamps the output of tools/workspace_status.sh, the checkout's `git describe`, into
+# every binary; Orbit's names the upstream release and this build.
 printf '#!/bin/sh\necho STABLE_VERSION %s\n' "$stamp" >"$src/tools/orbit_workspace_status.sh"
 chmod +x "$src/tools/orbit_workspace_status.sh"
 
@@ -112,7 +107,7 @@ reported=$("$out/check/runsc" --version | head -1)
 rm -rf "$out/check"
 
 echo ">> building $image"
-cp "$here/patches/ptq.patch" "$out/"
+cp "$here/ptq.patch" "$out/"
 docker build --platform "$platform" --file "$here/Dockerfile" --build-arg "GVISOR_TAG=$GVISOR_TAG" \
     --build-arg "BUILD_ID=$id" --tag "$image" "$out"
 docker run --rm --platform "$platform" --entrypoint /gvisor/ptq "$image" --help >/dev/null

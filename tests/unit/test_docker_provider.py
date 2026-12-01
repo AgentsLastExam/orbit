@@ -1562,8 +1562,9 @@ def test_a_gvisor_sandbox_holds_the_declared_memory_and_what_the_sentry_takes() 
 
 
 def test_gvisor_is_registered_as_its_readme_shows() -> None:
-    """Every name, with exactly these arguments: flags a container's annotations may set,
-    raw sockets but no packet socket writes, and nf_tables without raw sockets."""
+    """Every name, with exactly these arguments: flags a container's annotations may set, no
+    engine's seccomp profile, raw sockets but no packet socket writes, and nf_tables without
+    raw sockets."""
     readme = (Path(orbit.run.__file__).parents[5] / "images/runtimes/gvisor/README.md").read_text()
     shown = json.loads(readme.split("```json\n", 1)[1].split("```", 1)[0])["runtimes"]
     common = (
@@ -1571,6 +1572,7 @@ def test_gvisor_is_registered_as_its_readme_shows() -> None:
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
         "--allow-flag-override",
+        "--oci-seccomp=false",
     )
     assert {name: tuple(entry["runtimeArgs"]) for name, entry in shown.items()} == {
         "runsc": common,
@@ -1610,7 +1612,7 @@ async def test_a_watcher_counts_the_oom_kills_docker_does_not_record(
 
 
 def test_the_gvisor_build_orbit_runs_is_the_one_its_build_script_makes() -> None:
-    """Its version and the id of the build its patches and Dockerfile make, and the version
+    """Its version and the id of the build its fork commit and Dockerfile make, and the version
     both READMEs name, in its version string and the path it installs to."""
     root = Path(orbit.run.__file__).parents[5]
     script = root / "images/runtimes/gvisor/build.sh"
@@ -2774,7 +2776,7 @@ async def test_a_gvisor_leaf_runs_the_build_of_orbit_which_must_support_the_gpu_
     needs_gpus: int | None,
     refused: str | None,
 ) -> None:
-    """A stock runsc lacks Orbit's patches, and another build of Orbit's is not the one this
+    """A stock runsc lacks Orbit's commits, and another build of Orbit's is not the one this
     engine was tested with; the GPU driver is checked whenever GPUs may be attached."""
     ran = _preflight_host(
         monkeypatch, _known("runc", arguments=_REGISTERED), version=version, drivers=drivers
@@ -2811,7 +2813,7 @@ async def test_a_gvisor_leaf_whose_sandboxes_share_gpus_runs_a_runsc_that_limits
     code: int,
     refused: str | None,
 ) -> None:
-    """``runsc flags`` lists the flag patch 0004 adds, which a shared Sandbox's annotation
+    """``runsc flags`` lists the flag Orbit's runsc adds, which a shared Sandbox's annotation
     sets."""
     ran = _preflight_host(
         monkeypatch,
