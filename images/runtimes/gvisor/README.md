@@ -111,25 +111,15 @@ Host whose `runsc` is another build, and a Slurm node such an image from the reg
 
 ## Install on a Host
 
-Copy `/gvisor` into a directory of its own build, so that an upgrade never replaces the
-binaries of a sandbox that is running:
-
-```bash
-version=0.1.0
-image=ghcr.io/agentslastexam/orbit-gvisor:$version
-docker pull "$image"
-build=$(docker inspect -f '{{index .Config.Labels "orbit.gvisor.build"}}' "$image")
-dir=/usr/local/lib/orbit-gvisor/$version.$build
-id=$(docker create "$image")
-sudo mkdir -p "$dir"
-docker cp "$id":/gvisor/. - | sudo tar -x -C "$dir"
-docker rm "$id"
-"$dir/runsc" --version
-```
-
-Register it three times in `/etc/docker/daemon.json`, the same on every Host, with GPUs or
-without, with the build in place of `<build>`, and apply it with `sudo systemctl reload
-docker`, which leaves running containers alone:
+[`install.sh`](install.sh) installs the checkout's build on a Host's rootful Docker daemon,
+with `sudo` and `jq`, changing only what differs. It copies `/gvisor`, from the image
+`build.sh` left in Docker or else the build's published image for the Host's architecture,
+into `/usr/local/lib/orbit-gvisor/<version>.<build>`, a directory of its own build so that
+an upgrade never replaces the binaries of a sandbox that is running. It registers that
+`runsc` three times in `/etc/docker/daemon.json`, the same on every Host, with GPUs or
+without, as below with the build in place of `<build>`, replacing those three entries whole
+and keeping the file's other runtimes and keys, and applies it with
+`systemctl reload docker`, which leaves running containers alone:
 
 ```json
 {
@@ -197,12 +187,12 @@ another build
 - `runsc` refuses to mount through a symlink for a container with OCI hooks, as `--gpus`
   adds, so give Docker's data root as a path without one.
 
-Under rootless Docker, copy `/gvisor` without `sudo` into a directory of the user's, such as
-`~/.local/lib/orbit-gvisor/$version.$build`, register it in `~/.config/docker/daemon.json`,
-and run `systemctl --user reload docker`. Limits need the systemd cgroup driver and a user
-manager that delegates the `memory`, `cpu` and `pids` controllers; `runsc` reaches the
-manager over the session bus at `$DBUS_SESSION_BUS_ADDRESS`, else `$XDG_RUNTIME_DIR/bus`,
-else `/run/user/<uid>/bus`.
+Under rootless Docker, do the same by hand without `sudo`: copy `/gvisor` into a directory
+of the user's, such as `~/.local/lib/orbit-gvisor/<version>.<build>`, register it in
+`~/.config/docker/daemon.json`, and run `systemctl --user reload docker`. Limits need the
+systemd cgroup driver and a user manager that delegates the `memory`, `cpu` and `pids`
+controllers; `runsc` reaches the manager over the session bus at
+`$DBUS_SESSION_BUS_ADDRESS`, else `$XDG_RUNTIME_DIR/bus`, else `/run/user/<uid>/bus`.
 
 ## ptq
 
