@@ -60,6 +60,7 @@ from orbit.run.framework import (
 from orbit.run.images import (
     BUILD_VM_CPUS,
     BUILD_VM_MEMORY_MB,
+    BUILD_VM_STORAGE_MB,
     acquire_lock,
     classify_image,
     daemon_builder,
@@ -555,7 +556,6 @@ def _on_fleet(task: Task, role: ImageRole, provider: FleetProvider) -> ImagePrep
             "role": role,
             "os": task.spec.os,
             "image": image.model_dump(mode="json"),
-            "storage_mb": task.spec.resources.storage_mb,
             "context": identity,
             "framework": fleet_framework_identity(),
         }
@@ -688,7 +688,6 @@ async def _on_gce(
         if placed is None or placed.resources is None
         else placed.resources.as_resources()
     )
-    storage_mb = task.spec.resources.storage_mb if solvers else own.storage_mb
     gpus = build_gpus(own, operating_system)
     if placed is None and not gpus:
         gpus = next(
@@ -728,7 +727,6 @@ async def _on_gce(
                     operating_system=operating_system,
                     user=image.user,
                     gpus=gpus,
-                    storage_mb=storage_mb,
                 ),
             )
             steps.append(
@@ -774,7 +772,6 @@ async def _on_gce(
                 ),
                 context_identity=context_identity,
                 image_source_identity=source_identity,
-                storage_mb=storage_mb,
                 run=run_build,
             ),
             operating_system=operating_system,
@@ -999,7 +996,7 @@ async def _prepare_qemu_image(
         }
     )
     resources = Resources(
-        cpus=BUILD_VM_CPUS, memory_mb=BUILD_VM_MEMORY_MB, storage_mb=task.spec.resources.storage_mb
+        cpus=BUILD_VM_CPUS, memory_mb=BUILD_VM_MEMORY_MB, storage_mb=BUILD_VM_STORAGE_MB
     )
     key = content_hash(
         {
@@ -1078,7 +1075,7 @@ async def _prepare_macos_image(
         }
     )
     resources = Resources(
-        cpus=BUILD_VM_CPUS, memory_mb=BUILD_VM_MEMORY_MB, storage_mb=task.spec.resources.storage_mb
+        cpus=BUILD_VM_CPUS, memory_mb=BUILD_VM_MEMORY_MB, storage_mb=BUILD_VM_STORAGE_MB
     )
     identity = content_hash(
         {

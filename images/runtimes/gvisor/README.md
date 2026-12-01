@@ -1,18 +1,18 @@
 # gVisor runtime
 
 This directory builds Orbit's gVisor runtime: `runsc` from an official gVisor release with
-the patches in [`patches/`](patches/) applied in order, and the OpenSSH that the nodes of a
-Sandbox of several machines run. The patches are Orbit's own and are
+the numbered patches in [`patches/`](patches/) applied in order, and [ptq](#ptq), the
+server of a rootless Sandbox's disk. The patches are Orbit's own and are
 not sent upstream, apart from backports of upstream changes that no release has yet; a stock
 `runsc` lacks them.
 
 | Patch | Effect |
 |---|---|
-| `0001-runsc-rootless-systemd-cgroups` | Under rootless Docker, `--memory` and `--cpus` are enforced through the user's own systemd manager instead of failing or being dropped with `--ignore-cgroups`. |
+| `0001-runsc-rootless-systemd-cgroups` | Under rootless Docker, `--memory` and `--cpus` are enforced through the user's own systemd manager instead of failing or being dropped with `--ignore-cgroups`, and a container starts without the device filter, which an unprivileged user cannot load, instead of failing with `loading device filter: operation not permitted`. |
 | `0002-runsc-container-oom-score-adj-on-stubs` | A container that exceeds `--memory` with an `oom_score_adj` above the one it inherits loses the process that maps the most memory, normally the one allocating, as under runc, instead of the whole sandbox ([Out of memory](#out-of-memory)). |
 | `0003-runsc-oom-score-adj-of-exiting-process` | Under rootless Docker, a container whose process exits at once starts instead of failing with `open /proc/<pid>/oom_score_adj: permission denied`. |
 | `0004-nvproxy-gpu-memory-limit` | A container can be given a limit on the memory it allocates on each of its GPUs; an allocation beyond it fails as out of memory inside the container ([GPU memory limit](#gpu-memory-limit)). |
-| `0005-runsc-tmp-on-rootfs-without-overlay` | Under `--overlay2=none`, the `/tmp` of an image whose `/tmp` is empty stays a directory of the container's filesystem on the Host, as under runc, instead of an in-memory tmpfs whose files count against the container's memory and which `docker commit` does not keep. |
+| `0005-runsc-tmp-on-writable-rootfs` | On a writable root filesystem, the `/tmp` of an image whose `/tmp` is empty stays a directory of the root instead of an in-memory tmpfs whose files count against the container's memory: under `--overlay2=none` it is in the container's filesystem on the Host, as under runc, where `docker commit` keeps it; under a root overlay it is in the overlay with the rest of the root, so that with the overlay's file store on a Sandbox's disk, filling it fails with `ENOSPC` when the disk is full. |
 | `0006-nftables-batch-subsystem-in-host-byte-order` | The `iptables` 1.8.7 of Ubuntu 22.04, whose libnftnl writes a batch's subsystem id in host byte order, changes nf_tables instead of failing with `Invalid argument`, as Linux takes it. |
 | `0007-nftables-xt-tcp-udp-matches` | A rule that the `iptables` 1.8.7 of Ubuntu 22.04 writes with `--sport`, `--dport` or `--tcp-flags`, through the xtables `tcp` and `udp` matches, matches only the packets it names, instead of every one. |
 | `0008-netstack-nftables-connection-state-of-its-own` | Under `--TESTONLY-nftables`, a packet that iptables tracks and NATs, as once any of its tables is set, is tracked and NATed by nf_tables as well, each by its own rules, instead of the Sentry panicking (`packet already had NAT`) and ending the sandbox. |
@@ -22,6 +22,10 @@ not sent upstream, apart from backports of upstream changes that no release has 
 | `0013-runsc-shared-mount` | `--shared-mount=PATH=UID:GID` makes the bind mount at `PATH` a directory other machines share, as a Slurm Sandbox's `/shared` on the cluster's network file system: an ordinary account in the sandbox can create files there, every file belongs to `UID:GID` in the sandbox while the host account keeps owning it, and the sandbox sees what other machines add to it, instead of `Operation not permitted` and listings that miss other machines' new files. |
 | `0014-nvproxy-coherent-arm-gpus` | On Grace Blackwell systems such as GB200, systrap associates NVIDIA unified memory with the CUDA application's address space. A live gVisor checkpoint requires the application to release UVM descriptors bound to that address space. Adapted from [gVisor #16643](https://github.com/gvisor/gvisor/pull/16643). |
 | `0015-gofer-one-mappable-per-file` | A POSIX semaphore in a directory of the Host bound into the container, as `/dev/shm` is under rootless Podman's `--shm-size` and Docker's `--ipc=shareable`, wakes every process that waits on it, whatever name each opened it by, instead of never waking one that opened it under another name (a hard link) than the process posting, as glibc's `sem_open` makes Python's multiprocessing do in its spawn context. |
+| `0016-tmpfs-statfs-of-its-file-store` | An overlay whose file store is on disk and which has no size, as `--overlay2=root:self` or `all:dir=` makes, shows in `df` the filesystem its file store is on, a Sandbox's disk, instead of 8 EiB with none of it used. |
+| `0017-pgalloc-commit-disk-backed-pages-as-allocated` | A file store on disk, as `--overlay2=root:self` or `all:dir=` makes, holds disk space for every page its overlay takes, reserved in 4 MiB blocks, so that a write the disk has no room for fails with `ENOSPC`, and a write through a shared mapping with `SIGBUS`, at once, instead of succeeding and being lost when the host writes it back to a filesystem that reserves no space for it, such as a FUSE one. `df` may show up to one block less free than can be written. |
+| `0018-runsc-tar-upper-layer-of-a-mount` | `runsc tar rootfs-upper --mount PATH` writes the upper layer of the overlay mounted at `PATH` in the container, as it writes the root's without `--mount`: whiteouts, opaque directories, hard links, owners, modes and xattrs, as a tar that extracts into a layer a later overlay takes as a lower. |
+| `0019-runsc-overlay-the-mounts-an-annotation-lists` | With the annotation `dev.gvisor.overlay2.mounts`, a colon-separated list of mount destinations, `--overlay2=all` overlays only the mounts it lists, a read-only one as a writable overlay over it, and leaves the rest plain binds. |
 
 Each patch's header says what it changes, why, and how it was verified.
 
@@ -35,19 +39,20 @@ The arm64 runtime selects 4 KiB or 64 KiB pages at startup from the Host's page 
 /gvisor/
 ├── runsc
 ├── containerd-shim-runsc-v1
+├── ptq                      a rootless Sandbox's disk (ptq)
 └── gvisor-bin/              sidecars runsc runs from next to itself: gvisor_sentry,
                              runsc-netgofer, runsc-metric-server, checkpointgofer,
                              runsc-fd-parking, gvisor-sentry-prewarmer, gvisor-proc-umounter
 ```
 
-`runsc` and its sidecars come from one build and are installed together.
+`runsc`, its sidecars and ptq come from one build and are installed together.
 
 The image's version is `VERSION` in [`build.sh`](build.sh), 0.1.0 while Orbit is in
 development. Its build id, which `build.sh --id` prints, is a digest of the gVisor release,
-each patch's change and the `Dockerfile`'s instructions; the image carries it as the label
-`orbit.gvisor.build`, and `runsc --version` reports the release, the version and the id,
-as `release-20261116.0+orbit.0.1.0.<build id>`. A changed build is published under
-the same version, and each engine names the build it runs (`BUILD_ID` in
+each patch's change and the `Dockerfile`'s instructions, libfuse's release among them; the
+image carries it as the label `orbit.gvisor.build`, and `runsc --version` reports the
+release, the version and the id, as `release-20261116.0+orbit.0.1.0.<build id>`. A changed
+build is published under the same version, and each engine names the build it runs (`BUILD_ID` in
 `packages/orbit-run/src/orbit/run/providers/docker/gvisor.py`): Docker's preflight refuses a
 Host whose `runsc` is another build, and a Slurm node the registry's image when it is.
 
@@ -81,7 +86,8 @@ docker`, which leaves running containers alone:
       "runtimeArgs": [
         "--overlay2=none",
         "--allow-suid",
-        "--nvproxy-allowed-driver-capabilities=all"
+        "--nvproxy-allowed-driver-capabilities=all",
+        "--allow-flag-override"
       ]
     },
     "runsc-net-raw": {
@@ -90,6 +96,7 @@ docker`, which leaves running containers alone:
         "--overlay2=none",
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
+        "--allow-flag-override",
         "--net-raw"
       ]
     },
@@ -99,6 +106,7 @@ docker`, which leaves running containers alone:
         "--overlay2=none",
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
+        "--allow-flag-override",
         "--TESTONLY-nftables"
       ]
     }
@@ -129,6 +137,10 @@ arguments than these, or is not this build
   `utility`, `graphics`, `video` and `ngx`, not only gVisor's default `compute,utility`;
   a container that asks for another, such as `display`, fails to start. Without GPUs it
   changes nothing.
+- `--allow-flag-override` lets a container's annotations, `dev.gvisor.flag.<flag>=<value>`,
+  set any of `runsc`'s flags, as a Sandbox on a rootless daemon sets its overlay
+  (`dev.gvisor.flag.overlay2=all:dir=…`); without it, only a few flags may be set so.
+  Whoever creates containers on the daemon already holds the daemon's rights.
 - `--net-raw` gives a container the raw and packet sockets Docker's default capabilities
   hold, which `runsc` otherwise removes: ping works and a packet socket captures, while a
   packet socket's write fails (`ENOTSUP`) without `--allow-packet-socket-write`, which Orbit
@@ -154,6 +166,41 @@ and run `systemctl --user reload docker`. Limits need the systemd cgroup driver 
 manager that delegates the `memory`, `cpu` and `pids` controllers; `runsc` reaches the
 manager over the session bus at `$DBUS_SESSION_BUS_ADDRESS`, else `$XDG_RUNTIME_DIR/bus`,
 else `/run/user/<uid>/bus`.
+
+## ptq
+
+`ptq` is the server of a rootless Sandbox's disk: libfuse 3.18.3's `passthrough_hp` with
+[`patches/ptq.patch`](patches/ptq.patch), whose header lists what it changes, linked
+statically.
+
+```bash
+ptq --quota-mb N -o allow_other,suid,dev SOURCE MOUNTPOINT
+```
+
+mounts the empty directory `SOURCE` at `MOUNTPOINT` as a disk of N MiB and daemonizes
+(`--foreground` keeps it attached). `df` shows N MiB and one inode per 16 KiB, as ext4 makes
+them; a write, `fallocate` or new inode past either fails with `ENOSPC`. Every byte allocated
+under `SOURCE` counts once per inode, hard links included, and a file's room returns when
+its last link and descriptor are gone.
+
+- It runs in a user namespace without privileges in the initial one, as rootless Docker's
+  and Podman's are: Linux then clears setuid, setgid and file capabilities in its writes and
+  refuses it device nodes and `trusted.*` attributes, and only processes in that user
+  namespace and those below it can use the mount.
+- `SOURCE` changes only through the mount, which one thread serves without writeback cache,
+  so that a write past the size fails as it is made. `O_TMPFILE` fails with `EOPNOTSUPP`.
+- A range `fallocate` reserved counts as held, so writing it never fails for room, as the
+  host writes back a gVisor file store's pages (patch 0017). `ptq` tells reserved ranges by
+  FIEMAP, which ext4, XFS and Btrfs have and tmpfs has not; Orbit refuses a disk without it.
+- A new file, directory, node or symlink belongs to its maker, its group the directory's
+  where the directory is setgid.
+- `ptq` holds a descriptor for each inode the kernel caches and bounds them by evicting
+  entries: past half its descriptor limit, which it raises to the hard limit, it has the
+  kernel drop the least recently used, directories included, until a quarter is left. A
+  process on the Host whose working directory it drops gets `ENOENT` from `getcwd`, though
+  names relative to it still resolve.
+- The page cache of what passes through it is charged to its own cgroup, so it belongs in
+  the Sandbox's.
 
 ## Out of memory
 
@@ -291,12 +338,13 @@ images/runtimes/gvisor/build.sh WORKDIR
 ```
 
 Run the build on the target architecture, x86_64 or aarch64. The script checks out
-`GVISOR_TAG`, verifies it still names `GVISOR_COMMIT`, applies every patch in `patches/` in
-name order, and builds `//debian:gvisor-release-tar-bz2` with gVisor's Makefile. This runs
-Bazel in gVisor's builder container with the options of
+`GVISOR_TAG`, verifies it still names `GVISOR_COMMIT`, applies every numbered patch in
+`patches/` in name order, and builds `//debian:gvisor-release-tar-bz2` with gVisor's Makefile.
+This runs Bazel in gVisor's builder container with the options of
 gVisor's own release pipeline. It then checks the tarball's layout and the version `runsc`
 reports, and builds `ghcr.io/agentslastexam/orbit-gvisor:$VERSION` from this directory's
-`Dockerfile`. When that version is already
+`Dockerfile`, whose first stage builds ptq from libfuse's release tarball, checked against its
+digest, with `patches/ptq.patch`. When that version is already
 published, it warns that the local image only shadows the published one. It needs a rootful
 Docker daemon and about 15 GB in `WORKDIR` and Docker's storage together. On a 112-core Host
 it takes 5.5 minutes with an empty `WORKDIR`, plus the pull of gVisor's builder image the
@@ -304,7 +352,7 @@ first time, and under 2 minutes again with the Bazel cache in `WORKDIR`.
 
 `.github/workflows/images.yml` builds and boots each architecture on its own native runner.
 Once both succeed, CI publishes one multi-platform tag to GHCR. A patch added or changed,
-or a new gVisor release (`GVISOR_TAG` and `GVISOR_COMMIT`, with the patches rebased and
-verified again), changes the id: set
+a new gVisor release (`GVISOR_TAG` and `GVISOR_COMMIT`, with the patches rebased and
+verified again) or a new libfuse release changes the id: set
 `BUILD_ID` in `gvisor.py` to what `build.sh --id` prints, and every Host to the new build
 after it is published.

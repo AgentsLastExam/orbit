@@ -8,14 +8,19 @@ bridge network of its own, which is not internal: tc filters on its veth's egres
 network namespace outside the sandbox, seal it, and opening egress removes them. Orbit's own
 chains in netstack, set by :mod:`orbit.run.iptables`, route its Gateway and make what the
 seal drops fail at once. This module builds both, the sandbox's size, and what a sandbox
-that runs a container engine is given; the Provider applies them.
+that runs a container engine is given; the Provider applies them. Under a rootless daemon a
+Sandbox's root is gVisor's own overlay, of which Docker sees nothing: this module exports its
+upper layer for a snapshot.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import IO, TYPE_CHECKING
 
 from orbit.core.errors import ProviderStartError
 from orbit.core.sandbox import SANDBOX_GATEWAY_PORT
@@ -31,6 +36,7 @@ __all__ = [
     "BUILD",
     "BUILD_ID",
     "DRIVERS",
+    "END_PROCESSES",
     "ENGINE_CAPABILITIES",
     "ENGINE_STORAGE",
     "FLAGS",
@@ -38,18 +44,24 @@ __all__ = [
     "NESTED",
     "NET_RAW",
     "OOM_KILLS",
+    "OVERLAID",
     "PIDS_MAX",
+    "PTQ",
+    "PTQ_FLAGS",
     "RUNTIME",
     "SEAL_PROBE",
     "VERSION",
     "VETH",
+    "export_upper",
     "filters",
     "hold_tasks",
     "memory_mb",
     "netstack",
+    "overlaid",
     "pids_limit",
     "seal",
     "set_netstack",
+    "state_root",
     "unseal",
 ]
 
@@ -62,21 +74,31 @@ NESTED = "runsc-nested"
 #: The ``runtimeArgs`` each is registered with (images/runtimes/gvisor/README.md), no more:
 #: ``--overlay2=none`` keeps the sandbox's writes where Docker sees them, as snapshots need,
 #: and ``--allow-suid`` honours setuid programs, ``sudo`` among them, as runc does.
+#: ``--allow-flag-override`` lets a container's annotations set flags, as a rootless
+#: daemon's Sandbox sets its overlay (:func:`overlaid`); whoever creates containers already
+#: holds the daemon's rights.
 #: ``--TESTONLY-nftables`` gives netstack the nf_tables a distribution's iptables and
 #: container engines set their rules through; without ``--net-raw``, since a dockerd that
 #: can open a packet socket but not write one fails to start a container.
 ARGUMENTS = {
-    RUNTIME: ("--overlay2=none", "--allow-suid", "--nvproxy-allowed-driver-capabilities=all"),
+    RUNTIME: (
+        "--overlay2=none",
+        "--allow-suid",
+        "--nvproxy-allowed-driver-capabilities=all",
+        "--allow-flag-override",
+    ),
     NET_RAW: (
         "--overlay2=none",
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
+        "--allow-flag-override",
         "--net-raw",
     ),
     NESTED: (
         "--overlay2=none",
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
+        "--allow-flag-override",
         "--TESTONLY-nftables",
     ),
 }
@@ -93,7 +115,7 @@ ENGINE_STORAGE = ("/var/lib/docker", "/var/lib/containerd", "/var/lib/containers
 #: images/runtimes/gvisor/build.sh; the id of that build, which ``build.sh --id`` prints and
 #: which tells the builds of one version apart; and what ``runsc --version`` reports of it.
 VERSION = "0.1.0"
-BUILD_ID = "93effe41b277"
+BUILD_ID = "835e51d6f20b"
 BUILD = f"+orbit.{VERSION}.{BUILD_ID}"
 #: The ``runsc`` command that lists the NVIDIA driver versions nvproxy supports.
 DRIVERS = ("nvproxy", "list-supported-drivers")
@@ -288,3 +310,129 @@ def set_netstack(container: str, state: dict[str, object]) -> list[str]:
         source,
         json.dumps(state),
     ]
+
+
+def overlaid(files: str, mounts: Sequence[str]) -> list[str]:
+    """The annotations that give a rootless daemon's Sandbox gVisor's own overlay of its root
+    and of the volumes at ``mounts``, their file stores in the directory ``files`` of its disk
+    (disk.py), whose size and free space Orbit's runsc reports as theirs (patches 0016, 0019)."""
+    return [f"dev.gvisor.flag.overlay2=all:dir={files}", f"{OVERLAID}={':'.join(mounts)}"]
+
+
+#: The annotation listing, separated by colons, the mounts ``--overlay2=all`` overlays; the
+#: rest, such as a container engine's storage, stay plain binds.
+OVERLAID = "dev.gvisor.overlay2.mounts"
+#: Orbit's quota passthrough FUSE server, which ships beside runsc and serves a rootless
+#: daemon's Sandbox its disk, and how it runs, but the quota in MiB, the directory it serves
+#: and its mount: the kernel checks permissions for every account in the Sandbox, setuid
+#: programs and device nodes work, and it goes to the background once it is mounted.
+PTQ = "ptq"
+PTQ_FLAGS = ("-o", "allow_other,suid,dev", "--quota-mb")
+
+
+#: Upper bound on exporting a Sandbox's upper layer, which writes all its files' data again.
+EXPORT_SEC = 3600
+
+
+#: Run as root on the framework's Python in a Sandbox whose first process is stopped, so
+#: that it restarts nothing: ends every other process, as a machine's shutdown does, with
+#: SIGTERM and, after 10 s, SIGKILL, so that a snapshot keeps no running state, such as an X
+#: server's lock naming a process that a Sandbox booted from it gives another program. The
+#: cluster Provider hands it to its worker for the same.
+END_PROCESSES = """
+import os, signal, time
+def running():
+    found = []
+    for pid in os.listdir("/proc"):
+        if pid.isdigit() and int(pid) not in (1, os.getpid()):
+            try:
+                with open(f"/proc/{pid}/stat") as stat:
+                    if stat.read().rpartition(")")[2].split()[0] not in "ZX":
+                        found.append(pid)
+            except OSError:
+                pass
+    return found
+for sent, seconds in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+    if not running():
+        break
+    os.kill(-1, sent)
+    deadline = time.monotonic() + seconds
+    while running() and time.monotonic() < deadline:
+        time.sleep(0.05)
+"""
+
+
+def state_root(pid: int) -> str:
+    """The directory in which the runsc that runs the sandbox whose process is ``pid`` keeps
+    its state, as that process's command line names it (``--root``): the daemon's exec root
+    holds it, ``runtime-runc/moby`` in it."""
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError as error:
+        raise ProviderStartError(f"could not read gVisor's sandbox process: {error}") from None
+    for index, arg in enumerate(argv):
+        if arg.startswith(b"--root="):
+            return os.fsdecode(arg.removeprefix(b"--root="))
+        if arg == b"--root" and index + 1 < len(argv):
+            return os.fsdecode(argv[index + 1])
+    raise ProviderStartError(f"gVisor's sandbox process {pid} names no state directory (--root)")
+
+
+async def export_upper[T](
+    runsc: str, root: str, container_id: str, consume: Callable[[IO[bytes]], T], mount: str = ""
+) -> T:
+    """What ``consume`` makes of the upper layer of the root overlay of the sandbox
+    ``container_id``, or of the overlay at ``mount``, as a tar (``runsc tar rootfs-upper``,
+    ``--mount``, patch 0018): whiteouts as character devices
+    0:0, opaque directories by their ``trusted.overlay.opaque`` attribute, hard and symbolic
+    links, owners, modes and user attributes, sparse files whole.
+
+    The Sentry writes the tar to the file runsc is given, the page cache of a file on the
+    Host's disk charged to the sandbox's memory, so it writes into a pipe instead, which
+    ``consume`` reads in a thread of its own: runsc, given the pipe, prints only a line of
+    its own on its output. File operations in the sandbox wait while it writes; a sandbox
+    paused first stays as it was."""
+    read, write = os.pipe()
+    try:
+        process = await asyncio.create_subprocess_exec(
+            runsc, "--root", root, "tar", "rootfs-upper", *(("--mount", mount) if mount else ()),
+            "--file", f"/dev/fd/{write}", container_id,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            pass_fds=(write,),
+        )  # fmt: skip
+    except BaseException:
+        os.close(read)
+        raise
+    finally:
+        os.close(write)
+
+    def reading() -> T:
+        with open(read, "rb") as source:
+            return consume(source)
+
+    # The reader ends once runsc and the Sentry have closed the pipe, whatever runsc does.
+    reader = asyncio.ensure_future(asyncio.to_thread(reading))
+    try:
+        async with asyncio.timeout(EXPORT_SEC):
+            _, stderr = await process.communicate()
+            done = await asyncio.gather(reader, return_exceptions=True)
+    except BaseException:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        raise
+    failed = stderr.decode("utf-8", "replace").strip()
+    read_error = done[0] if isinstance(done[0], BaseException) else None
+    overlay = f"{container_id}'s {mount or 'root'}"
+    if process.returncode:
+        reading_failed = f"; reading it: {read_error}" if read_error else ""
+        raise ProviderStartError(
+            f"{runsc} could not export the upper layer of {overlay}: {failed}{reading_failed}"
+        )
+    if read_error is not None:
+        raise ProviderStartError(
+            f"could not read the upper layer of {overlay}: {read_error}"
+        ) from read_error
+    return done[0]  # type: ignore[return-value]

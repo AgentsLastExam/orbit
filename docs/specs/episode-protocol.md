@@ -103,8 +103,9 @@ round](#validation-rounds) follows, what each round gives it where it has rounds
 its time is limited, the time limit in minutes and what is scored if it runs out, the work
 as it is then or, once the agent has submitted for a round, its latest submission. Then it
 states the machine the agent has, as its Sandbox was given it rather than as the Task asked:
-its CPUs, memory, disk limit and GPUs, since tools in a container, such as `nproc` and
-`nvidia-smi`, may report the Host's. It says nothing of what the work is checked against,
+its CPUs, memory and GPUs, since tools in a container, such as `nproc` and `nvidia-smi`,
+may report the Host's; its disk the agent finds with `df`. It says nothing of what the work
+is checked against,
 how or where: the agent could game what it is told, so what the agent needs to know of it is
 the instruction's. For a Sandbox of several [nodes](task-authoring.md#nodes) it states each
 node's, names the nodes, and says that `ssh` reaches them and that `/shared` is one
@@ -128,7 +129,8 @@ so the Episode ends `env_error` (`ModelProviderError`) and nothing scores it.
 A Sandbox lost to memory or storage ends the Episode at once, without verification, unless
 what stopped the agent before stands as above: lost after an OOM kill in it, at any time
 since it started (`MemoryExhaustedError`), or after it wrote past its `storage_mb` where its
-Provider holds it to that by ending it (`StorageExhaustedError`). Of memory, that holds
+Provider measures it and ends it, or once Orbit's own write fails on a disk the agent filled
+past Orbit's reserve (`StorageExhaustedError`). Of memory, that holds
 whether the memory its Task declares ran out or the memory around it, such as the Host's: an
 operator reads every failure, and one who finds the Host at fault fixes it and reruns, so Orbit
 need not tell the two apart. In the Sandbox the agent ran in, in its phase and in shared

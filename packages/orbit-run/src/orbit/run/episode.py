@@ -1582,7 +1582,7 @@ def _exhausted(status: Status, resources: Resources) -> tuple[str, int] | None:
     Task declares, which the RunLock's termination names; None for any other status."""
     if status is Status.MEMORY_EXHAUSTED:
         return "memory_mb", resources.memory_mb
-    if status is Status.STORAGE_EXHAUSTED and resources.storage_mb is not None:
+    if status is Status.STORAGE_EXHAUSTED:
         return "storage_mb", resources.storage_mb
     return None
 

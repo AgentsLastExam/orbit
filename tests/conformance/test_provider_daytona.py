@@ -1,8 +1,8 @@
 """The Daytona backend against the shared Provider contract.
 
 Creates real, billable sandboxes on Daytona, so it runs only when ``ORBIT_DAYTONA_API_KEY``
-is set and is selected with ``-m needs_daytona``. Daytona allocates whole GiB; the request
-hook rounds the suite's small default resources up to that, which the Provider itself
+is set and is selected with ``-m needs_daytona``. Daytona allocates memory in whole GiB; the
+request hook rounds the suite's small default memory up to that, which the Provider itself
 refuses to do. ``ORBIT_TEST_DAYTONA_GPU=1`` also runs the suite on GPU sandboxes.
 """
 
@@ -139,12 +139,7 @@ class TestDaytonaProvider(ProviderConformance):
         resources = overrides.get("resources", Resources(cpus=1, memory_mb=1024))
         assert isinstance(resources, Resources)
         overrides["resources"] = resources.model_copy(
-            update={
-                "memory_mb": _whole_gib(resources.memory_mb),
-                "storage_mb": (
-                    None if resources.storage_mb is None else _whole_gib(resources.storage_mb)
-                ),
-            }
+            update={"memory_mb": _whole_gib(resources.memory_mb)}
         )
         return await super().request(**overrides)
 

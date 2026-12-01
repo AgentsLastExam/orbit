@@ -46,8 +46,10 @@ from orbit.run.providers.daytona.provider import (
     PROXY_PORT,
     DaytonaProvider,
     DaytonaSandbox,
+    _disk_gib,
     _guest_environment,
     _guestd_command,
+    _hold_to_storage,
     _image_unavailable,
     _Memory,
     _observed_allocation,
@@ -87,15 +89,17 @@ def request(**overrides: Any) -> SandboxRequest:
 # --- admission ------------------------------------------------------------------
 
 
-async def test_daytona_allocates_whole_gib_and_the_provider_refuses_to_round() -> None:
+async def test_daytona_allocates_whole_gib_and_the_provider_refuses_to_round_memory() -> None:
+    """Memory is whole GiB or refused; a disk is asked in whole GiB with room for Orbit's
+    reserve, which holds the agent to its storage_mb, whole GiB or not."""
     provider = DaytonaProvider()
     await provider.accepts(request())
     await provider.accepts(request(resources=Resources(memory_mb=1024, storage_mb=5120)))
     with pytest.raises(ProviderCapabilityError, match="whole number of GiB"):
         await provider.accepts(request(resources=Resources(memory_mb=1536)))
-    with pytest.raises(ProviderCapabilityError, match="storage_mb=1000"):
-        await provider.accepts(request(resources=Resources(memory_mb=1024, storage_mb=1000)))
+    await provider.accepts(request(resources=Resources(memory_mb=1024, storage_mb=1000)))
     await provider.accepts(request(resources=Resources(memory_mb=1024, gpus=1)))
+    assert (_disk_gib(16384), _disk_gib(1000), _disk_gib(704), _disk_gib(768)) == (17, 2, 1, 2)
 
 
 def test_the_registry_builds_daytona_with_its_settings() -> None:
@@ -221,6 +225,7 @@ def network_sandbox(api: NetworkApi, policy: NetworkPolicy) -> tuple[DaytonaSand
         allocation=ResourceAllocation(
             cpus=2,
             memory_mb=2048,
+            storage_mb=16384,
             sudo=False,
             network_mode=policy.mode,
             provider="daytona",
@@ -317,16 +322,39 @@ async def test_the_image_command_and_guestd_see_the_runs_desktop_resolution() ->
 
 def test_what_daytona_gave_is_what_the_lock_records() -> None:
     allocation = _observed_allocation(
-        request(), {"cpu": 2, "memory": 2, "disk": 3, "networkBlockAll": True}
+        request(), {"cpu": 2, "memory": 2, "disk": 17, "networkBlockAll": True}
     )
-    assert (allocation.cpus, allocation.memory_mb, allocation.storage_mb) == (2, 2048, 3072)
+    # The disk as Daytona gave it, which Orbit's reserve then holds to the storage_mb.
+    assert (allocation.cpus, allocation.memory_mb, allocation.storage_mb) == (2, 2048, 17408)
     with pytest.raises(ProviderStartError, match="Daytona gave 1 CPU"):
-        _observed_allocation(request(), {"cpu": 1, "memory": 2, "disk": 3})
+        _observed_allocation(request(), {"cpu": 1, "memory": 2, "disk": 17})
+    with pytest.raises(ProviderStartError, match="17408 MB requested"):
+        _observed_allocation(request(), {"cpu": 2, "memory": 2, "disk": 16})
     with pytest.raises(ProviderStartError, match="Daytona gave"):
         _observed_allocation(
             request(resources=Resources(cpus=2, memory_mb=2048, storage_mb=8192)),
             {"cpu": 2, "memory": 2, "disk": 3},
         )
+
+
+async def test_a_disk_short_of_the_room_and_the_reserve_once_ready_stops_the_sandbox() -> None:
+    class Client:
+        def __init__(self, free_mb: int) -> None:
+            self.free_mb, self.reserved = free_mb, 0
+
+        async def disk_usage(self, path: str) -> tuple[int, int, int]:
+            return 0, 0, self.free_mb << 20
+
+        async def reserve(self, free_mb: int) -> int:
+            self.reserved = free_mb
+            return free_mb + 64
+
+    roomy = Client(1024 + 256)
+    assert await _hold_to_storage(roomy, 1024) == 1088  # type: ignore[arg-type]
+    short = Client(1024 + 255)
+    with pytest.raises(ProviderStartError, match="1279 MiB free once ready, short of the 1024"):
+        await _hold_to_storage(short, 1024)  # type: ignore[arg-type]
+    assert short.reserved == 0
 
 
 def test_names_and_failure_classification() -> None:

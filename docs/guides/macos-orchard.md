@@ -75,7 +75,8 @@ The first time a VM runs an image for an account, Orbit frames it on this Mac: i
 image, installs the framework into the clone's disk without starting it (guestd, its own
 Python, and Cua Driver with the Screen Recording and Accessibility grants macOS otherwise
 takes only through System Settings), boots the clone once so macOS finishes the account's
-first login, and keeps the result as a local image that every later VM clones. Framing
+first login, and keeps the result as a local image that every later VM clones; that boot
+turns off macOS's background downloads of updates. Framing
 takes about two minutes and happens again only for a new image, account or framework.
 
 The image needs:
@@ -86,12 +87,17 @@ The image needs:
 - automatic login of the Task's account, which needs a home and its first login already
   done, so no Setup Assistant appears;
 - FileVault off, so its disk can be framed;
+- its APFS container last on its disk, as in Tart's images, so a VM's disk can grow into it;
 - the applications and licenses the Task uses, with no preexisting model credentials.
   To install them on a stock image instead, name it the same way and add
   `environment/build.sh`, which Orbit runs once as root in a VM of the base framed for
   `admin`, so the base must sign `admin` in, and keeps; the result is framed for the
   Task's account when a sandbox first uses it, so the build may create that account
   ([Task authoring](../specs/task-authoring.md#environment)).
+
+macOS keeps its swap on the VM's disk, so memory the agent's processes swap out takes from
+the Task's `storage_mb`
+([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#orchard-disks)).
 
 `[agent].sudo` is applied at every boot, as on Linux: a last sudoers rule gives the account
 passwordless sudo, or with `false` denies it every command, and Orbit also takes it out of

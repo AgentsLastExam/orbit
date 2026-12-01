@@ -288,9 +288,10 @@ no `perf_event_open`, `bpf` or `io_uring`.
 
 **Context.** `runsc` removes `CAP_NET_RAW` from every container unless it runs with
 `--net-raw`; `--allow-packet-socket-write` lets a packet socket write as well. Docker gives
-a runtime arguments only from its registration, and letting a container's annotations
-override `runsc`'s flags (`--allow-flag-override`) would let it override any of them. The
-Sentry implements neither perf events, BPF nor io_uring.
+a runtime arguments only from its registration. Every registration has
+`--allow-flag-override`, which lets a container's annotations set any of `runsc`'s flags, as a
+rootless daemon's Sandbox sets its overlay: whoever creates containers already holds the
+daemon's rights. The Sentry implements neither perf events, BPF nor io_uring.
 
 **Solution.** Registrations of the same `runsc`, with the arguments its
 [README](../../../../../../../images/runtimes/gvisor/README.md#install-on-a-host) shows:
@@ -767,118 +768,83 @@ error.
 
 ## Writable storage
 
-**Problem.** A Task's `storage_mb` became `--storage-opt size`, which the containerd image
-store, a fresh Docker 29's default, accepts and ignores: a Sandbox wrote past its limit
-unnoticed and could fill the Host's disk. The classic `overlay2` driver refuses the option
-under rootless Docker and off xfs mounted with `pquota`, so there such a Sandbox failed at
-`docker run`.
-
-**Context.** Measured in November 2026:
-- Under the containerd store, Docker 29.1.3 rootful and 29.9.3 rootless, both on ext4, let
-  a container of 64 MiB write 200 MiB; overlay2 refused the option on ext4, on xfs without
-  `pquota`, and under rootless Docker 29.1.3 on xfs with `pquota`. Moby's containerd image
-  service creates a snapshot without the container's storage options
-  (`daemon/containerd/image_snapshot.go`, v29.1.3).
-- The blocks of the container's writable layer, its upper directory on the Host, count what
-  runc, gVisor registered with `--overlay2=none` and Kata (virtio-fs, `cache=auto`) write
-  alike, by the next read, under rootful Docker 29.1.3 and rootless 29.9.3 alike; not a
-  volume, a tmpfs, the holes of a sparse file, nor a file deleted while still open (measured
-  as `SizeRw` under the containerd image store, which counts exactly those blocks). The
-  README has the table, and the costs; a Sandbox wrote at up to 0.95 GB/s to an NVMe disk.
-- A ready Sandbox of the container base holds 3.4 MiB in its layer, and 16 MiB 30 s later.
-
-**Solution.** Every Docker leaf holds a Sandbox that names `storage_mb` to it by measuring:
-[`storage.py`](storage.py) has its meter count its layer's and its volumes' blocks while this
-process drives it, as often as the room it has left asks (`providers/storage.py`), and
-past `storage_mb` MiB the Sandbox kills the container, logs the stop to the execution trace
-as the GPU watchdog logs a kill, and has its sessions raise `StorageExhaustedError`, which
-the episode records as `storage_exhausted`. A Sandbox's volumes count too
-([Volumes](#volumes)). What measuring leaves to the agent is
-[issue #152](https://github.com/AgentsLastExam/orbit/issues/152).
+**Problem.** A Task's `storage_mb` is a disk in the Sandbox: `df` shows it, a write past it
+fails with ENOSPC and the episode goes on. Docker gives a container no writable layer of a
+fixed size (#145, #152).
 
 **Decisions.**
-- Measure, as Kubernetes measures `ephemeral-storage`, rather than limit: it works on every
-  daemon, rootful or rootless, either store, and under every runtime, with nothing asked of
-  the Host, though under a driver that keeps no upper directory the layer's count is
-  Docker's own.
-- From outside the Sandbox, by a helper that mounts its layer and its volumes read-only,
-  never by asking the Sandbox, whose root the agent may hold
-  ([A Sandbox's layer took a minute to measure](#a-sandboxs-layer-took-a-minute-to-measure-under-fuse-overlayfs)).
-- Everything over the image counts, from the start, what Orbit and the image write included,
-  as on a disk of that size: a baseline taken when the Sandbox is ready would leave out
-  3.4 MiB, and what the framework and the desktop write after it would count anyway.
-- Near its limit, every 5 s, not Kubernetes' 10 s: a Sandbox writing at the disk's
-  0.95 GB/s overshoots by about 5 GiB rather than 10. Far below it, when it could first
-  reach it writing 2 GiB a second, up to every 5 minutes: a walk of 100,000 files took about
-  1 s of CPU, which at 5 s for everything was 1 core for 50 Sandboxes of 10,000 files each.
-- One task per Sandbox, so that a layer of many files, slow to walk, delays no other
-  Sandbox's measurement.
-- Kill the container, as the GPU watchdog stops a gVisor Sandbox, rather than stop it
-  gracefully: a Sandbox past its limit should write nothing more.
-- Volumes by the same helper, not by the daemon: `docker system df -v`,
-  Docker's only report of a volume's size, sizes every volume and layer of the daemon (4 to
-  6 s with 80 volumes) and failed when a container went meanwhile.
-- Alternatives measured and not taken:
-  - gVisor's root overlay with a size (`dev.gvisor.flag.overlay2=root:self,size=N`): `df`
-    shows the limit and a write past it fails with `ENOSPC`, rootful and rootless, but every
-    file's metadata stays in the Sentry's memory, which it does not reclaim (about 1.7 KiB a
-    file: 100,000 empty files took 164 MiB of the Sandbox's memory), `docker commit` and
-    `docker cp` no longer see what the Sandbox writes, and an image whose `/tmp` is empty
-    gets a memory-backed `/tmp` beside the limit; and it serves `docker:gvisor` alone.
-  - Docker's own `--storage-opt size`: enforced only by the classic `overlay2` driver on
-    xfs mounted with `pquota`, rootful, which a Host would have to switch to.
-  - Firecracker, which gives each Sandbox a disk of its size: it attaches no GPU and needs
-    `/dev/kvm`.
+- Each Sandbox gets a disk in the volume `orbit-disk-<sandbox id>`, which one script makes and
+  sizes once with `storage.disk_mb` between `docker create` and `docker start`
+  ([`disk.py`](disk.py)), and, under a rootful daemon, lays over its writable layer: the
+  layer's upper and work directories must share one mount. Its volumes are directories of the
+  same disk, or, under rootless gVisor, gVisor's overlays with their file stores on it, so `/`
+  and every volume share one limit. What the script copies on, it counts: Docker fills a volume
+  at `docker create`, before the disk is laid.
+- Under a rootful daemon the disk is a sparse ext4 image, mounted with `discard` on a loop
+  device with direct I/O by a privileged helper of the runner image: buffered, the Sandbox's
+  page cache is charged twice.
+- Under a rootless daemon a `docker:gvisor` Sandbox's disk is a directory served by ptq,
+  Orbit's quota FUSE server beside runsc, mounted in rootlesskit's user and mount namespaces,
+  where the daemon sees it. Its root and its volumes are gVisor's own overlays whose file
+  stores are in a directory of the disk (`all:dir=`), which Orbit's runsc shows as their size
+  ([Volumes of a rootless gVisor Sandbox](#volumes-of-a-rootless-gvisor-sandbox)). The daemon
+  must use the overlay2 driver.
+- ptq moves into the container's cgroup once it starts, from a scope of the user's systemd
+  that can reach the container's delegated cgroup: left in its own, it held the page cache
+  of the Sandbox's files outside the Sandbox's limit. It then ends with the container;
+  nothing of the disk is bound over the container's layer, which gVisor's overlay leaves
+  untouched, so Docker's removal never meets a dead FUSE mount.
+- A Host with less than `HOST_RESERVE_MB` free refuses a new Sandbox: its disk is sparse. A
+  data-root without a block map (FIEMAP), as on tmpfs, refuses a ptq disk
+  (`storage.check_block_map`): ptq tells the blocks gVisor reserved from holes by it.
+- Unmounting a disk may take minutes: Linux 6.12's `inode_switch_wbs` worker, which moves a
+  removed cgroup's inodes to its parent, can hold every unmount on the Host that long (fixed in
+  later kernels), so `disk.UNMOUNT_SEC` waits up to 30 minutes rather than unmounting in the
+  background, which would need a job that outlives Orbit and a record of it.
+- The disk records its layer before it is bound, so that one a script died laying is
+  unmounted, and one never laid is removed without the script: removing a mounted disk's
+  volume would delete its files.
+- A commit counts what the disk holds over what it held once laid: what came from the image
+  is the image's.
+- Under a rootless daemon `docker:runc` is measured ([`storage.py`](storage.py)) by a helper
+  that mounts its layer and volumes read-only, as often as its room left asks: on Linux 6.12 an
+  overlay over a FUSE upper breaks `npm ci` and creates files about 5x slower, so a runc root
+  gets no FUSE disk; revisit on Linux 6.14+.
+
+## ptq's security
+
+**Problem.** ptq serves a Sandbox's files from a directory of the Host as the daemon's
+account, so a request it resolved wrongly would reach the Host's files.
+
+**Decision.** ptq runs only in an unprivileged user namespace and its directory changes only
+through its mount: Linux then clears setuid, setgid and capabilities in its writes, refuses
+it devices and `trusted.*` attributes, and lets no process outside the namespace use the
+mount. Fixed from libfuse's `passthrough_hp` in
+[`ptq.patch`](../../../../../../../images/runtimes/gvisor/patches/ptq.patch): each request
+resolves one name, never `/`, `.` or `..`, against a descriptor inside the directory
+(upstream resolved an `O_TMPFILE`'s `/` from the Host's root); `CREATE` follows no symlink
+and chowns no existing file; a write that clears setuid drops the kernel's cached mode,
+which `KILLPRIV_V2` kept up to a day; no descriptor leaks. Bytes, inodes and descriptors are
+capped; handles and page cache count in the Sandbox's cgroup.
 
 ## A Sandbox booted from a snapshot was held to its own writes alone
 
-**Problem.** A container booted from a snapshot, as a snapshot verifier or a continuation
-is, could write `storage_mb` over the snapshot, however much the snapshot already held, so
-it had more room than a disk of that size holding the snapshot (November 2026, found
-comparing Providers for snapshot verification: QEMU's and Orchard's disks hold the
-snapshot's files).
+**Problem.** A container booted from a snapshot could write `storage_mb` over what the
+snapshot held.
 
-**Context.** The storage watch measures the container's writable layer, which for a
-container booted from a committed image holds only what it wrote since. The commit's own
-layer is not in it, and an image's `Size` covers every layer below it.
-
-**Solution.** A commit has the stopped container's meter count it, one started for the
-commit where the Sandbox has none, and labels the image `orbit.written` with that plus what
-the snapshot the container booted from held; a container booted from a snapshot carries the
-label, which a reattaching run reads back, and the watch adds it to each measurement
-(`storage.Watch(base=...)`).
-
-**Decision.** A label rather than measuring the image: the layer's count at commit is
-exactly the layer the commit adds, and costs one measurement the watch already makes.
+**Decision.** A commit labels the image `orbit.written` with what the Sandbox wrote plus what
+its snapshot held, and a Sandbox booted from it has that much less room: what it wrote at
+commit is exactly what the commit adds.
 
 ## A Sandbox's layer took a minute to measure under fuse-overlayfs
 
-**Problem.** Every snapshot under rootless Docker with fuse-overlayfs ended
-`retention-failed` (`docker container inspect timed out after 60s`), so no episode could be
-continued from one, and the storage watch of a Sandbox that named `storage_mb` there never
-measured at all (November 2026, #199).
+**Problem.** `docker container inspect --size` took over a minute under fuse-overlayfs, so
+snapshots failed and the storage watch never measured (#199).
 
-**Context.** Measured on rootless Docker 29.1.3 with fuse-overlayfs, its data root on ZFS:
-`docker container inspect --size` of a fresh container of the 1.83 GB container base took
-74 s and then 48 s, the same `inspect` without `--size` 0.02 s. The fuse-overlayfs driver
-counts a layer by comparing its whole merged tree with the image's. Under the classic
-`overlay2` driver `SizeRw` is the files' sizes (102 MB for 100,000 files of 1 KiB, whose
-blocks take 412 MB) and under the containerd image store their blocks, for which Docker 29
-leaves `GraphDriver` out of `inspect`.
-
-**Solution.** A Sandbox's meter, `orbit-meter-<sandbox id>`, mounts the directory of its
-writable layer and its volumes read-only and counts their blocks with `du`, for the watch
-and for a commit alike. The directory (`storage.layer`) is the `UpperDir` a classic graph
-driver names, else the `upperdir` of the overlay mounted as the container's root in the
-mount table of the process answering on the daemon's socket, systemd for a socket it
-activates. The README has the costs.
-
-**Decision.** One count, the layer's blocks, as a disk of that size holds them, rather than
-Docker's, which differs by driver and walks the image under one; where a driver keeps no
-upper directory, as zfs, btrfs, vfs and the containerd store's native snapshotter do, the
-layer is Docker's count, so that such a daemon serves as before. The layer is looked up only
-for a meter: as one starts, for a Sandbox that names `storage_mb` or has volumes, and before
-the commit of any other stops it.
+**Decision.** A meter, `orbit-meter-<sandbox id>`, counts the blocks of the writable layer's
+upper directory and the volumes with `du`, for the watch and a commit alike, and Docker's own
+count only where a driver keeps no upper directory: one count, as a disk of that size holds
+it.
 
 ## A commit cut short could leave a snapshot no record names
 
@@ -907,51 +873,77 @@ that was handed back is left to its owner.
 
 ## Volumes
 
-**Problem.** A volume must reach every Sandbox its snapshot serves without a copy, and no
-Sandbox's writes may reach another's view. A `docker commit` keeps no volume. A Sandbox
-that runs a container engine lost its images with a commit, so its profile saved no
-snapshot, and what it wrote to a volume was not held to `storage_mb`.
-
-**Context, as measured.** Docker's `local` volume driver mounts an overlay whose `lowerdir`
-is other volumes' mount points, as root under rootful Docker, at the container's start; it
-works under runc, Kata (virtio-fs) and gVisor (gofer). An overlay's root takes its owner and
-mode from its upper directory, root's 0755 for an empty volume, so an agent account could
-no longer write to the root of a view of its own home. An overlay's options, which name
-each layer's mount point, must fit in one page: 60 layers of
-`/var/lib/docker/volumes/orbit-v-<12 hex>/_data` do. Several episodes on one daemon remove
-snapshot images while another lists them. A Docker engine in a gVisor Sandbox whose storage
-is an overlay view (Docker 26.1.5, gVisor 0.1.4) showed again files its images' layers
-had deleted, the view hiding their whiteouts, and failed to delete another (`Operation not
-permitted`).
-
-**Solution.** Each path is a stack of volumes: the Sandbox's own, then, for one booted from
-a snapshot, an empty upper and a work volume under an overlay volume that names the
-snapshot's stack. A snapshot labels its image with each stack and its root's owner and
-mode, read through guestd before the container stops, and keeps the top layer; a view
-restores the root's owner and mode as root before anything else runs in the Sandbox. A
-stack that would reach 60 layers is copied into one as the snapshot is taken. An engine's
-storage is a volume the snapshot keeps whole, which a Sandbox booted from it that runs an
-engine gets a copy of. A helper per Sandbox mounts the volumes that hold its writes and
-counts their blocks at each measurement of the storage watch. Destroying a snapshot
-removes the layers no remaining snapshot or view names, and the listing tolerates images
-and volumes that vanished since.
+**Problem.** A volume must reach every Sandbox its snapshot serves without a copy, no
+Sandbox's writes may reach another's, and a commit keeps no volume.
 
 **Decisions.**
-- A layer per save, as image layers are, rather than a copy: a view costs no time or disk
-  however large the volume. Copying into one layer every 59 saves keeps saving possible
-  past what an overlay stacks, at the price of one copy, reflinked where the filesystem
-  can.
-- An engine's storage is copied rather than viewed: its own layers need whiteouts, which
-  an overlay view hides and its upper refuses. A copy on a reflinking filesystem costs
-  little; on ext4 it copies the engine's images.
-- Volumes are measured by `du` in a helper container rather than on the Host: Orbit need not
-  run as root, a rootless daemon's volumes are not Orbit's to walk, and the helper's walk is
-  the walk the daemon makes of a writable layer. It runs beside the Sandbox, mounts nothing
-  writable and reaches no network, and its baseline is in the helper, so that a run that
-  reattaches the Sandbox measures alike.
-- A path is a volume only if it is a directory in the image, found by the image's own
-  framework Python before the container starts: a file cannot be a volume, and a path that
-  passes through a link would mount somewhere else than the image means.
+- Each path is a stack of volume layers: a snapshot keeps the top one where it is, and a
+  Sandbox booted from it mounts an overlay view of the stack under an empty layer of its own,
+  on its own disk, which costs no time or disk however large the volume; a rootless gVisor
+  Sandbox's own are gVisor's overlays (below). A stack is copied into one layer before it
+  reaches 60, as an overlay's options must fit in one page.
+- A disk stays while a snapshot or a view stacks a layer of it, holding those layers alone: an
+  image disk stays mounted, and one a reboot unmounted is mounted again by the next Sandbox
+  that reads it; a FUSE disk's layers become plain directories where its mount was. Copying
+  a layer off its disk cost a snapshot its size in time and in the Host's disk.
+- Removing a Sandbox removes its layers that no snapshot, view or container uses, and each
+  disk once it holds none: a held Sandbox keeps the layers it mounts.
+- A view restores its root's owner and mode, which an overlay takes from its empty upper.
+- An engine's storage is copied rather than viewed: its own layers need whiteouts, which a
+  view hides.
+- A path is a volume only if it is a directory in the image with no link on its way: a link
+  would mount it elsewhere than the image means.
+
+## Volumes of a rootless gVisor Sandbox
+
+**Problem.** A kernel overlay view whose upper was on the Sandbox's ptq disk held a descriptor
+in ptq for every file it reached, and on Linux 6.12 a clone or `npm ci` in it could fail or
+leave a damaged tree (`mkdir -p` racing to `ECHILD`).
+
+**Context.** gVisor overlays a mount itself under `--overlay2=all`, its file store in a
+directory of the Host (`dir=`), and Orbit's runsc overlays only the mounts an annotation lists
+(`dev.gvisor.overlay2.mounts`, patch 0019), exports any overlay's upper (`runsc tar
+rootfs-upper --mount`, patch 0018) and reserves disk space for its file store in 4 MiB blocks,
+failing a write past the disk with ENOSPC (patch 0017).
+
+**Solution.** Every volume but an engine's storage is overlaid by gVisor, its file store on the
+Sandbox's disk with the root's: a fresh one over the volume Docker fills from the image, a
+booted one over a bind of its one layer or a read-only `userxattr` kernel overlay of its
+layers with no upper, as the cluster's are, its layers on the Host's own filesystem. A
+snapshot exports each overlay's upper, paused, into a layer of its own; a stack that would pass
+60 is kept as one layer, a copy of a view of it. An engine's storage stays a plain directory on
+the disk.
+
+**Decisions.**
+- gVisor's overlay rather than a kernel overlay over FUSE: ptq then serves one file store per
+  Sandbox, not every file of a view, and nothing races in the Host's overlayfs.
+- 4 MiB reservations: one `fallocate` per block keeps small files at the speed of no
+  reservation. One large write still costs 2.5 to 3.5 times a plain disk's: each byte
+  crosses FUSE to ptq, a request is at most 1 MiB, and one writer's requests wait in turn.
+- An engine's storage is not overlaid: an inner engine needs a filesystem it can overlay and
+  whiteout in itself.
+- An upper layer is applied by the cluster's `worker.apply_upper` (`layer` mode), as root in
+  rootlesskit's namespaces, which see the Host's files: tarfile's extraction followed an
+  agent's hard link to its own symbolic link out of the volume and gave the file it named
+  the archive's mode and times. The applier follows no link, gives a hard link no attributes
+  and takes each entry only in a directory the archive named once before it.
+
+## Snapshots of a rootless gVisor Sandbox's root
+
+**Problem.** Under a rootless daemon a `docker:gvisor` Sandbox's root is gVisor's own overlay,
+so `docker commit` keeps none of its files.
+
+**Decisions.**
+- A snapshot shuts the Sandbox down (`docker kill --signal STOP`, `gvisor.END_PROCESSES`) and
+  pauses it, so that it keeps no running state, such as an X server's lock. It streams the
+  overlay's upper layer (`runsc tar rootfs-upper`) through a pipe, as an archive written from
+  the Sandbox is charged to its memory.
+- The same applier as a volume's writes it into the writable layer of a never-started
+  container of the Sandbox's image, whiteouts as devices 0, 0 and opaque directories as
+  `user.overlay.opaque`, which a rootless daemon's commit reads as deletions.
+- A chain past `MAX_LAYER_DEPTH` is flattened from a container of that commit, since only a
+  commit makes the whiteouts deletions.
+- `orbit.written` is measured on the disk before the container stops, as ptq ends with it.
 
 ## A gVisor sandbox at its pids limit exited whole
 

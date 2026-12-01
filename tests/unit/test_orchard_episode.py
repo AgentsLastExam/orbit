@@ -37,11 +37,18 @@ from orbit.run.provenance import ProvenanceInputs
 from orbit.run.providers import ProviderRegistry, privileges
 from orbit.run.providers.orchard import OrchardProvider
 from orbit.run.providers.orchard import provider as orchard
-from orbit.run.providers.orchard.framing import FramedImage
+from orbit.run.providers.orchard.framing import DISK_SPACE, FramedImage
 from orbit.run.tasksets.manifest import load_tasks
 from orbit.run.transport import GuestClient, StdioTransport
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def host_room(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Mac has room for its VMs' disks."""
+    monkeypatch.setattr("orbit.run.providers.orchard.provider.check_host_room", lambda path: None)
+
 
 IMAGE = "registry.invalid/macos@sha256:" + "a" * 64
 OUTPUT = "/Users/user/output/result.txt"
@@ -105,7 +112,7 @@ class MemoryGuest:
         data: dict[str, object] = {}
         if op == "health":
             data = {
-                "proto": 2,
+                "proto": 3,
                 "os": "macos",
                 "framework_uid": 0,
                 "agent_uid": 501,
@@ -113,8 +120,6 @@ class MemoryGuest:
                 "agent_home": f"/Users/{self.user}",
                 "gui": False,
             }
-        elif op == "disk_usage":
-            data = {"total": 64 * 1024**3, "used": 1024**3, "free": 63 * 1024**3}
         elif op == "list_files":
             root = str(params["path"]) + "/"
             data = {
@@ -152,6 +157,12 @@ class MemoryGuest:
             return
         elif op == "remove":
             self.files.pop(params["path"], None)
+        elif op == "reserve":
+            # Of the disk's 18 GB free, Orbit's reserve holds what the agent's room leaves.
+            free = int(params["free_mb"]) << 20
+            data = {"reserve": 18 * 10**9 - free, "free": free}
+        elif op == "release_reserve":
+            data = {"released": 0}
         elif op == "exec":
             result = self._exec(params)
             if result is None:
@@ -219,6 +230,10 @@ class MemoryGuest:
             assert argv[0] == guestd.PYTHON["macos"] and argv[4] == self.user
             self.privileges.append("grant" if argv[5] == "true" else "revoke")
             return 0, b""
+        if argv[:5] == [MACOS_PYTHON, "-I", "-S", "-c", DISK_SPACE]:
+            assert "run_as" not in params
+            # A 52 GB disk with 18 GB free beyond the image's 34.
+            return 0, json.dumps({"disk": 52 * 10**9, "free": 18 * 10**9}).encode()
         if argv[:2] == ["sh", "-c"] and "$(id -u)" in argv[2]:
             return 0, b"501 no" if params.get("run_as") == self.user else b"0 yes"
         if argv == ["bash", "setup.sh"] and cwd == "/opt/orbit/setup":
@@ -422,7 +437,15 @@ def episode_fixture(
     provider = registry.get("orchard")
     assert isinstance(provider, OrchardProvider)
     controller = MemoryOrchard(guest)
-    monkeypatch.setattr(provider, "_local_orchard", SimpleNamespace(client=lambda: controller))
+    monkeypatch.setattr(
+        provider,
+        "_local_orchard",
+        SimpleNamespace(
+            client=lambda: controller,
+            disk_bytes=lambda name: 50 * 10**9,
+            tart_home=Path("/tart-home"),
+        ),
+    )
     monkeypatch.setattr(orchard, "frame_image", _framed)
     monkeypatch.setattr(orchard, "check_framer", lambda: None)
     monkeypatch.setattr(orchard, "await_desktop", _desktop)
@@ -437,6 +460,7 @@ async def _framed(local, image, *, user) -> FramedImage:
         identity="sha256:" + "e" * 64,
         agent_home=f"/Users/{user}",
         agent_uid=501,
+        held_bytes=34 * 10**9,
     )
 
 
@@ -525,7 +549,9 @@ async def test_orchard_separate_verifier_restores_solver_artifacts_and_modes(
         provider,
         "_local_orchard",
         SimpleNamespace(
-            client=lambda: verifier_controller if solver_controller.created else solver_controller
+            client=lambda: verifier_controller if solver_controller.created else solver_controller,
+            disk_bytes=lambda name: 50 * 10**9,
+            tart_home=Path("/tart-home"),
         ),
     )
 
@@ -650,7 +676,7 @@ async def test_guestd_stdio_round_trip_is_local_and_unprivileged(tmp_path: Path)
         health = await client.health()
         expected_os = {"darwin": "macos", "win32": "windows"}.get(sys.platform, "linux")
         assert health["os"] == expected_os
-        assert health["proto"] == 2
+        assert health["proto"] == 3
         payload = b"a local guest protocol check\x00\xff\n"
         target = tmp_path / "guest-file.bin"
         await client.write_file(str(target), payload)
@@ -794,7 +820,9 @@ async def test_a_separate_verifier_that_runs_out_of_memory_is_the_tasks_defect(
         providers.get("orchard"),
         "_local_orchard",
         SimpleNamespace(
-            client=lambda: verifier_controller if solver_controller.created else solver_controller
+            client=lambda: verifier_controller if solver_controller.created else solver_controller,
+            disk_bytes=lambda name: 50 * 10**9,
+            tart_home=Path("/tart-home"),
         ),
     )
     result = await run_episode(

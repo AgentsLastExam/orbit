@@ -1,0 +1,1259 @@
+ptq: libfuse's passthrough_hp as a disk of a given size
+
+What: example/passthrough_hp.cc of libfuse 3.18.3 becomes ptq, the server of
+a rootless Sandbox's own disk: a FUSE mount of an empty directory on the host
+with --quota-mb N, which df shows as N MiB, in which a write, fallocate or new
+inode past N MiB, or past one inode per 16 KiB as ext4 makes them, fails with
+ENOSPC. Each inode's allocated bytes count once, hard links included; a file's
+room and inode come back when its last link and descriptor are gone. A write
+past the room left fills the blocks the file holds already, else as many whole
+blocks as are left; a range fallocate() reserved counts as held, by FIEMAP,
+though SEEK_HOLE calls it a hole until it is written, so that the host's
+writeback of pages gVisor's file store reserved (patch 0017) never fails on a
+full disk. A backing filesystem without FIEMAP counts no range as held.
+- mkdir, symlink, link, rename and setxattr, which may grow a directory or
+  take a block for attributes, fail with ENOSPC when less than 4 KiB is left.
+- An inode the kernel forgets stays counted at what it holds then, from which
+  its next lookup counts: what the host's filesystem allocates after ptq
+  counted a write, as ext4's extent blocks at writeback, counts too.
+- One thread serves the kernel, without writeback cache, so that a write past
+  the size fails as it is made; without splice and without kernel
+  passthrough, which needs privileges a user namespace lacks. Writes are
+  answered at once: FLUSH is answered ENOSYS, and the kernel sends no more.
+- A new file, directory, node or symlink belongs to the caller, as on a
+  kernel filesystem: its owner is the caller's, its group the caller's
+  unless the directory is setgid, and a regular file made setuid keeps the
+  bit that chown clears. CREATE makes the file itself with O_EXCL, never
+  through a symlink, and opens an existing file as it is, without chowning
+  it.
+- A name with "/", ".", ".." or nothing is refused in every request that
+  takes one: the kernel names an O_TMPFILE dentry "/", which openat()
+  resolved from the server's root. O_TMPFILE itself is not offered.
+- HANDLE_KILLPRIV_V2: Linux clears setuid, setgid and file capabilities in the
+  server's own writes, truncations and chowns, since the server has no
+  privileges in the initial user namespace, so the kernel need not ask for
+  security.capability before each write. After a write or truncating open
+  that cleared a bit, ptq drops the kernel's cached attributes, which would
+  otherwise keep it.
+- renameat2's flags (RENAME_NOREPLACE, RENAME_EXCHANGE, RENAME_WHITEOUT) pass
+  through; others are refused.
+- The kernel keeps an inode cached as long as it likes and the server holds a
+  descriptor for each one: past half its descriptor limit, a thread asks the
+  kernel (FUSE_NOTIFY_INVAL_ENTRY) to drop the least recently used entries,
+  directories included, until a quarter is left. A host process whose working
+  directory is dropped gets ENOENT from getcwd; names relative to it resolve.
+- A lookup that ends on another filesystem, or the root's inode number, no
+  longer leaks its descriptor, nor does a CREATE whose lookup fails.
+
+Why: Orbit gives each rootless docker:gvisor and cluster Sandbox one budget
+for its root filesystem's writable layer and its volumes, which rootless
+Docker and Podman cannot give it without host root: no loop device, no
+project quota. passthrough_hp kept a descriptor per inode the kernel cached;
+after a git clone of linux and npm ci on one mount it reached the server's
+131072-descriptor limit on a cluster node and npm hung; a container
+engine's storage alone holds 65,000 to 130,000 directories.
+
+Verified on Linux 6.12, ptq in a user namespace with a subordinate id range,
+as root and as uid 1000 there:
+- --quota-mb 64, the whole room reserved by fallocate(): fallocate of the
+  same range again succeeded, an 8 MiB write into it succeeded and read back,
+  while a write to a new file and a further fallocate failed with ENOSPC; the
+  server before this change failed the write into the reserved range.
+- --quota-mb 64: df showed 64 MiB and 4096 inodes; 40 MiB written, then a
+  second file stopped at 24 MiB with ENOSPC and df at 64 of 64 MiB; fallocate
+  of 30 MiB more failed with ENOSPC; a hard link left the use unchanged;
+  removing the files brought it back to 1 MiB; new files failed with ENOSPC
+  once 4096 inodes were in use, and removing them freed the inodes.
+- A directory, file, symlink and fifo uid 1000 made were 1000:1000, on the
+  host its subordinate id; a file in a setgid directory of group 2000 took
+  2000; a file uid 1000 made with mode 4755 kept the bit.
+- A write by uid 1000 to a 4777 file of root's, root's write to a 4755 file
+  and uid 1000's O_TRUNC open of a 4777 file each cleared the bit, as the
+  same writes do on the host's ext4 from the same user namespace.
+- O_TMPFILE failed with EOPNOTSUPP, mknod of a device with EPERM, trusted.*
+  and security.* attributes with EPERM; user.* was set. RENAME_NOREPLACE onto
+  a file failed with EEXIST, RENAME_EXCHANGE swapped two files,
+  RENAME_WHITEOUT left a whiteout, an unknown flag failed with EINVAL.
+- In a chroot into the mount, lchown, lutimes, lchmod (EOPNOTSUPP), lsetxattr
+  (EPERM), open(O_CREAT), truncate and link of a symlink to a host file
+  outside the directory left that file's mode, owner, time and content as
+  they were.
+- On ext4, with a descriptor limit of 4096: 200,200 directories made with
+  mkdir and listed with find, ptq peaking at 2841 descriptors, and removed
+  again, back to 4 KiB used; before this change ptq ran out of descriptors at
+  4092 directories. A 256 MiB disk filled with 5,000 files, 300 files of 128
+  extents each, written back and pushed out of the kernel's cache, and a
+  filler, then emptied, twice: 256 MiB used when full, as on the host, and
+  4 KiB when empty; before this change the host held 1.2 MiB past the size
+  and the count fell 1.2 MiB with each round.
+- On ext4, at a full 64 MiB disk: 200 links, 2 setxattr and 200 renames into
+  new 200-character names failed with ENOSPC, the host's use staying at
+  64 MiB; before this change they succeeded and took 132 KiB past the size.
+diff --git a/example/passthrough_hp.cc b/example/passthrough_hp.cc
+index 64f1ae5..a919d7d 100644
+--- a/example/passthrough_hp.cc
++++ b/example/passthrough_hp.cc
+@@ -10,37 +10,17 @@
+ 
+ /** @file
+  *
+- * This is a "high-performance" version of passthrough_ll.c. While
+- * passthrough_ll.c is designed to be as simple as possible, this
+- * example intended to be as efficient and correct as possible.
++ * ptq mirrors a "source" directory at a mountpoint, as passthrough_hp did,
++ * and with --quota-mb it is a disk of that size: df shows the size, and a
++ * write past it fails with ENOSPC, as do new inodes past one per 16 KiB.
++ * Every byte allocated under the source counts once per inode, and a file's
++ * room returns when its last link and descriptor are gone.
+  *
+- * passthrough_hp.cc mirrors a specified "source" directory under a
+- * specified the mountpoint with as much fidelity and performance as
+- * possible.
+- *
+- * If --nocache is specified, the source directory may be changed
+- * directly even while mounted and the filesystem will continue
+- * to work correctly.
+- *
+- * Without --nocache, the source directory is assumed to be modified
+- * only through the passthrough filesystem. This enables much better
+- * performance, but if changes are made directly to the source, they
+- * may not be immediately visible under the mountpoint and further
+- * access to the mountpoint may result in incorrect behavior,
+- * including data-loss.
+- *
+- * On its own, this filesystem fulfills no practical purpose. It is
+- * intended as a template upon which additional functionality can be
+- * built.
+- *
+- * Unless --nocache is specified, is only possible to write to files
+- * for which the mounting user has read permissions. This is because
+- * the writeback cache requires the kernel to be able to issue read
+- * requests for all files (which the passthrough filesystem cannot
+- * satisfy if it can't read the file in the underlying filesystem).
+- *
+- * ## Source code ##
+- * \include passthrough_hp.cc
++ * The source starts empty and changes only through the mount. ptq serves
++ * the kernel from one thread, without writeback cache, so that a write past
++ * the size fails as it is made. It runs in a user namespace, without
++ * privileges in the initial one, where Linux clears setuid and setgid in its
++ * writes.
+  */
+ 
+ #define FUSE_USE_VERSION FUSE_MAKE_VERSION(3, 12)
+@@ -59,6 +39,9 @@
+ #include <string.h>
+ #include <sys/file.h>
+ #include <sys/resource.h>
++#include <sys/ioctl.h>
++#include <linux/fiemap.h>
++#include <linux/fs.h>
+ #ifdef HAVE_SYS_XATTR_H
+ #include <sys/xattr.h>
+ #endif
+@@ -79,14 +62,18 @@
+ #include <mutex>
+ #include <syslog.h>
+ #include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <list>
++#include <signal.h>
++#include <string>
++#include <thread>
++#include <vector>
+ 
+ #include "passthrough_helpers.h"
+ 
+ using namespace std;
+ 
+-#define SFS_DEFAULT_THREADS "-1" // take libfuse value as default
+-#define SFS_DEFAULT_CLONE_FD "0"
+-
+ /* We are re-using pointers to our `struct sfs_inode` and `struct
+    sfs_dirp` elements as inodes and file handles. This means that we
+    must be able to store pointer a pointer in both a fuse_ino_t
+@@ -129,13 +116,20 @@ struct Inode {
+ 	dev_t src_dev{ 0 };
+ 	ino_t src_ino{ 0 };
+ 	int generation{ 0 };
+-	int backing_id{ 0 };
+ 	uint64_t nopen{ 0 };
+ 	std::atomic<uint64_t> nlookup{ 0 };
+ 	/* Drop before fuse_reply_*: the reply may be the kernel's last
+ 	 * reference, so forget_one() can erase the inode right after
+ 	 */
+ 	std::mutex m;
++	// The bytes allocated to the file, as last counted toward the quota.
++	int64_t blocks{ 0 };
++	// Its latest name and its place among the least recently used
++	// inodes; under lru_mutex.
++	fuse_ino_t parent{ 0 };
++	std::string name;
++	std::list<Inode *>::iterator lru;
++	bool in_lru{ false };
+ 
+ 	// Delete copy constructor and assignments. We could implement
+ 	// move if we need it.
+@@ -145,11 +139,7 @@ struct Inode {
+ 	Inode &operator=(Inode &&inode) = delete;
+ 	Inode &operator=(const Inode &) = delete;
+ 
+-	~Inode()
+-	{
+-		if (fd > 0)
+-			close(fd);
+-	}
++	~Inode();
+ };
+ 
+ struct Fs {
+@@ -164,20 +154,156 @@ struct Fs {
+ 	std::string source;
+ 	size_t blocksize;
+ 	dev_t src_dev;
+-	bool nosplice;
+-	bool nocache;
+-	size_t num_threads;
+-	bool clone_fd;
+ 
+ 	std::string fuse_mount_options;
+ 	bool direct_io;
+-	bool passthrough;
+ };
+ static Fs fs{};
+ 
+-#define FUSE_BUF_COPY_FLAGS                 \
+-	(fs.nosplice ? FUSE_BUF_NO_SPLICE : \
+-		       static_cast<fuse_buf_copy_flags>(FUSE_BUF_SPLICE_MOVE))
++#define FUSE_BUF_COPY_FLAGS FUSE_BUF_NO_SPLICE
++
++// The quota, in bytes and in inodes, and what the source holds of each.
++// Only the request loop's thread uses them.
++static int64_t q_limit, q_used, q_ilimit, q_inodes;
++
++static int64_t q_free()
++{
++	return q_limit > q_used ? q_limit - q_used : 0;
++}
++
++// The bytes of [off, off + len) the file has no blocks for. A range that
++// fallocate() reserved, as gVisor's file store does for each page it takes,
++// holds blocks, though SEEK_HOLE calls it a hole until it is written. Where
++// FIEMAP is unsupported, all of it.
++static int64_t q_unallocated(int fd, off_t off, off_t len)
++{
++	alignas(struct fiemap) char buf[sizeof(struct fiemap) +
++					64 * sizeof(struct fiemap_extent)];
++	struct fiemap *m = reinterpret_cast<struct fiemap *>(buf);
++	off_t pos = off, end = off + len;
++	int64_t held = 0;
++	while (pos < end) {
++		memset(m, 0, sizeof(*m));
++		m->fm_start = pos;
++		m->fm_length = end - pos;
++		m->fm_extent_count = 64;
++		if (ioctl(fd, FS_IOC_FIEMAP, m) == -1)
++			return len;
++		if (!m->fm_mapped_extents)
++			break;
++		for (unsigned i = 0; i < m->fm_mapped_extents; i++) {
++			const struct fiemap_extent &x = m->fm_extents[i];
++			off_t s = max<off_t>(x.fe_logical, pos);
++			off_t t = min<off_t>(x.fe_logical + x.fe_length, end);
++			if (t > s)
++				held += t - s;
++			pos = (x.fe_flags & FIEMAP_EXTENT_LAST) ?
++				      end :
++				      max<off_t>(pos, x.fe_logical + x.fe_length);
++		}
++	}
++	return len - held;
++}
++
++// Count again what the inode, open as fd, holds.
++static void q_recount(Inode &inode, int fd)
++{
++	struct stat st;
++	if (!q_limit ||
++	    fstatat(fd, "", &st, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) == -1)
++		return;
++	q_used += st.st_blocks * 512 - inode.blocks;
++	inode.blocks = st.st_blocks * 512;
++}
++
++Inode::~Inode()
++{
++	struct stat st;
++	if (fd <= 0)
++		return;
++	// The last link is gone: the file's room and its inode come back.
++	// Otherwise it stays counted at what it holds now, from which its next
++	// lookup counts: the host's filesystem may have changed that since the
++	// last count, as ext4's metadata and XFS's preallocation do.
++	if (fstat(fd, &st) == 0) {
++		if (st.st_nlink) {
++			q_used += st.st_blocks * 512 - blocks;
++		} else {
++			q_used -= blocks;
++			q_inodes--;
++		}
++	}
++	close(fd);
++}
++
++// A name that is no entry of a directory, as the kernel names an
++// O_TMPFILE dentry "/": openat() would resolve it from the host's root.
++static bool bad_name(const char *name)
++{
++	return !*name || strchr(name, '/') || !strcmp(name, ".") ||
++	       !strcmp(name, "..");
++}
++
++// The kernel keeps an inode cached as long as it likes, and the server holds
++// a descriptor for each one it keeps. Past half the descriptor limit, a thread
++// of its own asks the kernel to drop the least recently used ones until a
++// quarter is left.
++static std::mutex lru_mutex; // after fs.mutex
++static std::condition_variable lru_cv;
++static std::list<Inode *> lru; // most recently used first
++static size_t lru_high, lru_low, lru_excess;
++static fuse_session *session;
++
++// Under lru_mutex.
++static void lru_drop(Inode &inode)
++{
++	if (inode.in_lru) {
++		lru.erase(inode.lru);
++		inode.in_lru = false;
++	}
++}
++
++// The inode is used, under the name if one is given.
++static void lru_use(Inode &inode, fuse_ino_t parent = 0,
++		    const char *name = nullptr)
++{
++	lock_guard<mutex> g{ lru_mutex };
++	if (name) {
++		inode.parent = parent;
++		inode.name = name;
++	}
++	if (inode.in_lru) {
++		lru.splice(lru.begin(), lru, inode.lru);
++	} else if (name) {
++		lru.push_front(&inode);
++		inode.lru = lru.begin();
++		inode.in_lru = true;
++	}
++}
++
++static void evict_loop()
++{
++	unique_lock<mutex> l{ lru_mutex };
++	for (;;) {
++		lru_cv.wait(l, [] { return lru_excess > 0; });
++		vector<pair<fuse_ino_t, string> > batch;
++		for (; lru_excess && !lru.empty(); lru_excess--) {
++			Inode *inode = lru.back();
++			batch.emplace_back(inode->parent, inode->name);
++			lru_drop(*inode);
++		}
++		// The kernel takes each parent's lock, which a request may hold.
++		l.unlock();
++		for (auto &entry : batch)
++			fuse_lowlevel_notify_inval_entry(session, entry.first,
++							 entry.second.c_str(),
++							 entry.second.size());
++		// Let the kernel's FORGETs arrive before counting again.
++		this_thread::sleep_for(chrono::milliseconds(100));
++		l.lock();
++		lru_excess = 0;
++	}
++}
+ 
+ static Inode &get_inode(fuse_ino_t ino)
+ {
+@@ -189,9 +315,46 @@ static Inode &get_inode(fuse_ino_t ino)
+ 		cerr << "INTERNAL ERROR: Unknown inode " << ino << endl;
+ 		abort();
+ 	}
++	lru_use(*inode);
+ 	return *inode;
+ }
+ 
++// Whether the file is setuid, or setgid and group-executable: what Linux
++// clears in a write or truncation by the server, which lacks CAP_FSETID in the
++// initial user namespace. The kernel's copy of the mode then has to go, since
++// with KILLPRIV_V2 it leaves the clearing to the server.
++static bool had_sxid(int fd)
++{
++	struct stat st;
++	return fstat(fd, &st) == 0 &&
++	       ((st.st_mode & S_ISUID) ||
++		(st.st_mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP));
++}
++
++// A new entry belongs to the caller, as a kernel filesystem makes it: its
++// owner is the caller's, and its group the caller's unless the directory is
++// setgid. A regular file keeps a setuid or setgid bit it was made with, which
++// chown clears. fd is the new file, or -1 for the name in dirfd.
++static void own_new(fuse_req_t req, int dirfd, const char *name, int fd,
++		    mode_t mode)
++{
++	const struct fuse_ctx *c = fuse_req_ctx(req);
++	struct stat st;
++	gid_t gid = (fstat(dirfd, &st) == 0 && (st.st_mode & S_ISGID)) ?
++			    static_cast<gid_t>(-1) :
++			    c->gid;
++	if (fd != -1)
++		(void)fchown(fd, c->uid, gid);
++	else
++		(void)fchownat(dirfd, name, c->uid, gid, AT_SYMLINK_NOFOLLOW);
++	if (S_ISREG(mode) && (mode & (S_ISUID | S_ISGID))) {
++		if (fd != -1)
++			(void)fchmod(fd, mode & 07777);
++		else
++			(void)fchmodat(dirfd, name, mode & 07777, 0);
++	}
++}
++
+ static int get_fs_fd(fuse_ino_t ino)
+ {
+ 	int fd = get_inode(ino).fd;
+@@ -202,28 +365,17 @@ static void sfs_init(void *userdata, fuse_conn_info *conn)
+ {
+ 	(void)userdata;
+ 
+-	if (!fuse_set_feature_flag(conn, FUSE_CAP_PASSTHROUGH))
+-		fs.passthrough = false;
+-
+-	/* Passthrough and writeback cache are conflicting modes */
+-	if (fs.timeout && !fs.passthrough)
+-		fuse_set_feature_flag(conn, FUSE_CAP_WRITEBACK_CACHE);
+-
+ 	fuse_set_feature_flag(conn, FUSE_CAP_FLOCK_LOCKS);
+ 
+-	if (fs.nosplice) {
+-		// FUSE_CAP_SPLICE_READ is enabled in libfuse3 by default,
+-		// see do_init() in fuse_lowlevel.c
+-		// Just unset all, in case FUSE_CAP_SPLICE_WRITE or
+-		// FUSE_CAP_SPLICE_MOVE would also get enabled by default.
+-		fuse_unset_feature_flag(conn, FUSE_CAP_SPLICE_READ);
+-		fuse_unset_feature_flag(conn, FUSE_CAP_SPLICE_WRITE);
+-		fuse_unset_feature_flag(conn, FUSE_CAP_SPLICE_MOVE);
+-	} else {
+-		fuse_set_feature_flag(conn, FUSE_CAP_SPLICE_WRITE);
+-		fuse_set_feature_flag(conn, FUSE_CAP_SPLICE_READ);
+-		fuse_set_feature_flag(conn, FUSE_CAP_SPLICE_MOVE);
+-	}
++	// Linux clears setuid, setgid and capabilities in the server's own
++	// writes, truncations and chowns, and the kernel then need not ask
++	// for security.capability before every write.
++	fuse_set_feature_flag(conn, FUSE_CAP_HANDLE_KILLPRIV_V2);
++
++	// FUSE_CAP_SPLICE_READ is enabled in libfuse3 by default.
++	fuse_unset_feature_flag(conn, FUSE_CAP_SPLICE_READ);
++	fuse_unset_feature_flag(conn, FUSE_CAP_SPLICE_WRITE);
++	fuse_unset_feature_flag(conn, FUSE_CAP_SPLICE_MOVE);
+ 
+ 	/* This is a local file system - no network coherency needed */
+ 	fuse_set_feature_flag(conn, FUSE_CAP_DIRECT_IO_ALLOW_MMAP);
+@@ -314,6 +466,7 @@ static void do_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
+ 		}
+ 		if (res == -1)
+ 			goto out_err;
++		q_recount(inode, fi ? fi->fh : ifd);
+ 	}
+ 	if (valid & (FUSE_SET_ATTR_ATIME | FUSE_SET_ATTR_MTIME)) {
+ 		struct timespec tv[2];
+@@ -369,6 +522,8 @@ static int do_lookup(fuse_ino_t parent, const char *name, fuse_entry_param *e)
+ 	memset(e, 0, sizeof(*e));
+ 	e->attr_timeout = fs.timeout;
+ 	e->entry_timeout = fs.timeout;
++	if (bad_name(name))
++		return EINVAL;
+ 
+ 	auto newfd = openat(get_fs_fd(parent), name, O_PATH | O_NOFOLLOW);
+ 	if (newfd == -1)
+@@ -387,10 +542,12 @@ static int do_lookup(fuse_ino_t parent, const char *name, fuse_entry_param *e)
+ 	if (e->attr.st_dev != fs.src_dev) {
+ 		cerr << "WARNING: Mountpoints in the source directory tree will be hidden."
+ 		     << endl;
++		close(newfd);
+ 		return ENOTSUP;
+ 	} else if (e->attr.st_ino == FUSE_ROOT_ID) {
+ 		cerr << "ERROR: Source directory tree must not include inode "
+ 		     << FUSE_ROOT_ID << endl;
++		close(newfd);
+ 		return EIO;
+ 	}
+ 
+@@ -443,6 +600,12 @@ static int do_lookup(fuse_ino_t parent, const char *name, fuse_entry_param *e)
+ 			     << inode.nlookup << endl;
+ 
+ 		inode.fd = newfd;
++		inode.blocks = e->attr.st_blocks * 512;
++		if (fs.inodes.size() > lru_high) {
++			lock_guard<mutex> g_lru{ lru_mutex };
++			lru_excess = fs.inodes.size() - lru_low;
++			lru_cv.notify_one();
++		}
+ 		fs_lock.unlock();
+ 
+ 		if (fs.debug)
+@@ -450,6 +613,7 @@ static int do_lookup(fuse_ino_t parent, const char *name, fuse_entry_param *e)
+ 			     << e->attr.st_ino << "; fd = " << inode.fd << endl;
+ 	}
+ 
++	lru_use(inode, parent, name);
+ 	return 0;
+ }
+ 
+@@ -479,6 +643,15 @@ static void mknod_symlink(fuse_req_t req, fuse_ino_t parent, const char *name,
+ 	Inode &inode_p = get_inode(parent);
+ 	auto saverr = ENOMEM;
+ 
++	if (bad_name(name)) {
++		fuse_reply_err(req, EINVAL);
++		return;
++	}
++	if (q_limit && (q_inodes >= q_ilimit ||
++			((S_ISDIR(mode) || S_ISLNK(mode)) && q_free() < 4096))) {
++		fuse_reply_err(req, ENOSPC);
++		return;
++	}
+ 	if (S_ISDIR(mode))
+ 		res = mkdirat(inode_p.fd, name, mode);
+ 	else if (S_ISLNK(mode))
+@@ -488,11 +661,15 @@ static void mknod_symlink(fuse_req_t req, fuse_ino_t parent, const char *name,
+ 	saverr = errno;
+ 	if (res == -1)
+ 		goto out;
++	q_inodes++;
++	own_new(req, inode_p.fd, name, -1, mode);
+ 
+ 	fuse_entry_param e;
+ 	saverr = do_lookup(parent, name, &e);
+ 	if (saverr)
+ 		goto out;
++	q_used += get_inode(e.ino).blocks;
++	q_recount(inode_p, inode_p.fd);
+ 
+ 	fuse_reply_entry(req, &e);
+ 	return;
+@@ -532,6 +709,15 @@ static void sfs_link(fuse_req_t req, fuse_ino_t ino, fuse_ino_t parent,
+ 	e.attr_timeout = fs.timeout;
+ 	e.entry_timeout = fs.timeout;
+ 
++	if (bad_name(name)) {
++		fuse_reply_err(req, EINVAL);
++		return;
++	}
++	// The directory may grow.
++	if (q_limit && q_free() < 4096) {
++		fuse_reply_err(req, ENOSPC);
++		return;
++	}
+ 	char procname[64];
+ 	sprintf(procname, "/proc/self/fd/%i", inode.fd);
+ 	auto res =
+@@ -540,6 +726,8 @@ static void sfs_link(fuse_req_t req, fuse_ino_t ino, fuse_ino_t parent,
+ 		fuse_reply_err(req, errno);
+ 		return;
+ 	}
++	q_recount(inode_p, inode_p.fd);
++	lru_use(inode, parent, name);
+ 
+ 	res = fstatat(inode.fd, "", &e.attr,
+ 		      AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW);
+@@ -566,65 +754,65 @@ static void sfs_link(fuse_req_t req, fuse_ino_t ino, fuse_ino_t parent,
+ static void sfs_rmdir(fuse_req_t req, fuse_ino_t parent, const char *name)
+ {
+ 	Inode &inode_p = get_inode(parent);
++	if (bad_name(name)) {
++		fuse_reply_err(req, EINVAL);
++		return;
++	}
+ 	auto res = unlinkat(inode_p.fd, name, AT_REMOVEDIR);
+ 	fuse_reply_err(req, res == -1 ? errno : 0);
+ }
+ 
++// What the kernel names parent/name now has that name.
++static void renamed(fuse_ino_t parent, const char *name)
++{
++	struct stat st;
++	if (fstatat(get_fs_fd(parent), name, &st, AT_SYMLINK_NOFOLLOW) == -1)
++		return;
++	lock_guard<mutex> g_fs{ fs.mutex };
++	auto it = fs.inodes.find(SrcId{ st.st_ino, st.st_dev });
++	if (it != fs.inodes.end() && it->second.fd > 0)
++		lru_use(it->second, parent, name);
++}
++
+ static void sfs_rename(fuse_req_t req, fuse_ino_t parent, const char *name,
+ 		       fuse_ino_t newparent, const char *newname,
+ 		       unsigned int flags)
+ {
+ 	Inode &inode_p = get_inode(parent);
+ 	Inode &inode_np = get_inode(newparent);
+-	if (flags) {
++	if (bad_name(name) || bad_name(newname) ||
++	    (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))) {
+ 		fuse_reply_err(req, EINVAL);
+ 		return;
+ 	}
++	// The new directory may grow; a whiteout is an inode of its own.
++	if (q_limit && (q_free() < 4096 ||
++			((flags & RENAME_WHITEOUT) && q_inodes >= q_ilimit))) {
++		fuse_reply_err(req, ENOSPC);
++		return;
++	}
+ 
+-	auto res = renameat(inode_p.fd, name, inode_np.fd, newname);
+-	fuse_reply_err(req, res == -1 ? errno : 0);
++	auto res = renameat2(inode_p.fd, name, inode_np.fd, newname, flags);
++	if (res == -1) {
++		fuse_reply_err(req, errno);
++		return;
++	}
++	if (flags & RENAME_WHITEOUT)
++		q_inodes++;
++	q_recount(inode_p, inode_p.fd);
++	q_recount(inode_np, inode_np.fd);
++	renamed(newparent, newname);
++	if (flags & RENAME_EXCHANGE)
++		renamed(parent, name);
++	fuse_reply_err(req, 0);
+ }
+ 
+ static void sfs_unlink(fuse_req_t req, fuse_ino_t parent, const char *name)
+ {
+ 	Inode &inode_p = get_inode(parent);
+-	// Release inode.fd before last unlink like nfsd EXPORT_OP_CLOSE_BEFORE_UNLINK
+-	// to test reused inode numbers.
+-	// Skip this when inode has an open file and when writeback cache is enabled.
+-	if (!fs.timeout) {
+-		fuse_entry_param e;
+-		auto err = do_lookup(parent, name, &e);
+-		if (err) {
+-			fuse_reply_err(req, err);
+-			return;
+-		}
+-		if (e.attr.st_nlink == 1) {
+-			Inode &inode = get_inode(e.ino);
+-			int release_fd = -1;
+-
+-			{
+-				lock_guard<mutex> g_fs{ fs.mutex };
+-				lock_guard<mutex> g{ inode.m };
+-				if (inode.fd > 0 && !inode.nopen) {
+-					if (fs.debug)
+-						cerr << "DEBUG: unlink: release inode "
+-						     << e.attr.st_ino
+-						     << "; fd=" << inode.fd
+-						     << endl;
+-					release_fd = inode.fd;
+-					inode.fd = -ENOENT;
+-					inode.generation++;
+-				}
+-			}
+-			/* closed only after the fd is unpublished, so no other
+-			 * thread can hand it to a syscall once it is reused
+-			 */
+-			if (release_fd != -1)
+-				close(release_fd);
+-		}
+-
+-		// decrease the ref which lookup above had increased
+-		forget_one(e.ino, 1);
++	if (bad_name(name)) {
++		fuse_reply_err(req, EINVAL);
++		return;
+ 	}
+ 	auto res = unlinkat(inode_p.fd, name, 0);
+ 	fuse_reply_err(req, res == -1 ? errno : 0);
+@@ -667,6 +855,10 @@ static void forget_one(fuse_ino_t ino, uint64_t n)
+ 
+ 	if (fs.debug)
+ 		cerr << "DEBUG: forget: cleaning up inode " << id.first << endl;
++	{
++		lock_guard<mutex> g_lru{ lru_mutex };
++		lru_drop(it->second);
++	}
+ 	fs.inodes.erase(it);
+ }
+ 
+@@ -910,33 +1102,6 @@ static void sfs_releasedir(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
+ 	fuse_reply_err(req, 0);
+ }
+ 
+-static void do_passthrough_open(fuse_req_t req, fuse_ino_t ino, int fd,
+-				fuse_file_info *fi)
+-{
+-	Inode &inode = get_inode(ino);
+-	/* Setup a shared backing file on first open of an inode */
+-	if (inode.backing_id) {
+-		if (fs.debug)
+-			cerr << "DEBUG: reusing shared backing file "
+-			     << inode.backing_id << " for inode " << ino
+-			     << endl;
+-		fi->backing_id = inode.backing_id;
+-	} else if (!(inode.backing_id = fuse_passthrough_open(req, fd))) {
+-		cerr << "DEBUG: fuse_passthrough_open failed for inode " << ino
+-		     << ", disabling rw passthrough." << endl;
+-		fs.passthrough = false;
+-	} else {
+-		if (fs.debug)
+-			cerr << "DEBUG: setup shared backing file "
+-			     << inode.backing_id << " for inode " << ino
+-			     << endl;
+-		fi->backing_id = inode.backing_id;
+-	}
+-	/* open in passthrough mode must drop old page cache */
+-	if (fi->backing_id)
+-		fi->keep_cache = false;
+-}
+-
+ static void sfs_create_open_flags(fuse_file_info *fi)
+ {
+ 	if (fs.direct_io)
+@@ -945,13 +1110,9 @@ static void sfs_create_open_flags(fuse_file_info *fi)
+ 	/*
+ 	 * fi->direct_io (FOPEN_DIRECT_IO) is set to benefit from
+ 	 * parallel_direct_writes, which kernel cannot do for plain O_DIRECT.
+-	 * However, passthrough is preferred, but which is not possible when
+-	 * FOPEN_DIRECT_IO is set.
+ 	 */
+-	if (!fs.passthrough) {
+-		if (fi->flags & O_DIRECT)
+-			fi->direct_io = 1;
+-	}
++	if (fi->flags & O_DIRECT)
++		fi->direct_io = 1;
+ 
+ 	/* parallel_direct_writes feature depends on direct_io features.
+ 	 * To make parallel_direct_writes valid, need set fi->direct_io
+@@ -959,8 +1120,7 @@ static void sfs_create_open_flags(fuse_file_info *fi)
+ 	 */
+ 	fi->parallel_direct_writes = 1;
+ 
+-	fi->keep_cache = (fs.timeout != 0);
+-	fi->noflush = (fs.timeout == 0 && (fi->flags & O_ACCMODE) == O_RDONLY);
++	fi->keep_cache = 1;
+ }
+ 
+ static void sfs_create(fuse_req_t req, fuse_ino_t parent, const char *name,
+@@ -968,8 +1128,22 @@ static void sfs_create(fuse_req_t req, fuse_ino_t parent, const char *name,
+ {
+ 	Inode &inode_p = get_inode(parent);
+ 
+-	auto fd = openat(inode_p.fd, name, (fi->flags | O_CREAT) & ~O_NOFOLLOW,
+-			 mode);
++	if (bad_name(name)) {
++		fuse_reply_err(req, EINVAL);
++		return;
++	}
++	if (q_limit && q_inodes >= q_ilimit) {
++		fuse_reply_err(req, ENOSPC);
++		return;
++	}
++	// Made here, or else an existing file opened as it is: never through
++	// a symlink, nor chowned.
++	auto fd = openat(inode_p.fd, name,
++			 fi->flags | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
++	bool made = fd != -1;
++	if (!made && errno == EEXIST && !(fi->flags & O_EXCL))
++		fd = openat(inode_p.fd, name,
++			    (fi->flags & ~O_CREAT) | O_NOFOLLOW);
+ 	if (fd == -1) {
+ 		auto err = errno;
+ 		if (err == ENFILE || err == EMFILE)
+@@ -978,6 +1152,10 @@ static void sfs_create(fuse_req_t req, fuse_ino_t parent, const char *name,
+ 		fuse_reply_err(req, err);
+ 		return;
+ 	}
++	if (made) {
++		q_inodes++;
++		own_new(req, inode_p.fd, name, fd, mode);
++	}
+ 
+ 	fi->fh = fd;
+ 	fuse_entry_param e;
+@@ -986,109 +1164,26 @@ static void sfs_create(fuse_req_t req, fuse_ino_t parent, const char *name,
+ 		if (err == ENFILE || err == EMFILE)
+ 			cerr << "ERROR: Reached maximum number of file descriptors."
+ 			     << endl;
++		close(fd);
+ 		fuse_reply_err(req, err);
+ 		return;
+ 	}
+ 
+ 	Inode &inode = get_inode(e.ino);
++	if (made)
++		q_used += inode.blocks;
++	else
++		q_recount(inode, fd);
++	q_recount(inode_p, inode_p.fd);
+ 	{
+ 		lock_guard<mutex> g{ inode.m };
+ 		inode.nopen++;
+ 
+ 		sfs_create_open_flags(fi);
+-
+-		if (fs.passthrough)
+-			do_passthrough_open(req, e.ino, fd, fi);
+ 	}
+ 	fuse_reply_create(req, &e, fi);
+ }
+ 
+-#ifdef O_TMPFILE
+-static Inode *create_new_inode(int fd, fuse_entry_param *e)
+-{
+-	memset(e, 0, sizeof(*e));
+-	e->attr_timeout = fs.timeout;
+-	e->entry_timeout = fs.timeout;
+-
+-	auto res =
+-		fstatat(fd, "", &e->attr, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW);
+-	if (res == -1) {
+-		if (fs.debug)
+-			cerr << "DEBUG: lookup(): fstatat failed" << endl;
+-		return NULL;
+-	}
+-
+-	SrcId id{ e->attr.st_ino, e->attr.st_dev };
+-	unique_lock<mutex> fs_lock{ fs.mutex };
+-	Inode *p_inode;
+-	try {
+-		p_inode = &fs.inodes[id];
+-	} catch (std::bad_alloc &) {
+-		return NULL;
+-	}
+-
+-	e->ino = reinterpret_cast<fuse_ino_t>(p_inode);
+-	e->generation = p_inode->generation;
+-
+-	lock_guard<mutex> g{ p_inode->m };
+-	p_inode->src_ino = e->attr.st_ino;
+-	p_inode->src_dev = e->attr.st_dev;
+-
+-	p_inode->nlookup++;
+-	if (fs.debug)
+-		cerr << "DEBUG:" << __func__ << ":" << __LINE__ << " "
+-		     << "inode " << p_inode->src_ino << " count "
+-		     << p_inode->nlookup << endl;
+-
+-	p_inode->fd = fd;
+-	fs_lock.unlock();
+-
+-	if (fs.debug)
+-		cerr << "DEBUG: lookup(): created userspace inode "
+-		     << e->attr.st_ino << "; fd = " << p_inode->fd << endl;
+-	return p_inode;
+-}
+-
+-static void sfs_tmpfile(fuse_req_t req, fuse_ino_t parent, mode_t mode,
+-			fuse_file_info *fi)
+-{
+-	Inode &parent_inode = get_inode(parent);
+-
+-	auto fd = openat(parent_inode.fd, ".",
+-			 (fi->flags | O_TMPFILE) & ~O_NOFOLLOW, mode);
+-	if (fd == -1) {
+-		auto err = errno;
+-		if (err == ENFILE || err == EMFILE)
+-			cerr << "ERROR: Reached maximum number of file descriptors."
+-			     << endl;
+-		fuse_reply_err(req, err);
+-		return;
+-	}
+-
+-	fi->fh = fd;
+-	fuse_entry_param e;
+-
+-	Inode *inode = create_new_inode(dup(fd), &e);
+-	if (inode == NULL) {
+-		auto err = errno;
+-		cerr << "ERROR: could not create new inode." << endl;
+-		close(fd);
+-		fuse_reply_err(req, err);
+-		return;
+-	}
+-
+-	{
+-		lock_guard<mutex> g{ inode->m };
+-
+-		sfs_create_open_flags(fi);
+-
+-		if (fs.passthrough)
+-			do_passthrough_open(req, e.ino, fd, fi);
+-	}
+-
+-	fuse_reply_create(req, &e, fi);
+-}
+-#endif
+ static void sfs_fsyncdir(fuse_req_t req, fuse_ino_t ino, int datasync,
+ 			 fuse_file_info *fi)
+ {
+@@ -1106,23 +1201,8 @@ static void sfs_open(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
+ {
+ 	Inode &inode = get_inode(ino);
+ 
+-	/* With writeback cache, kernel may send read requests even
+-       when userspace opened write-only */
+-	if (fs.timeout && (fi->flags & O_ACCMODE) == O_WRONLY) {
+-		fi->flags &= ~O_ACCMODE;
+-		fi->flags |= O_RDWR;
+-	}
+-
+-	/* With writeback cache, O_APPEND is handled by the kernel.  This
+-	 * breaks atomicity (since the file may change in the underlying
+-	 * filesystem, so that the kernel's idea of the end of the file
+-	 * isn't accurate anymore). However, no process should modify the
+-	 * file in the underlying filesystem once it has been read, so
+-	 * this is not a problem.
+-	 */
+-	if (fs.timeout && fi->flags & O_APPEND)
+-		fi->flags &= ~O_APPEND;
+-
++	bool sxid = fi->kill_suidgid && (fi->flags & O_TRUNC) &&
++		    had_sxid(inode.fd);
+ 	/* Unfortunately we cannot use inode.fd, because this was opened
+        with O_PATH (so it doesn't allow read/write access). */
+ 	auto fd = with_fd_path(inode.fd, [fi](const char *buf) {
+@@ -1144,49 +1224,27 @@ static void sfs_open(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
+ 		sfs_create_open_flags(fi);
+ 
+ 		fi->fh = fd;
+-		if (fs.passthrough)
+-			do_passthrough_open(req, ino, fd, fi);
+ 	}
++	if (fi->flags & O_TRUNC)
++		q_recount(inode, fd);
++	if (sxid)
++		fuse_lowlevel_notify_inval_inode(session, ino, -1, 0);
+ 	fuse_reply_open(req, fi);
+ }
+ 
+ static void sfs_release(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
+ {
+ 	Inode &inode = get_inode(ino);
+-	int backing_id = 0;
+ 
+ 	{
+ 		lock_guard<mutex> g{ inode.m };
+ 		inode.nopen--;
+-
+-		/* Close the shared backing file on last file close of an inode */
+-		if (inode.backing_id && !inode.nopen) {
+-			backing_id = inode.backing_id;
+-			inode.backing_id = 0;
+-		}
+-	}
+-
+-	if (backing_id) {
+-		if (fuse_passthrough_close(req, backing_id) < 0) {
+-			cerr << "DEBUG: fuse_passthrough_close failed for inode "
+-			     << ino << " backing file " << backing_id << endl;
+-		} else if (fs.debug) {
+-			cerr << "DEBUG: closed backing file " << backing_id
+-			     << " for inode " << ino << endl;
+-		}
+ 	}
+ 
+ 	close(fi->fh);
+ 	fuse_reply_err(req, 0);
+ }
+ 
+-static void sfs_flush(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
+-{
+-	(void)ino;
+-	auto res = close(dup(fi->fh));
+-	fuse_reply_err(req, res == -1 ? errno : 0);
+-}
+-
+ static void sfs_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
+ 		      fuse_file_info *fi)
+ {
+@@ -1242,17 +1300,25 @@ static void sfs_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
+ 		     fuse_file_info *fi)
+ {
+ 	(void)ino;
+-	if (fs.passthrough && !fs.direct_io) {
+-		cerr << "ERROR: fuse_passthrough read failed." << endl;
+-		fuse_reply_err(req, EIO);
+-		return;
+-	}
+ 	do_read(req, size, off, fi);
+ }
+ 
+-static void do_write_buf(fuse_req_t req, size_t size, off_t off,
++static void do_write_buf(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
+ 			 fuse_bufvec *in_buf, fuse_file_info *fi)
+ {
++	if (q_limit && static_cast<int64_t>(size) > q_free()) {
++		// Past the room left, a write fills only the blocks the file
++		// holds already, or else as many whole blocks as are left.
++		if (q_unallocated(fi->fh, off, size) > q_free()) {
++			int64_t left = q_free() & ~static_cast<int64_t>(4095);
++			if (left <= 0) {
++				fuse_reply_err(req, ENOSPC);
++				return;
++			}
++			size = left;
++		}
++	}
++	bool sxid = fi->kill_suidgid && had_sxid(fi->fh);
+ 	fuse_bufvec out_buf = FUSE_BUFVEC_INIT(size);
+ 	out_buf.buf[0].flags =
+ 		static_cast<fuse_buf_flags>(FUSE_BUF_IS_FD | FUSE_BUF_FD_SEEK);
+@@ -1260,6 +1326,10 @@ static void do_write_buf(fuse_req_t req, size_t size, off_t off,
+ 	out_buf.buf[0].pos = off;
+ 
+ 	auto res = fuse_buf_copy(&out_buf, in_buf, FUSE_BUF_COPY_FLAGS);
++	if (res > 0)
++		q_recount(get_inode(ino), fi->fh);
++	if (res > 0 && sxid)
++		fuse_lowlevel_notify_inval_inode(session, ino, -1, 0);
+ 	if (res < 0)
+ 		fuse_reply_err(req, -res);
+ 	else
+@@ -1269,14 +1339,8 @@ static void do_write_buf(fuse_req_t req, size_t size, off_t off,
+ static void sfs_write_buf(fuse_req_t req, fuse_ino_t ino, fuse_bufvec *in_buf,
+ 			  off_t off, fuse_file_info *fi)
+ {
+-	(void)ino;
+-	if (fs.passthrough && !fs.direct_io) {
+-		cerr << "ERROR: fuse_passthrough write failed." << endl;
+-		fuse_reply_err(req, EIO);
+-		return;
+-	}
+ 	auto size{ fuse_buf_size(in_buf) };
+-	do_write_buf(req, size, off, in_buf, fi);
++	do_write_buf(req, ino, size, off, in_buf, fi);
+ }
+ 
+ static void sfs_statfs(fuse_req_t req, fuse_ino_t ino)
+@@ -1284,18 +1348,31 @@ static void sfs_statfs(fuse_req_t req, fuse_ino_t ino)
+ 	struct statvfs stbuf;
+ 
+ 	auto res = fstatvfs(get_fs_fd(ino), &stbuf);
+-	if (res == -1)
++	if (res == -1) {
+ 		fuse_reply_err(req, errno);
+-	else
+-		fuse_reply_statfs(req, &stbuf);
++		return;
++	}
++	if (q_limit) {
++		stbuf.f_blocks = q_limit / stbuf.f_frsize;
++		stbuf.f_bfree = stbuf.f_bavail = q_free() / stbuf.f_frsize;
++		stbuf.f_files = q_ilimit;
++		stbuf.f_ffree = stbuf.f_favail =
++			q_ilimit > q_inodes ? q_ilimit - q_inodes : 0;
++	}
++	fuse_reply_statfs(req, &stbuf);
+ }
+ 
+ static void sfs_fallocate(fuse_req_t req, fuse_ino_t ino, int mode,
+ 			  off_t offset, off_t length, fuse_file_info *fi)
+ {
+-	(void)ino;
+-
++	// Allocating more than is left fails as on a full disk.
++	if (q_limit && !(mode & FALLOC_FL_PUNCH_HOLE) && length > q_free() &&
++	    q_unallocated(fi->fh, offset, length) > q_free()) {
++		fuse_reply_err(req, ENOSPC);
++		return;
++	}
+ 	auto err = -do_fallocate(fi->fh, mode, offset, length);
++	q_recount(get_inode(ino), fi->fh);
+ 
+ 	fuse_reply_err(req, err);
+ }
+@@ -1402,11 +1479,17 @@ static void sfs_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
+ 	ssize_t ret;
+ 	int saverr;
+ 
++	// It may take a block.
++	if (q_limit && q_free() < 4096) {
++		fuse_reply_err(req, ENOSPC);
++		return;
++	}
+ 	char procname[64];
+ 	sprintf(procname, "/proc/self/fd/%i", inode.fd);
+ 
+ 	ret = setxattr(procname, name, value, size, flags);
+ 	saverr = ret == -1 ? errno : 0;
++	q_recount(inode, inode.fd);
+ 
+ 	fuse_reply_err(req, saverr);
+ }
+@@ -1421,6 +1504,7 @@ static void sfs_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name)
+ 	sprintf(procname, "/proc/self/fd/%i", inode.fd);
+ 	ret = removexattr(procname, name);
+ 	saverr = ret == -1 ? errno : 0;
++	q_recount(inode, inode.fd);
+ 
+ 	fuse_reply_err(req, saverr);
+ }
+@@ -1448,12 +1532,8 @@ static void assign_operations(fuse_lowlevel_ops &sfs_oper)
+ 	sfs_oper.releasedir = sfs_releasedir;
+ 	sfs_oper.fsyncdir = sfs_fsyncdir;
+ 	sfs_oper.create = sfs_create;
+-#ifdef O_TMPFILE
+-	sfs_oper.tmpfile = sfs_tmpfile;
+-#endif
+ 	sfs_oper.open = sfs_open;
+ 	sfs_oper.release = sfs_release;
+-	sfs_oper.flush = sfs_flush;
+ 	sfs_oper.fsync = sfs_fsync;
+ 	sfs_oper.read = sfs_read;
+ 	sfs_oper.write_buf = sfs_write_buf;
+@@ -1521,18 +1601,14 @@ static cxxopts::ParseResult parse_options(int argc, char **argv)
+ 	opt_parser.add_options()("debug", "Enable filesystem debug messages")(
+ 		"debug-fuse", "Enable libfuse debug messages")(
+ 		"foreground", "Run in foreground")("help", "Print help")(
+-		"nocache", "Disable attribute all caching")(
+-		"nosplice", "Do not use splice(2) to transfer data")(
+-		"nopassthrough", "Do not use pass-through mode for read/write")(
+-		"single", "Run single-threaded")(
+ 		"o",
+ 		"Mount options (see mount.fuse(5) - only use if you know what "
+ 		"you are doing)",
+ 		cxxopts::value(mount_options))(
+-		"num-threads", "Number of libfuse worker threads",
+-		cxxopts::value<int>()->default_value(SFS_DEFAULT_THREADS))(
+-		"clone-fd", "use separate fuse device fd for each thread")(
+-		"direct-io", "enable fuse kernel internal direct-io");
++		"direct-io", "enable fuse kernel internal direct-io")(
++		"quota-mb",
++		"Size in MiB: df shows it, and writes and new inodes past it fail with ENOSPC",
++		cxxopts::value<int64_t>()->default_value("0"));
+ 
+ 	// FIXME: Find a better way to limit the try clause to just
+ 	// opt_parser.parse() (cf. https://github.com/jarro2783/cxxopts/issues/146)
+@@ -1563,11 +1639,10 @@ static cxxopts::ParseResult parse_options(int argc, char **argv)
+ 	if (fs.debug || fs.debug_fuse)
+ 		fs.foreground = true;
+ 
+-	fs.nosplice = options.count("nosplice") != 0;
+-	fs.passthrough = options.count("nopassthrough") == 0;
+-	fs.num_threads = options["num-threads"].as<int>();
+-	fs.clone_fd = options.count("clone-fd");
+ 	fs.direct_io = options.count("direct-io");
++	q_limit = options["quota-mb"].as<int64_t>() << 20;
++	// As many inodes as ext4 makes on a disk of that size.
++	q_ilimit = q_limit >> 14;
+ 
+ 	char *resolved_path = realpath(argv[1], NULL);
+ 	if (resolved_path == NULL)
+@@ -1604,36 +1679,38 @@ static cxxopts::ParseResult parse_options(int argc, char **argv)
+ 	return options;
+ }
+ 
+-static void maximize_fd_limit()
++static rlim_t maximize_fd_limit()
+ {
+ 	struct rlimit lim {};
+ 	auto res = getrlimit(RLIMIT_NOFILE, &lim);
+ 	if (res != 0) {
+ 		warn("WARNING: getrlimit() failed with");
+-		return;
++		return 1024;
+ 	}
+ 	lim.rlim_cur = lim.rlim_max;
+ 	res = setrlimit(RLIMIT_NOFILE, &lim);
+-	if (res != 0)
++	if (res != 0) {
+ 		warn("WARNING: setrlimit() failed with");
++		getrlimit(RLIMIT_NOFILE, &lim);
++	}
++	return lim.rlim_cur;
+ }
+ 
+ int main(int argc, char *argv[])
+ {
+-	struct fuse_loop_config *loop_config = NULL;
+-
+ 	// Parse command line options
+ 	auto options{ parse_options(argc, argv) };
+ 
+ 	// We need an fd for every dentry in our the filesystem that the
+ 	// kernel knows about. This is way more than most processes need,
+ 	// so try to get rid of any resource softlimit.
+-	maximize_fd_limit();
++	lru_high = maximize_fd_limit() / 2;
++	lru_low = lru_high / 2;
+ 
+ 	// Initialize filesystem root
+ 	fs.root.fd = -1;
+ 	fs.root.nlookup = 9999;
+-	fs.timeout = options.count("nocache") ? 0 : 86400.0;
++	fs.timeout = 86400.0;
+ 
+ 	struct stat stat;
+ 	auto ret = lstat(fs.source.c_str(), &stat);
+@@ -1647,6 +1724,7 @@ int main(int argc, char *argv[])
+ 	fs.root.fd = open(fs.source.c_str(), O_PATH);
+ 	if (fs.root.fd == -1)
+ 		err(1, "ERROR: open(\"%s\", O_PATH)", fs.source.c_str());
++	q_recount(fs.root, fs.root.fd);
+ 
+ 	// Initialize fuse
+ 	fuse_args args = FUSE_ARGS_INIT(0, nullptr);
+@@ -1671,27 +1749,26 @@ int main(int argc, char *argv[])
+ 	// Don't apply umask, use modes exactly as specified
+ 	umask(0);
+ 
+-	// Mount and run main loop
+-	loop_config = fuse_loop_cfg_create();
+-
+-	if (fs.num_threads != -1)
+-		fuse_loop_cfg_set_max_threads(loop_config, fs.num_threads);
+-
+-	fuse_loop_cfg_set_clone_fd(loop_config, fs.clone_fd);
+-
+ 	if (fuse_session_mount(se, argv[2]) != 0)
+ 		goto err_out3;
+ 
+ 	fuse_daemonize(fs.foreground);
+ 
+ 	if (!fs.foreground)
+-		fuse_log_enable_syslog("passthrough-hp", LOG_PID | LOG_CONS,
+-				       LOG_DAEMON);
++		fuse_log_enable_syslog("ptq", LOG_PID | LOG_CONS, LOG_DAEMON);
+ 
+-	if (options.count("single"))
+-		ret = fuse_session_loop(se);
+-	else
+-		ret = fuse_session_loop_mt(se, loop_config);
++	// After fuse_daemonize(), which forks; signals stay with this thread.
++	session = se;
++	{
++		sigset_t all, old;
++		sigfillset(&all);
++		pthread_sigmask(SIG_SETMASK, &all, &old);
++		thread(evict_loop).detach();
++		pthread_sigmask(SIG_SETMASK, &old, nullptr);
++	}
++
++	// One thread serves the kernel.
++	ret = fuse_session_loop(se);
+ 
+ 	fuse_session_unmount(se);
+ 
+@@ -1701,11 +1778,11 @@ err_out2:
+ 	fuse_session_destroy(se);
+ err_out1:
+ 
+-	fuse_loop_cfg_destroy(loop_config);
+ 	fuse_opt_free_args(&args);
+ 
+ 	if (!fs.foreground)
+ 		fuse_log_close_syslog();
+ 
+-	return ret ? 1 : 0;
++	// The eviction thread may still use what exit() would destroy.
++	_exit(ret ? 1 : 0);
+ }

@@ -86,6 +86,7 @@ def make_lock(**overrides: object) -> RunLock:
             effective=ResourceAllocation(
                 cpus=1,
                 memory_mb=1024,
+                storage_mb=16384,
                 sudo=False,
                 network_mode="block",
                 provider="docker:runc",
@@ -299,7 +300,7 @@ class TestRunLock:
                 instruction="Complete the task.",
                 verify={
                     "environment_mode": "separate",
-                    "resources": {"cpus": 1, "memory_mb": 512, "storage_mb": None, "gpus": 0},
+                    "resources": {"cpus": 1, "memory_mb": 512, "storage_mb": 16384, "gpus": 0},
                 },
             ),
             resolved_image=image,

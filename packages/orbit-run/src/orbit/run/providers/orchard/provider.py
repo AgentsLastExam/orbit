@@ -4,7 +4,8 @@
 local image that carries the framework (``framing``). Orbit owns only the VMs it creates,
 which last one episode unless kept; it never adopts a VM it did not create, nor changes the
 images it is given. Each sandbox the agent works in shows the desktop its image signs the
-Task's account in to.
+Task's account in to, and every VM's disk leaves its Task's ``storage_mb`` free beyond what
+its image holds.
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ from orbit.core.sandbox import (
 )
 from orbit.core.taskspec import NetworkMode, OperatingSystem
 from orbit.run.framework import MACOS_DRIVER, MACOS_DRIVER_SOCKET, MACOS_PYTHON
+from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.images import resolve_registry_reference
 from orbit.run.providers import relay
 from orbit.run.providers.desktop import require_resolution
@@ -71,14 +73,18 @@ from orbit.run.providers.orchard.client import (
 )
 from orbit.run.providers.orchard.desktop import await_desktop
 from orbit.run.providers.orchard.framing import (
+    DISK_SPACE,
     FORGET_DISPLAYS,
     FramedImage,
     at_resolution,
+    disk_gb,
+    disk_space,
     frame_image,
     framed_record,
     remove_locks,
 )
 from orbit.run.providers.privileges import set_elevation, verify_identities
+from orbit.run.providers.storage import check_host_room
 from orbit.run.transport import GuestClient
 
 _IMAGE = re.compile(
@@ -96,6 +102,15 @@ _READ_CHUNK_BYTES = 64 * 1024
 _BOOT_TIMEOUT_SEC = 300
 #: New guest sessions after a change of the VM's network policy.
 _RECONNECT_TIMEOUT_SEC = 120
+#: Tart's unit for a disk's size, the decimal gigabyte.
+_GB = 10**9
+_MIB = 1 << 20
+#: In the VM, as root: what the Sandboxes before it wrote over its image, which a snapshot's
+#: disk carries to the VMs booted from it, and what it held besides Orbit's reserve once
+#: ready, in MiB.
+_STORAGE_RECORD = "/opt/orbit/storage.json"
+#: Growing a VM's APFS container to its disk, which checks the container live first.
+_GROW_TIMEOUT_SEC = 240
 #: The Softnet rules of a restricted VM while it is open, for the framework's phases: every
 #: IPv4 address, as Tart's own network reaches.
 _OPEN_POLICY: tuple[tuple[str, ...], tuple[str, ...]] = (("0.0.0.0/0",), ())
@@ -168,6 +183,19 @@ kill $pids
 for _ in 1 2 3 4 5 6 7 8 9 10; do listening >/dev/null || exit 0; sleep 0.5; done
 exit 1
 """
+
+
+async def _disk_space(guest: GuestClient, *, grow: bool = False) -> tuple[int, int]:
+    """The VM's disk size and its APFS container's free space, in bytes; ``grow`` first grows
+    the container to the end of the disk, which macOS never does by itself."""
+    code, stdout, stderr, timed_out = await guest.exec(
+        [MACOS_PYTHON, "-I", "-S", "-c", DISK_SPACE, *(["grow"] if grow else [])],
+        timeout_sec=_GROW_TIMEOUT_SEC,
+    )
+    if code or timed_out:
+        action = "grow the VM's APFS container to its disk" if grow else "measure the VM's disk"
+        raise ProviderStartError(f"could not {action}: {stderr.strip()[-1000:]}")
+    return disk_space(stdout)
 
 
 def _owned_vm(handle: str) -> tuple[str, str]:
@@ -302,10 +330,13 @@ def _record_path(handle: str) -> Path:
 
 
 def _load(path: Path) -> _Retained | None:
+    """The record at ``path``, or None when it is not one this Orbit reads."""
     try:
-        return _Retained(**json.loads(path.read_text()))
+        record = _Retained(**json.loads(path.read_text()))
+        record.boots  # noqa: B018 - a record whose image this Orbit cannot boot is not read
     except (OSError, ValueError, TypeError):
         return None
+    return record
 
 
 def _record(handle: str) -> _Retained | None:
@@ -667,6 +698,15 @@ class OrchardSandbox(Sandbox):
         if forgotten.exit_code:
             detail = forgotten.stderr.decode(errors="replace").strip()
             raise ProviderStartError(f"could not forget the VM's display mode: {detail}")
+        # What it wrote since it was ready counts against the storage_mb of every VM booted
+        # from the snapshot; its reserve is freed first, as every Sandbox makes its own.
+        held = json.loads(await self._client.read_file(_STORAGE_RECORD))
+        await self._client.release_reserve()
+        disk, free = await _disk_space(self._client)
+        written_mb = int(held["written_mb"]) + max(0, (disk - free) // _MIB - int(held["used_mb"]))
+        await self._client.write_file(
+            _STORAGE_RECORD, json.dumps({"written_mb": written_mb}).encode()
+        )
         await self._shut_down()
         await self._local.save(self._owned, image)
         source = FramedImage(
@@ -674,6 +714,7 @@ class OrchardSandbox(Sandbox):
             identity=content_hash({"snapshot": snapshot_id, "of": self._source.identity}),
             agent_home=self._source.agent_home,
             agent_uid=self._source.agent_uid,
+            held_bytes=self._source.held_bytes,
         )
         return self._retained("snapshot", f"{SNAPSHOT_PREFIX}{snapshot_id}", source, roles, reason)
 
@@ -726,7 +767,6 @@ class OrchardProvider(Provider):
                 gui=True,
                 network_modes=frozenset(modes),
                 snapshot=True,
-                storage_limit=True,  # the VM's disk
             ),
         )
 
@@ -820,9 +860,6 @@ class OrchardProvider(Provider):
 
     def refusals(self, needs: SandboxNeeds, *, user: str, role: SandboxRole) -> tuple[str, ...]:
         problems: list[str] = []
-        storage = needs.resources.storage_mb
-        if storage and storage % 1024:
-            problems.append("Orchard storage_mb must be a whole GiB")
         if user == "root":
             problems.append("The agent account must not be root")
         if (
@@ -1114,6 +1151,8 @@ class OrchardProvider(Provider):
         local = self._local()
         if restricted:
             await check_live_policy(local)
+        # Tart's disks, framing's clones included, are sparse files under its home.
+        check_host_room(local.tart_home)
         image = await self.prepare_image(request.prepared_image)
         if request.snapshot is None:
             framed = await frame_image(local, image, user=request.user)
@@ -1124,6 +1163,8 @@ class OrchardProvider(Provider):
                 raise ProviderCapabilityError(f"the snapshot {request.snapshot} is gone")
             framed = source
         boot = await at_resolution(local, framed, request.desktop_resolution)
+        image_bytes = local.disk_bytes(boot)
+        disk = disk_gb(framed.held_bytes, request.resources.storage_mb, image_bytes)
         client = local.client()
         owned: OwnedVM | None = None
         guest: GuestClient | None = None
@@ -1136,9 +1177,9 @@ class OrchardProvider(Provider):
                 boot,
                 cpus=request.resources.cpus,
                 memory_mb=request.resources.memory_mb,
-                storage_mb=request.resources.storage_mb,
+                disk_gb=disk,
             )
-            if restricted:
+            if request.network.mode is not NetworkMode.OPEN:
                 # Orchard changes a running VM's Softnet rules in place, but not whether it
                 # has Softnet at all, so a VM that is sealed later starts open on Softnet.
                 allow, block = map(list, _OPEN_POLICY)
@@ -1149,7 +1190,7 @@ class OrchardProvider(Provider):
             loop = asyncio.get_running_loop()
             deadline = loop.time() + _BOOT_TIMEOUT_SEC
             async with asyncio.timeout_at(deadline):
-                for key in ("image", "cpu", "memory", "os", "arch", "runtime"):
+                for key in ("image", "cpu", "memory", "diskSize", "os", "arch", "runtime"):
                     if record.get(key) != spec[key]:
                         raise ProviderStartError(f"Orchard VM does not attest requested {key}")
                 if (
@@ -1160,6 +1201,8 @@ class OrchardProvider(Provider):
                 guest, file_guest = await _open_guests(
                     client, owned.name, request, framed.agent_home, agent=agent, deadline=deadline
                 )
+                if disk * _GB > image_bytes:
+                    await _disk_space(guest, grow=True)
                 host = await self._resolve_host(guest, request)
                 if host is not None and request.gateway_url:
                     await self._start_gateway_relay(guest, host, request)
@@ -1171,10 +1214,6 @@ class OrchardProvider(Provider):
                         operating_system=OperatingSystem.MACOS,
                     )
                     await verify_identities(guest, request.user, sudo=request.sudo)
-                total, _, _ = await guest.disk_usage("/")
-                storage = total // (1024 * 1024)
-                if request.resources.storage_mb and storage < request.resources.storage_mb:
-                    raise ProviderCapabilityError("VM root disk is smaller than requested storage")
                 desktop: DesktopResolution | None = None
                 if agent:
                     await await_desktop(
@@ -1184,6 +1223,28 @@ class OrchardProvider(Provider):
                         timeout_sec=deadline - loop.time(),
                     )
                     desktop = await require_resolution(guest, request.desktop_resolution)
+                # A snapshot's disk holds what the episodes before it wrote, which counts
+                # against storage_mb, and maybe a reserve, which is room as well; the disk is
+                # sized from what its image held.
+                written_mb = 0
+                if request.snapshot is not None:
+                    written_mb = int(
+                        json.loads(await guest.read_file(_STORAGE_RECORD))["written_mb"]
+                    )
+                room_mb = max(0, request.resources.storage_mb - written_mb)
+                await guest.release_reserve()
+                disk_bytes, free = await _disk_space(guest)
+                if free < (room_mb + RESERVE_MB) * _MIB:
+                    raise ProviderStartError(
+                        f"a VM of {disk} GB had {free // _MIB} MiB free once ready, short of "
+                        f"the {room_mb} MiB it may write and Orbit's {RESERVE_MB} MiB: it held "
+                        f"{(disk_bytes - free - framed.held_bytes) // _MIB} MiB beyond what "
+                        "its image held when framed"
+                    )
+                # What it may write, exactly: Orbit's reserve holds the rest.
+                storage_mb = await guest.reserve(room_mb)
+                held = {"written_mb": written_mb, "used_mb": (disk_bytes - free) // _MIB}
+                await guest.write_file(_STORAGE_RECORD, json.dumps(held).encode())
             return OrchardSandbox(
                 request=request,
                 local=local,
@@ -1205,7 +1266,7 @@ class OrchardProvider(Provider):
                 allocation=ResourceAllocation(
                     cpus=int(record["assignedCPU"]),
                     memory_mb=int(record["assignedMemory"]),
-                    storage_mb=storage,
+                    storage_mb=storage_mb,
                     sudo=request.sudo,
                     network_mode=request.network.mode,
                     provider=self.id,

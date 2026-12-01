@@ -334,20 +334,14 @@ kernel (`_LINUX_NVIDIA_MODULES`), so nothing is compiled in the guest. A base on
 not pinned is refused, naming the pinned ones; a new base's kernel adds its modules'
 version there.
 
-## The Linux driver needs room the base lacks
+## A Sandbox's storage_mb is what its root has free
 
-**Problem.** The driver's install failed with `ENOSPC` while the module package linked its
-modules.
-
-**Context.** The packages take 1.6 GB. The Linux base's root, grown to fill its 7 GB disk,
-had 1.7 GB free.
-
-**Solution.** A Linux build VM that installs the driver has a disk at least 4096 MB larger
-than its image's (`_LINUX_DRIVER_ROOM_MB` in [images.py](images.py)), whatever the
-Sandbox's `storage_mb`.
-
-**Decision.** The room is the build VM's: the image it saves keeps the larger disk, and
-every Sandbox booted from that image gets a disk at least as large.
+**Decision.** A boot disk is made once, as QEMU's overlay is: `storage.disk_mb` over what
+the root of its image or snapshot held as it was saved (the image's `orbit-run-used-mb`
+label, the snapshot record's `used_mb`; an imported image counts its whole size) and the
+room, in whole GiB, no smaller than that image or disk nor the type's least, and no disk
+grows while it runs. GCE sizes disks in whole GiB, and Orbit's reserve holds what the agent
+may not use.
 
 ## Deleting a VM takes a minute
 

@@ -22,8 +22,14 @@ from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Protocol
 
-from orbit.core.errors import GuestUnreachableError, OutputStreamError, ProviderStartError
+from orbit.core.errors import (
+    GuestUnreachableError,
+    OutputStreamError,
+    ProviderStartError,
+    StorageExhaustedError,
+)
 from orbit.core.sandbox import ExecOutputSink, SandboxFile
+from orbit.run.guestd.protocol import ERR_NO_SPACE, READY_MARGIN_MB, RESERVE_MB
 from orbit.run.process import end
 
 __all__ = ["GuestClient", "StdioTransport", "TcpTransport", "Transport"]
@@ -292,9 +298,11 @@ class GuestClient:
                         ) from callback_error
                     return message.get("data") or {}, events
                 error = message.get("error") or {}
-                raise GuestUnreachableError(
-                    f"guest operation {op!r} failed [{error.get('code')}]: {error.get('message')}"
-                )
+                code, why = error.get("code"), error.get("message")
+                failed = f"guest operation {op!r} failed [{code}]: {why}"
+                if code == ERR_NO_SPACE:
+                    raise StorageExhaustedError(f"the Sandbox's disk is full: {failed}")
+                raise GuestUnreachableError(failed)
 
     async def _send(self, data: bytes) -> None:
         """Send ``data``, or raise what the transport says of the guest it lost."""
@@ -387,8 +395,36 @@ class GuestClient:
             bool(data.get("timed_out")),
         )
 
+    async def reserve(self, free_mb: int) -> int:
+        """Size Orbit's reserve so that the agent's disk has ``free_mb`` MiB free, and
+        ``READY_MARGIN_MB`` more for what the guest writes as it starts, the reserve taking the
+        rest; what the disk has free then, in MiB."""
+        data, _ = await self.call("reserve", {"free_mb": free_mb + READY_MARGIN_MB})
+        return int(data["free"]) >> 20
+
+    async def release_reserve(self, *, until_free: int | None = None) -> int:
+        """Free Orbit's reserve, or only as much as the disk needs to have ``until_free``
+        bytes free; the bytes it freed."""
+        params = {} if until_free is None else {"until_free": until_free}
+        data, _ = await self.call("release_reserve", params)
+        return int(data["released"])
+
+    async def _with_room(self, write: Callable[[], Awaitable[None]], need: int = 0) -> None:
+        """One of Orbit's own writes, of ``need`` bytes; where the agent filled the disk, once
+        more after as much of Orbit's reserve is freed as the write and Orbit's own room take."""
+        try:
+            await write()
+        except StorageExhaustedError:
+            if not await self.release_reserve(until_free=need + (RESERVE_MB << 20)):
+                raise
+            await write()
+
     async def write_file(self, path: str, data: bytes, *, run_as: str | None = None) -> None:
-        """Write ``data`` to ``path``, appending pieces that fit the guest's message limit."""
+        """Write ``data`` to ``path``, appending pieces that fit the guest's message limit,
+        where the agent filled the disk into Orbit's reserve."""
+        await self._with_room(lambda: self._write_file(path, data, run_as=run_as), len(data))
+
+    async def _write_file(self, path: str, data: bytes, *, run_as: str | None) -> None:
         for offset in range(0, max(len(data), 1), _WRITE_CHUNK_BYTES):
             piece = data[offset : offset + _WRITE_CHUNK_BYTES]
             await self._write_piece(path, piece, append=bool(offset), run_as=run_as)
@@ -449,13 +485,20 @@ class GuestClient:
         params: dict[str, Any] = {"path": target}
         if run_as:
             params["run_as"] = run_as
-        body = _TreeBody(root)
-        try:
-            await self.call("put_tree", params, body=body)
-        except GuestUnreachableError:
-            if body.error is not None:
-                raise body.error from None
-            raise
+        # Where the agent left less room than the tree, as a verifier staged into its Sandbox
+        # finds it, as much of the reserve as it lacks is the tree's, and its programs'.
+        size = sum(entry.stat().st_size for entry in root.rglob("*") if entry.is_file())
+
+        async def put() -> None:
+            body = _TreeBody(root)
+            try:
+                await self.call("put_tree", params, body=body)
+            except GuestUnreachableError:
+                if body.error is not None:
+                    raise body.error from None
+                raise
+
+        await self._with_room(put, size)
 
     async def _upload_files(
         self, root: Path, target: PureWindowsPath | PurePosixPath, *, run_as: str | None
@@ -473,7 +516,11 @@ class GuestClient:
         params = {"path": path}
         if run_as:
             params["run_as"] = run_as
-        await self.call("mkdirs", params)
+
+        async def make() -> None:
+            await self.call("mkdirs", params)
+
+        await self._with_room(make)
 
     async def exists(self, path: str) -> bool:
         data, _ = await self.call("stat", {"path": path})

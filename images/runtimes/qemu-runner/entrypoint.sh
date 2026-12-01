@@ -33,6 +33,12 @@ fi
 # supplies a pre-baked disk, so there is nothing to install for any guest OS.
 touch "$storage_dir/windows.boot"
 
+# The upstream startup grows a disk smaller than DISK_SIZE, 30G in its base image, to that
+# size before it boots. Orbit sizes the disk itself before it boots, so the runner keeps it
+# at the size it was handed.
+virtual_size=$(qemu-img info "$disk_path" | sed -n 's/^virtual size: .*(\([0-9]*\) bytes)$/\1/p')
+export DISK_SIZE="$((virtual_size / 1024))K"
+
 if [[ -n "${ORBIT_QEMU_VFIO_DEVICES:-}" ]]; then
   IFS=',' read -r -a vfio_devices <<<"$ORBIT_QEMU_VFIO_DEVICES"
   vfio_arguments=""

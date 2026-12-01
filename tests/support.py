@@ -136,7 +136,7 @@ def gce_config() -> GceProviderConfig:
 
 #: The Windows base as published, which the GCE tests' Windows Tasks name; QEMU's boot a
 #: local copy of it, ``$ORBIT_TEST_WINDOWS_IMAGE``, in place of theirs.
-WINDOWS_BASE = "ghcr.io/agentslastexam/vm-windows10-base:0.1.4"
+WINDOWS_BASE = "ghcr.io/agentslastexam/vm-windows10-base:0.1.5"
 #: The VM Providers a VM test runs on, each selected by its own marker.
 VM_PROVIDERS = [
     pytest.param("qemu", marks=pytest.mark.needs_kvm),
@@ -667,6 +667,7 @@ class MemorySandbox(Sandbox):
             allocation=ResourceAllocation(
                 cpus=request.resources.cpus,
                 memory_mb=request.resources.memory_mb,
+                storage_mb=request.resources.storage_mb,
                 sudo=request.sudo,
                 network_mode=request.network.mode,
                 provider=provider.id,

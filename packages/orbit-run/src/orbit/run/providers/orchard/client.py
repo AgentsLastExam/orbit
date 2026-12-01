@@ -510,6 +510,15 @@ class LocalOrchard:
         listing = json.loads(await self.tart("list", "--source", "local", "--format", "json"))
         return {str(entry["Name"]) for entry in listing}
 
+    def disk_bytes(self, name: str) -> int:
+        """The size of the local image ``name``'s disk, which a VM of it can only grow."""
+        try:
+            return (self.tart_home / "vms" / name / "disk.img").stat().st_size
+        except OSError as exc:
+            raise ProviderStartError(
+                f"cannot read the disk of the local image {name}: {exc}"
+            ) from exc
+
     async def frame_disk(
         self, name: str, *, user: str, identity: str, payload: bytes
     ) -> dict[str, object]:
@@ -640,8 +649,10 @@ class OwnedVM:
 
 
 def vm_spec(
-    name: str, image: str, *, cpus: int, memory_mb: int, storage_mb: int | None = None
+    name: str, image: str, *, cpus: int, memory_mb: int, disk_gb: int | None = None
 ) -> dict[str, object]:
+    """A VM of ``image``; ``disk_gb`` grows its disk to that many decimal gigabytes, Tart's
+    unit, before it boots, where its image's own disk is smaller."""
     spec: dict[str, object] = {
         "name": name,
         "image": image,
@@ -659,8 +670,8 @@ def vm_spec(
             "org.cirruslabs.memory-mib": memory_mb,
         },
     }
-    if storage_mb:
-        spec["diskSize"] = storage_mb // 1024
+    if disk_gb is not None:
+        spec["diskSize"] = disk_gb
     return spec
 
 

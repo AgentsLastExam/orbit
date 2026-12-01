@@ -102,7 +102,7 @@ class LoggedProtocol:
         ctx.resource_allocation = ResourceAllocation(
             cpus=task.spec.resources.cpus,
             memory_mb=task.spec.resources.memory_mb,
-            storage_mb=None,
+            storage_mb=16384,
             sudo=False,
             network_mode=task.spec.network.mode,
             provider="none",

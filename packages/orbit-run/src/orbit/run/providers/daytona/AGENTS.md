@@ -110,6 +110,18 @@ processes of 16 MiB end the sandbox, as they do with it empty, and Orbit reports
 **Decision.** `mount(2)` through the C library from the framework's Python, not the image's
 `mount`, which an image need not carry.
 
+## The disk is whole GiB of what the sandbox writes
+
+**Problem.** A sandbox of `storage_mb = 768` had a 1 GiB disk with 1018 MiB free once
+ready, short of its room and Orbit's 256 MiB reserve (November 2026).
+
+**Context.** Daytona's `disk` counts only what the sandbox writes, not its image: a 1 GiB
+sandbox of the Orbit desktop base showed 1024 MiB with 5 used at ready.
+
+**Decision.** `_disk_gib` asks for `storage_mb`, `RESERVE_MB` and `READY_MARGIN_MB` rounded
+up to whole GiB, and the reserve holds the rest, since the start writes a few MiB before
+Orbit checks the free space.
+
 ## A root agent and the daemon
 
 **Problem.** A Task whose agent runs as `root` was refused on every Daytona start, after the

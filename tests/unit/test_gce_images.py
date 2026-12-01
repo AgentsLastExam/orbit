@@ -15,6 +15,7 @@ from orbit.core.errors import ConfigError, ProviderCapabilityError, ProviderStar
 from orbit.core.sandbox import ExecResult, ImageRef, PreparedTaskImage, SandboxRequest
 from orbit.core.taskspec import ImageKind, NetworkMode, OperatingSystem, Resources
 from orbit.run.framework import MATERIALIZER_IMAGE, QEMU_WINDOWS_PLATFORM, WindowsVmPlatform
+from orbit.run.images import BUILD_VM_STORAGE_MB
 from orbit.run.providers.gce import images
 from orbit.run.providers.gce.api import MANAGED_LABEL, GceError
 from orbit.run.providers.gce.images import (
@@ -455,7 +456,6 @@ def _build(log: list[str], *, fail: bool = False) -> TaskBuild:
         contract="orbit-linux-bash/v1",
         context_identity="sha256:" + "c" * 64,
         image_source_identity="sha256:" + "d" * 64,
-        storage_mb=20480,
         run=run,
     )
 
@@ -475,7 +475,8 @@ async def test_a_task_image_is_the_disk_of_a_build_vm_of_its_base(host: SimpleNa
     assert image.base_materials == (DIGEST, base.prepared_identity)
     assert image.builder_identity is not None
     (request,) = provider.requests
-    assert request.resources == Resources(cpus=2, memory_mb=4096, storage_mb=20480)
+    # The room a build needs, whatever the Task's storage_mb.
+    assert request.resources == Resources(cpus=2, memory_mb=4096, storage_mb=BUILD_VM_STORAGE_MB)
     (sandbox,) = provider.sandboxes
     assert sandbox.calls == [("save", (name, {MANAGED_LABEL: "true", IMAGE_LABEL: "task"}))]
     assert sandbox.destroyed == 1
@@ -522,8 +523,7 @@ async def test_a_linux_gpu_build_installs_ubuntus_pinned_driver_and_reboots_firs
     )
     (request,) = provider.requests
     assert (request.resources.gpus, request.resources.gpu_types) == (1, ("Tesla T4",))
-    # The Task's storage, which leaves the driver room beyond the image's 7 GB disk.
-    assert request.resources.storage_mb == 20480
+    assert request.resources.storage_mb == BUILD_VM_STORAGE_MB
     (sandbox,) = provider.sandboxes
     kinds = [call for call, _ in sandbox.calls]
     assert kinds == ["exec", "exec", "reboot", "exec", "save"] and log
@@ -568,11 +568,8 @@ async def test_a_linux_gpu_driver_that_does_not_fit_or_show_fails_clearly(
     )
     base, _ = await _base(provider)
     with pytest.raises(error, match=message):
-        await provider.images.gpu_image(
-            base, operating_system=LINUX, user="user", gpus=(T4,), storage_mb=None
-        )
-    # Room for the driver beyond the image's disk, which a Task's storage did not give.
-    assert provider.requests[-1].resources.storage_mb == 7 * 1024 + 4096
+        await provider.images.gpu_image(base, operating_system=LINUX, user="user", gpus=(T4,))
+    assert provider.requests[-1].resources.storage_mb == BUILD_VM_STORAGE_MB
     (sandbox,) = provider.sandboxes
     assert "save" not in [call for call, _ in sandbox.calls] and sandbox.destroyed == 1
 
@@ -584,7 +581,7 @@ async def test_a_windows_gpu_image_gets_the_pinned_grid_driver_without_a_reboot(
     provider = FakeProvider()
     base, _ = await _base(provider, WINDOWS)
     image, reused = await provider.images.gpu_image(
-        base, operating_system=WINDOWS, user="user", gpus=(L4,), storage_mb=None
+        base, operating_system=WINDOWS, user="user", gpus=(L4,)
     )
     assert not reused
     name = image.runtime_ref.rsplit("/", 1)[1]
@@ -593,7 +590,7 @@ async def test_a_windows_gpu_image_gets_the_pinned_grid_driver_without_a_reboot(
     assert (image.source, image.resolved_reference) == ("external-ref", BASE)
     request = provider.requests[-1]
     assert (request.resources.gpus, request.resources.gpu_types) == (1, ("NVIDIA L4",))
-    assert request.resources.storage_mb is None  # Windows' disk has room
+    assert request.resources.storage_mb == BUILD_VM_STORAGE_MB
     sandbox = provider.sandboxes[-1]
     (install,) = [argv for call, argv in sandbox.calls if call == "exec"]
     script = install[-1]
@@ -604,16 +601,16 @@ async def test_a_windows_gpu_image_gets_the_pinned_grid_driver_without_a_reboot(
 
 
 def test_a_build_vm_gets_the_fewest_gpus_of_the_model_gce_offers_first() -> None:
-    assert builder_resources(None, ()) == Resources(cpus=2, memory_mb=4096)
+    assert builder_resources(16384, ()) == Resources(cpus=2, memory_mb=4096)
     assert builder_resources(4096, (T4,)).gpus == builder_resources(4096, (L4,)).gpus == 1
-    assert builder_resources(None, (H100,)).gpus == 8
+    assert builder_resources(4096, (H100,)).gpus == 8
     assert build_gpus(Resources(), LINUX) == ()
     # Built on whichever a zone has room for, in the Task's order, as the Sandbox is.
-    either = builder_resources(None, build_gpus(Resources(gpus=1, gpu_types=("L4", "T4")), LINUX))
+    either = builder_resources(4096, build_gpus(Resources(gpus=1, gpu_types=("L4", "T4")), LINUX))
     assert (either.gpus, either.gpu_types) == (1, ("NVIDIA L4", "Tesla T4"))
     assert build_gpus(Resources(gpus=1), WINDOWS)[0] == T4
     # H100 has no machine of one GPU, so an image that may be built on another is.
-    assert builder_resources(None, (H100, T4)).gpus == 1
+    assert builder_resources(4096, (H100, T4)).gpus == 1
 
 
 # --- prepared images ---------------------------------------------------------------------

@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import errno
 import hashlib
 import hmac
 import io
@@ -47,12 +48,14 @@ from protocol import (
     CHUNK_BYTES,
     ERR_BAD_REQUEST,
     ERR_INTERNAL,
+    ERR_NO_SPACE,
     ERR_NOT_FOUND,
     ERR_PERMISSION,
     ERR_UNAUTHORIZED,
     ERR_UNSUPPORTED,
     MAX_LINE_BYTES,
     PROTOCOL_VERSION,
+    RESERVE,
     ProtocolError,
     decode,
     encode,
@@ -67,6 +70,11 @@ GUESTD_VERSION = "0.1.2"
 #: saved as an image carries no token forward. Windows keeps it in memory only, because
 #: its image builder saves a running guest's disk.
 DEFAULT_TOKEN_FILE = None if os.name == "nt" else Path("/run/orbit/guestd-token")
+
+
+#: The errors of a write that found the disk full: ENOSPC, and EDQUOT where a quota limits
+#: it. Windows' "disk full" errors come as ENOSPC too.
+_NO_SPACE = frozenset({errno.ENOSPC, errno.EDQUOT})
 
 
 class _Desync(Exception):
@@ -487,6 +495,35 @@ class Handler:
         usage = shutil.disk_usage(Path(_require(params, "path")))
         return ok(req_id, total=usage.total, used=usage.used, free=usage.free)
 
+    def op_reserve(self, req_id: int, params: dict[str, Any]) -> dict[str, Any]:
+        """Size Orbit's own room, the reserve file, so that its filesystem has ``free_mb`` MiB
+        free, the reserve holding the rest."""
+        path = Path(RESERVE[_os_name()])
+        _fit_reserve(path, int(_require(params, "free_mb")) << 20)
+        held = path.stat().st_size if path.exists() else 0
+        return ok(req_id, reserve=held, free=shutil.disk_usage(path.parent).free)
+
+    def op_release_reserve(self, req_id: int, params: dict[str, Any]) -> dict[str, Any]:
+        """Free Orbit's reserve: all of it, or, given ``until_free``, only as much as its
+        filesystem needs to have that many bytes free, so that the reserve keeps capping the
+        agent's room where it holds more than Orbit's own."""
+        path = Path(RESERVE[_os_name()])
+        held = path.stat().st_size if path.exists() else 0
+        if not held:
+            return ok(req_id, released=0)
+        until = params.get("until_free")
+        short = held if until is None else int(until) - shutil.disk_usage(path.parent).free
+        if short >= held:
+            _free_reserve(path)
+            return ok(req_id, released=held)
+        if short > 0:
+            if sys.platform == "darwin":
+                _hold_reserve(path, held - short)
+            else:
+                os.truncate(path, held - short)
+            return ok(req_id, released=short)
+        return ok(req_id, released=0)
+
     def op_remove(self, req_id: int, params: dict[str, Any]) -> dict[str, Any]:
         path = Path(_require(params, "path"))
         try:
@@ -653,6 +690,140 @@ class _Tunnel:
                 if self._holders.get(port) is self:
                     del self._holders[port]
         self._ended.set()
+
+
+def _os_name() -> str:
+    return "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
+
+
+def _fit_reserve(path: Path, free: int) -> None:
+    """Grow the reserve or shrink it until its filesystem has ``free`` bytes free; it holds
+    what it can where the disk has less. Its blocks are allocated and none written, so that a
+    VM's disk image on the Host takes nothing for them: ``fallocate`` on Linux, a file's end
+    set further on Windows (``_set_end_of_file``), and on macOS ``F_PREALLOCATE``
+    (``_hold_reserve``)."""
+    for _ in range(4):  # the file's own metadata changes what is free as it grows
+        held = path.stat().st_size if path.exists() else 0
+        now = shutil.disk_usage(path.parent).free
+        if free <= now < free + (1 << 20) or (now < free and not held):
+            return
+        # Aimed half a MiB above, so that it lands within the MiB at or above ``free``.
+        target = max(0, held + now - free - (1 << 19))
+        try:
+            if sys.platform == "darwin":
+                _hold_reserve(path, target)
+                continue
+            with open(path, "ab") as handle:
+                if target < held:
+                    handle.truncate(target)
+                elif os.name == "nt":
+                    _set_end_of_file(handle, target)
+                else:
+                    os.posix_fallocate(handle.fileno(), held, target - held)
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            if exc.errno not in _NO_SPACE:
+                raise
+            return
+
+
+def _set_end_of_file(handle: BinaryIO, size: int) -> None:
+    """Set a file's end further on Windows without writing what it adds: NTFS allocates the
+    clusters and reads them as zeros, where Python's truncate writes the zeros, as slowly as a
+    disk takes them (24 GiB in 43 s)."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.SetFilePointerEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_longlong,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    kernel32.SetFilePointerEx.restype = wintypes.BOOL
+    kernel32.SetEndOfFile.argtypes = [wintypes.HANDLE]
+    kernel32.SetEndOfFile.restype = wintypes.BOOL
+    native = msvcrt.get_osfhandle(handle.fileno())
+    if not kernel32.SetFilePointerEx(native, size, None, 0) or not kernel32.SetEndOfFile(native):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+#: Orbit's reserve on macOS, open while guestd runs: APFS gives a file's preallocated blocks
+#: back some minutes after its last descriptor closes, and at every boot.
+_held_reserve: BinaryIO | None = None
+
+
+def _hold_reserve(path: Path, size: int) -> None:
+    """Make Orbit's reserve on macOS ``size`` bytes, its blocks allocated and none written,
+    and keep it open in place of the descriptor held before.
+
+    The file is made anew each time: APFS frees all of a file's allocated blocks when its
+    end is set, and writes zeros over blocks allocated past its end when its end is set over
+    them, so its end is set first, which leaves a hole, and ``F_PREALLOCATE`` allocates the
+    hole's blocks, a part at each call: APFS refuses one call that must have them all once
+    they are much over 80 % of what is free. A Mac's guest disk is APFS, where it works, so no
+    zeros are written."""
+    import fcntl
+    import struct
+
+    global _held_reserve
+    handle = open(path, "ab")  # noqa: SIM115 - held open past this call
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)  # a macOS VM runs a guestd in each of two sessions
+        handle.truncate(0)
+        handle.truncate(size)
+        allocated = 0
+        try:
+            while allocated < size:
+                # fstore_t from the file's physical end (F_PEOFPOSMODE): what is left, and,
+                # back, what this call allocated of it.
+                store = struct.pack("IiqqQ", 0, 3, 0, size - allocated, 0)
+                got = struct.unpack("IiqqQ", fcntl.fcntl(handle.fileno(), 42, store))[4]
+                if not got:
+                    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                allocated += got
+        except OSError:
+            handle.truncate(0)
+            raise
+        os.fsync(handle.fileno())
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    except BaseException:
+        handle.close()
+        raise
+    previous, _held_reserve = _held_reserve, handle
+    if previous is not None:
+        previous.close()
+
+
+def _free_reserve(path: Path) -> None:
+    """Free all of Orbit's reserve. On macOS it is emptied first, since the descriptor the
+    other session's guestd holds would keep the blocks of a file only unlinked."""
+    global _held_reserve
+    if sys.platform == "darwin":
+        os.truncate(path, 0)
+    path.unlink()
+    if _held_reserve is not None:
+        _held_reserve.close()
+        _held_reserve = None
+
+
+def _keep_reserve(path: Path) -> None:
+    """As guestd starts on macOS, hold Orbit's reserve again: only open where its blocks are
+    still allocated, made anew at its size, or what the disk has free, where APFS gave them
+    back while no guestd held it, as it does at every boot. guestd starts whatever happens
+    to it."""
+    global _held_reserve
+    try:
+        info = path.stat()
+        if info.st_blocks * 512 >= info.st_size:
+            _held_reserve = open(path, "rb")  # noqa: SIM115 - held open while guestd runs
+        else:
+            room = max(0, shutil.disk_usage(path.parent).free - (1 << 20))
+            _hold_reserve(path, min(info.st_size, room))
+    except OSError:
+        return
 
 
 def _require(params: dict[str, Any], key: str) -> Any:
@@ -872,7 +1043,12 @@ def _copy(reader: BinaryIO, size: int, sink: int | None, *, splice: bool = False
 
 
 def _os_failure(exc: OSError, entry: str = "") -> ProtocolError:
-    code = ERR_PERMISSION if isinstance(exc, PermissionError) else ERR_INTERNAL
+    if isinstance(exc, PermissionError):
+        code = ERR_PERMISSION
+    elif exc.errno in _NO_SPACE:
+        code = ERR_NO_SPACE
+    else:
+        code = ERR_INTERNAL
     return ProtocolError(code, f"{entry + ': ' if entry else ''}{exc.strerror or exc}")
 
 
@@ -1228,6 +1404,9 @@ def serve_stream(
             return
         except ProtocolError as exc:
             emit(err(req_id, exc.code, exc.message))
+        except OSError as exc:
+            code = ERR_NO_SPACE if exc.errno in _NO_SPACE else ERR_INTERNAL
+            emit(err(req_id, code, f"{type(exc).__name__}: {exc}"))
         except Exception as exc:  # keep the session alive; one bad request is not fatal
             emit(err(req_id, ERR_INTERNAL, f"{type(exc).__name__}: {exc}"))
 
@@ -1291,6 +1470,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--token-file", help="where a claimed TCP token is kept")
     args = parser.parse_args(argv)
 
+    if sys.platform == "darwin":
+        _keep_reserve(Path(RESERVE["macos"]))
     if args.ready_file:
         Path(args.ready_file).parent.mkdir(parents=True, exist_ok=True)
         Path(args.ready_file).write_text(f"{GUESTD_VERSION}\n", encoding="utf-8")

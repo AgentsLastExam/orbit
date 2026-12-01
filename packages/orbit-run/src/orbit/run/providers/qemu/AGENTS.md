@@ -42,23 +42,13 @@ revocation endpoints through would widen every allowlist.
 
 ## A Linux build layer keeps the space its build freed
 
-**Problem.** A qcow2 overlay copies a whole cluster up on the first write to it and keeps
-it after the guest deletes the file there, so a Linux Task layer would carry every
-download, archive and temporary file its `build.sh` wrote and removed.
+**Problem.** An overlay keeps every cluster the guest wrote after the file there is deleted,
+so a Linux Task layer carried everything its `build.sh` wrote and removed.
 
-**Context.** A build that wrote a 300 MiB file, synced it and deleted it left an overlay
-whose file reached 711 MB. The runner passes the guest's discards through
-(`DISK_DISCARD=on`, virtio-scsi), and a discard on an overlay leaves a cluster that reads
-as zeros rather than as the base below it.
-
-**Solution.** `save_image` runs `virt-sparsify --in-place` in the VM builder on the stopped
-overlay, the layers below mounted read-only. It trims each filesystem it can mount; the
-layer above kept 343 MiB, as much as without the file, in 3 s.
-
-**Decisions.**
-- Offline in the VM builder, as for NTFS, rather than `fstrim` in the guest before it shuts
-  down: it needs no program in the Task's base and no runner setting.
-- The method is part of a Linux build's builder identity, so changing it builds again.
+**Decision.** `save_image` trims each filesystem of the stopped overlay offline, in the VM
+builder (`virt-sparsify --in-place`), as an NTFS layer's free clusters are discarded: it
+needs nothing in the Task's base, and the method is part of a Linux build's builder
+identity.
 
 ## A VM that runs out of its memory
 
@@ -135,3 +125,31 @@ each viewed path a junction into it.
 - Windows keeps the directory rather than a mounted volume: a mount point there would need
   the image's content copied at every start, and Windows lets its owner remove a mount
   point, so it would not keep the path either.
+
+## A VM's disk is made for what its image holds
+
+**Decision.** Before boot the Provider makes a sparse overlay of `storage.disk_mb` over what
+the root of the disk it boots from held as that was saved (`used_mb` in its layer record; a
+base, without one, counts its whole size) and the room, `storage_mb` less what a snapshot
+holds, no smaller than that disk; the runner keeps the size (`DISK_SIZE`), the guest extends
+its root only where it is short, and Orbit's reserve holds what the agent may not use. A
+snapshot and a build record, after freeing the reserve, what the root holds in all
+(`used_mb`) and over the Task's image (`written_mb`). Sized by what is held, an image's own
+free space, as a build's 64 GiB, is counted once, and only the guest can say what an image
+holds.
+
+## Windows' C: could not grow
+
+**Problem.** On Windows base 0.1.4 `Resize-Partition` left C: as it was on any larger disk.
+
+**Decision.** Base 0.1.5's `finalize.py` deletes the cloud image's recovery partition after
+C:, shrinks C: to what it holds and 4 GiB, and ends the disk after it with the GPT's backup
+at its end; `prepare.ps1` disables Reserved Storage in the guest (set offline, a C: shrunk
+below it hung at sign-in). Every Sandbox's disk is made over the base, so a small C: keeps
+each small.
+
+## A Host's disk that fills pauses its VMs
+
+**Decision.** Overlays are sparse, and a Host whose filesystem has less than
+`HOST_RESERVE_MB` free refuses a new Sandbox (`storage.check_host_room`): the runner's QEMU
+pauses a VM whose writes find the Host full (`paused (io-error)`), a lost guest.

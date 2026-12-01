@@ -61,6 +61,7 @@ from orbit.run.framework import (
 from orbit.run.images import (
     BUILD_VM_CPUS,
     BUILD_VM_MEMORY_MB,
+    BUILD_VM_STORAGE_MB,
     acquire_lock,
     chain_mounts,
     resolve_vm_image,
@@ -209,10 +210,8 @@ if ($LASTEXITCODE -or -not $gpus.Trim()) {{
 _LINUX_NVIDIA_MODULES = {"6.8.0-151-generic": "6.8.0-151.151"}
 _LINUX_NVIDIA_VERSION = "595.91.07"
 _LINUX_NVIDIA_USERSPACE = f"{_LINUX_NVIDIA_VERSION}-0ubuntu0.24.04.1"
-#: The root filesystem a Linux build VM that installs the driver has beyond its image's
-#: disk, which leaves too little room for the driver's packages (AGENTS.md, "The Linux
-#: driver needs room the base lacks").
-_LINUX_DRIVER_ROOM_MB = 4096
+#: What the VM that installs Google's display driver into the Windows base may write.
+_GGA_ROOM_MB = 1024
 #: Run as root: the kernel, its modules' package version, the userspace's.
 _LINUX_GPU_DRIVER = """\
 set -eu
@@ -256,8 +255,6 @@ class TaskBuild:
     context_identity: str
     """What the build reads from ``environment/``."""
     image_source_identity: str
-    storage_mb: int | None
-    """The Task's storage, which the build VM's disk, and so the image's, is sized by."""
     run: Callable[[Sandbox], Awaitable[None]]
     """Runs the script in the build VM: stages the context, runs it, removes the inputs and
     refuses inputs that changed meanwhile."""
@@ -384,12 +381,10 @@ class GceImages:
         operating_system: OperatingSystem,
         user: str,
         gpus: Sequence[GceGpu],
-        storage_mb: int | None,
     ) -> tuple[PreparedTaskImage, bool]:
         """``base``, an image a Task uses directly, with NVIDIA's driver installed on a GPU
         of one of ``gpus``' models, and whether it already existed."""
-        storage_mb = await self._driver_room(base, storage_mb, operating_system)
-        resources = builder_resources(storage_mb, gpus)
+        resources = builder_resources(BUILD_VM_STORAGE_MB, gpus)
         recipe = _Recipe(
             "gpu",
             {
@@ -433,10 +428,7 @@ class GceImages:
                 **({"gpu": _gpu_builder(operating_system, gpus)} if gpus else {}),
             }
         )
-        storage_mb = build.storage_mb
-        if gpus:
-            storage_mb = await self._driver_room(base, storage_mb, operating_system)
-        resources = builder_resources(storage_mb, gpus)
+        resources = builder_resources(BUILD_VM_STORAGE_MB, gpus)
         recipe = _Recipe(
             "task",
             {
@@ -471,20 +463,6 @@ class GceImages:
             )
 
         return prepared, not await self._ensure(recipe, make)
-
-    async def _driver_room(
-        self, base: PreparedTaskImage, storage_mb: int | None, operating_system: OperatingSystem
-    ) -> int | None:
-        """The storage of a build VM that installs NVIDIA's driver on ``base``: on Linux, at
-        least ``_LINUX_DRIVER_ROOM_MB`` beyond the image's disk, which a Sandbox's
-        ``storage_mb``, at least the root it gets, may leave too little room in."""
-        if operating_system is not OperatingSystem.LINUX:
-            return storage_mb
-        found = await self._ready(base.runtime_ref.removeprefix(self.image_path("")))
-        if found is None:
-            raise ProviderStartError(f"GCE image {base.runtime_ref} is gone")
-        least = int(found.get("diskSizeGb") or 0) * 1024 + _LINUX_DRIVER_ROOM_MB
-        return max(storage_mb or 0, least)
 
     # --- making images -------------------------------------------------------------
 
@@ -574,7 +552,7 @@ class GceImages:
                 recipe,
                 operating_system=operating_system,
                 user=user,
-                resources=builder_resources(None, ()),
+                resources=builder_resources(_GGA_ROOM_MB, ()),
                 steps=(_install_gga,),
             )
             await self._provider.api.delete_image(imported.name)
@@ -760,10 +738,10 @@ def build_gpus(resources: Resources, operating_system: OperatingSystem) -> tuple
     return tuple(dict.fromkeys(gpu for gpu in gpus if gpu is not None))
 
 
-def builder_resources(storage_mb: int | None, gpus: Sequence[GceGpu]) -> Resources:
-    """A build VM's: QEMU's, sized by the Task's storage, and when ``gpus`` names models, a
-    GPU of one of them, as few as any of them comes. The Provider gives the VM the fewest of
-    the model it gets (``machines.build_machines``)."""
+def builder_resources(storage_mb: int, gpus: Sequence[GceGpu]) -> Resources:
+    """A build VM's: QEMU's, which may write ``storage_mb``, and when ``gpus`` names models,
+    a GPU of one of them, as few as any of them comes. The Provider gives the VM the fewest
+    of the model it gets (``machines.build_machines``)."""
     if not gpus:
         return Resources(cpus=BUILD_VM_CPUS, memory_mb=BUILD_VM_MEMORY_MB, storage_mb=storage_mb)
     return Resources(

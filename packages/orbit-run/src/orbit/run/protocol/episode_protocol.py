@@ -252,11 +252,10 @@ MACHINE_NOTE = (
 #: After it, for a Sandbox of several nodes: how the agent, on the first, reaches the others.
 NODES_NOTE = (
     "They are {names}, and you are on {first}. ssh {node} COMMAND runs a command on {target}, "
-    "and scp copies to it. /shared is one directory that every machine sees, and what "
-    "you write there counts toward {first}'s disk; every other path is each machine's own. A "
-    "file created in /shared can take up to half a minute to appear on another machine that was "
-    "already looking for it, and appending to one file from several machines at once can lose "
-    "data."
+    "and scp copies to it. /shared is one directory that every machine sees; every other path "
+    "is each machine's own. A file created in /shared can take up to half a minute to appear on "
+    "another machine that was already looking for it, and appending to one file from several "
+    "machines at once can lose data."
 )
 
 
@@ -3777,11 +3776,9 @@ def _listed(items: Sequence[str], conjunction: str = "and", *, serial: bool = Fa
 
 def _machine(allocation: ResourceAllocation) -> str:
     """The paragraph that states the machine the agent has, each one of several nodes: the
-    allocation's CPUs, memory and storage are each node's, its GPUs all nodes' together."""
+    allocation's CPUs and memory are each node's, its GPUs all nodes' together."""
     count = max(len(allocation.nodes), 1)
     resources = [_counted(allocation.cpus, "CPU"), f"{_gib(allocation.memory_mb)} of memory"]
-    if allocation.storage_mb is not None:
-        resources.append(f"{_gib(allocation.storage_mb)} of disk for everything you write")
     gpu = allocation.gpu
     if gpu is not None:
         each = gpu.requested_count // count

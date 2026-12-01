@@ -350,7 +350,7 @@ def _context(tmp_path: Path, variables: TaskVariables, *, secrets: tuple[str, ..
             os=OperatingSystem.LINUX,
             verify=VerifySpec(
                 environment_mode="separate",
-                resources={"cpus": 1, "memory_mb": 512, "storage_mb": None, "gpus": 0},
+                resources={"cpus": 1, "memory_mb": 512, "storage_mb": 16384, "gpus": 0},
             ),
         ),
         variables=ResolvedVariables(values=variables, secrets=secrets),

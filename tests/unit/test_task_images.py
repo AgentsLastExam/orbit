@@ -130,7 +130,6 @@ class _Provider:
                 arch=Arch.of(system),
                 gui=True,
                 network_modes=frozenset(NetworkMode),
-                storage_limit=True,
                 container_features=self.features,
             )
             for system in OperatingSystem
@@ -347,8 +346,9 @@ async def test_windows_image_cache_tracks_all_inputs_including_cli_batches(
     )
     monkeypatch.setattr("orbit.run.cli.tasks.observe_task_assets", lambda task: None)
     results = await _prepare_images([windows_task, other], registry)  # type: ignore[arg-type]
-    assert results[0].image.prepared_identity != results[1].image.prepared_identity
-    assert len(seen.requests) == 8  # The unchanged first Task reuses its layer; the larger builds.
+    # A Task's storage_mb sizes its Sandboxes' disks as they start, never its build.
+    assert results[0].image.prepared_identity == results[1].image.prepared_identity
+    assert len(seen.requests) == 7
 
 
 @pytest.mark.asyncio
@@ -926,7 +926,7 @@ async def test_separate_verifier_reuses_complete_solver_image(write_task_repo) -
             "verify": VerifySpec.model_validate(
                 {
                     "environment_mode": "separate",
-                    "resources": {"cpus": 1, "memory_mb": 512, "storage_mb": None, "gpus": 0},
+                    "resources": {"cpus": 1, "memory_mb": 512, "storage_mb": 16384, "gpus": 0},
                 }
             )
         }
@@ -1472,10 +1472,8 @@ async def test_on_gce_an_image_used_directly_by_a_gpu_task_gets_the_driver(  # t
     ]
     (_, gpu_call) = images.calls
     assert [gpu.model for gpu in gpu_call[1]["gpus"]] == ["NVIDIA L4"]  # type: ignore[union-attr]
-    assert (gpu_call[1]["operating_system"], gpu_call[1]["storage_mb"]) == (
-        OperatingSystem.WINDOWS,
-        81920,
-    )
+    assert gpu_call[1]["operating_system"] is OperatingSystem.WINDOWS
+    assert "storage_mb" not in gpu_call[1]
     assert result.image.runtime_ref.endswith("/orbit-gpu")
     assert result.image.source == "external-ref"
 
@@ -1499,7 +1497,7 @@ async def test_a_verifier_on_gce_prepares_the_solvers_image_for_gce(  # type: ig
             "verify": VerifySpec.model_validate(
                 {
                     "environment_mode": "separate",
-                    "resources": {"cpus": 2, "memory_mb": 4096, "storage_mb": None, "gpus": 0},
+                    "resources": {"cpus": 2, "memory_mb": 4096, "storage_mb": 16384, "gpus": 0},
                 }
             )
         }
@@ -1520,7 +1518,7 @@ async def test_on_gce_a_cpu_solvers_image_gets_the_driver_its_gpu_verifiers_boot
     the solver's Provider, has no driver but the image's: the solver's image gets one, built
     on a GPU that verifier accepts, though the solver has none."""
     provider, images = gce
-    gpus = {"cpus": 4, "memory_mb": 16384, "storage_mb": None, "gpus": 1, "gpu_types": ["T4"]}
+    gpus = {"cpus": 4, "memory_mb": 16384, "storage_mb": 16384, "gpus": 1, "gpu_types": ["T4"]}
     for mode, verifier_provider, models in (
         ("snapshot", "gce", ["Tesla T4"]),
         ("separate", "gce", ["Tesla T4"]),

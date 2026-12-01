@@ -27,6 +27,7 @@ from orbit.core.ids import TaskId, content_hash
 
 __all__ = [
     "DEFAULT_SOLUTION",
+    "DEFAULT_STORAGE_MB",
     "HARBOR_ACCOUNT",
     "SCHEMA_VERSION",
     "SOLUTION_CASE",
@@ -260,12 +261,19 @@ def _distinct(features: tuple[ContainerFeature, ...]) -> tuple[ContainerFeature,
 _ContainerFeatures = Annotated[tuple[ContainerFeature, ...], AfterValidator(_distinct)]
 
 
+#: The writable storage, in MiB, a Sandbox has over its image when its Task names none: the
+#: same on every Provider, so a Task behaves alike wherever it runs.
+DEFAULT_STORAGE_MB = 16384
+
+
 class Resources(BaseModel):
     model_config = _FROZEN
 
     cpus: int = Field(default=2, ge=1)
     memory_mb: int = Field(default=8192, ge=1)
-    storage_mb: int | None = Field(default=None, ge=1)
+    storage_mb: int = Field(default=DEFAULT_STORAGE_MB, ge=1)
+    """What the Sandbox may write over its image, in MiB: a disk of its own, whose free space
+    the agent finds at its start."""
     gpus: int = Field(default=0, ge=0)
     gpu_types: tuple[str, ...] = ()
     """GPU models the Task accepts, any one of them; empty accepts every model."""
@@ -484,7 +492,7 @@ class VerifierResources(BaseModel):
 
     cpus: int = Field(ge=1)
     memory_mb: int = Field(ge=1)
-    storage_mb: int | None = Field(ge=1)
+    storage_mb: int = Field(ge=1)
     gpus: int = Field(ge=0)
     gpu_types: tuple[str, ...] = ()
     gpu_memory_mb: int | None = Field(default=None, ge=1)
@@ -1156,7 +1164,7 @@ class EnvironmentTable(BaseModel):
     build_timeout_sec: float = Field(default=3600, gt=0, allow_inf_nan=False, strict=True)
     cpus: int = Field(default=2, ge=1, strict=True)
     memory_mb: int = Field(default=8192, ge=1, strict=True)
-    storage_mb: int | None = Field(default=None, ge=1, strict=True)
+    storage_mb: int = Field(default=DEFAULT_STORAGE_MB, ge=1, strict=True)
     gpus: int = Field(default=0, ge=0, strict=True)
     gpu_types: tuple[_GpuType, ...] | None = Field(default=None, min_length=1)
     """GPU models any of which will do; ``None`` accepts every model, as in Harbor."""

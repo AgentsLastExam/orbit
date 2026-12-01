@@ -89,14 +89,14 @@ def test_image_spec_is_explicit_strict_and_nonblank() -> None:
     with pytest.raises(ValidationError, match="base ref"):
         VerifySpec(
             environment_mode="separate",
-            resources=VerifierResources(cpus=1, memory_mb=512, storage_mb=None, gpus=0),
+            resources=VerifierResources(cpus=1, memory_mb=512, storage_mb=16384, gpus=0),
             image={"kind": "vm", "base_ref": "/images/base.qcow2"},
         )
 
 
 def test_only_a_linux_registry_image_leaves_its_kind_open() -> None:
     named = {"kind": None, "ref": IMAGE}
-    resources = VerifierResources(cpus=1, memory_mb=512, storage_mb=None, gpus=0)
+    resources = VerifierResources(cpus=1, memory_mb=512, storage_mb=16384, gpus=0)
     separate = {"environment_mode": "separate", "resources": resources}
     assert make_spec(image=named).image.kind is None
     assert make_spec(verify={**separate, "image": named}).verify.image is not None
@@ -174,7 +174,7 @@ def test_a_solver_can_apply_both_phases_networks(
     agent: NetworkPolicy, verifier: NetworkPolicy, mode: str, expected: NetworkPolicy
 ) -> None:
     """A shared solver is created with the least open mode either phase needs."""
-    resources = VerifierResources(cpus=1, memory_mb=512, storage_mb=None, gpus=0)
+    resources = VerifierResources(cpus=1, memory_mb=512, storage_mb=16384, gpus=0)
     placed = {} if mode == "shared" else {"environment_mode": mode, "resources": resources}
     spec = make_spec(network=agent, verify={**placed, "network": verifier})
     assert spec.solver_network == expected
@@ -819,7 +819,7 @@ def test_failed_verification_is_not_a_zero_reward() -> None:
 
 def test_shared_and_separate_verification_contracts_are_strict() -> None:
     assert VerifySpec().environment_mode is VerificationMode.SHARED
-    resources = VerifierResources(cpus=1, memory_mb=512, storage_mb=None, gpus=0)
+    resources = VerifierResources(cpus=1, memory_mb=512, storage_mb=16384, gpus=0)
     separate = VerifySpec(environment_mode="separate", resources=resources)
     assert separate.resources == resources
     with pytest.raises(ValidationError):
@@ -828,7 +828,7 @@ def test_shared_and_separate_verification_contracts_are_strict() -> None:
         VerifySpec.model_validate(
             {
                 "environment_mode": "shared",
-                "resources": {"cpus": 1, "memory_mb": 512, "storage_mb": None, "gpus": 0},
+                "resources": {"cpus": 1, "memory_mb": 512, "storage_mb": 16384, "gpus": 0},
             }
         )
     dedicated = VerifySpec(

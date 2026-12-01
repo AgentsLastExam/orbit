@@ -30,7 +30,6 @@ import asyncio
 import contextlib
 import json
 import logging
-import math
 import shutil
 import uuid
 from collections.abc import Awaitable, Mapping, Sequence
@@ -97,6 +96,7 @@ from orbit.run.providers.gce.setup import (
 )
 from orbit.run.providers.privileges import set_and_prove_elevation
 from orbit.run.providers.runner import Console, connect_guest, issue_guest_token, read_guest_token
+from orbit.run.providers.storage import disk_mb
 from orbit.run.providers.tunnel import (
     EGRESS_PROBE,
     PROXY_PORT,
@@ -125,6 +125,11 @@ SNAPSHOT_PREFIX = f"{HANDLE_PREFIX}snapshot:"
 ACCESS_CONFIG = "orbit-egress"
 #: The boot disk's device name in its instance.
 BOOT_DEVICE = "orbit-boot"
+#: The smallest boot disk GCE makes of each type, in GiB.
+_SMALLEST_DISK_GB = {"pd-balanced": 10, "hyperdisk-balanced": 4}
+#: The label of an image a VM saved: what its root held then, in MiB, by which a disk made
+#: from the image is sized.
+USED_LABEL = "orbit-run-used-mb"
 #: Instance metadata the guest reads as it boots: whether the agent may elevate, which the
 #: Windows boot service reads (``1`` grants), and the volumes to mount, which a Linux
 #: guest's volume unit reads (``guest_volumes.py``).
@@ -385,6 +390,8 @@ class _Placed:
 
     zone: str
     machine: GceMachine
+    disk_gb: int
+    """Its boot disk's size, as it was made."""
 
 
 @dataclass(frozen=True)
@@ -398,6 +405,9 @@ class _Boot:
     """The image's or the snapshot disk's size."""
     snapshot: dict[str, Any] | None
     """The snapshot's record."""
+    used_mb: int | None = None
+    """What the root of the image or the snapshot held as it was saved, in MiB; none for an
+    image Orbit imported, which counts its whole size."""
 
 
 class _Canary:
@@ -701,12 +711,15 @@ class GceSandbox(TunneledSandbox):
         self, image_name: str, *, labels: Mapping[str, str], description: str
     ) -> dict[str, Any]:
         """Power the guest off from inside, make the GCE image ``image_name`` of its boot
-        disk, and delete the instance; the image as GCE describes it, whose ``id`` is its
-        identity there."""
+        disk, labelled with what its root holds, and delete the instance; the image as GCE
+        describes it, whose ``id`` is its identity there."""
+        _, used_mb = await vm_guest.root_held(
+            self._client, self.request.os, self._storage, name=self.name
+        )
         await self._power_off()
         await self._api.insert_image(
             image_name,
-            labels=labels,
+            labels={**labels, USED_LABEL: str(used_mb)},
             zone=self.zone,
             disk=self.name,
             description=description,
@@ -775,8 +788,12 @@ class GceSandbox(TunneledSandbox):
         self, *, roles: tuple[Literal["solver", "verifier"], ...], reason: str
     ) -> RetainedSandbox:
         """Power the guest off and keep its boot disk, labelled, as the snapshot; the
-        instance is deleted. Its record on the Host says what boots from it. A save that
+        instance is deleted. Its record on the Host says what boots from it, and what its
+        root holds over the Task's image and in all (``vm_guest.root_held``). A save that
         fails keeps nothing."""
+        written_mb, used_mb = await vm_guest.root_held(
+            self._client, self.request.os, self._storage, name=self.name
+        )
         await self._power_off()
         handle = f"{SNAPSHOT_PREFIX}{self.zone}/{self.name}"
         try:
@@ -809,6 +826,8 @@ class GceSandbox(TunneledSandbox):
                     "os": self.request.os.value,
                     "prepared_identity": self.request.prepared_image.prepared_identity,
                     "image": self.request.prepared_image.runtime_ref,
+                    "written_mb": written_mb,
+                    "used_mb": used_mb,
                     # Its volumes, each a layer on the disk named by its path.
                     "volumes": list(self.volumes),
                 },
@@ -983,8 +1002,6 @@ class GceProvider(Provider):
                 snapshot=True,
                 gpus=True,
                 gpu_models=tuple(gpu.gpu_model for gpu in offered_gpus(system)),
-                # A boot disk of its own, at least storage_mb and the system's overhead.
-                storage_limit=True,
                 # A Linux guest mounts them as overlays (guest_volumes.py); a Windows one
                 # keeps them on its disk, and a verifier views them through junctions.
                 volumes=True,
@@ -1122,9 +1139,6 @@ class GceProvider(Provider):
                 )
             else:
                 mounted = await vm_guest.mounted_volumes(client, request.os, volumes["volumes"])
-            storage_mb = await vm_guest.prepare_root_storage(
-                client, request.resources.storage_mb, request.os
-            )
             gpu: GpuAllocation | None = None
             if placed.machine.gpus and not builder:
                 gpu = await _observed_gpus(client, request, placed.zone, name, placed.machine)
@@ -1142,6 +1156,10 @@ class GceProvider(Provider):
                 await vm_guest.verify_windows_privileges(client, agent_user, request)
             else:
                 await set_and_prove_elevation(client, request, agent_user)
+            # Last, once its desktop has written what it writes as it starts.
+            storage_mb = await vm_guest.fit_root(
+                client, request.os, _room_mb(request, boot), storage, _written_mb(boot)
+            )
             if listeners:
                 tunnel = GatewayTunnel(
                     GuestdEndpoint("127.0.0.1", port, token), listeners=listeners, targets=targets
@@ -1199,7 +1217,7 @@ class GceProvider(Provider):
 
     async def _boot_source(self, request: SandboxRequest) -> _Boot:
         """The image or snapshot a Sandbox of ``request`` boots from, as the RunLock records
-        it, and its size."""
+        it, its size and what its root held."""
         prepared = request.prepared_image
         if request.snapshot is not None:
             record = self.snapshot_record(request.snapshot)
@@ -1226,6 +1244,7 @@ class GceProvider(Provider):
                 image=None,
                 image_gb=int(disk.get("sizeGb") or 0),
                 snapshot=record,
+                used_mb=_used(record.get("used_mb")),
             )
         prefix = f"projects/{self.api.project}/global/images/"
         if not prepared.runtime_ref.startswith(prefix):
@@ -1248,6 +1267,7 @@ class GceProvider(Provider):
             image=prepared.runtime_ref,
             image_gb=int(image.get("diskSizeGb") or 0),
             snapshot=None,
+            used_mb=_used((image.get("labels") or {}).get(USED_LABEL)),
         )
 
     async def _place(
@@ -1270,11 +1290,11 @@ class GceProvider(Provider):
             zones.insert(0, home["zone"])
         elif home is not None:
             zones.insert(0, str(home["zone"]))
-        disk_gb = _disk_gb(boot.image_gb, request.resources.storage_mb)
         reasons: list[str] = []
         offered_anywhere = False
         for machine in machines:
             accelerator = _accelerator(machine)
+            disk_gb = _disk_gb(boot, _room_mb(request, boot), machine.series.boot_disk_type)
             for zone in zones:
                 if accelerator is not None and accelerator not in await self._offered(zone):
                     reasons.append(f"{zone} offers no {accelerator}")
@@ -1297,7 +1317,7 @@ class GceProvider(Provider):
                         f"({', '.join(error.codes)}: {error.reason})"
                     )
                     continue
-                return _Placed(zone=zone, machine=machine)
+                return _Placed(zone=zone, machine=machine, disk_gb=disk_gb)
         refused = "; ".join(dict.fromkeys(reasons))
         if not offered_anywhere:
             raise ProviderCapabilityError(f"no zone of sandbox.gce.zones serves it: {refused}")
@@ -2047,12 +2067,30 @@ def _accelerator(machine: GceMachine) -> str | None:
     return machine.gpu.accelerator if machine.gpu is not None else None
 
 
-def _disk_gb(image_gb: int, storage_mb: int | None) -> int:
-    """A boot disk at least as large as what it is made from, and as ``storage_mb`` and
-    the system's overhead together."""
-    if storage_mb is None:
-        return max(image_gb, 1)
-    return max(image_gb, math.ceil((storage_mb + vm_guest.VM_STORAGE_OVERHEAD_MB) / 1024))
+def _disk_gb(boot: _Boot, room_mb: int, disk_type: str) -> int:
+    """A boot disk of what the root of its image or snapshot holds and the room its Sandbox
+    may write (``storage.disk_mb``), in whole GiB as GCE makes disks, and no smaller than
+    that image or snapshot's disk, nor than the smallest GCE makes of the type. An image
+    with no record of its root counts its whole size."""
+    held_mb = boot.image_gb * 1024 if boot.used_mb is None else boot.used_mb
+    size_gb = -(-disk_mb(held_mb, room_mb) // 1024)
+    return max(size_gb, boot.image_gb, _SMALLEST_DISK_GB.get(disk_type, 10))
+
+
+def _used(value: object) -> int | None:
+    """What a record or a label says a root held, in MiB; None where it says nothing."""
+    return None if value is None or value == "" else int(str(value))
+
+
+def _written_mb(boot: _Boot) -> int:
+    """What the snapshot a Sandbox boots from holds over its Task's image, in MiB."""
+    return int((boot.snapshot or {}).get("written_mb") or 0)
+
+
+def _room_mb(request: SandboxRequest, boot: _Boot) -> int:
+    """What a Sandbox may write over its image: its ``storage_mb``, less what the snapshot it
+    boots from holds of that."""
+    return max(0, request.resources.storage_mb - _written_mb(boot))
 
 
 def _labels(request: SandboxRequest) -> dict[str, str]:

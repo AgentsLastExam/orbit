@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12"
 
 [manifest]
@@ -796,7 +796,7 @@ requires-dist = [
 
 [[package]]
 name = "orbit-run"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "packages/orbit-run" }
 dependencies = [
     { name = "aiohttp" },

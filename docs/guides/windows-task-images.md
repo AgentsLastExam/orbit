@@ -14,8 +14,11 @@ a base works too:
 ```toml
 [environment]
 os = "windows"
-image = "ghcr.io/agentslastexam/vm-windows10-base:0.1.4"
+image = "ghcr.io/agentslastexam/vm-windows10-base:0.1.5"
 ```
+
+A base of your own needs C: as the last partition of its disk, as the Orbit base has from
+0.1.5, since Orbit extends C: over a Sandbox's disk; a build must not add a partition after it.
 
 Keep software materials under `environment/assets/softwares/editor_1/` and deployment
 scripts in `environment/`. In `build.ps1`, consume those local files, deploy the software

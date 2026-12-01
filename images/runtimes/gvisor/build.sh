@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build Orbit's gVisor runtime image: runsc, its containerd shim and its gvisor-bin/
-# sidecars from an official gVisor release tag with Orbit's patches applied in order,
-# built by gVisor's own Bazel build the way gVisor builds its release tarball.
+# sidecars from an official gVisor release tag with Orbit's patches (patches/[0-9]*.patch)
+# applied in order, built by gVisor's own Bazel build the way gVisor builds its release
+# tarball, and ptq, built from libfuse with patches/ptq.patch by the Dockerfile.
 #
 #   images/runtimes/gvisor/build.sh WORKDIR
 #   images/runtimes/gvisor/build.sh --id      prints the build's id
@@ -20,7 +21,8 @@ GVISOR_COMMIT=89cacadae21eca4270a8f7c79281d0426d33ac5f
 
 here=$(cd "$(dirname "$0")" && pwd)
 # What goes into the build: the release, each patch's change in name order (not its header)
-# and this Dockerfile's instructions (not its comments). BUILD_ID in packages/orbit-run/src/orbit/run/providers/docker/gvisor.py
+# and this Dockerfile's instructions (not its comments), libfuse's release and ptq's patch
+# among them. BUILD_ID in packages/orbit-run/src/orbit/run/providers/docker/gvisor.py
 # names it too, which its unit test checks.
 build_id() {
     {
@@ -59,7 +61,7 @@ git clone --quiet --depth 1 --branch "$GVISOR_TAG" \
     exit 1
 }
 
-for patch in "$here"/patches/*.patch; do
+for patch in "$here"/patches/[0-9]*.patch; do
     echo ">> applying ${patch##*/}"
     git -C "$src" apply "$patch"
 done
@@ -110,5 +112,7 @@ reported=$("$out/check/runsc" --version | head -1)
 rm -rf "$out/check"
 
 echo ">> building $image"
+cp "$here/patches/ptq.patch" "$out/"
 docker build --platform "$platform" --file "$here/Dockerfile" --build-arg "GVISOR_TAG=$GVISOR_TAG" \
     --build-arg "BUILD_ID=$id" --tag "$image" "$out"
+docker run --rm --platform "$platform" --entrypoint /gvisor/ptq "$image" --help >/dev/null

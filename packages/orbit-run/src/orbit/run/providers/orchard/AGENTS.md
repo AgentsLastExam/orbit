@@ -85,6 +85,22 @@ in it, unused. A proxy that required authentication comes back without it, since
 `networksetup` sets one without credentials. Measured with Safari on the Tahoe base: the
 declared host loads and another is refused.
 
+## A macOS VM's disk
+
+**Decision.** Framing grows the image's disk and APFS container once for the default
+`storage_mb` and measures what the image holds; a VM's disk adds its `storage_mb`, the reserve
+and 8 GiB, grows at start only beyond that, and fails if short at ready. A snapshot records
+what it wrote since ready in `/opt/orbit/storage.json`. Why: macOS never grows its container,
+and a boot holds up to 2.8 GB more than framing measured; the sparse excess goes to the
+reserve, which guestd holds open since APFS frees a closed file's preallocated blocks.
+
+## macOS downloads updates by itself
+
+**Decision.** Framing writes `AutomaticDownload`, `ConfigDataInstall` and
+`CriticalUpdateInstall` false in `/Library/Preferences/com.apple.SoftwareUpdate`. Why: only
+they stop the background downloads that took a VM's disk and changed its system;
+`softwareupdate --schedule off` does nothing.
+
 ## A macOS VM that runs out of its memory
 
 **Problem.** Orbit cannot tell a macOS Sandbox lost to memory from one lost otherwise, so

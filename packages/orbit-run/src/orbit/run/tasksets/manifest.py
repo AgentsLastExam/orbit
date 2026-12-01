@@ -637,7 +637,7 @@ def _verification(
     resources = VerifierResources(
         cpus=sized.cpus or config.environment.cpus,
         memory_mb=sized.memory_mb or config.environment.memory_mb,
-        storage_mb=sized.storage_mb,
+        storage_mb=sized.storage_mb or config.environment.storage_mb,
         gpus=sized.gpus,
         gpu_types=sized.gpu_types or (),
         gpu_memory_mb=sized.gpu_memory_mb,

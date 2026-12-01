@@ -346,8 +346,8 @@ autonomous agent installation, execution, and Gateway access. An oracle-only run
 plumbing but does not establish agent readiness.
 
 The QEMU Provider sizes a fresh overlay from `storage_mb`, boots it over the prepared
-qcow2, grows the guest root filesystem, waits for guestd and the declared desktop,
-and observes usable root capacity. The guest health contract reports its OS, agent user,
+qcow2, grows the guest root filesystem, and waits for guestd and the declared desktop.
+The guest health contract reports its OS, agent user,
 agent home, and whether it has a desktop; a Task whose `os` disagrees with the image is
 rejected.
 Every TCP guest connection authenticates with the sandbox token claimed by the framework's
@@ -466,8 +466,7 @@ The Daytona Provider runs Linux container images, with or without GPUs, on Dayto
 cloud under the same contract; how it meets it there is in
 [Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#daytona). Two of its
 differences reach other modules: the RunLock's observed image is the digest pushed to
-Daytona's registry, and memory and writable storage must be whole GiB, refused rather
-than rounded.
+Daytona's registry, and memory must be whole GiB, refused rather than rounded.
 
 The GCE Provider runs Linux and Windows VM images, with or without GPUs, on Google Compute
 Engine under the same contract; how is in
@@ -590,8 +589,7 @@ unchanged wherever a Provider serves it. A Provider is one of two classes. A
 declares each real combination it can start as a [capability profile](lexicon.md): kind,
 operating system, architecture, desktop, network modes, snapshots and how many it saves in a
 row, GPUs, their models and memory and how it shares them, CPU and memory limits, how many
-nodes one Sandbox may span, whether it holds a Sandbox to its `storage_mb`, container
-features, and whether it mounts
+nodes one Sandbox may span, container features, and whether it mounts
 [volumes](task-authoring.md#volumes). A scheduler places Sandboxes on machines it manages,
 which start them with the leaves there, and offers what those leaves do: the Fleet those of
 the leaves its registered Nodes lend, Daytona the one of its own Sandboxes. Which leaves a
@@ -687,7 +685,7 @@ Task content (the engine).
 | Resources are applied or rejected; the RunLock records the observed image and allocation, with the Provider selected for the Sandbox and the leaf whose profile served it | Provider | `test_ready_sandbox_reports_observed_image_and_resources`, `test_rejects_a_request_it_cannot_serve` |
 | A container Sandbox that asks for the container features a profile declares has each of them, as root | Provider in `create`; the Run's preflight on the Host | `test_gives_every_container_feature_it_declares` |
 | A process past the memory the Task declares is ended alone where the kernel can, and the Sandbox goes on; a Sandbox, or its guest service, lost after an OOM kill in it since it started raises `MemoryExhaustedError`, whether the kill was for the Sandbox's memory or the Host's, with what showed it; where nothing records the kill, the loss is a lost guest ([how each Provider tells](../../packages/orbit-run/src/orbit/run/providers/README.md#memory)) | Provider, explaining a lost guest connection | `test_one_process_past_the_sandboxs_memory_dies_alone`, `test_a_sandbox_lost_to_its_own_memory_says_so` |
-| A Sandbox that names `storage_mb` is held to it, or refused: by writable storage of its own, at least that size, where a write past it fails as on a full disk and the Sandbox goes on; or by measuring from outside the Sandbox, never by asking it, all that has been written over its image, and ending it once that passes `storage_mb`, after which its calls raise `StorageExhaustedError` ([how each Provider does](../../packages/orbit-run/src/orbit/run/providers/README.md#provider-ids-and-profiles)) | Provider, outside the agent's reach | `test_a_sandbox_is_held_to_its_storage` |
+| A Sandbox has its `storage_mb` free over its image when it is ready, on a disk of its own that `df` shows, where a write past it fails as on a full disk and the Sandbox goes on, and its allocation records that free space; a Provider that cannot give it one measures from outside the Sandbox, never by asking it, all that has been written over its image, and ends it once that passes `storage_mb`, after which its calls raise `StorageExhaustedError`. Orbit's own write that finds the disk full raises `StorageExhaustedError` too ([how each Provider does](../../packages/orbit-run/src/orbit/run/providers/README.md#writable-storage)) | Provider, outside the agent's reach | `test_a_sandbox_is_held_to_its_storage` |
 | Destroy is idempotent; retained sandboxes can be listed and destroyed through their Provider | Provider | `test_destroy_is_idempotent`, `test_a_retained_sandbox_can_be_listed_and_destroyed` |
 | A Provider that can names each Sandbox by a `handle`, by which another process on the same machine drives it again (`reattach`) or destroys it (`discard`) after the creating process is gone, whatever its retention ([which Providers do, and how](../../packages/orbit-run/src/orbit/run/providers/README.md#reattaching-by-handle)) | Provider | `test_a_sandbox_is_driven_again_by_its_handle` |
 | A snapshot holds the disk, any number of Sandboxes boot from it, each with its own request's role and resources, its `storage_mb` counting what the snapshot holds, and it is listed and destroyed through its Provider, never under a Sandbox booted from it; a Provider without snapshots refuses them before provisioning | Provider | `test_a_snapshot_boots_new_sandboxes_with_its_files` |

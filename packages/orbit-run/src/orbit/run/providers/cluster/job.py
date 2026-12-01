@@ -30,12 +30,7 @@ from typing import ClassVar
 from pydantic import BaseModel
 
 from orbit.core.config import ClusterPartition, ClusterProviderConfig
-from orbit.core.errors import (
-    GuestUnreachableError,
-    MemoryExhaustedError,
-    ProviderStartError,
-    StorageExhaustedError,
-)
+from orbit.core.errors import GuestUnreachableError, MemoryExhaustedError, ProviderStartError
 from orbit.core.sandbox import GpuDevice
 from orbit.run.process import run
 from orbit.run.providers.memory import GuestEvents
@@ -151,10 +146,10 @@ class StepReady(BaseModel):
     devices: tuple[GpuDevice, ...]
     step: str
     node: str
-    volumes: tuple[str, ...] = ()
-    """The volume candidates the image has a directory at, which the Sandbox mounts."""
     hcas: tuple[str, ...] = ()
     """The InfiniBand verbs devices the node gave a Sandbox that spans several."""
+    volumes: tuple[str, ...] = ()
+    """The volume candidates it mounted as volumes of their own, or views of a snapshot's."""
 
 
 class Job:
@@ -431,10 +426,10 @@ class Allocation:
 
     async def save(
         self, index: str, *, nodes: int, timeout: int = 1800
-    ) -> list[tuple[str, dict[str, dict[str, object]], int]]:
-        """Stop a Sandbox and commit the disk of each of its ``nodes`` to that node's store;
-        return, for each by its number, the image, each volume's stack of layers, by path,
-        and what the node holds over its image, in bytes."""
+    ) -> list[tuple[str, dict[str, dict[str, object]]]]:
+        """Stop a Sandbox and commit the root of each of its ``nodes`` to that node's store,
+        which keeps its volumes' layers; return, for each by its number, the image and each
+        volume's stack of layers, by path."""
         box = self.directory / "sandboxes" / index
         (box / "stop").write_text("save")
         deadline = asyncio.get_running_loop().time() + timeout
@@ -443,11 +438,7 @@ class Allocation:
             if all(saved):
                 records = [json.loads(each) for each in saved]
                 return [
-                    (
-                        "sha256:" + str(record["image"]),
-                        dict(record.get("stacks") or {}),
-                        int(record.get("written") or 0),
-                    )
+                    ("sha256:" + str(record["image"]), dict(record.get("volumes") or {}))
                     for record in records
                 ]
             if error := read(box / "error"):
@@ -460,8 +451,9 @@ class Allocation:
             await asyncio.sleep(1)
         raise ProviderStartError(f"{self.job_label} did not save Sandbox {index} in time")
 
-    async def end(self, index: str, *, timeout: int = 180) -> None:
-        """End a Sandbox's step, idempotently, and wait until the worker has released it."""
+    async def end(self, index: str, *, timeout: int = 600) -> None:
+        """End a Sandbox's step, idempotently, and wait until the worker has released it: its
+        disk's unmount included, which a kernel can stall for minutes (AGENTS.md)."""
         box = self.directory / "sandboxes" / index
         if box.is_dir() and not read(box / "stop"):
             (box / "stop").write_text("destroy")
@@ -580,16 +572,6 @@ class JobTransport(StdioTransport):
         await asyncio.gather(*(watcher.settled(2) for watcher in self.watchers))
         job = self.steps.job
         box = job.directory / "sandboxes" / self.steps.index
-        for rank in range(len(self.watchers)):
-            if found := read(box / "nodes" / str(rank) / "storage"):
-                past = json.loads(found)
-                message = (
-                    f"Orbit's storage watch stopped the Sandbox: node {rank} wrote "
-                    f"{past['written_mb']} MiB over its image, past the {past['storage_mb']} MiB "
-                    "its Task declares"
-                )
-                logging.getLogger("orbit.execution").warning(message)
-                return StorageExhaustedError(message)
         for watcher in self.watchers:
             if counted := watcher.oom_killed():
                 return MemoryExhaustedError(f"{job.job_label}: {counted} ({error})")

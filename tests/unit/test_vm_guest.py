@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import zlib
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -35,53 +37,90 @@ def request(**overrides: object) -> SandboxRequest:
     return SandboxRequest(**(base | overrides))  # type: ignore[arg-type]
 
 
-def test_vm_storage_uses_observed_root_filesystem_capacity() -> None:
+def test_a_root_reports_what_it_holds_and_has_free_in_whole_mib() -> None:
     class Client:
         async def disk_usage(self, path: str) -> tuple[int, int, int]:
-            assert path == "/"
-            return 40123 * 1024 * 1024, 1, 1
+            assert path == "C:\\"
+            return 1 << 40, (4200 << 20) + 1, (900 << 20) + 5
 
-    assert (
-        asyncio.run(vm_guest.root_capacity_mb(Client(), OperatingSystem.LINUX))  # type: ignore[arg-type]
-        == 40123
-    )
+    usage = asyncio.run(vm_guest.root_usage_mb(Client(), OperatingSystem.WINDOWS))  # type: ignore[arg-type]
+    assert usage == (4201, 900)
 
 
-def test_invalid_vm_root_capacity_is_rejected() -> None:
+def test_an_unreadable_root_fails_the_start() -> None:
     class Client:
         async def disk_usage(self, _path: str) -> tuple[int, int, int]:
             raise RuntimeError("disk probe failed")
 
     with pytest.raises(ProviderStartError, match="disk probe failed"):
-        asyncio.run(vm_guest.root_capacity_mb(Client(), OperatingSystem.LINUX))  # type: ignore[arg-type]
+        asyncio.run(vm_guest.root_usage_mb(Client(), OperatingSystem.LINUX))  # type: ignore[arg-type]
 
 
-def test_vm_root_storage_expands_to_the_request() -> None:
-    class Client:
-        def __init__(self) -> None:
-            self.capacities = iter((6433, 8677))
-            self.commands: list[tuple[str, ...]] = []
+class _Guest:
+    """A guest whose root holds 3000 MiB and has ``free_mb`` free, ``extended_mb`` once its
+    root is extended over the disk."""
 
-        async def disk_usage(self, path: str) -> tuple[int, int, int]:
-            assert path == "/"
-            capacity = next(self.capacities)
-            return capacity * 1024 * 1024, 1, 1
+    def __init__(self, free_mb: int, extended_mb: int, *, extends: bool = True) -> None:
+        self.free_mb, self.extended_mb = free_mb, extended_mb
+        self.extends = extends
+        self.extended = 0
+        self.reserved: list[int] = []
 
-        async def exec(self, argv: list[str], **_kwargs: object) -> tuple[int, str, str, bool]:
-            self.commands.append(tuple(argv))
-            return 0, "", "", False
+    async def release_reserve(self) -> int:
+        return 0
 
-    client = Client()
-    assert (
-        asyncio.run(
-            vm_guest.prepare_root_storage(client, 8192, OperatingSystem.LINUX)  # type: ignore[arg-type]
-        )
-        == 8677
+    async def exec(self, _argv: list[str], **_kwargs: object) -> tuple[int, str, str, bool]:
+        self.extended += 1
+        self.free_mb = self.extended_mb
+        return (0, "", "", False) if self.extends else (1, "", "growfs failed", False)
+
+    async def disk_usage(self, _path: str) -> tuple[int, int, int]:
+        return 1 << 40, 3000 << 20, self.free_mb << 20
+
+    async def reserve(self, free_mb: int) -> int:
+        self.reserved.append(free_mb)
+        return free_mb + 64
+
+
+def test_a_root_short_of_its_room_is_extended_and_the_reserve_holds_the_rest(
+    tmp_path: Path,
+) -> None:
+    guest = _Guest(free_mb=1700, extended_mb=3700)
+    free = asyncio.run(vm_guest.fit_root(guest, OperatingSystem.LINUX, 2048, tmp_path, 500))  # type: ignore[arg-type]
+    assert (free, guest.extended, guest.reserved) == (2112, 1, [2048])
+    # What its snapshot holds, and what the root holds once ready, for its own snapshot.
+    record = json.loads((tmp_path / vm_guest.STORAGE_RECORD).read_text())
+    assert record == {"written_mb": 500, "used_mb": 3000}
+
+
+def test_a_root_with_room_enough_is_not_extended(tmp_path: Path) -> None:
+    guest = _Guest(free_mb=9000, extended_mb=9000)
+    asyncio.run(vm_guest.fit_root(guest, OperatingSystem.WINDOWS, 2048, tmp_path, 0))  # type: ignore[arg-type]
+    assert guest.extended == 0 and guest.reserved == [2048]
+
+
+def test_a_root_short_of_the_room_and_orbits_reserve_fails_the_start(tmp_path: Path) -> None:
+    guest = _Guest(free_mb=100, extended_mb=2048 + 255)
+    with pytest.raises(ProviderStartError, match=r"2303 MB free .* needs 2304 MB"):
+        asyncio.run(vm_guest.fit_root(guest, OperatingSystem.LINUX, 2048, tmp_path, 0))  # type: ignore[arg-type]
+    assert guest.reserved == []
+    guest = _Guest(free_mb=100, extended_mb=9000, extends=False)
+    with pytest.raises(ProviderStartError, match="growfs failed"):
+        asyncio.run(vm_guest.fit_root(guest, OperatingSystem.LINUX, 2048, tmp_path, 0))  # type: ignore[arg-type]
+
+
+def test_a_root_holds_what_it_gained_since_ready_over_what_its_snapshot_held(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / vm_guest.STORAGE_RECORD).write_text(
+        json.dumps({"written_mb": 500, "used_mb": 2500})
     )
-    assert client.commands == [
-        ("systemd-repart", "--dry-run=no"),
-        ("/usr/lib/systemd/systemd-growfs", "/"),
-    ]
+    guest = _Guest(free_mb=9000, extended_mb=9000)
+    held = asyncio.run(vm_guest.root_held(guest, OperatingSystem.LINUX, tmp_path, name="vm"))  # type: ignore[arg-type]
+    assert held == (500 + 3000 - 2500, 3000)
+    (tmp_path / vm_guest.STORAGE_RECORD).unlink()
+    with pytest.raises(ProviderStartError, match="vm has no record of its storage at ready"):
+        asyncio.run(vm_guest.root_held(guest, OperatingSystem.LINUX, tmp_path, name="vm"))  # type: ignore[arg-type]
 
 
 def test_desktop_readiness_retries_a_transient_probe_timeout(
