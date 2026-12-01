@@ -365,6 +365,7 @@ async def _run_one(
             if settings.agent.name not in {"oracle", "nop"}:
                 provider_credentials(
                     settings.gateway.provider,
+                    dialect=settings.gateway.dialect,
                     base_url=settings.gateway.base_url,
                     key_var=settings.gateway.api_key_env,
                 )
@@ -1390,6 +1391,7 @@ async def _services(
         else:
             api_key, upstream = provider_credentials(
                 settings.gateway.provider,
+                dialect=settings.gateway.dialect,
                 base_url=settings.gateway.base_url,
                 key_var=settings.gateway.api_key_env,
             )

@@ -315,13 +315,29 @@ async def post(
     return (*reply, [call for call in calls if call["kind"] == "call"])
 
 
-@pytest.mark.parametrize("dialect", sorted(REQUEST_PATHS))
+@pytest.mark.parametrize(
+    ("dialect", "payload", "named"),
+    [
+        (dialect, *case)
+        for dialect in sorted(REQUEST_PATHS)
+        for case in (
+            ASKING[dialect][0],
+            (
+                {
+                    "tools": [
+                        {"type": "deepseek_web_search", "name": "deepseek_web_search"},
+                        {"type": "deepseek_read_url", "name": "deepseek_read_url"},
+                    ]
+                },
+                ["deepseek_read_url", "deepseek_web_search"],
+            ),
+        )
+    ],
+)
 async def test_a_request_for_network_tools_is_refused_unless_the_network_is_open(
-    upstream: Upstream, tmp_path: Path, dialect: str
+    upstream: Upstream, tmp_path: Path, dialect: str, payload: dict[str, Any], named: list[str]
 ) -> None:
     """The provider would reach the web outside the Sandbox's network policy."""
-    payload, named = ASKING[dialect][0]
-
     status, headers, body, calls = await post(
         upstream, tmp_path / "closed", dialect, payload, open_network=False
     )

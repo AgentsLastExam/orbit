@@ -25,6 +25,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 
+from orbit.core.config import Dialect
 from orbit.core.errors import ConfigError
 from orbit.core.lock import AgentVariableProvenance, TaskVariableProvenance
 from orbit.core.task import ResolvedVariables, Task
@@ -36,6 +37,7 @@ from orbit.core.taskspec import (
 )
 
 __all__ = [
+    "DIALECT_PATHS",
     "ENV_FILE",
     "PROVIDER_URLS",
     "find_env_file",
@@ -288,6 +290,7 @@ def _resolve(declared: TaskVariables, resolver: _Resolver, oracle: bool) -> Reso
 #: Each model provider's own API, used when the checkout names no other endpoint for it.
 PROVIDER_URLS = {
     "anthropic": "https://api.anthropic.com",
+    "deepseek": "https://api.deepseek.com",
     "gemini": "https://generativelanguage.googleapis.com",
     "meta": "https://api.meta.ai",
     "moonshot": "https://api.moonshot.ai",
@@ -298,21 +301,31 @@ PROVIDER_URLS = {
 }
 
 
-def provider_endpoint(provider: str) -> tuple[str, str]:
+#: Where a provider serves a dialect below its URL rather than at it: DeepSeek's and
+#: Moonshot's Anthropic Messages.
+DIALECT_PATHS = {
+    ("deepseek", "anthropic"): "/anthropic",
+    ("moonshot", "anthropic"): "/anthropic",
+}
+
+
+def provider_endpoint(provider: str, *, dialect: Dialect | None = None) -> tuple[str, str]:
     """The variable holding a provider's key, and the endpoint that key belongs to.
 
     Both come from the provider's name, ``ORBIT_<PROVIDER>_API_KEY`` and
     ``ORBIT_<PROVIDER>_BASE_URL``, so a key is only ever paired with its own provider's URL;
-    an unset URL selects the provider's own API.
+    an unset URL selects the provider's own API. Either URL gets the path where the
+    provider serves ``dialect``, if it serves it below its URL.
     """
     prefix = f"ORBIT_{provider.upper()}"
     url = os.environ.get(f"{prefix}_BASE_URL", "").strip() or PROVIDER_URLS[provider]
-    return f"{prefix}_API_KEY", url.rstrip("/")
+    return f"{prefix}_API_KEY", url.rstrip("/") + DIALECT_PATHS.get((provider, dialect), "")
 
 
 def provider_credentials(
     provider: str,
     *,
+    dialect: Dialect | None = None,
     base_url: str = "",
     key_var: str = "",
 ) -> tuple[str, str]:
@@ -325,7 +338,7 @@ def provider_credentials(
     The key is named rather than passed. A value on the command line is in the shell's
     history and in every process listing on the machine; a variable name is not.
     """
-    default_key_var, default_base_url = provider_endpoint(provider)
+    default_key_var, default_base_url = provider_endpoint(provider, dialect=dialect)
     if not key_var and base_url and base_url.rstrip("/") != default_base_url:
         raise ConfigError(
             f"gateway.base_url {base_url!r} is not the {provider} endpoint; name the "

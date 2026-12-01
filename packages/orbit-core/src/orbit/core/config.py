@@ -202,7 +202,9 @@ class AgentConfig(BaseModel):
 
 
 #: The model vendor whose API the Gateway or a Judge calls. Not a sandbox Provider.
-ModelProvider = Literal["anthropic", "gemini", "meta", "moonshot", "openai", "qwen", "xai", "zai"]
+ModelProvider = Literal[
+    "anthropic", "deepseek", "gemini", "meta", "moonshot", "openai", "qwen", "xai", "zai"
+]
 #: A protocol the Gateway serves to the Sandbox and speaks to the provider.
 Dialect = Literal["anthropic", "gemini", "openai-chat-completions", "openai-responses"]
 #: The protocols an LLM Judge client speaks; it has no Gemini client.
@@ -262,6 +264,11 @@ class LLMJudgeConfig(_JudgeConfig):
 class AgentJudgeConfig(_JudgeConfig):
     adapter: Literal["codex-cli", "claude-code"]
     version: str = Field(min_length=1)
+
+    @property
+    def dialect(self) -> JudgeDialect:
+        """The protocol the Judge's CLI speaks."""
+        return "openai-responses" if self.adapter == "codex-cli" else "anthropic"
 
     # --- validation ---
 

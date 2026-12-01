@@ -137,7 +137,7 @@ def resolved_judges(config: VerificationConfig) -> dict[str, dict[str, str]]:
         section = getattr(config, kind)
         if section is None:
             continue
-        key_var, base_url = provider_endpoint(section.provider)
+        key_var, base_url = provider_endpoint(section.provider, dialect=section.dialect)
         if kind == "llm":
             base_url += REQUEST_PATHS[section.dialect]
         resolved[kind] = {

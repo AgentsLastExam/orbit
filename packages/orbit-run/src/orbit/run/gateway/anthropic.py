@@ -11,6 +11,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from orbit.run.gateway import DEEPSEEK_WEB_TOOLS
 from orbit.run.gateway.session import CallUsage
 
 __all__ = [
@@ -153,9 +154,10 @@ def web_tools(payload: dict[str, Any]) -> list[str]:
     which the provider downloads."""
     tools = payload.get("tools")
     named = {
-        tool["type"]
+        kind
         for tool in _dicts(tools)
-        if isinstance(tool.get("type"), str) and tool["type"].startswith(_WEB_TOOL_FAMILIES)
+        if isinstance(kind := tool.get("type"), str)
+        and (kind.startswith(_WEB_TOOL_FAMILIES) or kind in DEEPSEEK_WEB_TOOLS)
     }
     if payload.get("mcp_servers"):
         named.add("mcp_servers")
