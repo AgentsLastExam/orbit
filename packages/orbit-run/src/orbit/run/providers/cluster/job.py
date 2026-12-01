@@ -148,6 +148,8 @@ class StepReady(BaseModel):
     node: str
     hcas: tuple[str, ...] = ()
     """The InfiniBand verbs devices the node gave a Sandbox that spans several."""
+    volumes: tuple[str, ...] = ()
+    """The volume candidates it mounted as volumes of their own, or views of a snapshot's."""
 
 
 class Job:
@@ -317,7 +319,7 @@ class Allocation:
     def __init__(self, config: ClusterProviderConfig, current: CurrentAllocation) -> None:
         self.config = config
         self.current = current
-        #: Unique beyond the job: snapshots' handles and their engine layers' names carry it.
+        #: Unique beyond the job: snapshots' handles and their volume layers' names carry it.
         self.name = "orbit-" + uuid.uuid4().hex
         self.directory = cache(config) / self.name
         self.id = current.job_id
@@ -424,10 +426,10 @@ class Allocation:
 
     async def save(
         self, index: str, *, nodes: int, timeout: int = 1800
-    ) -> list[tuple[str, dict[str, str]]]:
-        """Stop a Sandbox and commit the disk of each of its ``nodes`` to that node's store;
-        return, for each by its number, the image and the layer of the store that holds its
-        container engine's storage, by path."""
+    ) -> list[tuple[str, dict[str, dict[str, object]]]]:
+        """Stop a Sandbox and commit the root of each of its ``nodes`` to that node's store,
+        which keeps its volumes' layers; return, for each by its number, the image and each
+        volume's stack of layers, by path."""
         box = self.directory / "sandboxes" / index
         (box / "stop").write_text("save")
         deadline = asyncio.get_running_loop().time() + timeout
@@ -436,7 +438,7 @@ class Allocation:
             if all(saved):
                 records = [json.loads(each) for each in saved]
                 return [
-                    ("sha256:" + str(record["image"]), dict(record.get("engines") or {}))
+                    ("sha256:" + str(record["image"]), dict(record.get("volumes") or {}))
                     for record in records
                 ]
             if error := read(box / "error"):
@@ -449,8 +451,9 @@ class Allocation:
             await asyncio.sleep(1)
         raise ProviderStartError(f"{self.job_label} did not save Sandbox {index} in time")
 
-    async def end(self, index: str, *, timeout: int = 180) -> None:
-        """End a Sandbox's step, idempotently, and wait until the worker has released it."""
+    async def end(self, index: str, *, timeout: int = 600) -> None:
+        """End a Sandbox's step, idempotently, and wait until the worker has released it: its
+        disk's unmount included, which a kernel can stall for minutes (AGENTS.md)."""
         box = self.directory / "sandboxes" / index
         if box.is_dir() and not read(box / "stop"):
             (box / "stop").write_text("destroy")

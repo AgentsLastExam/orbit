@@ -32,3 +32,30 @@ def test_a_disk_holds_its_image_its_room_the_reserve_and_their_metadata() -> Non
     assert storage.disk_mb(0, 0) == RESERVE_MB + RESERVE_MB // 32 + storage.MARGIN_MB
     written = 16384 + RESERVE_MB
     assert storage.disk_mb(6611, 16384) == 6611 + written + written // 32 + storage.MARGIN_MB
+
+
+def test_a_disk_without_a_block_map_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tmpfs answers no FIEMAP: ptq on it could lose what gVisor reserved."""
+    import errno
+    import fcntl
+
+    calls: list[int] = []
+
+    def answering(_fd: int, request: int, _arg: object) -> int:
+        calls.append(request)
+        return 0
+
+    monkeypatch.setattr(fcntl, "ioctl", answering)
+    storage.check_block_map(tmp_path, "node_local_dir")
+    assert calls
+
+    def refusing(_fd: int, _request: int, _arg: object) -> int:
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr(fcntl, "ioctl", refusing)
+    with pytest.raises(
+        ProviderStartError, match=r"without a block map .*move it with node_local_dir"
+    ):
+        storage.check_block_map(tmp_path, "node_local_dir")

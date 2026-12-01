@@ -87,7 +87,7 @@ docker`, which leaves running containers alone:
         "--overlay2=none",
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
-        "--allow-rootfs-tar-annotation"
+        "--allow-flag-override"
       ]
     },
     "runsc-net-raw": {
@@ -96,7 +96,7 @@ docker`, which leaves running containers alone:
         "--overlay2=none",
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
-        "--allow-rootfs-tar-annotation",
+        "--allow-flag-override",
         "--net-raw"
       ]
     },
@@ -106,7 +106,7 @@ docker`, which leaves running containers alone:
         "--overlay2=none",
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
-        "--allow-rootfs-tar-annotation",
+        "--allow-flag-override",
         "--TESTONLY-nftables"
       ]
     }
@@ -129,11 +129,6 @@ arguments than these, or is not this build
   sandbox.
 - `--allow-suid` makes a setuid program, such as `sudo`, run with its owner's identity, as
   under runc; `runsc` otherwise ignores the setuid bit.
-- `--allow-rootfs-tar-annotation` lets a container's annotation
-  `dev.gvisor.tar.rootfs.upper` name a tar that `runsc` restores into its root overlay as it
-  starts, which a rootless daemon's snapshot of a Sandbox is
-  ([Providers](../../../packages/orbit-run/src/orbit/run/providers/README.md#docker-writable-storage));
-  `runsc` refuses the annotation otherwise.
 - `runsc` turns on nvproxy, its proxy of the NVIDIA driver, for a container that
   `docker run --gpus` gives GPUs, and only for it: a container without GPUs never touches
   the driver, while `--nvproxy` would turn nvproxy on, and probe the driver, for every
@@ -142,6 +137,10 @@ arguments than these, or is not this build
   `utility`, `graphics`, `video` and `ngx`, not only gVisor's default `compute,utility`;
   a container that asks for another, such as `display`, fails to start. Without GPUs it
   changes nothing.
+- `--allow-flag-override` lets a container's annotations, `dev.gvisor.flag.<flag>=<value>`,
+  set any of `runsc`'s flags, as a Sandbox on a rootless daemon sets its overlay
+  (`dev.gvisor.flag.overlay2=all:dir=…`); without it, only a few flags may be set so.
+  Whoever creates containers on the daemon already holds the daemon's rights.
 - `--net-raw` gives a container the raw and packet sockets Docker's default capabilities
   hold, which `runsc` otherwise removes: ping works and a packet socket captures, while a
   packet socket's write fails (`ENOTSUP`) without `--allow-packet-socket-write`, which Orbit

@@ -10,22 +10,23 @@ from pathlib import Path, PurePosixPath
 import pytest
 
 from orbit.core.sandbox import Identity, ImageRef, SandboxRequest
-from orbit.core.taskspec import NetworkMode, NetworkPolicy, Resources
-from orbit.core.verdict import Status
-from orbit.run.episode import EpisodeResult, run_episode
+from orbit.core.taskspec import ContainerFeature, NetworkMode, NetworkPolicy, Resources
+from orbit.run.episode import run_episode
 from orbit.run.gateway.server import Gateway
 from orbit.run.guestd.protocol import READY_MARGIN_MB
 from orbit.run.harnesses.base import CliCommand
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.providers.cluster import provider as slurm_provider
 from orbit.run.providers.cluster.job import Allocation
-from orbit.run.providers.docker.gvisor import ROOT_MARGIN_MB
+from orbit.run.scaffold import scaffold_task
 from orbit.run.secrets import resolve_task_variables
+from orbit.run.task_images import prepare_task_image
 from orbit.run.tasksets.manifest import load_tasks
 from tests.integration.scripted_model import ScriptedModel
 from tests.integration.test_validation_rounds import _check as check_rounds
 from tests.integration.test_validation_rounds import _episode as rounds_episode
 from tests.integration.test_validation_rounds import _task as rounds_task
+from tests.integration.test_volume_artifacts import _check as check_volume
 from tests.integration.test_volume_artifacts import _episode as volume_episode
 from tests.support import CONTAINER_BASE, ScriptedCliHarness, provider_in_job, provider_registry
 
@@ -43,21 +44,6 @@ request = urllib.request.Request(
 )
 print(json.load(urllib.request.urlopen(request, timeout=60))["choices"][0]["message"]["content"])
 """
-
-
-def check_copied(result: EpisodeResult, mode: str) -> None:
-    """The volume Task's rounds and verification, done on a Provider that mounts no volumes:
-    a separate verifier got a copy of the artifact, which holds what a view would have."""
-    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    assert result.verdict.rewards == {"reward": 1.0}
-    assert [(item.index, item.reward) for item in result.record.validation_rounds] == [
-        (1, 0.33),
-        (2, 0.67),
-    ]
-    verification = json.loads((result.run_dir / "verification.json").read_text())
-    assert verification["seen"] == ([] if mode == "separate" else ["cache", "fifo", "link"])
-    assert verification["leaked"] is False
-    assert all(item.outcome == "destroyed" for item in result.record.sandboxes)
 
 
 class GatewayCliHarness(ScriptedCliHarness):
@@ -105,12 +91,12 @@ async def test_an_agent_works_in_a_volume_candidate_in_one_slurm_job(
     tmp_path: Path, mode: str, validation: str | None
 ) -> None:
     """Every turn's solver and every verifier, a separate one of the verifier's image
-    included, runs in the job; the candidate stays on the root, held to its storage_mb, and
-    a separate verifier gets a copy of it."""
+    included, runs in the job; the candidate is a volume on the solver's disk, which every
+    snapshot keeps where it is and every verifier views from its own disk."""
     provider = provider_in_job()
     try:
         result = await volume_episode(tmp_path, mode, validation, provider)
-        check_copied(result, mode)
+        check_volume(result, mode, validation)
         assert provider.snapshots == {}
     finally:
         await provider.close()
@@ -209,9 +195,10 @@ async def _free_mb(sandbox) -> int:  # type: ignore[no-untyped-def]
 
 @pytest.mark.asyncio
 async def test_a_snapshot_keeps_the_agents_disk_and_counts_it_against_storage() -> None:
-    """What the agent and root wrote and deleted under gVisor's overlay of the root is in the
-    snapshot, written out for a later job and booted from in one; a Sandbox booted from it has
-    what its storage_mb leaves beside it free, and a snapshot of that Sandbox keeps both."""
+    """What the agent and root wrote and deleted under gVisor's overlay of the root, on the
+    Sandbox's disk, is in the snapshot, written out for a later job and booted from in one; a
+    Sandbox booted from it has what its storage_mb leaves beside it free, and a snapshot of
+    that Sandbox keeps both."""
     provider = provider_in_job()
     try:
         request = SandboxRequest(
@@ -228,7 +215,7 @@ async def test_a_snapshot_keeps_the_agents_disk_and_counts_it_against_storage() 
             assert sandbox.allocation.storage_mb >= 2048
             # As it was ready, but for what its desktop has written or removed since.
             allotted, free = sandbox.allocation.storage_mb, await _free_mb(sandbox)
-            assert abs(free - allotted) < ROOT_MARGIN_MB, (allotted, free)
+            assert abs(free - allotted) < READY_MARGIN_MB, (allotted, free)
             made = await sandbox.exec(["sh", "-c", WORK], identity=Identity.AGENT, timeout_sec=300)
             assert made.ok, made.stderr
             removed = await sandbox.exec(
@@ -252,8 +239,9 @@ async def test_a_snapshot_keeps_the_agents_disk_and_counts_it_against_storage() 
             held = -(-provider.snapshots[first.handle].written[0] >> 20)
             assert 300 <= held < 300 + 128, held
             room = 2048 - held + READY_MARGIN_MB
-            assert room <= booted.allocation.storage_mb <= room + 1
-            assert abs(await _free_mb(booted) - booted.allocation.storage_mb) < ROOT_MARGIN_MB
+            # gVisor reserves its file store in blocks of 4 MiB, the reserve's among them.
+            assert room - 4 <= booted.allocation.storage_mb <= room + 1
+            assert abs(await _free_mb(booted) - booted.allocation.storage_mb) < READY_MARGIN_MB
             changed = await booted.exec(
                 ["sh", "-c", "cd && rm data hard && rm -rf d && head -c 100M /dev/zero > more"],
                 identity=Identity.AGENT,
@@ -306,6 +294,85 @@ async def test_a_snapshot_slurm_flattens_keeps_the_agents_work(
         result = await volume_episode(tmp_path, "snapshot", None, provider)
     finally:
         await provider.close()
-    check_copied(result, "snapshot")
+    check_volume(result, "snapshot", None)
     # Each round's save and the final one, each one layer.
     assert [record["layers"] for record in saved] == [1, 1, 1]
+
+
+#: An image that declares a VOLUME it holds a file in.
+SEEDED = "FROM {base}\nRUN mkdir /seed && echo seeded > /seed/f\nVOLUME /seed\n"
+#: Fills the directory ``argv[1]`` 32 MiB at a time until a write fails: the MiB written and
+#: the error's number.
+FILL = """
+import os, sys
+written = 0
+try:
+    with open(os.path.join(sys.argv[1], "fill"), "wb") as file:
+        while True:
+            file.write(os.urandom(32 << 20))
+            file.flush()
+            os.fsync(file.fileno())
+            written += 32
+except OSError as error:
+    print(written, error.errno)
+"""
+
+
+@pytest.mark.asyncio
+async def test_a_sandboxs_root_and_every_volume_share_one_disk(tmp_path: Path) -> None:
+    """Its root, a volume candidate, a VOLUME of its image and a container engine's storage
+    are on one disk of its storage_mb, each volume holding what the image holds there: df
+    shows that disk on each, and a write past it fails with ENOSPC wherever it lands. A
+    Sandbox booted from its snapshot sees what it wrote in the candidate and the VOLUME."""
+    provider = provider_in_job()
+    root = scaffold_task(tmp_path / "seeded")
+    (root / "environment" / "Dockerfile").write_text(SEEDED.format(base=CONTAINER_BASE))
+    retained = None
+    try:
+        request = SandboxRequest(
+            episode_id="slurm-one-disk",
+            prepared_image=await prepare_task_image(load_tasks(root)[0], provider),
+            resources=Resources(
+                cpus=2,
+                memory_mb=2048,
+                storage_mb=1024,
+                container_features=(ContainerFeature.NESTED_CONTAINERS,),
+            ),
+            network=NetworkPolicy(mode=NetworkMode.BLOCK),
+            volumes=("/etc/apt",),
+        )
+        sandbox = await provider.create(request)
+        try:
+            assert sandbox.volumes == ("/etc/apt",)
+            paths = ["/etc/apt", "/seed", "/var/lib/docker", "/"]
+            sizes = await sandbox.exec(["df", "-B1M", "--output=size", *paths])
+            assert len(set(sizes.stdout.split()[1:])) == 1, sizes.stdout
+            seeded = await sandbox.exec(
+                ["sh", "-c", "cat /seed/f && test -e /etc/apt/sources.list"]
+            )
+            assert (seeded.ok, seeded.stdout.strip()) == (True, "seeded"), seeded.stderr
+            for path in paths:
+                filled = await sandbox.exec(["python3", "-c", FILL, path], timeout_sec=300)
+                written, errno = map(int, filled.stdout.split())
+                assert errno == 28, (path, filled.stdout, filled.stderr)
+                assert abs(written - sandbox.allocation.storage_mb) <= 64, (path, written)
+                removed = await sandbox.exec(["rm", path.rstrip("/") + "/fill"])
+                assert removed.ok, removed.stderr
+            wrote = await sandbox.exec(
+                ["sh", "-c", "echo agent > /seed/g && echo agent > /etc/apt/x"]
+            )
+            assert wrote.ok, wrote.stderr
+            retained = await sandbox.snapshot(roles=("solver",), reason="one disk")
+        finally:
+            await sandbox.destroy()
+        booted = await provider.create(request.model_copy(update={"snapshot": retained.handle}))
+        async with booted:
+            assert booted.volumes == ("/etc/apt",)
+            seen = await booted.exec(
+                ["sh", "-c", "cat /seed/f /seed/g /etc/apt/x && test -e /etc/apt/sources.list"]
+            )
+            assert (seen.ok, seen.stdout.split()) == (True, ["seeded", "agent", "agent"])
+    finally:
+        if retained is not None:
+            await provider.destroy_retained(retained.handle)
+        await provider.close()

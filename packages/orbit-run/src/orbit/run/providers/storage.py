@@ -11,7 +11,10 @@ near a large one, is measured every :data:`MIN_SEC`.
 
 from __future__ import annotations
 
+import fcntl
 import shutil
+import struct
+import tempfile
 from pathlib import Path
 
 from orbit.core.errors import ProviderStartError
@@ -24,6 +27,7 @@ __all__ = [
     "METADATA_SHARE",
     "MIN_SEC",
     "WRITE_RATE",
+    "check_block_map",
     "check_host_room",
     "disk_mb",
     "host_full",
@@ -77,3 +81,23 @@ def disk_mb(image_mb: int, room_mb: int) -> int:
     and what is copied on with it, besides Orbit's reserve and the filesystem's metadata."""
     written = room_mb + RESERVE_MB
     return image_mb + written + written // METADATA_SHARE + MARGIN_MB
+
+
+#: ``FS_IOC_FIEMAP``, and its ``struct fiemap`` header asking for no extents.
+_FIEMAP = 0xC020660B
+_FIEMAP_HEADER = struct.pack("=QQIIII", 0, 2**64 - 1, 0, 0, 0, 0)
+
+
+def check_block_map(path: Path, setting: str) -> None:
+    """Refuse a disk of ``ptq``'s whose files would be in ``path`` where that filesystem has no
+    block map (``FIEMAP``), as tmpfs has none: ptq tells the blocks gVisor reserved from holes by
+    it, and without it would refuse to write them back on a full disk, losing them. ``setting``
+    names what moves the directory."""
+    try:
+        with tempfile.TemporaryFile(dir=path) as probe:
+            fcntl.ioctl(probe.fileno(), _FIEMAP, bytearray(_FIEMAP_HEADER))
+    except OSError as error:
+        raise ProviderStartError(
+            f"{path} is on a filesystem without a block map (FIEMAP: {error.strerror}), such "
+            f"as tmpfs, where a Sandbox's disk could lose what it wrote: move it with {setting}"
+        ) from error

@@ -1,11 +1,11 @@
 """How a Docker leaf holds a Sandbox to its Task's ``storage_mb``.
 
-Docker gives a container no writable storage of a fixed size under its containerd image
-store or under rootless Docker, so a leaf measures what each Sandbox that names
-``storage_mb`` has written over its image instead, and ends it once that passes the limit,
-as Kubernetes holds a Pod to its ``ephemeral-storage``. What it has written is the disk its
-writable layer takes and what it wrote to its volumes, which a helper of its own counts from
-outside it: the helper mounts the layer's directory on the Host and each volume read-only.
+A rootless daemon's runc Sandbox gets no disk of its own (disk.py), so a leaf measures what
+each one that names ``storage_mb`` has written over its image instead, and ends it once that
+passes the limit, as Kubernetes holds a Pod to its ``ephemeral-storage``. What it has
+written is the disk its writable layer takes and what it wrote to its volumes, which a helper
+of its own counts from outside it: the helper mounts the layer's directory on the Host and
+each volume read-only.
 Docker's own count, ``SizeRw`` of ``docker container inspect --size``, walks every layer of
 the image under fuse-overlayfs; it stays the layer's count only on a daemon whose driver
 keeps no upper directory. This module finds the layer, measures and decides; the Provider

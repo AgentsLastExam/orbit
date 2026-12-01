@@ -871,20 +871,6 @@ def _layer(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(storage, "layer", layer)
 
 
-@pytest.fixture(autouse=True)
-def _room_on_the_host(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
-    """The Host's filesystem, which gVisor's overlay of a Sandbox's root is kept on, has
-    room: the paths it was checked at."""
-    checked: list[Path] = []
-
-    async def data_root(_provider: DockerProvider) -> str:
-        return "/home/u/.local/share/docker"
-
-    monkeypatch.setattr(DockerProvider, "_data_root", data_root)
-    monkeypatch.setattr("orbit.run.providers.docker.provider.check_host_room", checked.append)
-    return checked
-
-
 class _Meter:
     async def written(self) -> int:
         return 0
@@ -1193,16 +1179,7 @@ async def test_a_shared_sandbox_records_its_reservation_and_is_watched_while_a_r
     async def layers(container: str) -> int:
         return 3
 
-    async def saved_upper(_sandbox: DockerSandbox) -> tuple[str, int]:
-        return "orbit-upper-snapshotted", 0
-
-    async def committed(_sandbox: DockerSandbox, _tag: str, _changes: object) -> None:
-        pass
-
     monkeypatch.setattr("orbit.run.providers.docker.provider._layers", layers)
-    # gVisor's overlay holds what a rootless daemon's gVisor Sandbox writes.
-    monkeypatch.setattr(DockerSandbox, "_save_upper", saved_upper)
-    monkeypatch.setattr(DockerSandbox, "_commit_unstarted", committed)
     await snapshotted.snapshot(roles=("solver",), reason="kept")
     await destroyed.destroy()
     assert provider._watchdog._watched == {}

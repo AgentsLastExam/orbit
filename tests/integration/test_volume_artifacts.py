@@ -326,8 +326,8 @@ async def test_what_a_sandbox_writes_to_its_volume_counts_against_its_storage(
     as on a full disk, and the Sandbox goes on."""
     _runtime(runtime)
     provider = DockerProvider(runtime=runtime)
-    if await provider._rootless():
-        pytest.skip("a rootless daemon mounts no disk (providers/README.md#writable-storage)")
+    if await provider._rootless() and runtime != "gvisor":
+        pytest.skip("a rootless daemon's runc Sandbox has no disk (providers/README.md)")
     request = await _request(
         volumes=("/srv",), resources=Resources(cpus=1, memory_mb=1024, storage_mb=256)
     )
@@ -350,13 +350,17 @@ async def test_what_a_sandbox_writes_to_its_volume_counts_against_its_storage(
 
 
 @pytest.mark.asyncio
-async def test_a_directory_replaced_in_a_volume_stays_replaced_through_snapshots() -> None:
+@pytest.mark.parametrize("runtime", ["runc", "gvisor"])
+async def test_a_directory_replaced_in_a_volume_stays_replaced_through_snapshots(
+    runtime: str,
+) -> None:
     """A Sandbox on a disk of its own, booted from a snapshot, that replaces a directory of a
     volume and deletes a file of it finds both so in a Sandbox booted from its own snapshot:
-    the upper layer copied off its disk keeps the directory opaque and the file's whiteout."""
-    provider = DockerProvider(runtime="runc")
-    if await provider._rootless():
-        pytest.skip("a rootless daemon mounts no disk (providers/README.md#writable-storage)")
+    the upper layer kept on its disk keeps the directory opaque and the file's whiteout."""
+    _runtime(runtime)
+    provider = DockerProvider(runtime=runtime)
+    if await provider._rootless() and runtime != "gvisor":
+        pytest.skip("a rootless daemon's runc Sandbox has no disk (providers/README.md)")
     request = (await _request(volumes=("/srv",))).model_copy(update={"retention": "snapshot"})
     saved: list[str] = []
     try:

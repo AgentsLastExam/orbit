@@ -288,9 +288,10 @@ no `perf_event_open`, `bpf` or `io_uring`.
 
 **Context.** `runsc` removes `CAP_NET_RAW` from every container unless it runs with
 `--net-raw`; `--allow-packet-socket-write` lets a packet socket write as well. Docker gives
-a runtime arguments only from its registration, and letting a container's annotations
-override `runsc`'s flags (`--allow-flag-override`) would let it override any of them. The
-Sentry implements neither perf events, BPF nor io_uring.
+a runtime arguments only from its registration. Every registration has
+`--allow-flag-override`, which lets a container's annotations set any of `runsc`'s flags, as a
+rootless daemon's Sandbox sets its overlay: whoever creates containers already holds the
+daemon's rights. The Sentry implements neither perf events, BPF nor io_uring.
 
 **Solution.** Registrations of the same `runsc`, with the arguments its
 [README](../../../../../../../images/runtimes/gvisor/README.md#install-on-a-host) shows:
@@ -772,30 +773,59 @@ fails with ENOSPC and the episode goes on. Docker gives a container no writable 
 fixed size (#145, #152).
 
 **Decisions.**
-- Under a rootful daemon each Sandbox gets a sparse ext4 disk in the volume
-  `orbit-disk-<sandbox id>`, which one privileged helper of the runner image makes and lays
-  over its writable layer between `docker create` and `docker start` ([`disk.py`](disk.py)):
-  the layer's upper and work directories must share one mount, and the helper needs no root
-  on the Host.
-- That helper fills the Sandbox's volumes on the disk from the image, as Docker would, and
-  sizes the disk once with `storage.disk_mb` for the room and all it copies on: Docker fills a
-  volume at `docker create`, before the disk is laid, and what is not measured would take the
-  agent's room.
-- Sparse, mounted with `discard`, and refused on a Host with less than `HOST_RESERVE_MB` free:
-  a Sandbox costs the Host what it writes, and a full Host fails a sparse disk's writes with
-  I/O errors.
-- Its loop device reads with direct I/O: buffered, the Sandbox's page cache is charged twice.
-- Volumes on the same disk, so that `/` and a volume share one limit; a snapshot copies them
-  off the disk, which goes with its Sandbox.
-- The disk records its layer before it is bound, so that one a helper died laying is
-  unmounted, and one never laid is removed without the helper, whose image may be what
-  failed: removing a mounted disk's volume would delete its files.
+- Each Sandbox gets a disk in the volume `orbit-disk-<sandbox id>`, which one script makes and
+  sizes once with `storage.disk_mb` between `docker create` and `docker start`
+  ([`disk.py`](disk.py)), and, under a rootful daemon, lays over its writable layer: the
+  layer's upper and work directories must share one mount. Its volumes are directories of the
+  same disk, or, under rootless gVisor, gVisor's overlays with their file stores on it, so `/`
+  and every volume share one limit. What the script copies on, it counts: Docker fills a volume
+  at `docker create`, before the disk is laid.
+- Under a rootful daemon the disk is a sparse ext4 image, mounted with `discard` on a loop
+  device with direct I/O by a privileged helper of the runner image: buffered, the Sandbox's
+  page cache is charged twice.
+- Under a rootless daemon a `docker:gvisor` Sandbox's disk is a directory served by ptq,
+  Orbit's quota FUSE server beside runsc, mounted in rootlesskit's user and mount namespaces,
+  where the daemon sees it. Its root and its volumes are gVisor's own overlays whose file
+  stores are in a directory of the disk (`all:dir=`), which Orbit's runsc shows as their size
+  ([Volumes of a rootless gVisor Sandbox](#volumes-of-a-rootless-gvisor-sandbox)). The daemon
+  must use the overlay2 driver.
+- ptq moves into the container's cgroup once it starts, from a scope of the user's systemd
+  that can reach the container's delegated cgroup: left in its own, it held the page cache
+  of the Sandbox's files outside the Sandbox's limit. It then ends with the container;
+  nothing of the disk is bound over the container's layer, which gVisor's overlay leaves
+  untouched, so Docker's removal never meets a dead FUSE mount.
+- A Host with less than `HOST_RESERVE_MB` free refuses a new Sandbox: its disk is sparse. A
+  data-root without a block map (FIEMAP), as on tmpfs, refuses a ptq disk
+  (`storage.check_block_map`): ptq tells the blocks gVisor reserved from holes by it.
+- Unmounting a disk may take minutes: Linux 6.12's `inode_switch_wbs` worker, which moves a
+  removed cgroup's inodes to its parent, can hold every unmount on the Host that long (fixed in
+  later kernels), so `disk.UNMOUNT_SEC` waits up to 30 minutes rather than unmounting in the
+  background, which would need a job that outlives Orbit and a record of it.
+- The disk records its layer before it is bound, so that one a script died laying is
+  unmounted, and one never laid is removed without the script: removing a mounted disk's
+  volume would delete its files.
 - A commit counts what the disk holds over what it held once laid: what came from the image
   is the image's.
-- Under a rootless daemon, which mounts no disk, `docker:gvisor` gets gVisor's own overlay of
-  its root of that size and `docker:runc` is measured ([`storage.py`](storage.py)) by a
-  helper that mounts its layer and volumes read-only, as often as its room left asks: the
-  Sandbox's own root may be the agent's.
+- Under a rootless daemon `docker:runc` is measured ([`storage.py`](storage.py)) by a helper
+  that mounts its layer and volumes read-only, as often as its room left asks: on Linux 6.12 an
+  overlay over a FUSE upper breaks `npm ci` and creates files about 5x slower, so a runc root
+  gets no FUSE disk; revisit on Linux 6.14+.
+
+## ptq's security
+
+**Problem.** ptq serves a Sandbox's files from a directory of the Host as the daemon's
+account, so a request it resolved wrongly would reach the Host's files.
+
+**Decision.** ptq runs only in an unprivileged user namespace and its directory changes only
+through its mount: Linux then clears setuid, setgid and capabilities in its writes, refuses
+it devices and `trusted.*` attributes, and lets no process outside the namespace use the
+mount. Fixed from libfuse's `passthrough_hp` in
+[`ptq.patch`](../../../../../../../images/runtimes/gvisor/patches/ptq.patch): each request
+resolves one name, never `/`, `.` or `..`, against a descriptor inside the directory
+(upstream resolved an `O_TMPFILE`'s `/` from the Host's root); `CREATE` follows no symlink
+and chowns no existing file; a write that clears setuid drops the kernel's cached mode,
+which `KILLPRIV_V2` kept up to a day; no descriptor leaks. Bytes, inodes and descriptors are
+capped; handles and page cache count in the Sandbox's cgroup.
 
 ## A Sandbox booted from a snapshot was held to its own writes alone
 
@@ -847,39 +877,73 @@ that was handed back is left to its owner.
 Sandbox's writes may reach another's, and a commit keeps no volume.
 
 **Decisions.**
-- Each path is a stack of volume layers: a snapshot keeps the top one, and a Sandbox booted
-  from it mounts an overlay view of the stack under an empty layer of its own, which costs no
-  time or disk however large the volume. A stack is copied into one layer before it reaches
-  60, as an overlay's options must fit in one page.
+- Each path is a stack of volume layers: a snapshot keeps the top one where it is, and a
+  Sandbox booted from it mounts an overlay view of the stack under an empty layer of its own,
+  on its own disk, which costs no time or disk however large the volume; a rootless gVisor
+  Sandbox's own are gVisor's overlays (below). A stack is copied into one layer before it
+  reaches 60, as an overlay's options must fit in one page.
+- A disk stays while a snapshot or a view stacks a layer of it, holding those layers alone: an
+  image disk stays mounted, and one a reboot unmounted is mounted again by the next Sandbox
+  that reads it; a FUSE disk's layers become plain directories where its mount was. Copying
+  a layer off its disk cost a snapshot its size in time and in the Host's disk.
+- Removing a Sandbox removes its layers that no snapshot, view or container uses, and each
+  disk once it holds none: a held Sandbox keeps the layers it mounts.
 - A view restores its root's owner and mode, which an overlay takes from its empty upper.
 - An engine's storage is copied rather than viewed: its own layers need whiteouts, which a
   view hides.
 - A path is a volume only if it is a directory in the image with no link on its way: a link
   would mount it elsewhere than the image means.
-- Destroying a snapshot removes the layers no snapshot or view stacks any more.
 
-## Snapshots of gVisor's sized root overlay
+## Volumes of a rootless gVisor Sandbox
 
-**Problem.** Under a rootless daemon a `docker:gvisor` Sandbox's files are in gVisor's own
-overlay of its root, so `docker commit` keeps none of them.
+**Problem.** A kernel overlay view whose upper was on the Sandbox's ptq disk held a descriptor
+in ptq for every file it reached, and on Linux 6.12 a clone or `npm ci` in it could fail or
+leave a damaged tree (`mkdir -p` racing to `ECHILD`).
+
+**Context.** gVisor overlays a mount itself under `--overlay2=all`, its file store in a
+directory of the Host (`dir=`), and Orbit's runsc overlays only the mounts an annotation lists
+(`dev.gvisor.overlay2.mounts`, patch 0019), exports any overlay's upper (`runsc tar
+rootfs-upper --mount`, patch 0018) and reserves disk space for its file store in 4 MiB blocks,
+failing a write past the disk with ENOSPC (patch 0017).
+
+**Solution.** Every volume but an engine's storage is overlaid by gVisor, its file store on the
+Sandbox's disk with the root's: a fresh one over the volume Docker fills from the image, a
+booted one over a bind of its one layer or a read-only `userxattr` kernel overlay of its
+layers with no upper, as the cluster's are, its layers on the Host's own filesystem. A
+snapshot exports each overlay's upper, paused, into a layer of its own; a stack that would pass
+60 is kept as one layer, a copy of a view of it. An engine's storage stays a plain directory on
+the disk.
 
 **Decisions.**
-- A snapshot shuts the Sandbox down (`docker kill --signal STOP`, `gvisor.END_PROCESSES`),
-  pauses it and exports the overlay's upper layer (`runsc tar rootfs-upper`) through a pipe
-  into `upper.tar` in a volume of its own: a running machine's state, such as an X server's
-  lock, breaks the next boot, and an archive written from the Sandbox is charged to its
-  memory.
-- The image is committed from a never-started container of the Sandbox's own image, and a
-  Sandbox booted from it restores the archive into its overlay by `dev.gvisor.tar.rootfs.upper`,
-  which every runsc registration allows (`--allow-rootfs-tar-annotation`): its files take room
-  within `storage_mb`, as on a disk that holds the snapshot, and no layer chain grows.
-- Not applied to an image layer, as the cluster Provider does: Docker mounts no never-started
-  container's root, and the writers Docker would run either run the agent's files outside
-  gVisor (the image's own Python) or lose user attributes and FIFOs (runsc's gofer).
-- `orbit.written` counts the archive's regular files in whole pages, once per inode, as the
-  restored overlay shows them used.
-- The preflight's Sandbox must find its write in the upper layer runsc exports, where Docker
-  sees none.
+- gVisor's overlay rather than a kernel overlay over FUSE: ptq then serves one file store per
+  Sandbox, not every file of a view, and nothing races in the Host's overlayfs.
+- 4 MiB reservations: one `fallocate` per block keeps small files at the speed of no
+  reservation. One large write still costs 2.5 to 3.5 times a plain disk's: each byte
+  crosses FUSE to ptq, a request is at most 1 MiB, and one writer's requests wait in turn.
+- An engine's storage is not overlaid: an inner engine needs a filesystem it can overlay and
+  whiteout in itself.
+- An upper layer is applied by the cluster's `worker.apply_upper` (`layer` mode), as root in
+  rootlesskit's namespaces, which see the Host's files: tarfile's extraction followed an
+  agent's hard link to its own symbolic link out of the volume and gave the file it named
+  the archive's mode and times. The applier follows no link, gives a hard link no attributes
+  and takes each entry only in a directory the archive named once before it.
+
+## Snapshots of a rootless gVisor Sandbox's root
+
+**Problem.** Under a rootless daemon a `docker:gvisor` Sandbox's root is gVisor's own overlay,
+so `docker commit` keeps none of its files.
+
+**Decisions.**
+- A snapshot shuts the Sandbox down (`docker kill --signal STOP`, `gvisor.END_PROCESSES`) and
+  pauses it, so that it keeps no running state, such as an X server's lock. It streams the
+  overlay's upper layer (`runsc tar rootfs-upper`) through a pipe, as an archive written from
+  the Sandbox is charged to its memory.
+- The same applier as a volume's writes it into the writable layer of a never-started
+  container of the Sandbox's image, whiteouts as devices 0, 0 and opaque directories as
+  `user.overlay.opaque`, which a rootless daemon's commit reads as deletions.
+- A chain past `MAX_LAYER_DEPTH` is flattened from a container of that commit, since only a
+  commit makes the whiteouts deletions.
+- `orbit.written` is measured on the disk before the container stops, as ptq ends with it.
 
 ## A gVisor sandbox at its pids limit exited whole
 

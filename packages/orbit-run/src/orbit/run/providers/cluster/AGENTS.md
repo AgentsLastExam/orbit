@@ -82,7 +82,7 @@ and blocks as it waits, and it alone holds the stores. It gets none of the Host'
 credentials, which reach the job with Orbit, as no process Orbit starts on the cluster does:
 `sbatch` and `srun` hand the environment they are given to the job's processes.
 
-A snapshot written out, each node's `podman save` archive and its engine layers' tars, is
+A snapshot written out, each node's `podman save` archive and its volume layers' tars, is
 not compressed. Measured on a CPU partition (8 CPUs, Podman 4.9.3) with a solver of
 `pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel` and 2 GiB of random data written in it, 15.5
 GB: committing it took 11 to 13 s; `podman save | gzip -1` to the shared home took 378 s for
@@ -173,23 +173,47 @@ output can wait for a newline in a protocol whose first frame contains none.
 
 ## A Sandbox's disk
 
-Decided: each node's root is gVisor's own overlay of the Sandbox's room there and Orbit's
-reserve (`--runtime-flag=overlay2=root:self,size=<N>m`), since rootless Podman gives a
-container no disk of a fixed size (its overlay takes a size only on xfs, the account has no
-loop device, and its overlay takes no FUSE upper directory); each file costs the Sentry about
-1.65 KiB, which the Task's memory holds. Podman's `--annotation` cannot carry the size, as it
-splits at commas.
+Problem: rootless Podman gives a container no disk of a fixed size (its overlay takes a size
+only on xfs, the account has no loop device), and a volume of Podman's is a directory of the
+node's, outside `storage_mb`.
+
+Decided: each node of a Sandbox has a disk of its own, ptq (built and shipped with Orbit's
+runsc) serving a directory of the node's store, sized once as `storage.disk_mb` sizes
+Docker's (`worker.lay_disk`). The Sandbox's step starts it in Podman's namespace, so the
+page cache it writes is the Sandbox's. gVisor overlays the root and every volume but a
+container engine's storage (`overlay2=all:dir=`, its file store on the disk): one budget,
+which `df` shows on each and a write past fails with ENOSPC wherever it lands. An engine's
+storage is a plain directory of the disk, as an inner engine needs one. Podman needs
+`overlay.skip_mount_home=true`, without which a bind below its overlay directory vanished.
+
+Decided: no kernel overlay has a FUSE layer, so a volume's lowers stay on the node's own
+filesystem and gVisor's overlay keeps its upper in one file store: a kernel overlay whose
+upper was on ptq held a descriptor in ptq for every file it had seen, until every operation
+on the disk failed with EMFILE, and a Linux clone into it failed.
+
+Decided: gVisor reserves its file store in blocks of 4 MiB (patch 0017), as finer ones cost
+a FUSE round trip each; one large write still passes through ptq, at 2.5 to 3.5 times a
+plain disk's time.
+
+Decided: a Sandbox's step unmounts its disk as it ends, and `Allocation.end` waits ten
+minutes: Linux 6.12's `inode_switch_wbs` worker can hold every unmount on a Host for minutes
+(fixed in later kernels), while on Linux 6.8 nodes a disk unmounted in under a second.
 
 Decided: a save ends the Sandbox's processes as a shutdown does, as a running Sandbox's
 snapshot kept its programs' locks (the X server's pid file named another process's pid in
-the Sandbox booted from it), then streams `runsc tar rootfs-upper` into a never-started
-container of the image mounted with `podman mount` and commits it, since Podman sees none of
-the overlay's files and a commit makes the snapshot image layers that cost the Sentry nothing.
+the Sandbox booted from it). Paused, gVisor writes out the upper layer of each overlay: the
+root's streams into a never-started container of the image mounted with `podman mount`, which
+is committed, since Podman sees none of the overlay's files and a commit makes the snapshot
+image layers that cost the Sentry nothing; each volume's (`runsc tar … --mount`) is kept as a
+new layer of the store over its stack, a whiteout a device 0, 0 and an opaque directory
+`user.overlay.opaque`, as a kernel overlay of the account's reads them. A stack that would pass
+`MAX_LAYERS` is copied into one layer. An engine's storage is moved into the store uncopied,
+and a Sandbox booted from the snapshot gets a copy, as an overlay hides an engine's own
+whiteouts. A layer goes once no snapshot keeps it and no Sandbox in the job reads it, a held
+verifier's included.
 
-Decided: no volumes, and `VOLUME` paths stay on the root (`--image-volume=ignore`), since a
-volume would be a directory of the node's outside `storage_mb`. A container engine's storage
-is a Podman volume outside it (`_engines` in `provider.py`), as an engine cannot mount its
-overlays on gVisor's sized root.
+gVisor gives the disk a removed file's blocks back within seconds, so a save reads what the
+disk holds once that settles.
 
 ## Sandboxes of several nodes
 

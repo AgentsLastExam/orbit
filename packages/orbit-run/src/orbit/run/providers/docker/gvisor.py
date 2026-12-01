@@ -10,7 +10,7 @@ chains in netstack, set by :mod:`orbit.run.iptables`, route its Gateway and make
 seal drops fail at once. This module builds both, the sandbox's size, and what a sandbox
 that runs a container engine is given; the Provider applies them. Under a rootless daemon a
 Sandbox's root is gVisor's own overlay, of which Docker sees nothing: this module exports its
-upper layer for a snapshot and restores it into a Sandbox booted from one.
+upper layer for a snapshot.
 """
 
 from __future__ import annotations
@@ -18,8 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import tarfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
@@ -45,8 +44,10 @@ __all__ = [
     "NESTED",
     "NET_RAW",
     "OOM_KILLS",
+    "OVERLAID",
     "PIDS_MAX",
-    "ROOT_MARGIN_MB",
+    "PTQ",
+    "PTQ_FLAGS",
     "RUNTIME",
     "SEAL_PROBE",
     "VERSION",
@@ -56,13 +57,10 @@ __all__ = [
     "hold_tasks",
     "memory_mb",
     "netstack",
-    "overlay_bytes",
+    "overlaid",
     "pids_limit",
-    "read_member",
-    "restored",
     "seal",
     "set_netstack",
-    "sized_root",
     "state_root",
     "unseal",
 ]
@@ -76,8 +74,9 @@ NESTED = "runsc-nested"
 #: The ``runtimeArgs`` each is registered with (images/runtimes/gvisor/README.md), no more:
 #: ``--overlay2=none`` keeps the sandbox's writes where Docker sees them, as snapshots need,
 #: and ``--allow-suid`` honours setuid programs, ``sudo`` among them, as runc does.
-#: ``--allow-rootfs-tar-annotation`` lets a Sandbox booted from a snapshot of gVisor's own
-#: root overlay restore what it holds (:func:`restored`), which runsc otherwise refuses.
+#: ``--allow-flag-override`` lets a container's annotations set flags, as a rootless
+#: daemon's Sandbox sets its overlay (:func:`overlaid`); whoever creates containers already
+#: holds the daemon's rights.
 #: ``--TESTONLY-nftables`` gives netstack the nf_tables a distribution's iptables and
 #: container engines set their rules through; without ``--net-raw``, since a dockerd that
 #: can open a packet socket but not write one fails to start a container.
@@ -86,20 +85,20 @@ ARGUMENTS = {
         "--overlay2=none",
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
-        "--allow-rootfs-tar-annotation",
+        "--allow-flag-override",
     ),
     NET_RAW: (
         "--overlay2=none",
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
-        "--allow-rootfs-tar-annotation",
+        "--allow-flag-override",
         "--net-raw",
     ),
     NESTED: (
         "--overlay2=none",
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
-        "--allow-rootfs-tar-annotation",
+        "--allow-flag-override",
         "--TESTONLY-nftables",
     ),
 }
@@ -313,30 +312,26 @@ def set_netstack(container: str, state: dict[str, object]) -> list[str]:
     ]
 
 
-def sized_root(size_mb: int) -> str:
-    """The annotation that gives a Sandbox gVisor's own overlay of its root, of ``size_mb``
-    MiB: what it writes is kept in a file in its writable layer, ``df /`` shows the size,
-    and a write past it fails with ENOSPC (providers/README.md#docker-writable-storage)."""
-    return f"dev.gvisor.flag.overlay2=root:self,size={size_mb}m"
+def overlaid(files: str, mounts: Sequence[str]) -> list[str]:
+    """The annotations that give a rootless daemon's Sandbox gVisor's own overlay of its root
+    and of the volumes at ``mounts``, their file stores in the directory ``files`` of its disk
+    (disk.py), whose size and free space Orbit's runsc reports as theirs (patches 0016, 0019)."""
+    return [f"dev.gvisor.flag.overlay2=all:dir={files}", f"{OVERLAID}={':'.join(mounts)}"]
 
 
-#: What gVisor's overlay of a Sandbox's root holds beyond what the Sandbox may write: what
-#: Orbit writes as it starts the Sandbox, which leaves it the rest free when it is ready.
-ROOT_MARGIN_MB = 64
+#: The annotation listing, separated by colons, the mounts ``--overlay2=all`` overlays; the
+#: rest, such as a container engine's storage, stay plain binds.
+OVERLAID = "dev.gvisor.overlay2.mounts"
+#: Orbit's quota passthrough FUSE server, which ships beside runsc and serves a rootless
+#: daemon's Sandbox its disk, and how it runs, but the quota in MiB, the directory it serves
+#: and its mount: the kernel checks permissions for every account in the Sandbox, setuid
+#: programs and device nodes work, and it goes to the background once it is mounted.
+PTQ = "ptq"
+PTQ_FLAGS = ("-o", "allow_other,suid,dev", "--quota-mb")
 
 
-#: The size of a page of the overlay's file store, which holds each file's data in whole pages.
-_PAGE = 4096
 #: Upper bound on exporting a Sandbox's upper layer, which writes all its files' data again.
 EXPORT_SEC = 3600
-
-
-def restored(archive: str) -> str:
-    """The annotation that restores the upper layer :func:`export_upper` wrote to
-    ``archive``, a path on the Host, into a Sandbox's root overlay as it starts: what was
-    deleted, replaced, linked, owned and set, sparse files whole. runsc refuses it unless
-    registered with ``--allow-rootfs-tar-annotation``."""
-    return f"dev.gvisor.tar.rootfs.upper={archive}"
 
 
 #: Run as root on the framework's Python in a Sandbox whose first process is stopped, so
@@ -384,10 +379,11 @@ def state_root(pid: int) -> str:
 
 
 async def export_upper[T](
-    runsc: str, root: str, container_id: str, consume: Callable[[IO[bytes]], T]
+    runsc: str, root: str, container_id: str, consume: Callable[[IO[bytes]], T], mount: str = ""
 ) -> T:
     """What ``consume`` makes of the upper layer of the root overlay of the sandbox
-    ``container_id``, as a tar (``runsc tar rootfs-upper``): whiteouts as character devices
+    ``container_id``, or of the overlay at ``mount``, as a tar (``runsc tar rootfs-upper``,
+    ``--mount``, patch 0018): whiteouts as character devices
     0:0, opaque directories by their ``trusted.overlay.opaque`` attribute, hard and symbolic
     links, owners, modes and user attributes, sparse files whole.
 
@@ -399,8 +395,8 @@ async def export_upper[T](
     read, write = os.pipe()
     try:
         process = await asyncio.create_subprocess_exec(
-            runsc, "--root", root, "tar", "rootfs-upper", "--file", f"/dev/fd/{write}",
-            container_id,
+            runsc, "--root", root, "tar", "rootfs-upper", *(("--mount", mount) if mount else ()),
+            "--file", f"/dev/fd/{write}", container_id,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
@@ -429,44 +425,14 @@ async def export_upper[T](
         raise
     failed = stderr.decode("utf-8", "replace").strip()
     read_error = done[0] if isinstance(done[0], BaseException) else None
+    overlay = f"{container_id}'s {mount or 'root'}"
     if process.returncode:
         reading_failed = f"; reading it: {read_error}" if read_error else ""
         raise ProviderStartError(
-            f"{runsc} could not export the upper layer of {container_id}'s root: "
-            f"{failed}{reading_failed}"
+            f"{runsc} could not export the upper layer of {overlay}: {failed}{reading_failed}"
         )
     if read_error is not None:
         raise ProviderStartError(
-            f"could not read the upper layer of {container_id}'s root: {read_error}"
+            f"could not read the upper layer of {overlay}: {read_error}"
         ) from read_error
     return done[0]  # type: ignore[return-value]
-
-
-def _members(archive: tarfile.TarFile) -> Iterator[tarfile.TarInfo]:
-    """Each member of ``archive`` in turn, none of them kept: an upper layer may hold
-    millions."""
-    while (member := archive.next()) is not None:
-        archive.members.clear()
-        yield member
-
-
-def overlay_bytes(archive: Path) -> int:
-    """What the files of the upper layer exported to ``archive`` take in a root overlay
-    restored from it, in bytes: each regular file's data in whole pages, once however many
-    links it has, as ``df`` shows the overlay's use; the rest is in the Sentry's memory."""
-    with tarfile.open(archive, "r:") as tar:
-        return sum(-(-member.size // _PAGE) * _PAGE for member in _members(tar) if member.isreg())
-
-
-def read_member(path: str, source: IO[bytes]) -> bytes | None:
-    """The data of the file at ``path`` in the upper layer that ``source`` streams as a tar,
-    or None where it holds none; reads all of it."""
-    found = None
-    with tarfile.open(fileobj=source, mode="r|") as tar:
-        for member in _members(tar):
-            if member.isreg() and os.path.normpath(member.name) == path.lstrip("/"):
-                extracted = tar.extractfile(member)
-                found = extracted.read() if extracted is not None else None
-    while source.read(1 << 20):
-        pass
-    return found

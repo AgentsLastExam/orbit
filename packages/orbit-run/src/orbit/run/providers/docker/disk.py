@@ -1,18 +1,26 @@
-"""A Sandbox's own disk under a rootful Docker daemon.
+"""A Sandbox's own disk, which its root and its volumes share.
 
 Docker gives a container no writable layer of a fixed size: its containerd image store accepts
 ``--storage-opt size`` and ignores it, and its classic ``overlay2`` driver honours it only on
-xfs mounted with ``pquota``. So a Sandbox gets a disk of its own: a sparse ext4 image in a
-Docker volume of its own, which one run of a privileged helper, between ``docker create`` and
-``docker start``, makes, mounts on the Host and lays over the container's writable layer, with
-a directory on it for each of its volumes (volumes.py), holding what the image has at the
-volume's path or the layer a snapshot copies onto it. Its root and its volumes then share one
-disk, which ``df`` shows and which fails a write past it with ENOSPC, as a machine's does,
-while ``docker commit`` and the daemon's count read the layer where they always do.
+xfs mounted with ``pquota``. So a Sandbox gets a disk of its own in a Docker volume of its own,
+which one script, between ``docker create`` and ``docker start``, makes, sizes once and lays
+over the container's writable layer, with a directory on it for each of its volumes
+(volumes.py), holding what the image has at the volume's path or the layer a snapshot copies
+onto it. Its root and its volumes then share one disk, which ``df`` shows and which fails a
+write past it with ENOSPC, as a machine's does, while ``docker commit`` and the daemon's count
+read the layer where they always do.
 
-The helper sees the Host's paths at the same paths, its mounts propagating to the Host's mount
-namespace, where the daemon finds them; its loop device reads the image with direct I/O, so
-that what the Sandbox writes is cached once, in its own memory.
+Under a rootful daemon the disk is a sparse ext4 image (:class:`Disk`), which a privileged
+helper makes and mounts on the Host, its mounts propagating to the Host's mount namespace,
+where the daemon finds them; its loop device reads the image with direct I/O, so that what the
+Sandbox writes is cached once, in its own memory. Under a rootless daemon, which mounts no
+disk, it is a directory served by Orbit's quota passthrough FUSE server, ptq (:class:`FuseDisk`),
+which the script mounts in rootlesskit's namespaces, where the daemon finds it; the server then
+runs in the Sandbox's cgroup, which is charged with the page cache of what it writes.
+
+A snapshot keeps the layers of its volumes where they are, so a disk stays, holding those
+alone, while a volume binds a directory of it; a Sandbox that views or copies one mounts an
+image disk again where a reboot unmounted it.
 """
 
 from __future__ import annotations
@@ -20,13 +28,15 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 from orbit.core.errors import ProviderCapabilityError, ProviderStartError
 from orbit.run import HELPER_RUNTIME
 from orbit.run.process import run
 from orbit.run.providers import storage
+from orbit.run.providers.docker.volumes import VOLUME_LABEL
 
-__all__ = ["DISK_PREFIX", "Disk", "Store", "store"]
+__all__ = ["DISK_PREFIX", "Disk", "FuseDisk", "Store", "store"]
 
 #: A disk's volume is named after its Sandbox: ``orbit-disk-<sandbox id>``.
 DISK_PREFIX = "orbit-disk-"
@@ -35,27 +45,35 @@ DISK_PREFIX = "orbit-disk-"
 DISK_LABEL = "orbit.disk"
 
 #: Make the disk and lay it over the container's writable layer, once Docker made the container
-#: and before it starts. It refuses a Host whose filesystem has less free than Orbit keeps. It
-#: mounts the container's image read-only and sizes the disk once, for its room and what it
-#: copies on: each volume's path in the image, as Docker would fill the volume, and each layer a
-#: snapshot copies onto it; a path that passes through a link is left out, as it would lead out
-#: of the image. ext4 without blocks for root, who is the agent's root too, mounted with direct
-#: I/O and discards, so that what the Sandbox deletes goes back to the Host. It records what the
-#: disk holds then, and the layer before the disk's ``layer`` directory is bound over it: one
-#: mount, so that the overlay's upper and work directories, which must share one, do. The
-#: image's layers are mounted by ``mount(2)``, as Docker mounts them: util-linux 2.41's
-#: fd-based mount refuses them.
+#: and before it starts. It refuses a Host whose filesystem has less free than Orbit keeps, and
+#: mounts again each image disk whose layers the Sandbox reads that is not mounted. It mounts
+#: the container's image read-only and sizes the disk once, for its room and what it copies on:
+#: each volume's path in the image, as Docker would fill the volume, and each layer a snapshot
+#: copies onto it; a path that passes through a link is left out, as it would lead out of the
+#: image. An image disk is ext4 without blocks for root, who is the agent's root too, mounted
+#: with direct I/O and discards, so that what the Sandbox deletes goes back to the Host, and the
+#: container's writable layer is copied onto it and bound over it: one mount, so that the
+#: overlay's upper and work directories, which must share one, do. A FUSE disk is ptq's mount of
+#: ``src`` with that quota, ``make`` its command, with ``files`` for gVisor's file stores. It
+#: records what the disk holds then. It prints the disk's
+#: size and free space and the cgroup the script ran in. The image's layers are mounted by
+#: ``mount(2)``, as Docker mounts them: util-linux 2.41's fd-based mount refuses them.
 _LAY = r"""
 set -eu
 root=$1 base=$2 share=$3 keep=$4 layer=$5 address=$6 namespace=$7 snapshotter=$8
-container=$9
-shift 9
+container=$9 read=${10} make=${11} options=${12}
+shift 12
 cd "$root"
 host=$(df -B1M --output=avail . | tail -n 1)
 if [ "$host" -lt "$keep" ]; then
   echo "$host" >&2
   exit 28
 fi
+for other in $(printf '%s' "$read" | tr ':' ' '); do
+  flock "$other/disk.img" sh -c 'mountpoint -q "$1/mnt" || { mount -o loop,discard \
+    "$1/disk.img" "$1/mnt" && losetup --direct-io=on "$(findmnt -n -o SOURCE "$1/mnt")"; }' \
+    sh "$other"
+done
 if [ -z "$layer" ]; then
   mounts=$(ctr --address "$address" -n "$namespace" snapshots --snapshotter "$snapshotter" \
     mounts /x "$container" | tr ', ' '\n\n')
@@ -68,11 +86,11 @@ if [ -z "$layer" ]; then
 else
   lower=$(cat "$layer/lower")
 fi
-mkdir -p /image
+mkdir -p image
 (cd "${layer%/*}" && LIBMOUNT_FORCE_MOUNT2=always mount -t overlay overlay \
-  -o "ro,lowerdir=$lower" /image)
+  -o "ro,lowerdir=$lower$options" "$root/image")
 in_image() {
-  rest=${1#/} found=/image
+  rest=${1#/} found=$root/image
   while [ -n "$rest" ]; do
     part=${rest%%/*}
     if [ "$part" = "$rest" ]; then rest=; else rest=${rest#*/}; fi
@@ -87,20 +105,28 @@ for argument do
   if [ $(( position % 3 )) = 1 ] && [ -n "$argument" ]; then
     extra=$(( extra + $(du -s -B1M "$argument" | cut -f1) ))
   elif [ $(( position % 3 )) = 2 ] && [ -n "$argument" ] && in_image "$argument"; then
-    extra=$(( extra + $(du -s -B1M "/image$argument" | cut -f1) ))
+    extra=$(( extra + $(du -s -B1M "image$argument" | cut -f1) ))
   fi
   position=$(( position + 1 ))
 done
-truncate -s "$(( base + extra + extra / share ))M" disk.img
-mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 disk.img
+size=$(( base + extra + extra / share ))
 mkdir -p mnt
-mount -o loop,discard disk.img mnt
-losetup --direct-io=on "$(findmnt -n -o SOURCE mnt)"
-mkdir -p mnt/layer mnt/volumes
+if [ "$make" = loop ]; then
+  truncate -s "${size}M" disk.img
+  mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 disk.img
+  mount -o loop,discard disk.img mnt
+  losetup --direct-io=on "$(findmnt -n -o SOURCE mnt)"
+  mkdir -p mnt/layer
+else
+  mkdir -p src
+  $make "$size" src mnt
+  mkdir -p mnt/files
+fi
+mkdir -p mnt/volumes
 while [ $# -gt 0 ]; do
   directory=mnt/volumes/$1 source=$2
   if [ -z "$source" ] && [ -n "$3" ] && in_image "$3"; then
-    source=/image$3
+    source=image$3
   fi
   mkdir -p "$directory"
   if [ -n "$source" ]; then
@@ -109,12 +135,14 @@ while [ $# -gt 0 ]; do
   fi
   shift 3
 done
-umount /image
-cp -a "$layer/." mnt/layer/
+umount image
+if [ "$make" = loop ]; then
+  cp -a "$layer/." mnt/layer/
+  printf '%s' "$layer" > layer
+fi
 df -B1M --output=used mnt | tail -n 1 > laid
-printf '%s' "$layer" > layer
-mount --bind mnt/layer "$layer"
-df -B1M --output=size,avail mnt | tail -n 1
+if [ -e layer ]; then mount --bind mnt/layer "$layer"; fi
+echo "$(df -B1M --output=size,avail mnt | tail -n 1) cgroup=$(sed -n 's/^0:://p' /proc/self/cgroup)"
 """
 
 #: What it holds over what it held as it was laid, in MiB.
@@ -123,18 +151,45 @@ set -eu
 echo $(( $(df -B1M --output=used "$1/mnt" | tail -n 1) - $(cat "$1/laid") ))
 """
 
-#: Unmount the disk from the writable layer, if laid there, and from its own directory.
+#: Unmount the disk from the writable layer, if laid there, and from its own directory; or,
+#: given the volumes that still bind directories of it,
+#: delete all else it holds instead, which a FUSE disk then keeps where its mount was. A dead
+#: FUSE mount fails a ``stat``, so its mount table says what is mounted.
 _UNMOUNT = r"""
 set -u
-root=$1
+root=$1 kind=$2
+shift 2
+mounted() { grep -qs " $1 " /proc/self/mountinfo; }
 layer=$(cat "$root/layer" 2>/dev/null || true)
-if [ -n "$layer" ] && mountpoint -q "$layer"; then
-  umount "$layer" || umount -l "$layer"
-fi
-if mountpoint -q "$root/mnt"; then
+for path in "$layer" "$root/image"; do
+  if [ -n "$path" ] && mounted "$path"; then umount "$path" || umount -l "$path"; fi
+done
+files=$root/mnt
+if [ "$kind" = fuse ]; then
+  if mounted "$root/mnt"; then umount "$root/mnt" || umount -l "$root/mnt"; fi
+  files=$root/src
+elif mounted "$root/mnt" && [ $# -eq 0 ]; then
   umount "$root/mnt" || umount -l "$root/mnt"
 fi
+if [ $# -eq 0 ] || [ ! -d "$files/volumes" ]; then
+  exit 0
+fi
+rm -rf "$files/layer"
+for directory in "$files"/volumes/*; do
+  held=
+  for name do
+    if [ "${directory##*/}" = "$name" ]; then held=1; fi
+  done
+  if [ -z "$held" ]; then rm -rf "$directory"; fi
+done
+if [ "$kind" = fuse ]; then
+  rmdir "$root/mnt" && mv "$root/src" "$root/mnt"
+fi
 """
+
+#: Upper bound on unmounting a disk: Linux 6.12's ``inode_switch_wbs`` worker can hold every
+#: unmount on the Host for minutes (AGENTS.md).
+UNMOUNT_SEC = 1800
 
 #: The storage of a rootful daemon whose containers have a writable layer of their own, an
 #: upper and a work directory over the image's layers, which a disk can be laid over: zfs,
@@ -169,9 +224,10 @@ async def _docker(*args: str, timeout: float = 120) -> tuple[int, str, str]:
     return await run("docker", *args, timeout=timeout)
 
 
-async def store(helper: str) -> Store:
+async def store(helper: str, *, rootless: bool = False) -> Store:
     """Where the daemon keeps its writable layers, as it says; under the containerd store, as
-    containerd says through its client in ``helper``."""
+    containerd says through its client in ``helper``, which a ``rootless`` daemon's Sandboxes
+    cannot reach."""
     code, raw, stderr = await _docker("info", "--format", "{{json .}}", timeout=60)
     if code != 0:
         raise ProviderStartError(f"could not read how Docker stores layers: {stderr.strip()}")
@@ -189,6 +245,11 @@ async def store(helper: str) -> Store:
     root = str(info["DockerRootDir"])
     if not containerd_store:
         return Store(root=root, layers=root)
+    if rootless:
+        raise ProviderCapabilityError(
+            "a rootless Docker daemon gives a Sandbox a disk only with the overlay2 driver, "
+            "not its containerd image store (providers/README.md#docker-writable-storage)"
+        )
     containerd = info.get("Containerd") or {}
     if not (address := str(containerd.get("Address") or "")):
         raise ProviderStartError(
@@ -212,27 +273,43 @@ async def store(helper: str) -> Store:
     )
 
 
+#: Where a disk holds its volumes' directories, below its volume's directory.
+_VOLUMES = "/mnt/volumes/"
+
+
 def _parent(path: str) -> str:
     return path.rstrip("/").rsplit("/", 1)[0] or "/"
 
 
 class Disk:
-    """The disk of the Sandbox ``owner``: the volume ``orbit-disk-<owner>`` holds its image,
-    ``disk.img``, and the directory it is mounted at, ``mnt``."""
+    """The disk of the Sandbox ``owner`` under a rootful daemon: the volume
+    ``orbit-disk-<owner>`` holds its image, ``disk.img``, and the directory it is mounted at,
+    ``mnt``."""
+
+    #: What :data:`_UNMOUNT` takes it for.
+    kind = "loop"
 
     def __init__(self, owner: str, store: Store, helper: str) -> None:
         self.owner = owner
         self.volume = f"{DISK_PREFIX}{owner}"
-        self._store = store
+        self.store = store
         self._helper = helper
         self._root: str | None = None
-        #: The directories its volumes take on it, each with the volume it copies or the path
-        #: in the image it holds what Docker would fill it with, if either.
+        #: The directories its volumes take on it, each with the directory it copies or the
+        #: path in the image it holds what Docker would fill it with, if either.
         self._held: list[tuple[str, str, str]] = []
+        #: The disks of other Sandboxes whose layers it reads, which must be mounted.
+        self._read: set[str] = set()
         #: Whether a helper set out to mount it; None for a disk this process did not make.
         self._mounted: bool | None = None
+        #: The cgroup it was laid in, which a FUSE disk's server stays in until it is moved.
+        self._cgroup = ""
         #: Its filesystem's size, in MiB, once it is made.
         self.size_mb = 0
+
+    def of(self, owner: str) -> Disk:
+        """The disk of the Sandbox ``owner``, of the same kind."""
+        return Disk(owner, self.store, self._helper)
 
     @property
     def root(self) -> str:
@@ -242,7 +319,7 @@ class Disk:
 
     @property
     def mount(self) -> str:
-        """Where its filesystem is mounted on the Host."""
+        """Where its filesystem is mounted, as the daemon sees it."""
         return f"{self.root}/mnt"
 
     def directory(self, name: str) -> str:
@@ -251,21 +328,29 @@ class Disk:
 
     def hold(self, name: str, *, copy: str = "", fill: str = "") -> str:
         """Have the disk hold the directory of the volume ``name`` once it is laid, holding a
-        copy of the volume ``copy`` or of what the image holds at ``fill``, where one is
+        copy of the directory ``copy`` or of what the image holds at ``fill``, where one is
         named; the directory."""
         self._held.append((name, copy, fill))
+        self.reads(copy)
         return self.directory(name)
 
-    async def _helper_run(self, script: str, *args: str, timeout: float = 600) -> str:
+    def reads(self, *directories: str) -> None:
+        """Have the disk of another Sandbox that holds any of ``directories`` mounted as this
+        one is laid."""
+        self._read.update(d.split(_VOLUMES)[0] for d in directories if _VOLUMES in d)
+
+    async def _run(
+        self, script: str, *args: str, timeout: float = 600, scoped: bool = False
+    ) -> str:
         """Run ``script`` as root in a privileged helper that sees the daemon's data directory
         and its layers' where the Host does, its mounts there reaching the Host, and, under
         the containerd store, containerd's socket."""
-        root = self._store.root.rstrip("/")
+        root = self.store.root.rstrip("/")
         # A directory under the data directory is in its bind already: runc refuses to make a
         # second bind inside it shared.
-        layers = self._store.layers.rstrip("/")
+        layers = self.store.layers.rstrip("/")
         shared = [root] if layers == root or layers.startswith(root + "/") else [root, layers]
-        files = (self._store.containerd,) if self._store.snapshotter else ()
+        files = (self.store.containerd,) if self.store.snapshotter else ()
         # The Host's /dev, where a loop device the kernel makes for it appears: a container's
         # own /dev holds the nodes that existed as it started.
         volumes = [f"-v={path}:{path}:rshared" for path in shared if path] + [
@@ -277,8 +362,11 @@ class Disk:
             *volumes, "--entrypoint", "sh", self._helper, "-c", script, "sh", *args,
             timeout=timeout,
         )  # fmt: skip
+        return self._ran(code, out, stderr)
+
+    def _ran(self, code: int, out: str, stderr: str) -> str:
         if code == 28:
-            raise storage.host_full(self._store.root, (stderr.split() or ["?"])[-1])
+            raise storage.host_full(self.store.root, (stderr.split() or ["?"])[-1])
         if code != 0:
             raise ProviderStartError(f"the disk of {self.owner}: {stderr.strip() or out.strip()}")
         return out
@@ -292,7 +380,7 @@ class Disk:
         return out.split()
 
     async def found(self) -> bool:
-        """Whether its volume exists, as a Sandbox's of a rootful daemon does; finds it."""
+        """Whether its volume exists, as a Sandbox's with a disk does; finds it."""
         code, root, _ = await _docker(
             "volume", "inspect", "--format", "{{.Mountpoint}}", self.volume, timeout=60
         )
@@ -317,7 +405,7 @@ class Disk:
         classic driver names the layer, or as containerd's snapshotter mounts the container's
         snapshot."""
         layer = identity = ""
-        if self._store.snapshotter is None:
+        if self.store.snapshotter is None:
             code, raw, stderr = await _docker(
                 "container", "inspect", "--format", "{{json .GraphDriver.Data}}", container,
                 timeout=60,
@@ -334,35 +422,122 @@ class Disk:
             )
             if code != 0:
                 raise ProviderStartError(f"could not inspect {container}: {stderr.strip()}")
-        copies = [copy for _, copy, _ in self._held if copy]
-        sources = dict(zip(copies, await self._mountpoint(*copies), strict=True)) if copies else {}
-        held = [
-            part for name, copy, fill in self._held for part in (name, sources.get(copy, ""), fill)
-        ]
+        held = [part for entry in self._held for part in entry]
         self._mounted = True
-        out = await self._helper_run(
+        out = await self._run(
             _LAY, self.root, str(storage.disk_mb(0, room_mb)), str(storage.METADATA_SHARE),
-            str(storage.HOST_RESERVE_MB), layer, self._store.containerd, self._store.namespace,
-            self._store.snapshotter or "", identity.strip(), *held,
+            str(storage.HOST_RESERVE_MB), layer, self.store.containerd, self.store.namespace,
+            self.store.snapshotter or "", identity.strip(), ":".join(sorted(self._read)),
+            *self._make(), *held, scoped=True,
         )  # fmt: skip
-        self.size_mb = int(out.split()[-2])
+        size, _, cgroup = out.split()[-3:]
+        self.size_mb, self._cgroup = int(size), cgroup.removeprefix("cgroup=")
+
+    def _make(self) -> tuple[str, str]:
+        """How :data:`_LAY` makes the disk, and the options of its mount of the image."""
+        return "loop", ""
 
     async def written_mb(self) -> int:
         """What it holds over what it held as it was laid, in MiB."""
-        return max(0, int((await self._helper_run(_WRITTEN, self.root)).split()[-1]))
+        return max(0, int((await self._run(_WRITTEN, self.root)).split()[-1]))
+
+    async def started(self, container: str) -> None:
+        """What ``container`` needs of it once started."""
 
     async def remove(self) -> None:
-        """Unmount it from the Host, from its writable layer and its own directory, and
-        remove its volume. Idempotent: a disk already gone is left alone, and one this process
-        made but never set out to mount holds nothing mounted."""
+        """Unmount it from its writable layer, and from the Host and remove its volume; or,
+        while a volume a snapshot keeps binds a directory of it, delete all else it holds.
+        Idempotent: a disk already gone is left alone, and one this process made but never set
+        out to mount holds nothing mounted."""
         code, root, _ = await _docker(
             "volume", "inspect", "--format", "{{.Mountpoint}}", self.volume, timeout=60
         )
         if code != 0:
             return
         self._root = root.strip()
+        code, owned, stderr = await _docker(
+            "volume", "ls", "-q", "--filter", f"label={VOLUME_LABEL}={self.owner}", timeout=60
+        )
+        if code == 0 and owned.split():
+            # Of them, those that bind a directory of it; the others are the Host's own.
+            code, owned, stderr = await _docker(
+                "volume", "inspect", "--format", '{{.Name}} {{index .Options "device"}}',
+                *owned.split(), timeout=60,
+            )  # fmt: skip
+        if code != 0:
+            raise ProviderStartError(f"could not list the volumes of {self.owner}: {stderr}")
+        kept = [
+            name
+            for name, _, device in (line.partition(" ") for line in owned.splitlines())
+            if device.startswith(self.root)
+        ]
         if self._mounted is not False:
-            await self._helper_run(_UNMOUNT, self.root, timeout=300)
+            await self._run(_UNMOUNT, self.root, self.kind, *kept, timeout=UNMOUNT_SEC)
+        if kept:
+            return
         code, _, stderr = await _docker("volume", "rm", self.volume, timeout=300)
         if code != 0 and "no such volume" not in stderr.lower():
             raise ProviderStartError(f"could not remove {self.volume}: {stderr.strip()}")
+
+
+class FuseDisk(Disk):
+    """The disk of the Sandbox ``owner`` under a rootless daemon: the volume
+    ``orbit-disk-<owner>`` holds the directory ptq serves, ``src``, and its mount, ``mnt``, seen
+    in rootlesskit's namespaces, with gVisor's file stores and a container engine's storage;
+    once only volumes a snapshot keeps are left, ``mnt`` holds them alone, as plain
+    directories."""
+
+    kind = "fuse"
+
+    def __init__(self, owner: str, store: Store, command: tuple[str, ...], pid: int) -> None:
+        super().__init__(owner, store, "")
+        #: ptq's command, but its quota in MiB, source and mount point.
+        self.command = command
+        #: The daemon's process, in rootlesskit's user and mount namespaces.
+        self.pid = pid
+
+    def of(self, owner: str) -> FuseDisk:
+        return FuseDisk(owner, self.store, self.command, self.pid)
+
+    @property
+    def files(self) -> str:
+        """Where gVisor keeps the file stores of its overlays of the root and the volumes."""
+        return f"{self.mount}/files"
+
+    def reads(self, *directories: str) -> None:
+        """A FUSE disk's kept layers are plain directories, mounted where they are."""
+
+    async def _run(
+        self, script: str, *args: str, timeout: float = 600, scoped: bool = False
+    ) -> str:
+        """Run ``script`` as root in rootlesskit's user and mount namespaces, where the daemon
+        sees what it mounts; ``scoped``, in a scope of the user's systemd of its own, from
+        which its server can move into the Sandbox's cgroup, delegated to the user."""
+        argv = ["nsenter", "-U", "-m", "-t", str(self.pid), "--", "sh", "-c", script]
+        if scoped:
+            argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", *argv]
+        return self._ran(*await run(*argv, "sh", *args, timeout=timeout))
+
+    def _make(self) -> tuple[str, str]:
+        # A rootless daemon marks its layers' opaque directories in the user namespace
+        # (``user.overlay.opaque``), which a read-only mount of the image reads with
+        # ``userxattr``.
+        return " ".join(self.command), ",userxattr"
+
+    async def started(self, container: str) -> None:
+        """Move its server into ``container``'s cgroup, which is then charged with what the
+        server caches of the Sandbox's files and ends the server with the container."""
+        code, pid, stderr = await _docker(
+            "inspect", "--format", "{{.State.Pid}}", container, timeout=60
+        )
+        if code != 0:
+            raise ProviderStartError(f"could not inspect {container}: {stderr.strip()}")
+        try:
+            cgroup = Path(f"/proc/{pid.strip()}/cgroup").read_text().strip().rpartition(":")[2]
+            procs = Path(f"/sys/fs/cgroup{self._cgroup}/cgroup.procs").read_text().split()
+            for server in procs:
+                Path(f"/sys/fs/cgroup{cgroup}/cgroup.procs").write_text(server)
+        except OSError as error:
+            raise ProviderStartError(
+                f"could not move the FUSE server of {self.owner} into its cgroup: {error}"
+            ) from None

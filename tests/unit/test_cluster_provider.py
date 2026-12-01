@@ -1,6 +1,7 @@
 """The cluster Provider, on Slurm: an episode's job sized on the login node, and that job,
 inside it, as the one allocation of the episode's Sandboxes."""
 
+import asyncio
 import io
 import json
 import os
@@ -186,12 +187,11 @@ def test_a_job_is_sized_for_every_verifier_it_may_hold_in_turn():
     )
 
 
-def test_a_cluster_mounts_no_volumes_and_its_runtime_leaves_each_root_its_own_overlay():
-    """A volume would be a directory beside gVisor's overlay of the root, outside what holds
-    the Sandbox to its storage; the worker gives each node's root an overlay of its size, so
-    the runtime's registered --overlay2=none goes."""
+def test_a_cluster_mounts_volumes_and_its_runtime_leaves_each_root_its_own_overlay():
+    """Its volumes are on each node's disk, beside the root, which gVisor's own overlay holds
+    there, so the runtime's registered --overlay2=none goes."""
     config = SlurmProviderConfig(partitions=[dict(name="cpu", max_cpus=8, max_memory_mb=8192)])
-    assert not any(profile.volumes for profile in _profiles(config.partitions[0], config))
+    assert all(profile.volumes for profile in _profiles(config.partitions[0], config))
     for features in ((), ("raw_sockets",), ("nested_containers",)):
         _, args = _runtime(features)
         assert not [arg for arg in args if "overlay2" in arg], args
@@ -321,7 +321,16 @@ def _image(identity=PREPARED, ref="images/solver.tar.gz"):
     )
 
 
-def _saved(slurm, held, *, index="1", written=(), engines=()):
+#: A snapshot node's volumes: a candidate's stack of two layers over its image's, a VOLUME's
+#: of one, and an engine's storage, kept whole.
+VOLUMES = {
+    "/out": {"kind": "candidate", "layers": ["x.1.0.0", "x.0.0.0"], "fill": True},
+    "/srv/vol": {"kind": "volume", "layers": ["x.1.0.2"], "fill": False},
+    "/var/lib/docker": {"kind": "engine", "layers": ["x.1.0.1"], "fill": False},
+}
+
+
+def _saved(slurm, held, *, index="1", written=(), volumes=()):
     """A snapshot the job saved, which its stores hold."""
     snapshot = _Snapshot(
         index=index,
@@ -330,7 +339,7 @@ def _saved(slurm, held, *, index="1", written=(), engines=()):
         episode_id="e",
         roles=("solver",),
         reason="r",
-        engines=engines,
+        volumes=volumes,
         written=written,
     )
     handle = _handle(held.job, index)
@@ -354,37 +363,62 @@ async def test_a_snapshot_boots_in_the_job_from_its_store_while_it_has_room(monk
     slurm = in_job()
     held = chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1, held_by=slurm)
     handle, _ = _saved(slurm, held)
-    booted, index, resolved, seed, _ = await slurm._boot(
-        _snapshot_request(handle), (), MIN_LEFT_SEC
+    booted, index, resolved, seed, stacks = await slurm._boot(
+        _snapshot_request(handle), MIN_LEFT_SEC
     )
     assert (booted, index, resolved.observed_identity, seed) == (held, "1", SAVED, [SAVED])
+    # A snapshot that kept no volumes gives a Sandbox none of its own either.
+    assert stacks == [{}]
     # Beside what runs, nothing fits: a wait for room, never another allocation.
     with pytest.raises(ProviderCapacityError, match="other Sandboxes"):
-        await slurm._boot(_snapshot_request(handle), (), MIN_LEFT_SEC)
+        await slurm._boot(_snapshot_request(handle), MIN_LEFT_SEC)
     held.running.clear()
     # One the job never holds is refused.
     with pytest.raises(ProviderCapabilityError, match="too few"):
-        await slurm._boot(_snapshot_request(handle, resources=Resources(cpus=8)), (), 300)
+        await slurm._boot(_snapshot_request(handle, resources=Resources(cpus=8)), 300)
     with pytest.raises(ProviderCapabilityError, match="prepared solver image"):
         await slurm._boot(
             _snapshot_request(handle).model_copy(update={"prepared_image": _image(OTHER)}),
-            (),
             MIN_LEFT_SEC,
         )
     assert not held.running
 
 
 @pytest.mark.asyncio
-async def test_a_sandbox_that_views_a_snapshots_volumes_is_refused(monkeypatch):
-    """None are mounted, so there are none to view."""
+async def test_a_separate_verifier_views_a_snapshots_candidates_and_keeps_their_layers(
+    monkeypatch,
+):
+    """A Sandbox of another image mounts views of the snapshot's candidates over the
+    snapshot's image, never of its VOLUMEs or engine's storage, which are its own image's; the
+    layers it reads stay while it runs, however soon the snapshot goes, and go once it does."""
     slurm = in_job()
-    held = chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1, held_by=slurm)
-    handle, _ = _saved(slurm, held)
-    resources = Resources(cpus=2, memory_mb=4096, gpus=1, storage_mb=4096)
-    request = _snapshot_request(handle, resources=resources)
-    viewer = request.model_copy(update={"snapshot": None, "volumes_from": handle})
-    with pytest.raises(ProviderCapabilityError, match="no volumes"):
-        await slurm.create(viewer)
+    held = chain(cpus=4, memory_mb=2 * step_memory_mb(4096), gpus=2, held_by=slurm)
+    handle, _ = _saved(slurm, held, volumes=(VOLUMES,))
+    started, ran = [], []
+
+    async def start(chain, index, request, resolved, loaded, stacks, **given):
+        started.append((stacks, given["fills"]))
+        return SimpleNamespace()
+
+    async def control(job, *args, nodes, timeout=60):
+        ran.append((args, tuple(nodes)))
+
+    monkeypatch.setattr(slurm, "_start", start)
+    monkeypatch.setattr(Allocation, "control", control)
+    monkeypatch.setattr(Allocation, "end", lambda job, index: asyncio.sleep(0))
+    monkeypatch.setattr(images, "recorded", lambda config, image: {"user": "user"})
+    held.seeds = (OTHER,)
+    viewer = _snapshot_request(None, resources=Resources(cpus=2, memory_mb=4096, gpus=1))
+    await slurm.create(
+        viewer.model_copy(update={"prepared_image": _image(OTHER), "volumes_from": handle})
+    )
+    assert started == [([{"/out": VOLUMES["/out"]}], [SAVED.removeprefix("sha256:")])]
+    assert slurm.lowers["1"] == ({"x.1.0.0", "x.0.0.0"},)
+    await slurm.destroy_retained(handle)
+    assert ran == [(("rmi", "1"), ("n0",)), (("drop", "x.1.0.1", "x.1.0.2"), ("n0",))]
+    ran.clear()
+    await slurm.release(held, "1")
+    assert ran == [(("drop", "x.0.0.0", "x.1.0.0"), ("n0",))] and not slurm.lowers
 
 
 @pytest.mark.asyncio
@@ -402,16 +436,16 @@ async def test_a_snapshot_the_job_would_not_last_is_written_out_and_handed_off(m
         return saved.archives
 
     monkeypatch.setattr(slurm, "write_out", write_out)
-    booted, *_ = await slurm._boot(_snapshot_request(handle, duration_sec=500), (), 500)
+    booted, *_ = await slurm._boot(_snapshot_request(handle, duration_sec=500), 500)
     assert booted is held and not written
     held.running.clear()
     with pytest.raises(SandboxHandOff) as handed:
-        await slurm._boot(_snapshot_request(handle, duration_sec=900), (), 900)
+        await slurm._boot(_snapshot_request(handle, duration_sec=900), 900)
     assert handed.value.handle == handle and written == [snapshot]
     # It stays the job's, written out once, and nothing was reserved for it.
     assert slurm.snapshots[handle] is snapshot and not held.running and not held.closed
     with pytest.raises(SandboxHandOff):
-        await slurm._boot(_snapshot_request(handle, duration_sec=900), (), 900)
+        await slurm._boot(_snapshot_request(handle, duration_sec=900), 900)
     assert written == [snapshot]
 
 
@@ -516,7 +550,7 @@ def _written_out(tmp_path, name="orbit-old", index="2", **record):
             episode="e",
             roles=["solver"],
             reason="moved",
-            engines=[{"/var/lib/docker": "o.2.0"}],
+            volumes=[{"/var/lib/docker": {"kind": "engine", "layers": ["o.2.0"], "fill": False}}],
             written=[5],
             shared=None,
         )
@@ -529,9 +563,8 @@ def _written_out(tmp_path, name="orbit-old", index="2", **record):
 @pytest.mark.asyncio
 async def test_a_new_job_boots_from_a_snapshot_an_earlier_one_wrote_out(tmp_path, monkeypatch):
     """The episode's next job, a Provider of its own: its first Sandbox opens the job with
-    the snapshot's image and engine layers, which its stores then hold, and its engine gets a
-    copy of what the snapshot's kept; once the job runs, one is loaded into it, image and
-    layers alike."""
+    the snapshot's image and volume layers, which its stores then hold, and gets the
+    snapshot's stacks; once the job runs, one is loaded into it, image and layers alike."""
     monkeypatch.setenv("HOME", str(tmp_path))
     handle = _written_out(tmp_path)
     slurm = in_job()
@@ -542,19 +575,16 @@ async def test_a_new_job_boots_from_a_snapshot_an_earlier_one_wrote_out(tmp_path
         return chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1)
 
     monkeypatch.setattr(slurm, "_open", open_)
-    engines = ("/var/lib/docker", "/var/lib/containerd")
-    booted, _, resolved, loaded, specs = await slurm._boot(
-        _snapshot_request(handle), engines, MIN_LEFT_SEC
-    )
+    booted, _, resolved, loaded, stacks = await slurm._boot(_snapshot_request(handle), MIN_LEFT_SEC)
     layers = {"o.2.0": "snapshots/orbit-old-2.0.o.2.0.tar"}
     assert opened == [[dict(archive="snapshots/orbit-old-2.0.tar", image="a" * 64, layers=layers)]]
     assert booted is slurm.chain and loaded == [A] and resolved.observed_identity == A
-    assert specs == [[dict(path="/var/lib/docker", copy="o.2.0"), dict(path="/var/lib/containerd")]]
+    assert stacks == [{"/var/lib/docker": {"kind": "engine", "layers": ["o.2.0"], "fill": False}}]
     assert slurm.snapshots[handle].archives
     assert slurm._snapshot_state(handle) == (None, (5,))
     # Again: from the job's stores, with nothing loaded.
     booted.running.clear()
-    await slurm._boot(_snapshot_request(handle), (), MIN_LEFT_SEC)
+    await slurm._boot(_snapshot_request(handle), MIN_LEFT_SEC)
     assert len(opened) == 1
 
     # Into a job a Sandbox of the prepared image opened.
@@ -566,7 +596,7 @@ async def test_a_new_job_boots_from_a_snapshot_an_earlier_one_wrote_out(tmp_path
         ran.append((args, tuple(nodes)))
 
     monkeypatch.setattr(Allocation, "control", control)
-    booted, *_ = await other._boot(_snapshot_request(handle), (), MIN_LEFT_SEC)
+    booted, *_ = await other._boot(_snapshot_request(handle), MIN_LEFT_SEC)
     assert booted is held and handle in other.snapshots
     assert ran == [
         (
@@ -578,7 +608,7 @@ async def test_a_new_job_boots_from_a_snapshot_an_earlier_one_wrote_out(tmp_path
     held.running.clear()
     held.deadline = datetime.now(UTC) + timedelta(seconds=60)
     with pytest.raises(ProviderCapabilityError, match="deadline leaves"):
-        await other._boot(_snapshot_request(handle), (), MIN_LEFT_SEC)
+        await other._boot(_snapshot_request(handle), MIN_LEFT_SEC)
 
 
 def _held_from_record(slurm, handle):
@@ -588,17 +618,21 @@ def _held_from_record(slurm, handle):
 
 @pytest.mark.asyncio
 async def test_a_snapshot_is_destroyed_with_its_store_layers_and_files(tmp_path, monkeypatch):
-    """Its image untagged and its engine layers dropped from the job's stores, where no other
+    """Its image untagged and its volume layers dropped from the job's stores, where no other
     snapshot keeps them, and its files below the cache removed; a login node removes the
     files."""
     monkeypatch.setenv("HOME", str(tmp_path))
     slurm = in_job()
     held = chain(held_by=slurm)
-    handle, _ = _saved(slurm, held, engines=({"/var/lib/docker": "x.1.0"},))
-    _saved(slurm, held, index="2", engines=({"/var/lib/docker": "base"},))
+    handle, _ = _saved(slurm, held, volumes=(VOLUMES,))
+    # A later snapshot's view stacks the first one's candidate layer.
+    later = {
+        "/out": {"kind": "candidate", "layers": ["x.2.0.0", "x.1.0.0", "x.0.0.0"], "fill": True}
+    }
+    _saved(slurm, held, index="2", volumes=(later,))
     files = tmp_path / CACHE / "snapshots"
     files.mkdir(parents=True)
-    for name in ("0.tar", "json", "0.x.1.0.tar"):
+    for name in ("0.tar", "json", "0.x.1.0.1.tar"):
         (files / f"{held.job.name}-1.{name}").write_text("")
     (files / f"{held.job.name}-10.json").write_text("{}")
     ran = []
@@ -608,7 +642,7 @@ async def test_a_snapshot_is_destroyed_with_its_store_layers_and_files(tmp_path,
 
     monkeypatch.setattr(Allocation, "control", control)
     await slurm.destroy_retained(handle)
-    assert ran == [(("rmi", "1"), ("n0",)), (("drop", "x.1.0"), ("n0",))]
+    assert ran == [(("rmi", "1"), ("n0",)), (("drop", "x.1.0.1", "x.1.0.2"), ("n0",))]
     assert [path.name for path in files.iterdir()] == [f"{held.job.name}-10.json"]
     assert handle not in slurm.snapshots
     # One an earlier job wrote out is no tag of this job's.
@@ -1048,7 +1082,10 @@ def _group_snapshot(slurm, held):
         episode_id="e",
         roles=("solver",),
         reason="r",
-        engines=({"/var/lib/docker": "x.1.0.0"}, {"/var/lib/docker": "x.1.1.0"}),
+        volumes=tuple(
+            {"/var/lib/docker": {"kind": "engine", "layers": [f"x.1.{rank}.0"], "fill": False}}
+            for rank in range(2)
+        ),
         written=(5 << 20, 7 << 20),
     )
     handle = _handle(held.job, "1")
@@ -1060,16 +1097,16 @@ def _group_snapshot(slurm, held):
 async def test_each_node_of_a_sandbox_boots_from_the_same_node_of_its_snapshot(
     tmp_path, monkeypatch
 ):
-    """Each node's root is what its storage_mb leaves beside what the snapshot holds on
-    that node."""
+    """Each node's disk is for what its storage_mb leaves beside what the snapshot holds on
+    that node, with that node's volumes."""
     monkeypatch.setenv("HOME", str(tmp_path))
     slurm = in_job(max_nodes=2)
     held = chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1, nodes=2, held_by=slurm)
-    handle, _ = _group_snapshot(slurm, held)
+    handle, snapshot = _group_snapshot(slurm, held)
     started = []
 
-    async def start(chain, index, request, resolved, loaded, engines, **given):
-        started.append((chain, loaded, resolved.observed_identity, engines, given["written"]))
+    async def start(chain, index, request, resolved, loaded, stacks, **given):
+        started.append((chain, loaded, resolved.observed_identity, stacks, given["written"]))
         return SimpleNamespace()
 
     monkeypatch.setattr(slurm, "_start", start)
@@ -1080,27 +1117,20 @@ async def test_each_node_of_a_sandbox_boots_from_the_same_node_of_its_snapshot(
         ),
     )
     await slurm.create(group)
-    # Node k's engine gets a copy of what node k kept; the paths it kept none at, its own.
-    copied = [
-        [dict(path="/var/lib/docker", copy=f"x.1.{rank}.0")]
-        + [dict(path=path) for path in gvisor.ENGINE_STORAGE[1:]]
-        for rank in range(2)
-    ]
-    assert started == [(held, [A, B], A, copied, (5 << 20, 7 << 20))]
+    # Node k gets what node k kept.
+    assert started == [(held, [A, B], A, list(snapshot.volumes), (5 << 20, 7 << 20))]
     held.running.clear()
     # A snapshot verifier of one node boots from node 0 alone.
-    _, _, _, loaded, specs = await slurm._boot(
-        _snapshot_request(handle, resources=Resources(cpus=2, memory_mb=4096)), (), MIN_LEFT_SEC
+    one = Resources(cpus=2, memory_mb=4096)
+    _, _, _, loaded, stacks = await slurm._boot(
+        _snapshot_request(handle, resources=one), MIN_LEFT_SEC
     )
-    assert loaded == [A] and specs == [[]]
+    assert loaded == [A] and stacks == [snapshot.volumes[0]]
     held.running.clear()
     # It never spans nodes the snapshot does not keep.
+    three = Resources(cpus=1, memory_mb=512, nodes=3)
     with pytest.raises(ProviderCapabilityError, match="keeps 2 node"):
-        await slurm._boot(
-            _snapshot_request(handle, resources=Resources(cpus=1, memory_mb=512, nodes=3)),
-            (),
-            MIN_LEFT_SEC,
-        )
+        await slurm._boot(_snapshot_request(handle, resources=three), MIN_LEFT_SEC)
 
 
 @pytest.mark.asyncio
@@ -1125,7 +1155,7 @@ async def test_each_node_writes_its_own_part_of_a_snapshot_out(tmp_path, monkeyp
     ]
     record = json.loads((tmp_path / CACHE / "snapshots" / f"{name}-1.json").read_text())
     assert record["images"] == [A, B] and record["written"] == [5 << 20, 7 << 20]
-    assert record["engines"] == [{"/var/lib/docker": "x.1.0.0"}, {"/var/lib/docker": "x.1.1.0"}]
+    assert record["volumes"] == list(snapshot.volumes)
     assert snapshot.archives == archives
 
 
@@ -1159,7 +1189,13 @@ def _save(monkeypatch, tmp_path, *, stops=(0,), keep=None):
 
     def namespaced(command, mode, *args):
         ran.append(mode)
-        assert args == (str(tmp_path), "sandbox-1-saved", "/runsc", "/state", "sha256:abc")
+        if mode == "handover":
+            given = json.loads(args[1])
+            assert args[0] == str(tmp_path) and given["id"] == "1.0" and given["max_layers"] == 200
+            return json.dumps({"/out": {"kind": "candidate", "layers": ["x", "o"], "fill": True}})
+        # Each overlaid volume's upper layer, written out with the root's, into a layer.
+        exports = json.dumps([["/out", worker.layer_id("1.0", 0)]])
+        assert args == (str(tmp_path), "sandbox-1-saved", "/runsc", "/state", "sha256:abc", exports)
         if keep is not None:
             raise keep
 
@@ -1180,7 +1216,11 @@ def _save(monkeypatch, tmp_path, *, stops=(0,), keep=None):
         worker.save(
             ["podman"], stored, "sandbox-1", own, ["--env=A=1"], "image", max_layers=200,
             python="/opt/orbit-python/bin/python3", end_processes=gvisor.END_PROCESSES,
-            engines=[dict(path="/var/lib/docker", layer="x.1.0")],
+            disk="1.0",
+            mounts=[
+                dict(path="/out", number=0, kind="candidate", layers=["o"], fill=True),
+                dict(path="/var/lib/docker", number=1, kind="engine"),
+            ],
         )  # fmt: skip
     except Exception as error:
         raised = error
@@ -1195,14 +1235,15 @@ def test_a_save_applies_gvisors_overlay_to_a_container_of_its_image_and_commits_
 ):
     """Its processes but the first end as a machine's do as it shuts down; what the Sandbox
     wrote is in gVisor's overlay alone: paused, it is applied to a container of the image it
-    booted from that never runs, which is committed once the Sandbox is stopped and gone; the
-    container goes whatever happens."""
+    booted from that never runs, which is committed once the Sandbox is stopped and gone and
+    its volumes' layers are the store's; the container goes whatever happens."""
     ran, saved, raised = _save(monkeypatch, tmp_path)
     assert ran == [
         "create", "inspect", "inspect", "kill", "exec", "pause", "keep", "unpause", "stop", "rm",
-        "commit", "rm",
+        "handover", "commit", "rm",
     ]  # fmt: skip
-    assert saved == {"image": "abc", "layers": 1, "engines": {"/var/lib/docker": "x.1.0"}}
+    volumes = {"/out": {"kind": "candidate", "layers": ["x", "o"], "fill": True}}
+    assert saved == {"image": "abc", "layers": 1, "volumes": volumes}
     assert raised is None
     # Unpaused and its container gone, a save that could not apply the overlay records none.
     ran, saved, raised = _save(monkeypatch, tmp_path, keep=RuntimeError("no disk"))
@@ -1295,38 +1336,177 @@ def test_an_archive_reaches_nothing_past_the_root_it_is_applied_to(tmp_path, ent
     assert sorted(os.listdir(tmp_path)) == ["root"]
 
 
-def test_a_container_engine_gets_a_volume_of_its_own_or_a_copy_of_its_snapshots(
+def _lay(monkeypatch, tmp_path, *, stacks=None, free=1 << 50, fill=None):
+    """Lay a node's disk with Podman, du, mount and ptq faked, in a store whose image holds
+    ``/out``, ``/srv/vol``, its VOLUME, and a link at ``/link``: what was run, ptq's command
+    line, and the result."""
+    store, image = tmp_path / "store", tmp_path / "image"
+    for path in ("out", "srv/vol"):
+        (image / path).mkdir(parents=True)
+    (image / "link").symlink_to("out")
+    (store / worker.LAYERS / "x.1.0.1").mkdir(parents=True)
+    ran, servers = [], []
+
+    def output(*argv):
+        if argv[:2] == ("du", "-s"):
+            return "5\t" + argv[-1]
+        if "{{json .Config.Volumes}}" in argv:
+            return '{"/srv/vol": {}}'
+        if "mount" in argv:
+            return str(image) if argv[-1] == "i" else str(tmp_path / "saved")
+        return ""
+
+    def popen(argv, **_):
+        servers.append(argv)
+        return SimpleNamespace(pid=99, poll=lambda: None)
+
+    monkeypatch.setattr(worker, "output", output)
+    monkeypatch.setattr(worker.subprocess, "Popen", popen)
+    monkeypatch.setattr(worker.subprocess, "run", lambda argv, **_: ran.append(list(argv)))
+    monkeypatch.setattr(worker.os.path, "ismount", lambda path: True)
+    monkeypatch.setattr(worker.shutil, "disk_usage", lambda path: SimpleNamespace(free=free))
+    request = dict(
+        id="1.0", image="i", fill=fill, ptq="/gvisor/ptq", disk_mb=1000, share=32,
+        reserve_mb=10240, full="{path} has {free_mb} MB", volumes=["/out", "/link", "/none"],
+        engines=["/var/lib/docker"], stacks=stacks,
+    )  # fmt: skip
+    return ran, servers, worker.lay_disk(str(store), request)
+
+
+def test_gvisor_overlays_each_volume_over_what_its_image_holds_but_an_engines(
     monkeypatch, tmp_path
 ):
-    """Beside the root: a Podman volume where the Sandbox starts afresh, a copy of the layer
-    its snapshot kept where it boots from one; each linked below the store by its layer."""
-    monkeypatch.chdir(tmp_path)
-    ran, namespaced = [], []
-    monkeypatch.setattr(worker.subprocess, "run", lambda argv, **_: ran.append(argv[-3:]))
-    monkeypatch.setattr(
-        worker, "in_namespace", lambda command, mode, *args: namespaced.append((mode, *args))
-    )
+    """Each candidate that is a directory in the image, no link on its way, and each VOLUME
+    is a bind of what the image holds there, which gVisor overlays; an engine's storage is a
+    directory of the disk, filled from the image where it holds the path. The disk is sized
+    once for its room and what it copies on, with a 32nd more for metadata."""
+    ran, servers, laid = _lay(monkeypatch, tmp_path)
+    disk = tmp_path / "store" / worker.DISKS / "1.0"
+    image = tmp_path / "image"
+    assert [(m["path"], m["kind"], m["source"], m.get("fill")) for m in laid["mounts"]] == [
+        ("/out", "candidate", f"{disk}/0", True),
+        ("/srv/vol", "volume", f"{disk}/1", True),
+        ("/var/lib/docker", "engine", f"{disk}/mnt/volumes/2", None),
+    ]
+    assert ["mount", "--bind", f"{image}/out", f"{disk}/0"] in ran
+    assert ["mount", "--bind", f"{image}/srv/vol", f"{disk}/1"] in ran
+    # The engine path is not in the image: nothing to copy, nothing to size the disk for.
+    assert not [argv for argv in ran if argv[:2] == ["sh", "-c"]]
+    assert servers == [
+        ["/gvisor/ptq", *worker.PTQ, "--quota-mb", "1000", f"{disk}/src", f"{disk}/mnt"]
+    ]
+    # The image is unmounted once its directories are bound.
+    assert ran[-1][-3:] == ["image", "unmount", "i"]
+    assert laid["server"] == 99
+
+
+def test_a_snapshots_volumes_are_read_only_overlays_of_its_layers_under_gvisors(
+    monkeypatch, tmp_path
+):
+    """A candidate's stack is a read-only overlay of its layers over what the snapshot's image
+    holds at its path, which gVisor overlays; one layer alone is bound; an engine's storage is
+    a copy of its layer on the disk; a VOLUME the snapshot kept none of is fresh."""
+    stacks = {
+        "/out": {"kind": "candidate", "layers": ["x.1.0.0", "x.0.0.0"], "fill": True},
+        "/srv/vol": {"kind": "volume", "layers": ["x.1.0.2"], "fill": False},
+        "/var/lib/docker": {"kind": "engine", "layers": ["x.1.0.1"], "fill": False},
+        "/gone": {"kind": "engine", "layers": ["x.1.0.1"], "fill": False},
+    }
+    ran, _, laid = _lay(monkeypatch, tmp_path, stacks=stacks, fill="s")
     store = tmp_path / "store"
-    store.mkdir()
-    args, mounts = worker.engine_storage(
-        ["podman"],
-        str(store),
-        "1.0",
-        [dict(path="/var/lib/docker", copy="old.1.0.0"), dict(path="/var/lib/containerd")],
-    )
+    disk = store / worker.DISKS / "1.0"
+    assert [(m["path"], m["kind"], m["source"]) for m in laid["mounts"]] == [
+        ("/out", "candidate", f"{disk}/0"),
+        ("/srv/vol", "volume", f"{disk}/1"),
+        ("/var/lib/docker", "engine", f"{disk}/mnt/volumes/2"),
+    ]
+    assert [
+        "mount", "-t", "overlay", "overlay", "-o",
+        f"ro,userxattr,lowerdir=x.1.0.0:x.0.0.0:{tmp_path}/saved/out", f"{disk}/0",
+    ] in ran  # fmt: skip
+    assert ["mount", "--bind", f"{store}/{worker.LAYERS}/x.1.0.2", f"{disk}/1"] in ran
+    copies = [argv[-2:] for argv in ran if argv[:2] == ["sh", "-c"]]
+    assert copies == [[f"{store}/{worker.LAYERS}/x.1.0.1", f"{disk}/mnt/volumes/2"]]
+
+
+def test_a_host_short_of_its_reserve_starts_no_disk(monkeypatch, tmp_path):
+    with pytest.raises(RuntimeError, match=r"store has 9 MB"):
+        _lay(monkeypatch, tmp_path, free=9 << 20)
+    assert not (tmp_path / "store" / worker.DISKS).exists()
+
+
+def test_a_save_stacks_each_volumes_new_layer_and_moves_an_engines(monkeypatch, tmp_path):
+    """An overlaid volume's upper layer, written out as it was saved, goes on its stack, or,
+    where the stack would pass the limit, what the volume held is copied into one layer; an
+    engine's storage is moved into the store, uncopied."""
+    monkeypatch.chdir(tmp_path)
+    store = tmp_path / "store"
+    disk = store / worker.DISKS / "1.0"
     prefix = tmp_path.name.removeprefix("orbit-")[:6]
-    first, second = f"{prefix}.1.0.0", f"{prefix}.1.0.1"
-    assert args == [
-        f"--volume={store / worker.LAYERS / first}:/var/lib/docker",
-        f"--volume=orbit-{second}:/var/lib/containerd",
+    layer = [f"{prefix}.1.0.{number}" for number in range(3)]
+    (disk / "src" / "volumes" / "2").mkdir(parents=True)
+    (disk / "src" / "volumes" / "2" / "f").write_text("engine")
+    for each in layer[:2]:
+        (store / worker.LAYERS / each).mkdir(parents=True)
+    ran = []
+    monkeypatch.setattr(worker.subprocess, "run", lambda argv, **_: ran.append(list(argv)))
+    monkeypatch.setattr(worker, "output", lambda *argv: "/image")
+    mounts = [
+        dict(path="/out", number=0, kind="candidate", layers=["o"], fill=True, image="i"),
+        dict(path="/deep", number=1, kind="volume", layers=["p", "q"], fill=True, image="i"),
+        dict(path="/var/lib/docker", number=2, kind="engine"),
     ]
-    assert mounts == [
-        dict(path="/var/lib/docker", layer=first),
-        dict(path="/var/lib/containerd", layer=second),
-    ]
-    assert ran == [["volume", "create", f"orbit-{second}"]]
-    assert namespaced == [("layers", str(store), json.dumps([["copy", "old.1.0.0", first]]))]
-    assert os.readlink(store / worker.LINKS / second) == f"../volumes/orbit-{second}/_data"
+    stacks = worker.hand_over(str(store), dict(id="1.0", mounts=mounts, max_layers=3))
+    assert stacks == {
+        "/out": {"kind": "candidate", "layers": [layer[0], "o"], "fill": True},
+        "/deep": {"kind": "volume", "layers": [layer[1]], "fill": False},
+        "/var/lib/docker": {"kind": "engine", "layers": [layer[2]], "fill": False},
+    }
+    assert (store / worker.LAYERS / layer[2] / "f").read_text() == "engine"
+    lowers = f"ro,userxattr,lowerdir={layer[1]}.top:p:q:/image/deep"
+    assert ["mount", "-t", "overlay", "overlay", "-o", lowers, f"{disk}/1.seen"] in ran
+    assert ["sh", "-c", worker.COPY, "sh", f"{disk}/1.seen", f"{store}/v/{layer[1]}"] in ran
+
+
+def test_gvisors_archive_of_a_volumes_upper_is_kept_as_an_overlays_layer(tmp_path):
+    """Kept as a layer, a whiteout is a device 0, 0 and an opaque directory is marked for an
+    overlay of the account's (``user.overlay.opaque``)."""
+    layer = tmp_path / "layer"
+    layer.mkdir()
+    opaque = {"SCHILY.xattr.trusted.overlay.opaque": "y"}
+    worker.apply_upper(
+        _upper(
+            ("./", tarfile.DIRTYPE, b"", dict(mode=0o711)),
+            ("./gone", tarfile.CHRTYPE, b"", dict(devmajor=0, devminor=0, mode=0)),
+            ("./also", tarfile.LNKTYPE, b"", dict(linkname="./gone")),
+            ("./d/", tarfile.DIRTYPE, b"", dict(mode=0o750, pax_headers=opaque)),
+            ("./d/new", tarfile.REGTYPE, b"new", {}),
+        ),
+        str(layer),
+        layer=True,
+    )
+    # The volume's root keeps its mode, which the layer gives a view of it.
+    assert stat.S_IMODE(layer.stat().st_mode) == 0o711
+    for name in ("gone", "also"):
+        found = os.lstat(layer / name)
+        assert stat.S_ISCHR(found.st_mode) and found.st_rdev == 0
+    assert os.getxattr(layer / "d", "user.overlay.opaque") == b"y"
+    assert (layer / "d" / "new").read_text() == "new"
+
+
+def test_a_node_whose_store_has_no_block_map_sets_up_nothing(monkeypatch, tmp_path):
+    """tmpfs answers no FIEMAP, without which each Sandbox's ptq could lose what gVisor
+    reserved: the job's setup stops on that node, naming the setting that moves the store."""
+    import errno
+
+    def refusing(fd, request, argument):
+        assert request == worker.FIEMAP
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr(worker.fcntl, "ioctl", refusing)
+    with pytest.raises(RuntimeError, match=r"without a block map .*move it with node_local_dir"):
+        worker.store({"node_local_dir": str(tmp_path)})
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_a_router_derives_its_wireguard_public_key_as_x25519_does():
@@ -1484,7 +1664,7 @@ async def test_a_snapshot_record_of_another_form_is_left_out_of_the_listing(tmp_
     )
     assert await provider().list_retained() == []
     with pytest.raises(ProviderCapabilityError, match="records snapshots otherwise"):
-        await in_job()._boot(_snapshot_request("slurm:orbit-old/1"), (), MIN_LEFT_SEC)
+        await in_job()._boot(_snapshot_request("slurm:orbit-old/1"), MIN_LEFT_SEC)
 
 
 _AS_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the modes these check")
@@ -1656,6 +1836,8 @@ def test_a_node_keeps_its_stores_where_the_configuration_names_expanded_there(
     monkeypatch.setenv("SLURM_JOB_ID", "7")
     monkeypatch.setenv("PLACE", str(tmp_path / "local"))
     monkeypatch.setattr(worker.signal, "signal", lambda *_: None)
+    # The test runner's temporary directory may be tmpfs, which has no block map.
+    monkeypatch.setattr(worker, "check_block_map", lambda path: None)
     directory, _, scratch = worker.store({"node_local_dir": "$PLACE/stores"})
     assert scratch == tmp_path / "local/stores" and Path(directory).parent == scratch
     assert (Path(directory) / worker.OWNER).read_text() == "7"

@@ -609,8 +609,9 @@ class ProviderConformance:
             assert int(free.stdout) >= resources.storage_mb, f"{free.stdout} MiB free"
             own = int(free.stdout) <= allotted + 1
             if own:
-                # What the guest writes after it is ready takes from the 64 MiB, not from more.
-                assert resources.storage_mb + 62 <= allotted <= resources.storage_mb + 66, allotted
+                # What the guest writes after it is ready takes from the 64 MiB, not from more;
+                # a window of one of gVisor's 4 MiB reservation blocks.
+                assert resources.storage_mb + 60 <= allotted <= resources.storage_mb + 68, allotted
             size = int(free.stdout) + 64 if own else allotted + 256
             try:
                 result = await sandbox.exec(
@@ -630,9 +631,14 @@ class ProviderConformance:
                 assert int(count) >= resources.storage_mb - 128, f"full at {count} MiB"
                 assert (await sandbox.exec(["true"])).ok
                 assert (await sandbox.exec(["rm", "-f", fill])).ok
-                again = await sandbox.exec(
-                    ["python3", "-c", _FREE, sandbox.agent_home], identity=Identity.AGENT
-                )
+                # gVisor gives a deleted file's blocks back a moment later, as a disk may.
+                for _ in range(20):
+                    again = await sandbox.exec(
+                        ["python3", "-c", _FREE, sandbox.agent_home], identity=Identity.AGENT
+                    )
+                    if again.ok and int(again.stdout) >= resources.storage_mb:
+                        break
+                    await asyncio.sleep(0.5)
                 assert again.ok and int(again.stdout) >= resources.storage_mb, again.stdout
                 return
             loop = asyncio.get_running_loop()

@@ -5,6 +5,7 @@ handle whatever became of its container; and a measured Sandbox booted from a sn
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,7 +14,7 @@ from tests.unit.test_docker_gpu import DIGEST, Daemon, _nothing, _ran, _request,
 
 from orbit.core.errors import ProviderStartError
 from orbit.core.taskspec import Resources
-from orbit.run.providers.docker import disk, storage
+from orbit.run.providers.docker import disk, rootless, storage
 from orbit.run.providers.docker.provider import (
     PREPARED_LABEL,
     WRITTEN_LABEL,
@@ -22,6 +23,9 @@ from orbit.run.providers.docker.provider import (
 )
 
 pytestmark = pytest.mark.unit
+
+#: The Provider's own ``_store``, which the suite's fixture stands in for.
+_STORE = DockerProvider._store
 
 STORE = disk.Store(root="/var/lib/docker", layers="/var/lib/docker")
 LAYER = "/var/lib/docker/overlay2/l1"
@@ -60,7 +64,7 @@ class Disks:
                 return 1, "", self.failure
             base = int(args[args.index("-c") + 4])
             self.size, self.avail = base, base - 100
-            return 0, f"{self.size} {self.avail}\n", ""
+            return 0, f"{self.size} {self.avail} cgroup=/\n", ""
         return 0, "", ""
 
 
@@ -190,6 +194,41 @@ async def test_a_disk_whose_container_is_gone_is_removed_by_its_handle(
 
 
 @pytest.mark.asyncio
+async def test_any_leaf_of_a_rootless_daemon_removes_a_gvisor_sandboxs_disk_by_its_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``orbit sandbox destroy`` names a runc leaf, to whose Sandboxes a rootless daemon gives no
+    disk: it still removes the disk a held gVisor Sandbox's container left."""
+    scripted = Disks()
+    scripted.volumes.add("orbit-disk-e7-abc123")
+    removed: list[str] = []
+
+    async def gone(*argv: str, **_: object) -> tuple[int, str, str]:
+        if argv[0] == "inspect":
+            return 1, "", "Error: No such object: orbit-e7-abc123"
+        if argv[:2] == ("volume", "inspect"):
+            return 0, argv[-1] + "\n", ""
+        if argv[:2] == ("info", "--format"):
+            return 0, json.dumps({"runsc": {"path": "/opt/gvisor/runsc"}}), ""
+        return 0, "unix:///run/user/1000/docker.sock\n", ""  # docker context inspect
+
+    async def found(_helper: str, *, rootless: bool = False) -> disk.Store:
+        assert rootless
+        return disk.Store(root="/home/u/docker")
+
+    async def remove(self: disk.FuseDisk) -> None:
+        removed.append(self.volume)
+
+    monkeypatch.setattr("orbit.run.providers.docker.provider._docker", gone)
+    monkeypatch.setattr(disk, "_docker", scripted)
+    monkeypatch.setattr(disk, "store", found)
+    monkeypatch.setattr(rootless, "answering", lambda _endpoint: 4242)
+    monkeypatch.setattr(disk.FuseDisk, "remove", remove)
+    await DockerProvider().destroy_retained("docker:orbit-e7-abc123")
+    assert removed == ["orbit-disk-e7-abc123"]
+
+
+@pytest.mark.asyncio
 async def test_a_measured_sandbox_from_a_snapshot_is_held_to_its_tasks_storage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -221,3 +260,32 @@ async def test_a_measured_sandbox_from_a_snapshot_is_held_to_its_tasks_storage(
         assert (sandbox._storage.limit_mb, sandbox._storage.base) == (1024, 300 << 20)
     finally:
         await sandbox.destroy()
+
+
+@pytest.mark.asyncio
+async def test_a_rootless_gvisor_leaf_refuses_volumes_on_a_filesystem_without_a_block_map(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once, as it finds where the daemon keeps its layers: ptq serves the disks' files from
+    the daemon's volumes, which must map their blocks."""
+    probed: list[tuple[Path, str]] = []
+
+    async def found(_helper: str, *, rootless: bool = False) -> disk.Store:
+        assert rootless
+        return disk.Store(root="/run/user/1000/docker")
+
+    async def unprivileged(_provider: DockerProvider) -> bool:
+        return True
+
+    def probe(path: Path, setting: str) -> None:
+        probed.append((path, setting))
+        raise ProviderStartError("no block map")
+
+    monkeypatch.setattr(disk, "store", found)
+    monkeypatch.setattr(DockerProvider, "_rootless", unprivileged)
+    monkeypatch.setattr("orbit.run.providers.docker.provider.check_block_map", probe)
+    monkeypatch.setattr(DockerProvider, "_store", _STORE)
+    provider = DockerProvider(runtime="gvisor")
+    with pytest.raises(ProviderStartError, match="no block map"):
+        await provider._store()
+    assert probed == [(Path("/run/user/1000/docker/volumes"), "the rootless daemon's data-root")]

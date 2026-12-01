@@ -173,12 +173,12 @@ check, which goes over plain HTTP the proxy does not carry, unless it runs with
 
 | Provider | How a snapshot is saved, booted and destroyed |
 |---|---|
-| Docker | `docker stop`, then `docker commit` to `orbit-snapshot:<sandbox id>`. The image keeps the container's command and labels, with `orbit.retention=snapshot`, `orbit.prepared` naming the prepared image, and no GPU label. A container boots from its image ID; `docker rmi` destroys it and fails while a container still uses it. A rootless daemon's `docker:gvisor` Sandbox keeps its files in gVisor's own overlay, which its snapshot exports into a volume of its own and a Sandbox booted from it restores ([Docker writable storage](#docker-writable-storage)) |
+| Docker | `docker stop`, then `docker commit` to `orbit-snapshot:<sandbox id>`. The image keeps the container's command and labels, with `orbit.retention=snapshot`, `orbit.prepared` naming the prepared image, and no GPU label. A container boots from its image ID; `docker rmi` destroys it and fails while a container still uses it. A rootless daemon's `docker:gvisor` Sandbox keeps its files in gVisor's own overlays: paused, its snapshot exports the root's upper layer into the writable layer of a never-started container of its image, which is committed, and each volume's as a volume layer of its own ([Docker writable storage](#docker-writable-storage)) |
 | QEMU | The guest shuts down: Windows with `shutdown.exe /s`, Linux with `sync` and then `systemctl poweroff`, since its own power-off leaves files written just before it empty. The overlay itself becomes `qemu-snapshots/<sandbox id>/disk.qcow2` in the Orbit cache, a [layer](#disk-layers) on the disk it booted from, beside `snapshot.json` with its episode, role, OS and prepared image; nothing is copied. When a guest booted from a snapshot is saved as one, its overlay first takes in that snapshot's clusters (`qemu-img rebase` onto the snapshot's parent, which reads only what the snapshot holds), so a snapshot never sits on another one. A VM boots from it through a fresh overlay, once the disk below it is the one it was taken on. It needs every disk below it, so snapshots are destroyed before `vm-builds` is cleared. Destroying it fails while a runner mounts it |
 | GCE | The guest shuts down from inside, as on QEMU, and once GCE shows the instance `TERMINATED` its boot disk is kept, labelled `orbit-run-retention=snapshot`, and the instance deleted. `snapshots/<zone>/<disk>.json` under `gce/` in the Orbit cache records the disk with its episode, role, OS, prepared image, volumes and what it holds over the image (`written_mb`); the handle is `gce:snapshot:<zone>/<disk>`. A VM boots from a clone of the disk made in the disk's zone, which it tries first; GCE makes one clone of a disk, or of any clone of it, every 30 s, so VMs booted from it at once take turns; in another zone, from a standard snapshot of the disk, `<disk>-portable`, made the first time one is needed. Destroying it deletes that snapshot and the disk, and fails while an instance uses the disk |
 | Firecracker | The Provider has the guest's init (PID 1) stop every process and unmount the writable disk, so the disk needs no journal replay, and waits for the runner to exit. The writable disk then becomes one more read-only layer: `firecracker-snapshots/<sandbox id>/` in the Orbit cache holds the root disk, any layers under it and a sparse copy of the new one, hard-linked where the filesystem allows, so it outlives the disk cache without copying it, beside `snapshot.json` with its episode, role, OS, prepared image and digest. A microVM boots from it with the layers stacked under a fresh writable disk, eight at most, since Firecracker's devices are few. Destroying it fails while a runner mounts it |
 | Daytona | None: snapshots count against an organization quota shared with other tools, so its profile saves none |
-| Slurm | Paused, gVisor writes out the upper layer of its root's overlay (`runsc tar rootfs-upper`), which is applied as it streams to a container of the image the Sandbox booted from that never runs; once the Sandbox is stopped and removed, that container is committed to `localhost/orbit-snapshot:<index>` in the store of the job the episode runs in, on its node, which keeps the snapshot for the episode ([Slurm writable storage](#slurm-writable-storage)); a Sandbox booted from it starts in a step of the job, from the node's store, so nothing is copied. A solver the job would not last is booted from it by the episode's next job, which loads the snapshot written out with `podman save` to `snapshots` in the cache; a snapshot the Run keeps is written there as it is saved, since the job's stores end with the episode. Destroying it removes the image, then the file, and fails while a Sandbox still runs on it ([Clusters](#clusters)) |
+| Slurm | Paused, gVisor writes out the upper layer of each of its overlays (`runsc tar rootfs-upper`): the root's is applied as it streams to a container of the image the Sandbox booted from that never runs, and each volume's (`--mount PATH`) becomes a layer of the node's store over the layers below it; once the Sandbox is stopped and removed, that container is committed to `localhost/orbit-snapshot:<index>` in the store of the job the episode runs in, on its node, which keeps the snapshot for the episode ([Slurm writable storage](#slurm-writable-storage)); a Sandbox booted from it starts in a step of the job, from the node's store, so nothing is copied but a container engine's storage. A solver the job would not last is booted from it by the episode's next job, which loads the snapshot written out with `podman save`, and its volume layers' tars, to `snapshots` in the cache; a snapshot the Run keeps is written there as it is saved, since the job's stores end with the episode. Destroying it removes the image, then the file, and fails while a Sandbox still runs on it ([Clusters](#clusters)) |
 | Orchard | The guest shuts down from inside, as for a framed or `build.sh` image; `tart clone` then keeps the stopped VM's disk as the local image `orbit-snapshot-<id>`, which copies no data on APFS. A VM boots from its clone at the desktop's resolution, made on first use as for a framed image. Destroying it deletes those clones and then the image, and fails while a VM booted from it remains, since driving that VM again after a crash reads the snapshot's record |
 | Fleet | The Node's Provider saves it on that Node, as in its row, and Sandboxes that boot from it are placed there, on the leaf that saved it ([Placement](../../../../../../docs/specs/fleet.md#placement)). The Fleet's handle for it is `fleet:snapshot:<sandbox>`; destroying it has the Node's Provider destroy it at the Node's next heartbeat |
 
@@ -187,25 +187,25 @@ How each counts what a snapshot holds against the `storage_mb` of a Sandbox boot
 
 | Provider | What the snapshot holds, and how it counts |
 |---|---|
-| Docker | A commit labels the image `orbit.written` with what the Sandbox holds over the Task's image, plus what the snapshot it booted from held: what its disk holds over what it held once laid, what its [meter](#docker-writable-storage) counts on a rootless daemon, or what the files of gVisor's exported overlay take. A Sandbox booted from it has room for `storage_mb` less that. Each commit stacks one more layer, and Docker's layer store chains 125 at most under any graph driver: a commit that a Sandbox booted from it would stack past that is flattened instead, the stopped container exported and imported as one layer with its configuration (environment, command, account, directory, ports, volumes, labels, stop signal and health check), so a chain saves any number in a row |
+| Docker | A commit labels the image `orbit.written` with what the Sandbox holds over the Task's image, plus what the snapshot it booted from held: what its disk holds over what it held once laid, or, for `docker:runc` on a rootless daemon, what its [meter](#docker-writable-storage) counts. A Sandbox booted from it has room for `storage_mb` less that. Each commit stacks one more layer, and Docker's layer store chains 125 at most under any graph driver: a commit that a Sandbox booted from it would stack past that is flattened instead, the stopped container exported and imported as one layer with its configuration (environment, command, account, directory, ports, volumes, labels, stop signal and health check), so a chain saves any number in a row |
 | QEMU | `snapshot.json` records `written_mb`, what the root held before shutdown over what it held once ready, plus what the snapshot it booted from held; a VM booted from it has room for `storage_mb` less that, none where that fills it |
 | GCE | Its record keeps `written_mb`, counted as QEMU's, and a VM booted from a copy of its disk counts it alike |
 | Firecracker | `snapshot.json` records `written_mb`, the writable disk's use as the guest's `df /` showed it before shutdown plus what the snapshot it booted from held; a microVM booted from it has room for `storage_mb` less that, none where that fills it. Each save stacks one more layer, of eight at most, so the profile saves eight in a row (`max_saves`), and a Sandbox whose snapshot's layers and [planned saves](../../../../../../docs/specs/sandbox-image.md#provider-selection) together would exceed eight is refused before it boots. Each microVM says how many more it can save (`saves_left`), where unlimited validation rounds end |
 | Orchard | What the Sandboxes before it wrote once ready, which its disk records, is taken from `storage_mb` ([Orchard disks](#orchard-disks)) |
-| Slurm | The snapshot records what each node's root held over the image, plus what the snapshot it booted from held there; a Sandbox booted from it has room for `storage_mb` less that on each node. `/shared` counts nowhere |
+| Slurm | The snapshot records what each node's disk held over what it held once laid, plus what the snapshot it booted from held there; a Sandbox booted from it has room for `storage_mb` less that on each node. `/shared` counts nowhere |
 
 ## Volumes
 
 A Provider whose profiles say `volumes` mounts each
 [volume](../../../../../../docs/specs/task-authoring.md#volumes) of a Sandbox as a
 filesystem of its own, which its snapshot keeps, and gives a separate verifier on the same
-leaf a view of it; Daytona, Orchard and the cluster Provider mount none, and neither does
-`docker:gvisor` under a rootless daemon, whose Sandbox's root is gVisor's own overlay, so a
-separate verifier there gets a copy of every artifact, as of any other.
+leaf a view of it; Daytona and Orchard mount none, so a separate verifier there gets a copy
+of every artifact, as of any other.
 
 | Provider | A volume | What a snapshot keeps of it | A separate verifier's view | `storage_mb` |
 |---|---|---|---|---|
-| Docker | a named volume of its own, which Docker fills from the image | its top layer, in a stack of layers | an overlay volume of the stack under a layer of its own | on the Sandbox's disk, which its root shares; measured with its writable layer under a rootless daemon ([below](#docker-volumes)) |
+| Docker | a named volume of its own, which Docker fills from the image; under rootless gVisor, gVisor's overlay of it | its top layer, in a stack of layers | an overlay volume of the stack under a layer of its own; under rootless gVisor, the stack read-only under a new gVisor overlay | on the Sandbox's disk, which its root shares; measured with its writable layer under rootless `docker:runc` ([below](#docker-volumes)) |
+| Slurm | gVisor's overlay of what the image holds at its path | its upper layer, a new layer of the node's store over its stack | the stack, read-only, under a new gVisor overlay | on each node's disk, which its root shares ([Slurm writable storage](#slurm-writable-storage)) |
 | Firecracker | an overlay of the image's directory and of each layer's, under a layer on the writable disk | the writable disk, with the root | the snapshot's disks attached read-only, and the same overlay under a layer of its own | counted with the writable disk |
 | QEMU, Linux | an overlay of the disk's own directory under `/opt/orbit/volumes/<hash>` on the disk | the disk | the snapshot's disk attached read-only once the guest is up, and an overlay of what it holds there under a layer of its own | counted with the disk |
 | QEMU, Windows | the directory on the disk, which stays one | the disk | a junction to it on a copy-on-write overlay of the snapshot's disk, attached once the guest is up | counted with the disk |
@@ -220,12 +220,12 @@ On Docker ([`docker/volumes.py`](docker/volumes.py)):
 | | What the Docker leaf does |
 |---|---|
 | A Sandbox of the image | finds which of its volume candidates are directories in the image, with no link on their way, by the image's own framework Python in a helper container of it, and mounts a named volume of its own at each, `orbit-v-<12 hex>`, labelled `orbit.volume=<sandbox id>`, which Docker fills with what the image holds there on the first mount |
-| Its snapshot | records each path's stack of layers, topmost first, in the image's `orbit.volumes` label with the owner and mode of the volume's root, read before the container stops; the volume that held the Sandbox's writes is the top layer, which destroying the Sandbox leaves |
-| A Sandbox the snapshot serves | mounts, for each path, a view: a `local`-driver overlay volume of the stack under an empty upper and a work volume of its own, created by the daemon, with no copy of the image's content (`volume-nocopy`), so a verifier's own image adds nothing; it gives the view's root the recorded owner and mode, which an overlay takes from its upper layer; saving it puts that upper layer on top of the stack |
-| A stack of 60 layers | is copied into one layer of its own as the 60th save is taken, with `cp -a --reflink=auto` in a helper container, since an overlay's options, the layers' mount points among them, must fit in one page: a solver saved for each of many rounds keeps saving |
+| Its snapshot | records each path's stack of layers, topmost first, in the image's `orbit.volumes` label with the owner and mode of the volume's root, read before the container stops. Its top layer is the volume that held the Sandbox's writes, kept where it is, so the Sandbox's disk stays, holding only the layers a snapshot or view stacks; an image disk a reboot unmounted is mounted again by the next Sandbox that reads it. Under rootless gVisor it is the overlay's upper layer, exported paused (`runsc tar rootfs-upper --mount PATH`) into a volume of its own on the Host's own filesystem, applied as root in rootlesskit's namespaces by the cluster worker's `apply_upper`, which follows no link the archive makes: a whiteout a device 0, 0, an opaque directory `user.overlay.opaque` |
+| A Sandbox the snapshot serves | mounts, for each path, a view: a `local`-driver overlay volume of the stack under an empty upper and a work volume of its own, created by the daemon, with no copy of the image's content (`volume-nocopy`), so a verifier's own image adds nothing; it gives the view's root the recorded owner and mode, which an overlay takes from its upper layer; saving it puts that upper layer on top of the stack. Under rootless gVisor the view only reads the stack, a bind of its one layer or a read-only `userxattr` overlay of its layers, and gVisor overlays it |
+| A stack of 60 layers | is copied into one layer of its own as the 60th save is taken, from a view of the whole stack with `cp -a --reflink=auto` in a helper container, since an overlay's options, the layers' mount points among them, must fit in one page: a solver saved for each of many rounds keeps saving |
 | A container engine's storage | of a Sandbox that asks for `nested_containers`, `/var/lib/docker`, `/var/lib/containerd` and `/var/lib/containers`, is a volume of its own too, which its snapshot keeps whole; a Sandbox booted from the snapshot that runs an engine gets a copy of it, as above, never a view, and one of another image, a separate verifier's, none |
-| `storage_mb` | holds what the Sandbox writes to its volumes as what it writes to its root: on a disk of its own each volume binds a directory of the disk; measured, its [meter](#docker-writable-storage) counts them with the layer, less what they held as it started |
-| Destroying the snapshot | removes the image, then each of its layers that no other snapshot's label and no view's `orbit.volume-lowers` label names: a later round's snapshot still stacks an earlier one's layers |
+| `storage_mb` | holds what the Sandbox writes to its volumes as what it writes to its root: on a disk of its own each volume binds a directory of the disk, or, under rootless gVisor, gVisor's overlay keeps its file store there; measured, under rootless `docker:runc`, its [meter](#docker-writable-storage) counts them with the layer, less what they held as it started |
+| Destroying the snapshot | removes the image, then each of its layers that no other snapshot's label and no view's `orbit.volume-lowers` label names, and each disk once it holds none: a later round's snapshot still stacks an earlier one's layers |
 
 Kata shares a view with its microVM through virtio-fs and gVisor through its gofer, as any
 volume. Measured on runc and Kata (Docker 29.1.3, containerd image store) and gVisor 0.1.4
@@ -302,8 +302,9 @@ once, preserving modes, times, links and hard links. A directory goes once no ru
 Sandbox and no snapshot, this process's or one written out, names it.
 
 A snapshot commits every node to its own store. Node `k` of a Sandbox booted from it starts
-from node `k`'s commit, and a separate verifier gets a copy of each artifact, node 0's.
-Written out, each node writes its own archive and its engine's layers at once, which node `k`
+from node `k`'s commit and volume layers, and a separate verifier gets node 0's artifacts, a
+view of each volume and a copy of any other. Written out, each node writes its own archive
+and its volume layers at once, which node `k`
 of the episode's next job loads. The worker, Orbit's child on
 the first node, holds that node's store, and a step of its own every other node's, until
 Orbit closes the job's allocation.
@@ -338,13 +339,15 @@ H100s each trained with DDP over InfiniBand with GPUDirect RDMA and all-reduced 
 
 ### Slurm writable storage
 
-Each node's root is gVisor's own overlay of the image, of the Sandbox's room there and the
-reserve (`overlay2=root:self,size=<MiB>m`; [`cluster/worker.py`](cluster/worker.py)), each
-of whose files costs the Sentry about 1.65 KiB of the Task's memory. The Provider mounts no
-volumes and keeps an image's `VOLUME` paths on that root; a container engine's storage is a
-Podman volume outside it. A snapshot has runsc write the overlay's upper layer out (`runsc
-tar rootfs-upper`), applies it as it streams to a container of the image that never runs,
-and commits that container.
+Each node of a Sandbox has a disk of its own, as a rootless `docker:gvisor` Sandbox has
+([Docker writable storage](#docker-writable-storage)): ptq serves a directory of the job's
+store, run by the Sandbox's step in Podman's namespace
+([`cluster/worker.py`](cluster/worker.py)). gVisor overlays the root and every volume, a
+candidate or an image's `VOLUME`; a container engine's storage is a plain directory of the
+disk, and `/shared` and `/dev/shm` are outside it. A snapshot writes each overlay's upper
+layer out: the root's into a container of the image that never runs, which is committed,
+and each volume's as a layer of the store over its stack. A job refuses a `node_local_dir`
+without a block map (FIEMAP), as on tmpfs.
 
 ## Shown stage
 
@@ -543,7 +546,7 @@ fails as on a full disk, and a process past what is left is killed alone.
 | `qemu`, `gce`, Windows; `orchard` | none: Windows and macOS have no `/dev/shm` |
 | `fleet` | as on its Node's leaf |
 
-Where the disk is gVisor's own root overlay, each file written over the image, directories
+Where gVisor overlays a Sandbox's files, each file written over the image, directories
 and links included, also holds about 1.65 KiB of the Sentry's memory, which counts against
 `memory_mb`; an agent short of memory can delete files, as on a machine short of disk:
 
@@ -602,7 +605,7 @@ ENOSPC while the Sandbox goes on
 | Provider | The disk |
 |---|---|
 | `docker:runc`, `docker:gvisor`, `docker:kata` on a rootful daemon | a sparse ext4 image of its own, laid over its writable layer, its volumes on it and filled from the image ([Docker writable storage](#docker-writable-storage)) |
-| `docker:gvisor` on a rootless daemon, `slurm`, PBS, LSF | gVisor's own root overlay of that size; a container engine's storage and an image's `VOLUME` paths stay volumes outside it |
+| `docker:gvisor` on a rootless daemon, `slurm`, PBS, LSF | a directory that ptq, Orbit's quota FUSE server, serves as a disk of its own, on which gVisor's overlays of its root and its volumes keep their file stores and a container engine's storage is a directory ([Docker writable storage](#docker-writable-storage), [Slurm writable storage](#slurm-writable-storage)) |
 | `docker:runc` on a rootless daemon | none: the leaf measures what the Sandbox writes and ends it past `storage_mb` ([Docker writable storage](#docker-writable-storage)) |
 | `qemu`, `gce` | the VM's disk, made once at its image's size, the Sandbox's room and the reserve, its root extended over it once the guest is up (Linux `systemd-repart`, Windows `Resize-Partition` of C:, its disk's last partition); a VM image's build has 64 GiB free (`BUILD_VM_STORAGE_MB`) whatever the Task's `storage_mb` |
 | `firecracker` | a sparse ext4 the root overlays, keeping no blocks for root ([Firecracker](#firecracker)) |
@@ -920,15 +923,41 @@ the container's writable layer; Docker sees the files as without it. The daemon 
 layers as the kernel's overlay (`overlay2`, or containerd's `overlayfs` snapshotter, whose
 directory the helper asks containerd for, so the Docker CLI must be as new as the daemon).
 No container names a disk's volume, so `docker volume prune -a` would remove a running
-Sandbox's files. A rootless daemon cannot mount a disk: there `docker:gvisor` gives the
-Sandbox gVisor's own overlay of its root of that size, each file costing the Sentry about
-1.65 KiB of the Task's memory; its snapshot keeps the overlay's upper layer as a volume of
-its own (`runsc tar rootfs-upper`), which a Sandbox booted from it restores into its overlay
-as it starts (`dev.gvisor.tar.rootfs.upper`, which the runtimes are registered to allow), so
-it is the whole upper layer rather than one more image layer: Docker cannot mount a
-never-started container's root for the tar to be applied to. And `docker:runc` holds a
-Sandbox to its
-`storage_mb` as Kubernetes holds a Pod to its `ephemeral-storage`
+Sandbox's files. Unmounting a disk waits up to 30 minutes, as Linux 6.12's
+`inode_switch_wbs` worker can hold every unmount on a Host that long (fixed in later
+kernels).
+
+A rootless daemon can mount no loop device, so there a `docker:gvisor` Sandbox's disk is a
+directory of that volume served by ptq, Orbit's quota FUSE server
+([ptq](../../../../../../images/runtimes/gvisor/README.md#ptq)): a script mounts it, sized
+as above, in rootlesskit's namespaces, where the daemon sees it, and ptq moves into the
+Sandbox's cgroup as it starts, so the page cache of what it writes is the Sandbox's, and
+ends with it. gVisor overlays the root and every volume but a container engine's storage, a
+plain directory of the disk, with their file stores on it (`overlay2=all:dir=…` and the
+annotation `dev.gvisor.overlay2.mounts`), so `df` shows the disk on each and a write past
+it fails with ENOSPC wherever it lands. A volume's lowers are on the Host's own filesystem:
+what Docker fills from the image, or a snapshot's layers ([Snapshots](#snapshots)). The
+daemon must use the `overlay2` driver; the Host needs the user's systemd manager
+(`systemd-run --user`), `nsenter`, ptq beside `runsc`, and a data-root on a filesystem with
+a block map (FIEMAP), as ext4, XFS and Btrfs have and tmpfs has not, or a Sandbox is
+refused.
+
+What the disk costs under rootless Docker 26.1.5 on Linux 6.12 and on a Slurm node of Linux
+6.8 and Podman 4.9.3, in brackets in gVisor's overlay of the root with no disk under it:
+
+| | Rootless Docker, 4 CPUs | Slurm node, 8 CPUs |
+|---|---|---|
+| 64,000 small files untarred into the root | 4.4 s (1.8 s) | as without it (2.8 s) |
+| The same into a volume | 4.4 s | 2.4 s |
+| A Linux `git clone`, `npm ci` | as without it | as without it |
+| 4 GiB written by one process with `fsync` | 6.6 s (1.9 s) | 7.0 s (2.8 s) |
+
+One writer pays most, as FUSE caps a request at 1 MiB and one writer's requests wait on one
+another. Each Sandbox, or each node of one, runs one ptq process, and each file in gVisor's
+overlays holds about 1.65 KiB of the Sentry's memory ([Memory](#memory)).
+
+Under a rootless daemon `docker:runc` holds a Sandbox to its `storage_mb` as Kubernetes
+holds a Pod to its `ephemeral-storage`
 ([`docker/storage.py`](docker/storage.py)): while a Run or a Node drives it, as often as the
 room it has left asks ([`storage.py`](storage.py)), the leaf counts what the Sandbox has
 written over its image, from outside its reach. A helper container of its own,
@@ -1063,9 +1092,9 @@ may be attached, a Sandbox needing them or a Node whose profiles offer the Host'
 Sandbox may share GPUs, that `runsc flags` lists the flag that limits its GPU memory. In the
 Run's first Sandbox of the leaf, a probe of its container features or one started for this
 alone, and in one Sandbox of the container base a Node starts before it lends the leaf, the
-kernel log must say `Starting gVisor`, and `docker cp` must see what the Sandbox wrote, as
-`--overlay2=none` makes it, or, on a rootless daemon, the upper layer of gVisor's overlay
-that runsc exports must hold it ([gVisor's sized root overlay](#docker-writable-storage)).
+kernel log must say `Starting gVisor`, and, but on a rootless daemon, whose Sandboxes keep
+what they write in gVisor's overlay ([Docker writable storage](#docker-writable-storage)),
+`docker cp` must see what the Sandbox wrote, as `--overlay2=none` makes it.
 
 | gVisor | What the Provider does |
 |---|---|
@@ -1083,7 +1112,7 @@ that runsc exports must hold it ([gVisor's sized root overlay](#docker-writable-
 | `runsc` ignores the setuid bit of a program, `sudo` among them, unless it runs with `--allow-suid` | Every registration passes `--allow-suid`, so the agent elevates through `sudo` as under runc |
 | `perf_event_open`, `bpf` and `io_uring_setup` fail whatever is granted (`ENODEV`, `EPERM` or `EINVAL`, `ENOSYS`) | Its profiles give none of them |
 | netstack implements nf_tables only under `--TESTONLY-nftables`, without which the `iptables` of Debian, Ubuntu and Alpine, Docker and Podman fail (`Failed to initialize nft: Protocol not supported`); with it, the Sentry's netlink takes nf_tables messages from any process holding `CAP_NET_ADMIN` in a network namespace, as every process does in one it creates | A Sandbox that asks for `nested_containers` runs under `runsc-nested`, with `--cap-add NET_ADMIN`, `SYS_ADMIN` and `SYS_RESOURCE`, which stay in the Sentry: the engine's bridges and rules, its mounts and namespaces, and an init script's limits, such as Debian's raising open files. No other sandbox reaches nf_tables. netstack runs Orbit's chains, which stay in its iptables tables, before the engine's nf_tables rules, as Linux runs both; unlike Linux, which tracks and NATs a connection once for both, each tracks and NATs it on its own (patch 0008) |
-| The sandbox's root is the Host's overlayfs, which refuses to create the whiteouts (a 0:0 character device) by which an engine's overlay layers mark what they delete: an engine that keeps its images there fails to start a container (`symlink /proc/mounts …/etc/mtab: file exists`) or to delete a file of its image | `/var/lib/docker`, `/var/lib/containerd` and `/var/lib/containers` each get a Docker volume of their own, which starts with what the image holds there and goes with the sandbox. Its snapshot keeps each whole, and a Sandbox booted from it gets a copy, as an overlay view would hide the engine's whiteouts; the storage watch counts what is written there ([Volumes](#volumes)) |
+| The sandbox's root is the Host's overlayfs, which refuses to create the whiteouts (a 0:0 character device) by which an engine's overlay layers mark what they delete: an engine that keeps its images there fails to start a container (`symlink /proc/mounts …/etc/mtab: file exists`) or to delete a file of its image | `/var/lib/docker`, `/var/lib/containerd` and `/var/lib/containers` each get a Docker volume of their own, which starts with what the image holds there and goes with the sandbox. Its snapshot keeps each whole, and a Sandbox booted from it gets a copy, as an overlay view would hide the engine's whiteouts; it is on the Sandbox's disk ([Volumes](#volumes)) |
 | A dockerd that can open a packet socket but not write one, as under `--net-raw`, fails to start a container (`failed to advertise addresses: operation not supported`, the `docker.io` 29.1.3 of Ubuntu 22.04 and 24.04); one that cannot open one only warns | `runsc-nested` passes no `--net-raw`, so a nested container has no raw socket, and a Sandbox has `raw_sockets` or `nested_containers`, in a profile each |
 
 Under `runsc-nested`, Ubuntu 22.04's and 24.04's `docker.io` 29.1.3 installed during the run
@@ -1270,7 +1299,7 @@ eight hours, verified on eight GPUs for one, holds eight for nine hours, 72 GPU-
 two jobs would hold 16. A snapshot written out, for the episode's next job or for the Run
 that keeps it (`sandbox_retention.solver = "snapshot"`), which is written out as it is saved
 as the job's stores end with the episode, is each node's commit saved with `podman save` and
-its engine's layers, which a later job loads into its stores; writing it out costs that
+its volume layers, which a later job loads into its stores; writing it out costs that
 copy. `orbit sandbox destroy slurm:<allocation>/<index>` removes one; `orbit sandbox list`
 lists those written out in the cache, each with `--config` naming the Run configuration
 where it sets another `shared_fs_dir`. A chain of 200 commits, each booted from the one
@@ -1281,8 +1310,8 @@ volumes, which a snapshot keeps as layers beside its commit. Slurm keeps no runn
 one a failed verifier stage would keep included; a moved solver that `keep` asks for is
 kept as its written-out snapshot.
 
-Each node's root is gVisor's own overlay of the Sandbox's room there
-([Slurm writable storage](#slurm-writable-storage)); the cluster Provider mounts no volumes.
+Each node of a Sandbox has a disk of its own, which its root and its volumes share
+([Slurm writable storage](#slurm-writable-storage)).
 
 Blocking drops packets on the sandbox's private tap outside gVisor. Opening removes the
 filters while the container keeps running. `allowlist` and `blocklist` use the same seal and

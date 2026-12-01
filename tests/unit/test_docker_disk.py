@@ -39,7 +39,7 @@ class Daemon:
         if args[0] == "run" and self.stderr:
             return self.code, "", self.stderr
         if args[0] == "run":
-            return 0, "17000 16500\n", ""
+            return 0, "17000 16500 cgroup=/\n", ""
         return 0, "", ""
 
     def helpers(self) -> list[str]:
@@ -71,6 +71,18 @@ async def test_a_daemon_whose_containers_have_no_layer_to_lay_a_disk_over_is_ref
     daemon.info = {"DockerRootDir": "/var/lib/docker", "Driver": driver, "DriverStatus": status}
     with pytest.raises(ProviderCapabilityError, match=f"with {driver}, which gives"):
         await disk.store(HELPER)
+
+
+@pytest.mark.asyncio
+async def test_a_rootless_daemon_with_its_containerd_store_gives_no_disk(daemon: Daemon) -> None:
+    """Its snapshotter is reachable only in rootlesskit's namespaces."""
+    daemon.info = {
+        "DockerRootDir": "/home/u/.local/share/docker",
+        "Driver": "overlayfs",
+        "DriverStatus": [["driver-type", "io.containerd.snapshotter.v1"]],
+    }
+    with pytest.raises(ProviderCapabilityError, match="only with the overlay2 driver"):
+        await disk.store(HELPER, rootless=True)
 
 
 @pytest.mark.asyncio
@@ -129,3 +141,30 @@ async def test_a_disk_that_may_be_mounted_is_unmounted_before_its_volume_goes(
     with pytest.raises(ProviderStartError, match="the helper failed"):
         await found.remove()
     assert daemon.calls[-1][0] == "run"
+
+
+@pytest.mark.asyncio
+async def test_a_disk_a_snapshot_keeps_a_layer_of_stays_holding_that_alone(
+    daemon: Daemon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While a volume of it is a snapshot's layer, its helper deletes all else it holds and
+    its volume stays."""
+    replied = daemon.__call__
+
+    async def kept(*args: str, timeout: float = 120) -> tuple[int, str, str]:
+        if args[:2] == ("volume", "ls"):
+            daemon.calls.append(args)
+            return 0, "orbit-v-1\norbit-v-2\n", ""
+        if args[:2] == ("volume", "inspect") and "device" in args[3]:
+            # The first binds a directory of the disk; the second is on the Host's own.
+            daemon.calls.append(args)
+            root = "/var/lib/docker/volumes/orbit-disk-e1-abc/_data"
+            return 0, f"orbit-v-1 {root}/mnt/volumes/orbit-v-1\norbit-v-2 \n", ""
+        return await replied(*args, timeout=timeout)
+
+    monkeypatch.setattr(disk, "_docker", kept)
+    held = disk.Disk("e1-abc", CLASSIC, HELPER)
+    assert await held.found()
+    await held.remove()
+    assert daemon.calls[-1][-3:] == (held.root, "loop", "orbit-v-1")
+    assert not any(call[:2] == ("volume", "rm") for call in daemon.calls)
