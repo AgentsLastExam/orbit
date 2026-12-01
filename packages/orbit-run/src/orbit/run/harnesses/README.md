@@ -16,6 +16,7 @@ an agent-owned rollout against Orbit's stepwise Sandbox environment.
 | `zcode` | autonomous | configured dialect; Anthropic Messages by default | yes | no |
 | `droid` | autonomous | Anthropic Messages by default; also Chat Completions or Responses | yes | no |
 | `pi-cli` | autonomous | OpenAI Chat Completions by default; also Anthropic Messages or Responses | yes | no |
+| `dsh` | autonomous | OpenAI Chat Completions by default; also Anthropic Messages or Responses | yes | no |
 | `forgecode` | autonomous | Anthropic Messages by default; also Chat Completions or Responses | yes | no |
 | `openhands-cli` | autonomous | Anthropic Messages by default; follows the model family | yes | no |
 | `hermes` | autonomous | OpenAI Chat Completions by default; also Anthropic Messages or Responses | yes | no |
@@ -64,6 +65,6 @@ the same agent writes it, so a Harbor Task behaves alike in both:
 | `qwen-code` | `"url"`, where Streamable HTTP is `"httpUrl"` |
 | `codex-cli`, `grok-build`, `pi-cli`, `hermes`, `antigravity-cli`, `opencode` | its URL alone, the entry Streamable HTTP gets, as Harbor writes it; the CLI then speaks Streamable HTTP to it |
 | `muse-code` | refused: Muse Code has no SSE transport, and Harbor refuses it too |
-| `zcode`, `forgecode`, `droid` | refused: their configuration documents no SSE transport, and Harbor has no adapter for them |
+| `zcode`, `forgecode`, `droid`, `dsh` | refused: their configuration documents no SSE transport, and Harbor has no adapter for them |
 
 A refused server fails the Run before any Sandbox exists, with a message naming the server.

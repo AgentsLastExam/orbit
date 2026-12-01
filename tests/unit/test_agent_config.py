@@ -215,6 +215,7 @@ def test_a_provider_serves_messages_below_its_url(
     [
         ("claude-code", "anthropic"),
         ("codex-cli", "openai"),
+        ("dsh", "deepseek"),
         ("grok-build", "xai"),
         ("kimi-code", "moonshot"),
         ("muse-code", "meta"),

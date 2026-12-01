@@ -81,6 +81,7 @@ from orbit.run.harnesses.builtin import NopHarness, OracleHarness
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.harnesses.codex_cli import CodexCliHarness
 from orbit.run.harnesses.droid import DroidHarness
+from orbit.run.harnesses.dsh import DshHarness
 from orbit.run.harnesses.forgecode import ForgecodeHarness
 from orbit.run.harnesses.grok_build import GrokBuildHarness
 from orbit.run.harnesses.hermes import HermesHarness
@@ -228,6 +229,12 @@ def _harness(settings: RunConfig) -> Harness:
                 gateway_dialect=settings.gateway.dialect,
                 settings=settings.agent.settings,
             )
+        case "dsh":
+            return DshHarness(
+                cli_version=settings.agent.version,
+                gateway_dialect=settings.gateway.dialect,
+                settings=settings.agent.settings,
+            )
         case "forgecode":
             return ForgecodeHarness(
                 cli_version=settings.agent.version,
@@ -286,7 +293,7 @@ def _harness(settings: RunConfig) -> Harness:
         case unknown:
             raise OrbitError(
                 f"unknown agent {unknown!r}; try antigravity-cli, claude-code, codex-cli, "
-                "computer-use, droid, forgecode, grok-build, hermes, kimi-code, muse-code, "
+                "computer-use, droid, dsh, forgecode, grok-build, hermes, kimi-code, muse-code, "
                 "openclaw-cli, opencode, openhands-cli, pi-cli, qwen-code, zcode, oracle or nop"
             )
 

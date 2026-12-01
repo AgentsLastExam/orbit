@@ -22,6 +22,7 @@ from orbit.run.harnesses.base import CliHarness
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.harnesses.codex_cli import CodexCliHarness
 from orbit.run.harnesses.droid import DroidHarness
+from orbit.run.harnesses.dsh import DshHarness
 from orbit.run.harnesses.forgecode import ForgecodeHarness
 from orbit.run.harnesses.grok_build import GrokBuildHarness
 from orbit.run.harnesses.hermes import HermesHarness
@@ -110,6 +111,7 @@ CASES: dict[str, tuple[Callable[[], CliHarness], str, str]] = {
     "claude-code": (ClaudeCodeHarness, "anthropic", "scripted-model"),
     "codex-cli": (CodexCliHarness, "openai-responses", "scripted-model"),
     "droid": (partial(DroidHarness, gateway_dialect="anthropic"), "anthropic", "scripted-model"),
+    "dsh": (partial(DshHarness, gateway_dialect="anthropic"), "anthropic", "scripted-model"),
     "forgecode": (
         partial(ForgecodeHarness, gateway_dialect="anthropic"),
         "anthropic",
