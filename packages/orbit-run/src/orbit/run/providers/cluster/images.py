@@ -226,7 +226,8 @@ async def _prepared(job: Job, queue_timeout: int, recipe: Recipe) -> dict[str, o
         if error := read(job.directory / "error"):
             what = recipe.reference or "the Task's image"
             # The Task's own build failing is the Task's; any other step's, the cluster's.
-            build = read(job.directory / "failed") == "build"
+            # The worker writes the failed step as JSON.
+            build = json.loads(read(job.directory / "failed") or "null") == "build"
             failure = TaskDefinitionError if build else ProviderStartError
             raise failure(
                 f"{job.job_label} could not prepare {what}: {error}\n"

@@ -19,6 +19,7 @@ from orbit.core.errors import (
     ProviderCapacityError,
     ProviderStartError,
     SandboxHandOff,
+    TaskDefinitionError,
 )
 from orbit.core.sandbox import (
     SANDBOX_PIDS_LIMIT,
@@ -1489,6 +1490,35 @@ async def test_an_image_is_prepared_by_the_engines_python_on_the_cluster(tmp_pat
         "prepare",
     ]
     assert (resources["cpus"], resources["gpus"]) == (images.BUILD_CPUS, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("step", "expected"), [("build", TaskDefinitionError), ("pull", ProviderStartError)]
+)
+async def test_only_the_tasks_own_build_failing_is_the_tasks(tmp_path, monkeypatch, step, expected):
+    """The worker records the step that failed as JSON; the Task's Dockerfile failing is a
+    Task definition error, any other step's failure the cluster's."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    async def engine(config):
+        return Path("/cache/engine/abc/python/bin/python3")
+
+    async def submit(job, **resources):
+        # As the worker's own `write` leaves them.
+        (job.directory / "failed").write_text(json.dumps(step))
+        (job.directory / "error").write_text(json.dumps("it failed"))
+
+    async def stop(job, **_):
+        pass
+
+    monkeypatch.setattr(images, "engine", engine)
+    monkeypatch.setattr(images, "_framework", lambda config, user: (tmp_path, tmp_path))
+    monkeypatch.setattr(slurm_module.SlurmJob, "submit", submit)
+    monkeypatch.setattr(slurm_module.SlurmJob, "stop", stop)
+    recipe = images.Recipe(key=PREPARED, source="solver-local", reference="")
+    with pytest.raises(expected):
+        await images._prepare(provider().config, recipe)
 
 
 def test_a_job_loads_a_written_out_snapshots_layers_with_its_image(monkeypatch, tmp_path):
