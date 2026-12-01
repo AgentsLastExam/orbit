@@ -31,12 +31,21 @@ CLAUDE = "claude-sonnet-5-5"
 GPT = "gpt-6.1-terra"
 #: Each shipped CLI, the model it runs and its Gateway overrides. ``None`` keeps the
 #: preset's model. A CLI whose preset provider or model no key here reaches runs GPT;
-#: grok-build then speaks Chat Completions, since it rejects unknown Responses events.
+#: grok-build then speaks Chat Completions, since it rejects unknown Responses events, and
+#: dsh leaves its DeepSeek catalog, which speaks only Chat Completions.
 AGENTS: dict[str, tuple[str | None, tuple[str, ...]]] = {
     "antigravity-cli": (None, ()),
     "claude-code": (CLAUDE, ()),
     "codex-cli": (GPT, ()),
     "droid": (CLAUDE, ()),
+    "dsh": (
+        GPT,
+        (
+            'gateway.provider="openai"',
+            'gateway.dialect="openai-responses"',
+            'agent.settings.catalog="default"',
+        ),
+    ),
     "forgecode": (CLAUDE, ()),
     "grok-build": (GPT, ('gateway.provider="openai"', 'gateway.dialect="openai-chat-completions"')),
     "hermes": (GPT, ()),

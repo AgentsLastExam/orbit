@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from orbit.run.gateway import DEEPSEEK_WEB_TOOLS
 from orbit.run.gateway.openai_responses import policy_body, quota, refusal_body
 from orbit.run.gateway.session import CallUsage
 
@@ -25,7 +26,7 @@ MAX_REQUEST_BYTES = 512 * 1024 * 1024
 
 #: Tools a provider runs on its own side: Z.ai's ``web_search``, and Moonshot's built-in
 #: functions, such as ``$web_search``.
-_WEB_TOOL_TYPES = frozenset({"web_search", "builtin_function"})
+_WEB_TOOL_TYPES = DEEPSEEK_WEB_TOOLS | {"web_search", "builtin_function"}
 #: Content parts the provider downloads when they name a URL rather than carry data.
 _URL_PARTS = ("image_url", "video_url")
 

@@ -104,6 +104,33 @@ async def test_a_judge_session_reaches_its_own_endpoint_and_never_replays(
     assert [call["purpose"] for call in calls] == ["judge", "judge"]
 
 
+def test_deepseek_judges_use_the_endpoint_for_their_dialect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ORBIT_DEEPSEEK_BASE_URL", raising=False)
+    config = VerificationConfig.model_validate(
+        {
+            "llm": {
+                "provider": "deepseek",
+                "dialect": "anthropic",
+                "model": "deepseek-v4-pro",
+                "reasoning_effort": "high",
+            },
+            "agent": {
+                "provider": "deepseek",
+                "adapter": "claude-code",
+                "version": "2.0.0",
+                "model": "deepseek-v4-pro",
+                "reasoning_effort": "high",
+            },
+        }
+    )
+    assert judge_endpoints(config) == {
+        "llm": "https://api.deepseek.com/anthropic/v1/messages",
+        "agent": "https://api.deepseek.com/anthropic",
+    }
+
+
 def test_a_judge_without_its_key_gets_no_session(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ORBIT_ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("ORBIT_ANTHROPIC_BASE_URL", raising=False)

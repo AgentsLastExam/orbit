@@ -13,7 +13,7 @@ from orbit.core.errors import ConfigError
 from orbit.run.cli.tasks import PRESET_DIR, _config
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.provenance import agent_provenance
-from orbit.run.secrets import provider_credentials, provider_endpoint
+from orbit.run.secrets import PROVIDER_URLS, provider_credentials, provider_endpoint
 
 pytestmark = pytest.mark.unit
 main = import_module("orbit.run.cli.main")
@@ -191,11 +191,31 @@ def test_a_one_off_endpoint_must_name_its_own_key(monkeypatch: pytest.MonkeyPatc
     )
 
 
+@pytest.mark.parametrize("provider", ["deepseek", "moonshot"])
+def test_a_provider_serves_messages_below_its_url(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    prefix = f"ORBIT_{provider.upper()}"
+    monkeypatch.delenv(f"{prefix}_BASE_URL", raising=False)
+    monkeypatch.setenv(f"{prefix}_API_KEY", "test-key")
+    root = PROVIDER_URLS[provider]
+    assert provider_credentials(provider, dialect="anthropic") == ("test-key", f"{root}/anthropic")
+    for dialect in ("openai-chat-completions", "openai-responses"):
+        assert provider_credentials(provider, dialect=dialect) == ("test-key", root)
+    # The checkout's own URL keeps the dialect's path.
+    monkeypatch.setenv(f"{prefix}_BASE_URL", "https://proxy.example/root/")
+    assert provider_credentials(provider, dialect="anthropic") == (
+        "test-key",
+        "https://proxy.example/root/anthropic",
+    )
+
+
 @pytest.mark.parametrize(
     ("name", "provider"),
     [
         ("claude-code", "anthropic"),
         ("codex-cli", "openai"),
+        ("dsh", "deepseek"),
         ("grok-build", "xai"),
         ("kimi-code", "moonshot"),
         ("muse-code", "meta"),

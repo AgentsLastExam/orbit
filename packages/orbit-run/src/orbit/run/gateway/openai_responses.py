@@ -6,6 +6,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from orbit.run.gateway import DEEPSEEK_WEB_TOOLS
 from orbit.run.gateway.session import CallUsage
 
 __all__ = [
@@ -27,7 +28,7 @@ MAX_REQUEST_BYTES = 512 * 1024 * 1024
 #: version and preview spelling, which all start with ``web_search``; remote MCP servers
 #: and connectors; xAI's X search; and Qwen's page extractor and image search.
 _WEB_TOOL_PREFIX = "web_search"
-_WEB_TOOL_TYPES = frozenset({"mcp", "x_search", "web_extractor", "image_search"})
+_WEB_TOOL_TYPES = DEEPSEEK_WEB_TOOLS | {"mcp", "x_search", "web_extractor", "image_search"}
 #: Hosted tools that run code in a provider container, which reaches the network only
 #: under a ``network_policy`` that allows it.
 _CONTAINER_TOOLS = {"shell": "environment", "code_interpreter": "container"}

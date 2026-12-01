@@ -28,6 +28,7 @@ from orbit.run.harnesses.base import CONTINUE_PROMPT, CliHarness
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.harnesses.codex_cli import CodexCliHarness
 from orbit.run.harnesses.droid import DroidHarness
+from orbit.run.harnesses.dsh import DshHarness
 from orbit.run.harnesses.forgecode import ForgecodeHarness
 from orbit.run.harnesses.grok_build import GrokBuildHarness
 from orbit.run.harnesses.hermes import HermesHarness
@@ -70,6 +71,10 @@ CASES: dict[str, Case] = {
         f"droid-{dialect}": Case(
             partial(DroidHarness, gateway_dialect=dialect), dialect, r"^Execute$"
         )
+        for dialect in DIALECTS
+    },
+    **{
+        f"dsh-{dialect}": Case(partial(DshHarness, gateway_dialect=dialect), dialect, r"^bash$")
         for dialect in DIALECTS
     },
     **{
@@ -255,6 +260,11 @@ async def test_cli_runs_a_scripted_episode_through_the_gateway(tmp_path: Path, n
 #: CLIs whose delegation tool spawns subagent sessions: the tool, and the arguments that
 #: delegate ``task`` to a child.
 DELEGATION: dict[str, tuple[str, Callable[[str], dict[str, object]]]] = {
+    # The child cannot delegate further: dsh allows one level by default.
+    "dsh-openai-chat-completions": (
+        r"^subagent$",
+        lambda task: {"name": "helper", "description": "Delegated work", "prompt": task},
+    ),
     "forgecode-openai-chat-completions": (
         r"^task$",
         lambda task: {"agent_id": "forge", "tasks": [task]},

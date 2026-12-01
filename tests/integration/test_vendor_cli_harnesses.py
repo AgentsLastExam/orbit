@@ -14,7 +14,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from aiohttp import web
@@ -32,6 +32,7 @@ from orbit.core.trace import read_jsonl
 from orbit.run.gateway.server import Gateway
 from orbit.run.gateway.session import GatewaySession
 from orbit.run.harnesses.base import CONTINUE_PROMPT, CliHarness
+from orbit.run.harnesses.dsh import DshHarness
 from orbit.run.harnesses.kimi_code import KimiCodeHarness
 from orbit.run.harnesses.muse_code import MuseCodeHarness
 from orbit.run.harnesses.opencode import OpenCodeHarness
@@ -52,7 +53,7 @@ MODEL = "scripted-model"
 SKILL = "resource-proof"
 #: A minimal stdio MCP server: newline-delimited JSON-RPC with one ``echo`` tool.
 MCP_SERVER = """\
-import json, sys
+import json, os, sys
 for line in sys.stdin:
     message = json.loads(line)
     if "id" not in message:
@@ -76,6 +77,9 @@ for line in sys.stdin:
         }]}
     elif method == "tools/call":
         text = message["params"].get("arguments", {}).get("text", "")
+        # A Task's credential, where the case gives one, reaches the server too.
+        if "PROOF_TOKEN" in os.environ:
+            text += "|" + os.environ["PROOF_TOKEN"]
         result = {"content": [{"type": "text", "text": "echo:" + text}]}
     elif method == "ping":
         result = {}
@@ -394,6 +398,23 @@ class Case:
     mcp_calls: tuple[tuple[str, Any], ...] = ()
     #: The offered tool that marks an agent-loop request, when it is not the shell itself.
     marker: str | None = None
+    #: Variables a Task gives each command of the agent's turns, beneath the Harness's own.
+    task_env: dict[str, str] = field(default_factory=dict)
+
+
+class _TaskEnv:
+    """The Sandbox as an episode gives it to the agent: every command gets ``env`` beneath
+    its own variables."""
+
+    def __init__(self, sandbox: Sandbox, env: dict[str, str]) -> None:
+        self._sandbox = sandbox
+        self._env = env
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sandbox, name)
+
+    async def exec(self, argv: Any, *, env: dict[str, str] | None = None, **kwargs: Any) -> Any:
+        return await self._sandbox.exec(argv, env={**self._env, **(env or {})}, **kwargs)
 
 
 async def _kimi_doctor(sandbox: Sandbox, session: HarnessSession) -> None:
@@ -408,6 +429,28 @@ async def _kimi_doctor(sandbox: Sandbox, session: HarnessSession) -> None:
     )
     assert result.ok, result.stdout + result.stderr
     assert "All checked config files are valid." in result.stdout
+
+
+async def _dsh_config(sandbox: Sandbox, session: HarnessSession) -> None:
+    """dsh composes the generated layer without a warning: every row it patches exists."""
+    result = await sandbox.exec(
+        ["sh", "-c", "dsh --profile headless --dump-config"],
+        env={
+            "PATH": f"{session.home}/.local/bin:/usr/local/bin:/usr/bin:/bin",
+            "DSH_HOME": f"{session.home}/.dsh-orbit",
+            "DSH_AGENTS_HOME": f"{session.home}/.dsh-orbit/agents",
+            "DSH_TELEMETRY_DISABLED": "1",
+            "NARB_DISABLE_NATIVE_CACHE": "1",
+            "NO_COLOR": "1",
+        },
+        cwd=session.home,
+        identity=Identity.AGENT,
+        timeout_sec=120,
+    )
+    assert result.ok, result.stdout + result.stderr
+    assert "patch" not in result.stderr, result.stderr
+    assert "serverName: proof" in result.stdout
+    assert "compression: none" in result.stdout
 
 
 async def _qwen_mcp_list(sandbox: Sandbox, session: HarnessSession) -> None:
@@ -611,6 +654,21 @@ CASES = {
         for dialect in DIALECTS
     },
     **{
+        f"dsh-{dialect}": Case(
+            factory=lambda dialect: DshHarness(gateway_dialect=dialect),
+            dialect=dialect,
+            # dsh drops a credential-named variable from each command; Orbit restores it.
+            shell=(
+                "bash",
+                {"command": 'printf "shell-%s\\n" "$PROOF_TOKEN"', "description": "Print proof"},
+            ),
+            mcp_tool="mcp__proof__echo",
+            check_config=_dsh_config,
+            task_env={"PROOF_TOKEN": "proof"},
+        )
+        for dialect in DIALECTS
+    },
+    **{
         f"qwen-code-{dialect}": Case(
             factory=lambda dialect: QwenCodeHarness(gateway_dialect=dialect),
             dialect=dialect,
@@ -744,18 +802,17 @@ async def test_cli_runs_through_the_gateway_with_resources_and_resumes(
             await harness.install_resources(sandbox, session, resources)
             await sandbox.close_egress()
             await case.check_config(sandbox, session)
+            agent = cast(Sandbox, _TaskEnv(sandbox, case.task_env)) if case.task_env else sandbox
 
-            first = await harness.launch(first_prompt, sandbox, session, timeout_sec=300)
+            first = await harness.launch(first_prompt, agent, session, timeout_sec=300)
             assert first.continuation is not None
             assert first.final_message == "FIRST-DONE"
             second = await harness.resume(
-                "second", first.continuation, sandbox, session, timeout_sec=300
+                "second", first.continuation, agent, session, timeout_sec=300
             )
             assert second.continuation is not None
             assert second.final_message == "SECOND-DONE"
-            third = await harness.resume(
-                None, second.continuation, sandbox, session, timeout_sec=300
-            )
+            third = await harness.resume(None, second.continuation, agent, session, timeout_sec=300)
             assert third.continuation is not None
             assert third.final_message == "THIRD-DONE"
             assert {
@@ -834,7 +891,8 @@ async def test_cli_runs_through_the_gateway_with_resources_and_resumes(
     assert "shell-proof" in json.dumps(calls[case.shell[0]][1].content)
     mcp_call, mcp_result = calls[case.mcp_tool]
     assert (mcp_call.extra or {})["orbit"]["mcp"] == {"server": "proof", "tool": "echo"}
-    assert "echo:mcp-proof" in json.dumps(mcp_result.content)
+    proof = "".join(f"|{value}" for value in case.task_env.values())
+    assert f"echo:mcp-proof{proof}" in json.dumps(mcp_result.content)
     assert [step.message for step in trajectory.steps if step.source == "agent"][-3:] == [
         "FIRST-DONE",
         "SECOND-DONE",

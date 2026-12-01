@@ -55,6 +55,7 @@ from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.harnesses.codex_cli import CodexCliHarness
 from orbit.run.harnesses.computer_use import ComputerUseHarness
 from orbit.run.harnesses.droid import DroidHarness
+from orbit.run.harnesses.dsh import DshHarness
 from orbit.run.harnesses.forgecode import ForgecodeHarness
 from orbit.run.harnesses.grok_build import GrokBuildHarness
 from orbit.run.harnesses.hermes import HermesHarness
@@ -473,6 +474,7 @@ CLI_HARNESSES = [
     (ClaudeCodeHarness, '"headers"'),
     (CodexCliHarness, "http_headers = {"),
     (DroidHarness, '"headers"'),
+    (DshHarness, '"headers"'),
     (ForgecodeHarness, '"headers"'),
     (GrokBuildHarness, "headers = {"),
     (HermesHarness, "headers:"),
@@ -538,6 +540,7 @@ SSE_SPELLINGS = [
     (ClaudeCodeHarness, '"type": "sse"'),
     (CodexCliHarness, 'url = "https://mcp.example.org/sse"'),
     (DroidHarness, None),
+    (DshHarness, None),
     (ForgecodeHarness, None),
     (GrokBuildHarness, 'url = "https://mcp.example.org/sse"'),
     (HermesHarness, "https://mcp.example.org/sse"),

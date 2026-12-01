@@ -236,7 +236,8 @@ override each other.
 The upstream follows the model provider. A Harness preset names it with
 `gateway.provider`, and the Gateway sends
 `ORBIT_<PROVIDER>_API_KEY` to `ORBIT_<PROVIDER>_BASE_URL`, or to the provider's own API when
-that URL is unset. Both names derive from the provider so that a key is only ever paired
+that URL is unset, below either at the path where the provider serves the dialect, if it
+has one. Both names derive from the provider so that a key is only ever paired
 with its own provider's endpoint, and a run that changes provider cannot carry another
 provider's key along. `--base-url` and `--api-key-env` (`gateway.base_url`,
 `gateway.api_key_env`) override this for one run; an endpoint other than the provider's

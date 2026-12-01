@@ -45,6 +45,7 @@ from orbit.run.harnesses.base import CliHarness
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.harnesses.codex_cli import CodexCliHarness
 from orbit.run.harnesses.droid import DroidHarness
+from orbit.run.harnesses.dsh import DshHarness
 from orbit.run.harnesses.forgecode import ForgecodeHarness
 from orbit.run.harnesses.grok_build import GrokBuildHarness
 from orbit.run.harnesses.hermes import HermesHarness
@@ -121,6 +122,8 @@ SEARCHES: dict[type[CliHarness], Search] = {
     QwenCodeHarness: Search("openai-chat-completions"),
     # No provider-side network tool under Orbit's configuration.
     DroidHarness: Search("anthropic"),
+    # Its web_search runs only through DeepSeek's own search, so Orbit turns it off.
+    DshHarness: Search("openai-chat-completions"),
     ForgecodeHarness: Search("anthropic"),
     HermesHarness: Search("openai-chat-completions"),
     KimiCodeHarness: Search("openai-chat-completions"),

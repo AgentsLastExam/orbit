@@ -1,0 +1,24 @@
+[agent]
+name = "dsh"
+model = "deepseek-v4-pro"
+version = "0.2.2-rc.5"
+skills = []
+mcp_servers = []
+
+[agent.settings]
+# dsh's own DeepSeek route thinks at high unless told otherwise.
+reasoning_effort = "high"
+context_window = 1048576
+max_output_tokens = "default"
+input = "default"
+catalog = "deepseek"
+
+[gateway]
+provider = "deepseek"
+dialect = "openai-chat-completions"
+
+[gateway.limits]
+max_model_calls = "unlimited"
+max_input_tokens = "unlimited"
+max_output_tokens = "unlimited"
+max_total_tokens = "unlimited"

@@ -55,6 +55,7 @@ from orbit.run.harnesses.base import CliHarness
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.harnesses.codex_cli import CodexCliHarness
 from orbit.run.harnesses.droid import DroidHarness
+from orbit.run.harnesses.dsh import DshHarness
 from orbit.run.harnesses.forgecode import ForgecodeHarness
 from orbit.run.harnesses.grok_build import GrokBuildHarness
 from orbit.run.harnesses.hermes import HermesHarness
@@ -188,6 +189,9 @@ CLIS: dict[type[CliHarness], Reach] = {
             ("cua-desktop___screenshot", {}),
         ),
         settings={"no_image_support": False},
+    ),
+    DshHarness: Reach(
+        (("mcp__cua-desktop__screenshot", {}),), settings={"input": ["text", "image"]}
     ),
     ForgecodeHarness: Reach(
         (("mcp_cua_desktop_tool_screenshot", {}),),
@@ -512,7 +516,7 @@ def _check(image: _Shown, case: Case, screen: tuple[int, int]) -> list[str]:
     data = base64.b64decode(image.encoded)
     actual = _media_type(data)
     if actual != image.declared:
-        return [f"an image declared {image.declared} is {actual or 'no PNG or JPEG'}"]
+        return [f"an image declared {image.declared} is {actual or 'no PNG, JPEG or WebP'}"]
     problems = []
     if case.dialect == "anthropic" and len(image.encoded) > 10 * 1024 * 1024:
         problems.append(f"an image of {len(image.encoded)} base64 bytes exceeds Claude's 10 MB")
@@ -523,7 +527,8 @@ def _check(image: _Shown, case: Case, screen: tuple[int, int]) -> list[str]:
 def _picture(data: bytes, media_type: str, cap: int | None, screen: tuple[int, int]) -> list[str]:
     """What is wrong with an image as a screenshot of ``screen`` within ``cap``."""
     try:
-        width, height = _png(data) if media_type == "image/png" else _jpeg(data)
+        size = {"image/png": _png, "image/jpeg": _jpeg, "image/webp": _webp}[media_type]
+        width, height = size(data)
     except ValueError as exc:
         return [f"a {media_type} does not decode: {exc}"]
     problems = []
@@ -621,6 +626,8 @@ def _media_type(data: bytes) -> str | None:
         return "image/png"
     if data.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
     return None
 
 
@@ -675,6 +682,24 @@ def _jpeg(data: bytes) -> tuple[int, int]:
             return width, height
         offset += 2 + length
     raise ValueError("it has no frame header")
+
+
+def _webp(data: bytes) -> tuple[int, int]:
+    """The size of a whole WebP, which a CLI may re-encode a large screenshot as: its RIFF
+    length is the file's, and its first chunk a lossy, lossless or extended header."""
+    (length,) = struct.unpack("<I", data[4:8])
+    if length + 8 != len(data):
+        raise ValueError(f"its RIFF length is {length + 8} bytes, not {len(data)}")
+    kind, header = data[12:16], data[20:30]
+    if kind == b"VP8 " and header[3:6] == b"\x9d\x01\x2a":
+        width, height = struct.unpack("<HH", header[6:10])
+        return width & 0x3FFF, height & 0x3FFF
+    if kind == b"VP8L" and header[:1] == b"\x2f":
+        (bits,) = struct.unpack("<I", header[1:5])
+        return (bits & 0x3FFF) + 1, (bits >> 14 & 0x3FFF) + 1
+    if kind == b"VP8X":
+        return int.from_bytes(header[4:7], "little") + 1, int.from_bytes(header[7:10], "little") + 1
+    raise ValueError(f"its {kind!r} chunk holds no image header")
 
 
 # --- what the trajectory says ---

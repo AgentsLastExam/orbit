@@ -94,7 +94,7 @@ def run(
         typer.Option(
             "--agent",
             help=(
-                "antigravity-cli, claude-code, codex-cli, droid, forgecode, grok-build, "
+                "antigravity-cli, claude-code, codex-cli, droid, dsh, forgecode, grok-build, "
                 "hermes, kimi-code, muse-code, openclaw-cli, opencode, openhands-cli, "
                 "pi-cli, qwen-code, zcode, computer-use, oracle or nop"
             ),
