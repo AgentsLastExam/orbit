@@ -979,6 +979,14 @@ class QemuProvider(Provider):
             f"-global VGA.yres={resolution.height}",
             f"-global VGA.vgamem_mb={VGA_MEMORY_MB}",
         ]
+        if request.os is OperatingSystem.WINDOWS:
+            arguments.extend(
+                [
+                    "-audiodev driver=none,id=orbit-audio",
+                    "-device ich9-intel-hda,id=orbit-hda",
+                    "-device hda-duplex,bus=orbit-hda.0,audiodev=orbit-audio",
+                ]
+            )
         if request.os is OperatingSystem.WINDOWS and request.sudo:
             arguments.append("-smbios type=1,serial=orbit-sudo")
         if request.os is OperatingSystem.LINUX:

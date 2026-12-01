@@ -135,3 +135,10 @@ each viewed path a junction into it.
 - Windows keeps the directory rather than a mounted volume: a mount point there would need
   the image's content copied at every start, and Windows lets its owner remove a mount
   point, so it would not keep the path either.
+
+## Windows audio endpoints
+
+Melodyne reached `No device available` because the default QEMU command had no audio
+hardware. Windows builders and episode VMs now boot an Intel HDA controller and duplex
+codec with a `none` host backend. This exposes guest playback/capture endpoints without
+requiring a physical sound device on the host; it does not record the guest audio.

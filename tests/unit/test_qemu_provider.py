@@ -207,6 +207,12 @@ async def test_windows_admin_boot_is_explicit_and_uses_the_resolved_runner(
     assert "VM_NET_IP=172.30.0.2" in commands[0]
     arguments = next(item for item in commands[0] if item.startswith("ARGUMENTS="))
     assert ("-smbios type=1,serial=orbit-sudo" in arguments) is marker
+    for audio_argument in (
+        "-audiodev driver=none,id=orbit-audio",
+        "-device ich9-intel-hda,id=orbit-hda",
+        "-device hda-duplex,bus=orbit-hda.0,audiodev=orbit-audio",
+    ):
+        assert (audio_argument in arguments) is (operating_system == "windows")
 
 
 @pytest.mark.asyncio
