@@ -424,41 +424,64 @@ async def test_a_sealed_gvisor_sandbox_gets_nothing_a_neighbour_forges_as_the_ho
         await _docker("rm", "-f", forger)
 
 
+#: Sends a raw ICMP echo to argv[1] and prints whether a reply came within 5 s.
+_ECHO = """
+import socket, struct, sys
+with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP) as icmp:
+    icmp.settimeout(5)
+    body = struct.pack("!BBHHH", 8, 0, 0, 7, 1) + b"orbit"
+    # The one's complement sum of its 16-bit words, the odd byte padded (RFC 1071).
+    total = sum(struct.unpack("!7H", body + b"\\0")) % 0xFFFF
+    icmp.sendto(body[:2] + struct.pack("!H", ~total & 0xFFFF) + body[4:], (sys.argv[1], 0))
+    try:
+        icmp.recv(1024); print("icmp open")
+    except OSError:
+        print("icmp closed")
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime", ["runc", "gvisor"])
+async def test_an_open_sandbox_gets_the_hosts_reply_to_an_icmp_echo(runtime: str) -> None:
+    """An ``open`` Sandbox gets the reply to the raw ICMP echo a sealed one must not: from
+    the Host's address on its network, since hosted runners drop ICMP from the Internet."""
+    provider = docker_leaf(runtime)
+    request = (
+        await _plain_request(provider, f"{runtime}-echo", ContainerFeature.RAW_SOCKETS)
+    ).model_copy(update={"network": NetworkPolicy(mode=NetworkMode.OPEN)})
+    async with await provider.create(request) as sandbox:
+        host = sandbox.confinement.host_ip
+        echoed = await sandbox.exec(["python3", "-c", _ECHO, host], timeout_sec=60)
+        assert echoed.stdout.strip() == "icmp open", echoed.stdout
+
+
 @pytest.mark.asyncio
 async def test_a_sealed_gvisor_sandbox_with_its_chains_flushed_still_reaches_nothing() -> None:
     """The chains in netstack only make refusals fast; the filters outside are the boundary.
-    With the chains flushed, the Internet and a raw ICMP echo stay out of reach."""
+    With the chains flushed, the Internet over TCP and a raw ICMP echo to the Host's address,
+    which answers an open Sandbox's (above), stay out of reach. Open, it must reach the
+    Internet over TCP; hosted runners drop ICMP from the Internet."""
     skip_without_gvisor()
     provider = DockerProvider(runtime="gvisor")
     request = await _plain_request(provider, "gvisor-flushed", ContainerFeature.RAW_SOCKETS)
     reach = (
-        "import socket, struct\n"
+        "import socket\n"
         "try:\n"
         "    socket.create_connection(('1.1.1.1', 443), timeout=5).close(); print('tcp open')\n"
         "except OSError:\n"
         "    print('tcp closed')\n"
-        "with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP) as icmp:\n"
-        "    icmp.settimeout(5)\n"
-        "    body = struct.pack('!BBHHH', 8, 0, 0, 7, 1) + b'orbit'\n"
-        "    words = sum(struct.unpack('!5H', body[:10])) + (body[10] << 8)\n"
-        "    total = (words & 0xFFFF) + (words >> 16)\n"
-        "    body = body[:2] + struct.pack('!H', ~total & 0xFFFF) + body[4:]\n"
-        "    icmp.sendto(body, ('1.1.1.1', 0))\n"
-        "    try:\n"
-        "        icmp.recv(1024); print('icmp open')\n"
-        "    except OSError:\n"
-        "        print('icmp closed')\n"
-    )
+    ) + _ECHO
     async with await provider.create(request) as sandbox:
+        host = sandbox.confinement.host_ip
         await sandbox.open_egress()
-        opened = await sandbox.exec(["python3", "-c", reach], timeout_sec=60)
-        assert opened.stdout.split("\n")[:2] == ["tcp open", "icmp open"], opened.stdout
+        opened = await sandbox.exec(["python3", "-c", reach, host], timeout_sec=60)
+        assert opened.stdout.split("\n")[0] == "tcp open", opened.stdout
         await sandbox.close_egress()
         # What root holding CAP_NET_ADMIN in netstack could do.
         flush = gvisor.set_netstack(sandbox.container, {"tables": {"filter": {}, "nat": {}}})
         code, _, stderr = await _docker(*flush, timeout=60)
         assert code == 0, stderr
-        sealed = await sandbox.exec(["python3", "-c", reach], timeout_sec=60)
+        sealed = await sandbox.exec(["python3", "-c", reach, host], timeout_sec=60)
         assert sealed.stdout.split("\n")[:2] == ["tcp closed", "icmp closed"], sealed.stdout
 
 
