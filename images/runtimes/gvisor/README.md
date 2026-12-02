@@ -26,9 +26,10 @@ release has yet; a stock `runsc` lacks them. They change gVisor so that:
 - The Sentry keeps the sandbox below its cgroup's memory limit and kills one process, as a
   guest kernel would, instead of at times losing the whole sandbox
   ([Out of memory](#out-of-memory)).
-- `--enclosing-memory-cgroup=DIR`, with `--ignore-cgroups`, keeps the sandbox below the
+- `--enclosing-cgroup=DIR`, with `--ignore-cgroups`, keeps the sandbox below the memory
   limit of a cgroup v2 directory something else manages, such as a cluster job's, in the
-  same way.
+  same way, and gives it as many CPUs as that directory's CPU quota, as
+  `--cpu-num-from-quota` does (at least 2, never more than it has).
 - Under `--rdmaproxy`, an InfiniBand device that rootless Podman bind-mounts rather than
   lists is usable.
 - `--shared-mount=PATH=UID:GID` makes a bind mount a directory other machines share, such

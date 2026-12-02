@@ -258,6 +258,16 @@ def test_orbit_and_the_worker_each_get_a_cgroup_of_their_own_in_the_jobs(tmp_pat
     assert delegated.delegate(group / "orbit-engine", 4242) == subtree
 
 
+def test_a_pods_cgroup_namespace_is_the_jobs_cgroup(tmp_path, monkeypatch):
+    """In a Kubernetes worker Pod, Orbit's cgroup is the root of the Pod's cgroup namespace."""
+    monkeypatch.setattr(delegated, "CGROUP", tmp_path)
+    for name, text in (("cgroup.controllers", "cpu memory\n"), ("cgroup.subtree_control", "")):
+        (tmp_path / name).write_text(text)
+    (tmp_path / "cgroup.procs").write_text("")
+    assert delegated.delegate(tmp_path, 1) == tmp_path / "orbit-sandboxes"
+    assert (tmp_path / "orbit-engine" / "cgroup.procs").read_text() == "1"
+
+
 @pytest.mark.parametrize(
     ("change", "why"),
     [
@@ -273,8 +283,6 @@ def test_a_job_whose_cgroup_is_not_orbits_alone_to_split_is_refused(
     change(group)
     with pytest.raises(ProviderStartError, match=why):
         delegated.delegate(group, 4242)
-    with pytest.raises(ProviderStartError, match="no cgroup of its job"):
-        delegated.delegate(tmp_path, 4242)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes where the account may not")

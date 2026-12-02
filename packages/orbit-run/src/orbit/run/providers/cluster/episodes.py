@@ -129,6 +129,7 @@ class Dispatcher:
                     gpus=size.gpus,
                     minutes=spec.walltime_minutes,
                     nodes=size.nodes,
+                    storage_mb=size.storage_mb,
                     argv=argv,
                 )
                 outcome = await self._outcome(

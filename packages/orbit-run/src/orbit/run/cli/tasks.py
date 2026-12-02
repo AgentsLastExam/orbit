@@ -1456,13 +1456,17 @@ async def _dispatched(
     """Run one attempt of an episode in its cluster's jobs, and read its result."""
     assert isinstance(provider, ClusterProvider)
     solver, separate = episode_needs(task, settings)
-    sizes = [provider.episode_job(solver, each) for each in (separate or (None,))]
-    size = max(
-        (each for each in sizes if each is not None),
-        key=lambda each: (each.gpus, each.memory_mb, each.cpus),
-        default=None,
-    )
-    if size is None or None in sizes:
+    prepared = [
+        image
+        for image in (
+            task.prepared_image,
+            task.prepared_verifier_image,
+            task.prepared_validation_image,
+        )
+        if image is not None
+    ]
+    size = provider.episode_job(solver, separate, prepared)
+    if size is None:
         raise ProviderCapabilityError(
             f"no {provider.name} queue holds an episode of {task.spec.name}"
         )

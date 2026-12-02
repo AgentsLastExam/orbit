@@ -1,5 +1,6 @@
-"""Slurm conformance, run as Orbit runs each episode, in a batch job of an explicitly
-configured cluster, on its first node (``tests.support.provider_in_job``)."""
+"""A cluster's conformance, run as Orbit runs each episode, in a batch job of an explicitly
+configured cluster, on its first node, or as the one process of a Kubernetes worker Pod
+(``tests.support.provider_in_job``)."""
 
 from __future__ import annotations
 
@@ -15,10 +16,10 @@ from orbit.run.framework import framework_identity
 from orbit.run.providers import missing_features
 from orbit.run.providers.cluster import managers
 
-pytestmark = [pytest.mark.conformance, pytest.mark.needs_slurm]
+pytestmark = [pytest.mark.conformance, pytest.mark.needs_slurm, pytest.mark.needs_kubernetes]
 
 
-class TestSlurmProvider(ProviderConformance):
+class TestClusterProvider(ProviderConformance):
     image = ImageRef(kind="container", reference=CONTAINER_BASE)
     gui_image = image
     missing_features = staticmethod(missing_features)

@@ -24,6 +24,7 @@ from orbit.core.config import (
     RunConfig,
     SandboxConfig,
     SlurmProviderConfig,
+    load_run_config,
 )
 from orbit.core.errors import ProviderStartError
 from orbit.core.harness import (
@@ -199,14 +200,18 @@ def provider_in_job(config: ClusterProviderConfig | None = None) -> ClusterProvi
     """The cluster's Provider in the batch job these tests run in, on its first node, as
     Orbit runs each episode in one: an ``sbatch``, ``qsub`` or ``bsub`` job's script, or
     ``srun --overlap --pty`` in an ``salloc``, of a queue ``config`` names, by default
-    ``$ORBIT_TEST_SLURM_CONFIG``'s. It holds the job's CPUs and memory of this node, read
-    from Slurm's variables, or on PBS and LSF from the job's CPU affinity and cgroup, and
-    ``$ORBIT_TEST_BATCH_GPUS`` there. Close it once done: its worker holds the nodes'
-    stores until then."""
+    ``$ORBIT_TEST_SLURM_CONFIG``'s; or a Kubernetes worker Pod's one process, which names its
+    Job and pool as a Job's Pod does, of ``$ORBIT_TEST_KUBERNETES_CONFIG``'s cluster. It
+    holds the job's CPUs and memory of this node, read from Slurm's variables, or elsewhere
+    from the job's CPU affinity and cgroup, and ``$ORBIT_TEST_BATCH_GPUS`` there. Close it
+    once done: its worker holds the nodes' stores until then."""
     from datetime import UTC, datetime
 
     from orbit.run.providers.cluster import ClusterProvider, managers
 
+    if config is None and "ORBIT_KUBERNETES_JOB" in os.environ:
+        path = Path(os.environ["ORBIT_TEST_KUBERNETES_CONFIG"])
+        config = load_run_config(run_path=path).sandbox.kubernetes
     config = config if config is not None else slurm_config()
     job = managers.ALLOCATIONS[type(config)].JOB_VARIABLE
     if job not in os.environ:

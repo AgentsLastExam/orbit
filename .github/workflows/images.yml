@@ -67,6 +67,9 @@ jobs:
           - repository: orbit-multinode-ssh
             dockerfile: images/framework/multinode-ssh/Dockerfile
             context: images/framework/multinode-ssh
+          - repository: orbit-kubernetes-worker
+            dockerfile: images/runtimes/kubernetes-worker/Dockerfile
+            context: images/runtimes/kubernetes-worker
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 

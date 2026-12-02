@@ -16,8 +16,8 @@ set -euo pipefail
 # This image's own version, which stays 0.1.0 while Orbit is in development: a changed
 # build is published under it again, and the build's id tells the builds apart.
 VERSION=0.1.0
-GVISOR_TAG=release-20261123.2-orbit.2
-GVISOR_COMMIT=2951d2cd1ed7ca6ebcce8c721f69b03fdea636ce
+GVISOR_TAG=release-20261123.2-orbit.3
+GVISOR_COMMIT=985b1b44208bca40c5fc1eacbe0d1d697ef418be
 
 here=$(cd "$(dirname "$0")" && pwd)
 # What goes into the build: the fork's commit, ptq's patch (not its header) and this

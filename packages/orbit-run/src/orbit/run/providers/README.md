@@ -5,7 +5,7 @@ Providers turn prepared Task images into Sandboxes. Orbit ships these backends:
 | Package | Backend | Prepared input |
 |---|---|---|
 | `docker/` | local Docker container, or a container on gVisor ([gVisor](#docker-on-gvisor)) | immutable OCI image identity |
-| `cluster/` | a Linux gVisor container on each node a Sandbox spans, in the batch job its episode runs in, on Slurm, PBS Professional or Spectrum LSF ([Clusters](#clusters)) | immutable OCI image identity |
+| `cluster/` | a Linux gVisor container on each node a Sandbox spans, in the batch job its episode runs in, on Slurm, PBS Professional, Spectrum LSF or Kubernetes ([Clusters](#clusters)) | immutable OCI image identity |
 | `qemu/` | QEMU/KVM guest runner | qcow2 disk, or a chain of [layers](#disk-layers) on one |
 | `firecracker/` | Linux microVM on Firecracker/KVM | immutable OCI image identity, converted once to an ext4 disk |
 | `daytona/` | Daytona cloud container | immutable OCI image identity, pushed by digest |
@@ -357,7 +357,7 @@ authoring](../../../../../../docs/specs/task-authoring.md#resources-and-network)
 | Provider | The disk |
 |---|---|
 | `docker:runc`, `docker:gvisor` on a rootful daemon | a sparse ext4 image of its own, laid over its writable layer, its volumes on it and filled from the image ([Docker writable storage](#docker-writable-storage)) |
-| `docker:gvisor` on a rootless daemon, `slurm`, `pbs`, `lsf` | a directory that ptq, Orbit's quota FUSE server, serves as a disk of its own, on which gVisor's overlays of its root and its volumes keep their files ([Docker writable storage](#docker-writable-storage), [Slurm writable storage](#slurm-writable-storage)) |
+| `docker:gvisor` on a rootless daemon, `slurm`, `pbs`, `lsf`, `kubernetes` | a directory that ptq, Orbit's quota FUSE server, serves as a disk of its own, on which gVisor's overlays of its root and its volumes keep their files ([Docker writable storage](#docker-writable-storage), [Slurm writable storage](#slurm-writable-storage)) |
 | `docker:runc` on a rootless daemon | none, so the leaf refuses every Sandbox ([Docker writable storage](#docker-writable-storage)) |
 | `qemu`, `gce` | the VM's disk, made to hold what its image's root holds, the Sandbox's room and the reserve, and never smaller than the image's disk; the guest extends its root over it when the root is short of that room. A VM image's build has 64 GiB free (`BUILD_VM_STORAGE_MB`) whatever the Task's `storage_mb` |
 | `firecracker` | a sparse ext4 the root overlays, keeping no blocks for root ([Firecracker](#firecracker)) |
@@ -660,14 +660,15 @@ opening or sealing its egress 1 to 2 s.
 
 ## Clusters
 
-On a cluster of Slurm, PBS Professional or Spectrum LSF, one Provider, `ClusterProvider`,
-named by the workload manager, runs each episode in a batch job of its own; each workload
-manager's commands are its module's (`cluster/slurm.py`, `cluster/pbs.py`,
-`cluster/lsf.py`). Orbit runs on a login node, where the workload manager's commands work,
-and keeps its files in `shared_fs_dir`, a directory of the cluster's shared file system that
-every compute node sees at the same path; a Run drives that one cluster. The login node
-starts no Sandbox. Slurm stands for all three below; [PBS Professional and Spectrum
-LSF](#pbs-professional-and-spectrum-lsf) says what differs.
+On a cluster of Slurm, PBS Professional, Spectrum LSF or Kubernetes, one Provider,
+`ClusterProvider`, named by the workload manager, runs each episode in a batch job of its
+own; each workload manager's commands are its module's (`cluster/slurm.py`,
+`cluster/pbs.py`, `cluster/lsf.py`, `cluster/kubernetes.py`). Orbit runs on a login node,
+where the workload manager's commands work, and keeps its files in `shared_fs_dir`, a
+directory of the cluster's shared file system that every compute node sees at the same
+path; a Run drives that one cluster. The login node starts no Sandbox. Slurm stands for all
+four below; [PBS Professional and Spectrum LSF](#pbs-professional-and-spectrum-lsf) and
+[Kubernetes](#kubernetes) say what differs.
 
 - **Dispatch** ([`cluster/episodes.py`](cluster/episodes.py)). For each attempt of an
   episode `orbit run` writes a directory below the cache, readable by the account alone,
@@ -931,6 +932,119 @@ ORBIT_TEST_PBS_CONFIG=run.toml ORBIT_TEST_BATCH_GPUS=1 \
 
 Use four GPUs to exercise the whole-node queue. For LSF, set `ORBIT_TEST_LSF_CONFIG` to the
 site's Run TOML and select `-m needs_lsf`.
+
+### Kubernetes
+
+Run Orbit with `providers = ["kubernetes"]` on a host whose `kubectl` reaches the cluster.
+As on PBS and LSF, each episode, and each image's preparation, runs in a job of one node: a
+Job of one Pod, which runs Orbit's worker image, `orbit-kubernetes-worker` at the engine's
+version unless `worker_image` names another, and the Sandboxes in rootless gVisor. The Pod
+runs as the account that submits its Job, whose UID and GID the image takes as it starts.
+
+```toml
+[sandbox]
+providers = ["kubernetes"]
+
+[sandbox.kubernetes]
+namespace = "orbit"
+shared_claim = "orbit-shared"
+shared_fs_dir = "/srv/orbit"
+runtime_class = "orbit-worker"
+# context = "research"     # kubectl --context; by default its current one
+
+[[sandbox.kubernetes.partitions]]
+name = "h100"
+max_cpus = 64
+max_memory_mb = 524288
+gpu_model = { name = "NVIDIA H100 80GB HBM3", memory_mb = 81559 }
+max_gpus = 8
+node_selector = { "node-pool" = "h100" }
+```
+
+- **Pools.** Each partition is a node pool, picked by its `node_selector`, with what one Pod
+  may hold of one node. The Pod requests, and is limited to, its episode's CPUs, memory and
+  whole GPUs (`nvidia.com/gpu`). Under the kubelet's static CPU manager policy
+  (`cpuManagerPolicy: static`) the Pod has CPUs of its own, and the worker pins each Sandbox
+  to its share of them; otherwise the Pod sees every CPU of the node, and each Sandbox is
+  held to its share by its CPU quota, whose CPUs its programs count (2 at least, gVisor's
+  minimum).
+- **Disk.** The Pod requests `ephemeral-storage` for its images and every Sandbox's
+  `storage_mb` and sets no limit: past one the kubelet evicts the Pod, while a Sandbox past
+  its `storage_mb` gets ENOSPC from its own disk and goes on. An evicted Pod's episode fails
+  with the kubelet's reason, such as `EVICTED: The node was low on resource:
+  ephemeral-storage`. The Podman store is an `emptyDir` at `node_local_dir` (`/scratch`) on
+  the node's disk, which needs a block map, as ext4, XFS and Btrfs have: a kubelet
+  directory on tmpfs, like an `emptyDir` of `medium: Memory`, fails the worker's FIEMAP
+  check.
+- **Shared volume.** `shared_claim` is a PersistentVolumeClaim of a POSIX file system that
+  every Pod mounts at `shared_fs_dir`, where the submitting host sees it too; the Run's
+  directory and its Tasks belong on it. A Pod sees no registry credentials, so a Task image
+  from a private registry is not supported.
+- **Access.** The account that runs Orbit needs `create`, `get`, `list` and `delete` on Jobs,
+  `list` on Pods and `get` on the claim. A Pod gets no service account token. A Sandbox of
+  an `open` Task reaches what its Pod reaches, the cluster's Services and Pods included.
+- **Wall time.** The Pod's `activeDeadlineSeconds` is `walltime_minutes` and
+  `drain_minutes`, as it runs from before the worker image is pulled. A Job whose node is
+  lost ends its episode once the Job controller fails it.
+
+The worker needs nested user namespaces for rootless Podman, a writable cgroup v2 tree in
+which it holds each Sandbox to its share of the Pod, `/dev/net/tun` and `/dev/fuse`. Orbit
+runs the Pod with seccomp and AppArmor unconfined, and the nodes must allow unprivileged
+user namespaces (on Ubuntu, `kernel.apparmor_restrict_unprivileged_userns=0`). The rest is a
+RuntimeClass: a containerd 2.1 or later runtime handler with a writable cgroup and a base
+spec that adds the two devices, without the default spec's limit of 1024 open files, which
+a Sandbox's gVisor exhausts. On each node:
+
+```sh
+ctr oci spec | jq '
+  del(.process.rlimits)
+  | .linux.devices += [
+    {path: "/dev/fuse", type: "c", major: 10, minor: 229, fileMode: 438},
+    {path: "/dev/net/tun", type: "c", major: 10, minor: 200, fileMode: 438}]
+  | .linux.resources.devices += [
+    {allow: true, type: "c", major: 10, minor: 229, access: "rwm"},
+    {allow: true, type: "c", major: 10, minor: 200, access: "rwm"}]' \
+  | sudo tee /etc/containerd/orbit-worker.json >/dev/null
+sudo tee -a /etc/containerd/config.toml >/dev/null <<'EOF'
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.orbit-worker]
+  runtime_type = "io.containerd.runc.v2"
+  base_runtime_spec = "/etc/containerd/orbit-worker.json"
+  cgroup_writable = true
+  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.orbit-worker.options]
+    SystemdCgroup = true
+EOF
+sudo systemctl restart containerd
+```
+
+and once for the cluster:
+
+```sh
+kubectl apply -f - <<'EOF'
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata: {name: orbit-worker}
+handler: orbit-worker
+EOF
+```
+
+GPU nodes also need the NVIDIA device plugin and Container Toolkit, which put a Pod's GPUs,
+their driver libraries and `nvidia-smi` in its worker container; a driver Orbit's gVisor
+supports (`runsc nvproxy list-supported-drivers`); and the node's CDI specification
+(`nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`) in the worker container, as Podman
+gives each Sandbox its GPUs by UUID: add a read-only bind of `/etc/cdi` to the base spec's
+`mounts`.
+
+Check a cluster from the submitting host with the Run TOML its episodes use:
+
+```sh
+ORBIT_TEST_KUBERNETES_CONFIG=/path/to/run.toml \
+  uv run pytest -m needs_kubernetes tests/integration/test_kubernetes_episodes.py
+```
+
+The conformance suite, `tests/conformance/test_provider_cluster.py`, runs in a Pod like a
+Job's, as its one process, with `ORBIT_KUBERNETES_JOB`, `ORBIT_KUBERNETES_QUEUE` and
+`ORBIT_TEST_KUBERNETES_CONFIG` set and the checkout mounted at its path; its base image is
+prepared from the submitting host first, as a Pod submits no Job.
 
 ### Slurm compute nodes
 

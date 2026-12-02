@@ -18,7 +18,7 @@ from typer.testing import CliRunner
 
 from orbit.core.capability import CapabilityProfile, SandboxNeeds
 from orbit.core.config import RunConfig, SandboxRetentionConfig, load_run_config
-from orbit.core.errors import ProviderCapabilityError, ProviderStartError
+from orbit.core.errors import ConfigError, ProviderCapabilityError, ProviderStartError
 from orbit.core.sandbox import (
     DesktopResolution,
     ExecResult,
@@ -1063,3 +1063,39 @@ def test_batch_settings_survive_serialization_and_reject_unsupported_allocations
                 ]
             },
         )
+
+
+def _kubernetes(cache: Path, **pool: Any) -> dict[str, Any]:
+    return {
+        "namespace": "research",
+        "worker_image": "registry.example/orbit-worker:1",
+        "shared_claim": "orbit-shared",
+        "shared_fs_dir": str(cache),
+        "partitions": [{"name": "cpu", "max_cpus": 8, "max_memory_mb": 16384, **pool}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_kubernetes_cluster_runs_single_node_episodes_and_needs_its_settings(
+    tmp_path: Path,
+) -> None:
+    from orbit.run.providers import leaf
+    from orbit.run.providers.cluster import kubernetes
+    from orbit.run.providers.cluster.managers import create_job
+
+    config = _settings("kubernetes", kubernetes=_kubernetes(tmp_path))
+    assert RunConfig.model_validate(config.model_dump()) == config
+    site = config.sandbox.kubernetes
+    assert site is not None and config.sandbox.cluster is site
+    assert isinstance(create_job(site, site.partitions[0]), kubernetes.KubernetesJob)
+    registry = ProviderRegistry(config)
+    task = _task(tmp_path / "snapshot", {"verifier": {"environment_mode": "snapshot"}})
+    await registry.select([task])
+    assert task.provider == "kubernetes"
+    assert all(profile.max_nodes == 1 for profile in await registry.get("kubernetes").profiles())
+    with pytest.raises(ValidationError, match="max_nodes"):
+        _settings("kubernetes", kubernetes=_kubernetes(tmp_path, max_nodes=2))
+    with pytest.raises(ValidationError, match=r"sandbox\.kubernetes"):
+        _settings("kubernetes")
+    with pytest.raises(ConfigError, match="its own cluster configuration"):
+        leaf("kubernetes")

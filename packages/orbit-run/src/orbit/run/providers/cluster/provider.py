@@ -201,17 +201,21 @@ def _size(resources: Resources) -> tuple[int, int, int]:
     return resources.cpus, step_memory_mb(resources.memory_mb), resources.gpus
 
 
-def _capacity(needs: SandboxNeeds, separate: Resources | None = None) -> tuple[int, int, int, int]:
-    """The allocation that holds a Sandbox and, one at a time, each verifier booted from its
-    snapshot and the ``separate`` verifier: each node's CPUs, step memory and GPUs, and its
-    nodes."""
-    sizes = [(*_size(needs.resources), needs.resources.nodes)]
+def _booted(needs: SandboxNeeds) -> list[Resources]:
+    """The resources of a Sandbox and of each verifier booted from its snapshots."""
+    booted = [needs.resources]
     verifier = needs.verifier
     while verifier is not None:
-        sizes.append((*_size(verifier.resources), verifier.resources.nodes))
+        booted.append(verifier.resources)
         verifier = verifier.verifier
-    if separate is not None:
-        sizes.append((*_size(separate), separate.nodes))
+    return booted
+
+
+def _capacity(needs: SandboxNeeds, separate: Sequence[Resources] = ()) -> tuple[int, int, int, int]:
+    """The allocation that holds a Sandbox and, one at a time, each verifier booted from its
+    snapshot and each ``separate`` verifier: each node's CPUs, step memory and GPUs, and its
+    nodes."""
+    sizes = [(*_size(each), each.nodes) for each in (*_booted(needs), *separate)]
     cpus, memory_mb, gpus, nodes = zip(*sizes, strict=True)
     return max(cpus), max(memory_mb), max(gpus), max(nodes)
 
@@ -617,6 +621,9 @@ class EpisodeJob:
     gpus: int
     """Each node's."""
     nodes: int
+    storage_mb: int
+    """What its images and its Sandboxes' disks may take of a node's own disk, where its
+    workload manager schedules disk; else 0."""
 
 
 class ClusterProvider(Provider):
@@ -658,9 +665,9 @@ class ClusterProvider(Provider):
         )
 
     def _partition(
-        self, needs: SandboxNeeds, *, separate: Resources | None = None, placing: bool = True
+        self, needs: SandboxNeeds, *, separate: Sequence[Resources] = (), placing: bool = True
     ) -> ClusterPartition | None:
-        """The first queue whose job holds ``needs`` and the ``separate`` verifier beside
+        """The first queue whose job holds ``needs`` and the ``separate`` verifiers beside
         the worker and Orbit's own process. ``placing`` the job, one without GPUs goes to a
         queue without them; a verifier is no job's own, and runs in its solver's."""
         cpus, memory_mb, gpus, nodes = _capacity(needs, separate)
@@ -680,23 +687,36 @@ class ClusterProvider(Provider):
         return None
 
     def episode_job(
-        self, needs: SandboxNeeds, separate: Resources | None = None
+        self,
+        needs: SandboxNeeds,
+        separate: Sequence[Resources] = (),
+        prepared: Sequence[PreparedTaskImage] = (),
     ) -> EpisodeJob | None:
         """The job an episode runs in: on the first queue that serves it, of as many nodes as
         the most its solver or a verifier spans, each with room for the largest of them, one
-        at a time, the solver, every verifier booted from its snapshots and the ``separate``
-        verifier, beside the worker and Orbit's own process; None where no queue serves
-        it."""
+        at a time, the solver, every verifier booted from its snapshots and each ``separate``
+        verifier, beside the worker and Orbit's own process; None where no queue serves it.
+        Where the workload manager schedules disk, it asks for room on each node's own for
+        its ``prepared`` images, the solver's and its snapshot verifiers' ``storage_mb`` and
+        the largest separate verifier's."""
         part = self._partition(needs, separate=separate)
         if part is None:
             return None
         cpus, memory_mb, gpus, nodes = _capacity(needs, separate)
+        storage_mb = 0
+        if managers.schedules_disk(self.config):
+            storage_mb = (
+                sum(each.storage_mb for each in _booted(needs))
+                + max((each.storage_mb for each in separate), default=0)
+                + sum(images.loaded_mb(self.config, each) for each in prepared)
+            )
         return EpisodeJob(
             partition=part,
             cpus=cpus + ENGINE_CPUS,
             memory_mb=memory_mb + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB,
             gpus=gpus,
             nodes=nodes,
+            storage_mb=storage_mb,
         )
 
     def refusals(self, needs: SandboxNeeds, *, user: str, role: SandboxRole) -> tuple[str, ...]:

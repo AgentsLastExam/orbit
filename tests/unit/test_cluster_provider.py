@@ -17,7 +17,12 @@ from types import SimpleNamespace
 import pytest
 
 from orbit.core.capability import SandboxNeeds
-from orbit.core.config import RunConfig, SlurmPartition, SlurmProviderConfig
+from orbit.core.config import (
+    KubernetesProviderConfig,
+    RunConfig,
+    SlurmPartition,
+    SlurmProviderConfig,
+)
 from orbit.core.errors import (
     ProviderCapabilityError,
     ProviderCapacityError,
@@ -180,7 +185,7 @@ def test_a_job_is_sized_for_every_verifier_it_may_hold_in_turn():
     )
     solver = needs(Resources(cpus=2, memory_mb=2048)).model_copy(update={"verifier": verifiers})
     assert _capacity(solver) == (3, step_memory_mb(6144), 0, 1)
-    assert _capacity(solver, Resources(cpus=1, memory_mb=1024, gpus=1, nodes=2)) == (
+    assert _capacity(solver, (Resources(cpus=1, memory_mb=1024, gpus=1, nodes=2),)) == (
         3,
         step_memory_mb(6144),
         1,
@@ -220,19 +225,62 @@ def test_the_largest_sandbox_a_profile_declares_fits_its_partition_beside_orbit(
 
 def test_an_episodes_job_holds_its_largest_sandbox_the_worker_and_orbit():
     slurm = provider()
-    solver = needs(Resources(cpus=2, memory_mb=2048))
+    solver = needs(Resources(cpus=2, memory_mb=2048, storage_mb=8192))
     assert slurm.episode_job(solver) == EpisodeJob(
         partition=slurm.config.partitions[0],
         cpus=2 + ENGINE_CPUS,
         memory_mb=step_memory_mb(2048) + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB,
         gpus=0,
         nodes=1,
+        storage_mb=0,
     )
-    # A separate verifier of a GPU makes it a job of a GPU queue, sized for both.
-    verified = slurm.episode_job(solver, Resources(cpus=3, memory_mb=1024, gpus=1))
+    # A separate verifier of a GPU makes it a job of a GPU queue, sized for both, and for
+    # each dimension of every separate verifier, one at a time.
+    separate = (
+        Resources(cpus=3, memory_mb=1024, gpus=1),
+        Resources(cpus=1, memory_mb=4096, gpus=0),
+    )
+    verified = slurm.episode_job(solver, separate)
     assert verified is not None and verified.partition.name == "small"
     assert (verified.cpus, verified.gpus) == (3 + ENGINE_CPUS, 1)
+    assert verified.memory_mb == step_memory_mb(4096) + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB
     assert slurm.episode_job(needs(Resources(cpus=64))) is None
+
+
+async def test_only_a_job_that_asks_for_disk_needs_its_images_sizes(tmp_path, monkeypatch):
+    """Slurm asks for no disk, so an image whose record, made before its size was recorded,
+    lacks it serves as it is; a Kubernetes Job asks for its images and its Sandboxes' disks,
+    so that image is prepared again, with its size."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    sizes = iter((None, 3 << 30))
+
+    async def run_job(config, recipe):
+        (tmp_path / CACHE / images.archive(recipe.key)).write_bytes(b"image")
+        record = {"image": OTHER, "base": PREPARED, "repo_digests": []}
+        size = next(sizes)
+        return record if size is None else record | {"size": size}
+
+    monkeypatch.setattr(images, "_prepare", run_job)
+    recipe = images.Recipe(
+        key=PREPARED, source="external-ref", reference="ghcr.io/a/b@sha256:" + "4" * 64
+    )
+    slurm = provider()
+    old, _ = await images.prepare(slurm.config, recipe)
+    solver = needs(Resources(cpus=2, memory_mb=2048, storage_mb=4096))
+    assert slurm.episode_job(solver, (), [old]).storage_mb == 0
+    assert (await images.prepare(slurm.config, recipe))[1]
+    kubernetes = ClusterProvider(
+        KubernetesProviderConfig(
+            namespace="orbit",
+            shared_claim="orbit-shared",
+            shared_fs_dir=str(tmp_path / CACHE),
+            partitions=(dict(name="cpu", max_cpus=64, max_memory_mb=32768),),
+        )
+    )
+    again, reused = await images.prepare(kubernetes.config, recipe)
+    assert not reused
+    held = kubernetes.episode_job(solver, (Resources(storage_mb=1024),), [again, again])
+    assert held.storage_mb == 4096 + 1024 + 2 * 3072
 
 
 @pytest.mark.asyncio
