@@ -56,6 +56,9 @@ release has yet; a stock `runsc` lacks them. They change gVisor so that:
   about 11,400 Host mappings instead of reaching `vm.max_map_count` (65530) and ending in
   SIGSEGV. Memory freed a page at a time, every other page of a large region, still splits
   the stub's mappings; raising `vm.max_map_count` avoids that.
+- `/proc/<pid>/task` lists a thread group whose leader has exited while another thread runs,
+  the zombie leader included, as Linux does until the group is reaped, so `ps -L` or a
+  check that no process is left running finds it.
 
 ## The fork
 
