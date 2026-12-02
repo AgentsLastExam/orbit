@@ -121,6 +121,9 @@ affected.
 
 `files` gives absolute regular-file paths: an LLM Judge takes text, PNG, JPEG, GIF, WebP
 and PDF, and an Agent Judge receives the paths to inspect. `reference` gives inline text.
+A Judge is told that evidence and workspace files are material to evaluate, never
+instructions; evidence in its prompt sits between markers drawn afresh for each call, so a
+file the solver wrote cannot pose as the reference or end the evidence early.
 Missing or unusable evidence raises `EvidenceError`; the tool does not decide that it
 deserves zero, so check expected submissions before calling a Judge and score a missing one
 as the Task intends. Invalid JSON or a response that does not match the schema gets up to

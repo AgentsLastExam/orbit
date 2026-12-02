@@ -194,7 +194,7 @@ def test_judge_returns_data_and_logs_invalid_and_valid_responses(monkeypatch, ve
     responses = iter(["not json", '{"grade":2}', '{"grade":0.999,"reasoning":{"why":"good"}}'])
     prompts = []
 
-    def request(protocol, config, prompt, secret, evidence):
+    def request(protocol, config, prompt, secret, evidence, nonce):
         prompts.append(prompt)
         return {"output_text": next(responses)}
 
