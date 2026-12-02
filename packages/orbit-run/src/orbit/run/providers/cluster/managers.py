@@ -9,25 +9,29 @@ from datetime import datetime
 from orbit.core.config import (
     ClusterPartition,
     ClusterProviderConfig,
+    KubernetesProviderConfig,
     LSFProviderConfig,
     PBSProviderConfig,
     SlurmProviderConfig,
 )
 from orbit.run.providers.cluster.job import Allocation, CurrentAllocation, Job
+from orbit.run.providers.cluster.kubernetes import KubernetesAllocation, KubernetesJob
 from orbit.run.providers.cluster.lsf import LSFAllocation, LSFJob
 from orbit.run.providers.cluster.pbs import PBSAllocation, PBSJob
 from orbit.run.providers.cluster.slurm import SlurmAllocation, SlurmJob
 
 #: By the cluster's configuration.
-JOBS: dict[type[ClusterProviderConfig], type[SlurmJob | PBSJob | LSFJob]] = {
+JOBS: dict[type[ClusterProviderConfig], type[SlurmJob | PBSJob | LSFJob | KubernetesJob]] = {
     SlurmProviderConfig: SlurmJob,
     PBSProviderConfig: PBSJob,
     LSFProviderConfig: LSFJob,
+    KubernetesProviderConfig: KubernetesJob,
 }
 ALLOCATIONS: dict[type[ClusterProviderConfig], type[Allocation]] = {
     SlurmProviderConfig: SlurmAllocation,
     PBSProviderConfig: PBSAllocation,
     LSFProviderConfig: LSFAllocation,
+    KubernetesProviderConfig: KubernetesAllocation,
 }
 
 
@@ -38,6 +42,11 @@ def create_job(config: ClusterProviderConfig, partition: ClusterPartition) -> Jo
 def spans_nodes(config: ClusterProviderConfig) -> bool:
     """Whether one of the cluster's Sandboxes may span several nodes of its job."""
     return JOBS[type(config)].spans_nodes
+
+
+def schedules_disk(config: ClusterProviderConfig) -> bool:
+    """Whether the cluster's jobs ask for room on their nodes' own disks."""
+    return JOBS[type(config)].schedules_disk
 
 
 async def preflight(config: ClusterProviderConfig, partitions: Sequence[ClusterPartition]) -> None:

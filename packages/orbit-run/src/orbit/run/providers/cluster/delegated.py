@@ -1,8 +1,8 @@
 """Jobs of workload managers that hold one node and delegate the job's cgroup to it rather
-than starting steps, as PBS Professional and Spectrum LSF do: submitted from a login node
-with a script on standard input, and the one Orbit runs in, where the worker holds each
-Sandbox to its share of the job in a cgroup of its own. Each one's commands are its module's
-(``pbs``, ``lsf``)."""
+than starting steps, as PBS Professional, Spectrum LSF and a Kubernetes Job's Pod do:
+submitted from a login node with a script, or a Job's manifest, on standard input, and the
+one Orbit runs in, where the worker holds each Sandbox to its share of the job in a cgroup of
+its own. Each one's commands are its module's (``pbs``, ``lsf``, ``kubernetes``)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
 
-from orbit.core.config import ClusterPartition, ClusterProviderConfig, LSFQueue, PBSQueue
+from orbit.core.config import ClusterPartition, ClusterProviderConfig, PBSQueue, SingleNodeQueue
 from orbit.core.errors import ProviderStartError
 from orbit.run.images import acquire_lock
 from orbit.run.process import run
@@ -74,7 +74,7 @@ def granted(
     """What a job that asks ``queue`` for ``cpus``, ``memory_mb`` and ``gpus`` holds: at
     least the queue's ``min_gpus``, and on PBS the queue's own of each resource its select
     chunk leaves out."""
-    assert isinstance(queue, PBSQueue | LSFQueue)
+    assert isinstance(queue, SingleNodeQueue)
     gpus = max(queue.min_gpus, gpus)
     if not isinstance(queue, PBSQueue):
         return cpus, memory_mb, gpus
@@ -90,7 +90,7 @@ class DelegatedJob(Job):
     """A single-node job, submitted with a script on standard input, whose ID the login node
     records as it learns it, and finds by the job's unique name where the reply was lost."""
 
-    partition: PBSQueue | LSFQueue
+    partition: SingleNodeQueue
     helpers = (HELPER,)
     #: The workload manager's commands the login node needs.
     COMMANDS: ClassVar[tuple[str, ...]]
@@ -119,8 +119,15 @@ class DelegatedJob(Job):
     def submission(
         self, *, cpus: int, memory_mb: int, gpus: int, minutes: int, log: str
     ) -> list[str]:
-        """What submits the job, which reads its script on standard input."""
+        """What submits the job, which reads its :meth:`script` on standard input."""
         raise NotImplementedError
+
+    def script(
+        self, line: str, *, cpus: int, memory_mb: int, gpus: int, minutes: int, storage_mb: int
+    ) -> bytes:
+        """What the submission reads, which runs ``line`` (:func:`command_line`): a shell
+        script."""
+        return f"#!/bin/sh\n{line}\n".encode()
 
     def submitted(self, out: str) -> str | None:
         """The job's ID in what the submission printed."""
@@ -146,6 +153,7 @@ class DelegatedJob(Job):
         gpus: int,
         minutes: int,
         nodes: int = 1,
+        storage_mb: int = 0,
         argv: Sequence[str],
     ) -> None:
         if nodes != 1:
@@ -161,7 +169,14 @@ class DelegatedJob(Job):
             "memory_mb": held[1],
             "gpus": held[2],
         }
-        script = f"#!/bin/sh\n{command_line(self.directory, argv)}\n".encode()
+        script = self.script(
+            command_line(self.directory, argv),
+            cpus=cpus,
+            memory_mb=memory_mb,
+            gpus=gpus,
+            minutes=minutes,
+            storage_mb=storage_mb,
+        )
         argv_ = self.submission(
             cpus=cpus,
             memory_mb=memory_mb,
@@ -252,12 +267,10 @@ def delegate(group: Path, pid: int) -> Path:
     the workload manager offers it, cpuset controllers; return the worker's subtree. Nothing the
     worker ends there reaches Orbit, and the job's cgroup itself, which enables controllers
     for both, holds no process, as cgroup v2 requires of one that does. ``group`` may be
-    Orbit's leaf already."""
+    Orbit's leaf already, or the root of a Pod's cgroup namespace."""
     if group.name == ENGINE_CGROUP:
         group = group.parent
     try:
-        if group == CGROUP:
-            raise RuntimeError("Orbit runs in no cgroup of its job's own")
         available = set((group / "cgroup.controllers").read_text().split())
         if absent := {"memory", "cpu"} - available:
             raise RuntimeError("unavailable controllers: " + ", ".join(sorted(absent)))

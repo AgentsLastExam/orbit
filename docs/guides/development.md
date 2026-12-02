@@ -91,6 +91,7 @@ it or in its place
 |---|---|
 | `docker:runc` | Linux containers in local Docker |
 | `pbs`, `lsf` | Linux containers in the single-node batch job each episode runs in, on PBS Professional or Spectrum LSF ([queue configuration](../../packages/orbit-run/src/orbit/run/providers/README.md#pbs-professional-and-spectrum-lsf)) |
+| `kubernetes` | Linux containers in the Job of one Pod each episode runs in, on a Kubernetes cluster ([cluster requirements](../../packages/orbit-run/src/orbit/run/providers/README.md#kubernetes)) |
 | `slurm` | Linux containers, on one node or several, in the batch job each episode runs in, submitted from the login node Orbit runs on ([configure partitions](../../packages/orbit-run/src/orbit/run/providers/README.md#clusters)) |
 | `docker:gvisor` | each Linux container on gVisor's kernel in user space, in local Docker |
 | `firecracker` | each Linux container as a Firecracker microVM |

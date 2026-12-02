@@ -34,7 +34,7 @@ from orbit.run.images import acquire_lock
 from orbit.run.oci import Reference, Registry, api, qualified
 from orbit.run.providers.cluster.engine import engine
 from orbit.run.providers.cluster.job import IMAGES, Job, cache, read, tail, write
-from orbit.run.providers.cluster.managers import create_job
+from orbit.run.providers.cluster.managers import create_job, schedules_disk
 
 #: What a preparation job holds, at most: Podman builds, pulls and saves in it.
 BUILD_CPUS = 8
@@ -125,6 +125,14 @@ def recorded(config: ClusterProviderConfig, image: PreparedTaskImage) -> dict[st
     return prepared if (cache(config) / image.runtime_ref).is_file() else None
 
 
+def loaded_mb(config: ClusterProviderConfig, image: PreparedTaskImage) -> int:
+    """What ``image`` takes in a node's store once loaded, as its preparation measured."""
+    record = recorded(config, image)
+    if record is None:
+        raise ProviderStartError(f"the cluster cache holds no image {image.prepared_identity}")
+    return -(-int(record["size"]) >> 20)  # type: ignore[call-overload]
+
+
 async def prepare(config: ClusterProviderConfig, recipe: Recipe) -> tuple[PreparedTaskImage, bool]:
     """The image ``recipe`` describes, prepared once per key, and whether an earlier
     preparation had prepared it."""
@@ -139,7 +147,12 @@ async def prepare(config: ClusterProviderConfig, recipe: Recipe) -> tuple[Prepar
                 prepared = json.loads(record.read_text())
             except (OSError, ValueError):
                 prepared = None
-            reused = prepared is not None and (cache(config) / archive(recipe.key)).is_file()
+            # A disk a job asks for counts its images, whose size an older record lacks.
+            reused = (
+                prepared is not None
+                and (cache(config) / archive(recipe.key)).is_file()
+                and ("size" in prepared or not schedules_disk(config))
+            )
             if not reused:
                 prepared = await _prepare(config, recipe) | {"user": recipe.user}
                 write(record, json.dumps(prepared).encode())

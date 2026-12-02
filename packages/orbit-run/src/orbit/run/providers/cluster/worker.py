@@ -56,10 +56,10 @@ from pathlib import Path
 from typing import IO
 from urllib.parse import urlsplit
 
-# Where the workload manager delegates the job's cgroup rather than starting steps, as PBS
-# and LSF do, the job stages its helper beside this script, which holds each Sandbox in a
-# cgroup of its own there. Isolated Python does not import sibling modules, and
-# guest-controlled directories never go on sys.path.
+# Where the workload manager delegates the job's cgroup rather than starting steps, as PBS,
+# LSF and a Kubernetes Job's Pod do, the job stages its helper beside this script, which
+# holds each Sandbox in a cgroup of its own there. Isolated Python does not import sibling
+# modules, and guest-controlled directories never go on sys.path.
 delegated = None
 
 SANDBOXES = Path("sandboxes")
@@ -1382,7 +1382,8 @@ def prepare() -> None:
             if saver.wait() or gzip.returncode:
                 raise RuntimeError(f"could not save the prepared image {framed}")
         part.replace(archive)
-        write("prepared", dict(image=framed, base=base, repo_digests=digests))
+        size = int(output(*command, "image", "inspect", "-f", "{{.Size}}", framed))
+        write("prepared", dict(image=framed, base=base, repo_digests=digests, size=size))
     except BaseException as exc:
         write("failed", step)
         if isinstance(exc, SystemExit):
@@ -1554,10 +1555,12 @@ def start(index: str) -> None:
         raise RuntimeError(f"node {rank} of Sandbox {index} runs on {this_node()}")
     stored = node_store()
     limit = delegated.join() if delegated is not None else limit_cgroup()
+    # A delegated job that pins no CPUs holds each Sandbox to its CPU quota alone.
+    pinned = delegated is None or bool(os.environ["ORBIT_BATCH_CPUS"])
     if (
         int((limit / "memory.max").read_text()) != spec["memory_mb"] << 20
         or (limit / "memory.swap.max").read_text().strip() != "0"
-        or len(os.sched_getaffinity(0)) != spec["cpus"]
+        or (pinned and len(os.sched_getaffinity(0)) != spec["cpus"])
     ):
         raise RuntimeError(
             f"The scheduler did not enforce the requested CPU, memory and zero-swap allocation on "
@@ -1585,7 +1588,7 @@ def start(index: str) -> None:
         "--runtime",
         stored["runsc"],
         "--runtime-flag=ignore-cgroups",
-        "--runtime-flag=enclosing-memory-cgroup=" + str(limit),
+        "--runtime-flag=enclosing-cgroup=" + str(limit),
         # gVisor's own overlay of the root and the volumes, its file store on the disk.
         f"--runtime-flag=overlay2=all:dir={stored['directory']}/{DISKS}/{disk}/mnt/store",
         f"--shm-size={spec['shm_mb']}m",

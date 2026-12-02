@@ -1,6 +1,6 @@
 """The worker's helper where the workload manager delegates the job's cgroup rather than
-starting steps, as PBS Pro and LSF do, staged beside it: one node, whose Sandboxes it holds
-each to its share of the job in a cgroup of its own."""
+starting steps, as PBS Pro, LSF and a Kubernetes Job's Pod do, staged beside it: one node,
+whose Sandboxes it holds each to its share of the job in a cgroup of its own."""
 
 from __future__ import annotations
 
@@ -99,6 +99,9 @@ class Allocation:
         self.control = group / f"orbit-control-{os.getpid()}"
         self.enabled: set[str] = set()
         self.cpus = sorted(os.sched_getaffinity(0))
+        #: Whether each Sandbox is pinned to its CPUs, which only a job that sees no more
+        #: CPUs than it holds can do.
+        self.pinned = True
         self.gpus = gpu_ids
         self.steps: dict[str, tuple[Path, set[int], set[str]]] = {}
 
@@ -163,8 +166,8 @@ class Allocation:
         limit = self.group / f"orbit-step-{os.getpid()}-{index}"
         limit.mkdir()
         try:
-            cpu_list = ",".join(str(c) for c in cpus)
-            if (limit / "cpuset.cpus").is_file():
+            cpu_list = ",".join(str(c) for c in cpus) if self.pinned else ""
+            if cpu_list and (limit / "cpuset.cpus").is_file():
                 (limit / "cpuset.cpus").write_text(cpu_list)
             (limit / "cpu.max").write_text(f"{len(cpus) * 100000} 100000")
             (limit / "memory.max").write_text(str(request["memory_mb"] << 20))
@@ -238,6 +241,9 @@ class Delegated:
                 raise RuntimeError(
                     f"job requested {self.cpu_count} CPUs, affinity permits {len(allocation.cpus)}"
                 )
+            # A job that sees more CPUs than it holds, as a Pod does without Kubernetes'
+            # static CPU manager, pins none: other jobs share them, and its quota holds it.
+            allocation.pinned = len(allocation.cpus) == self.cpu_count
             allocation.cpus = allocation.cpus[: self.cpu_count]
         allocation.open()
         self.allocation = allocation
@@ -294,11 +300,12 @@ class Delegated:
     def join(self) -> Path:
         limit = Path(os.environ["ORBIT_BATCH_STEP_CGROUP"])
         (limit / "cgroup.procs").write_text(str(os.getpid()))
-        cpus = {int(cpu) for cpu in os.environ["ORBIT_BATCH_CPUS"].split(",")}
-        os.sched_setaffinity(0, cpus)
-        quota, period = map(int, (limit / "cpu.max").read_text().split())
-        if quota != len(cpus) * period:
-            raise RuntimeError(f"wrong CPU quota in {limit}")
+        if pinned := os.environ["ORBIT_BATCH_CPUS"]:
+            cpus = {int(cpu) for cpu in pinned.split(",")}
+            os.sched_setaffinity(0, cpus)
+            quota, period = map(int, (limit / "cpu.max").read_text().split())
+            if quota != len(cpus) * period:
+                raise RuntimeError(f"wrong CPU quota in {limit}")
         self.verify_process(os.getpid(), limit)
         return limit
 

@@ -27,7 +27,7 @@ command -v "$runtime" >/dev/null 2>&1 || {
 
 engine=$(sed -n 's/^version = "\(.*\)"$/\1/p' packages/orbit-run/pyproject.toml)
 images=("$@")
-(( ${#images[@]} )) || images=(container-ubuntu22-base orbit-vm-materializer vm-ubuntu24-base orbit-qemu-runner orbit-firecracker-runner orbit-multinode-ssh)
+(( ${#images[@]} )) || images=(container-ubuntu22-base orbit-vm-materializer vm-ubuntu24-base orbit-qemu-runner orbit-firecracker-runner orbit-multinode-ssh orbit-kubernetes-worker)
 
 for repository in "${images[@]}"; do
     case "$repository" in
@@ -36,6 +36,7 @@ for repository in "${images[@]}"; do
         orbit-vm-materializer)    dockerfile=images/builders/vm-materializer/Dockerfile context=images/builders/vm-materializer ;;
         orbit-qemu-runner)        dockerfile=images/runtimes/qemu-runner/Dockerfile context=images/runtimes/qemu-runner ;;
         orbit-firecracker-runner) dockerfile=images/runtimes/firecracker-runner/Dockerfile context=images/runtimes/firecracker-runner ;;
+        orbit-kubernetes-worker)  dockerfile=images/runtimes/kubernetes-worker/Dockerfile context=images/runtimes/kubernetes-worker ;;
         orbit-multinode-ssh)      dockerfile=images/framework/multinode-ssh/Dockerfile context=images/framework/multinode-ssh ;;
         *) echo "ERROR: unknown image: $repository" >&2; exit 1 ;;
     esac

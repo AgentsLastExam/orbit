@@ -9,12 +9,13 @@ made on Slurm clusters' compute nodes with rootless Podman 4.9.3 on Linux 6.8, i
 
 ## One Provider for every workload manager
 
-**Decision.** One Provider, `ClusterProvider`, serves Slurm, PBS and LSF, named by the one a
-Run's configuration selects (`slurm`, `pbs`, `lsf`): everything but a job's commands and how
-a Sandbox is held to its share of the job is the same on each. A workload manager's module
-(`slurm.py`, `pbs.py`, `lsf.py`) submits, watches, finds and cancels a job; Slurm holds each
-Sandbox in a step of the job, while PBS and LSF, which start no steps, delegate the job's
-cgroup, which `delegated.py` and the worker's `delegated_worker.py` split. A configuration
+**Decision.** One Provider, `ClusterProvider`, serves Slurm, PBS, LSF and Kubernetes, named
+by the one a Run's configuration selects (`slurm`, `pbs`, `lsf`, `kubernetes`): everything
+but a job's commands and how a Sandbox is held to its share of the job is the same on each.
+A workload manager's module (`slurm.py`, `pbs.py`, `lsf.py`, `kubernetes.py`) submits,
+watches, finds and cancels a job; Slurm holds each Sandbox in a step of the job, while PBS,
+LSF and Kubernetes, which start no steps, delegate the job's cgroup, which `delegated.py`
+and the worker's `delegated_worker.py` split. A configuration
 names the same common settings whatever its workload manager and adds only its own, such as
 Slurm's `qos` and PBS's `chunk_resources`, so the Provider asks no question of which one it
 serves. Orbit runs `runsc` only under rootless Podman, which Ubuntu 24.04's AppArmor lets
@@ -110,12 +111,14 @@ step), below the job's limit, and a step that asks for no GPU in a GPU job sees 
 **Decision.** The worker, not Orbit, starts each Sandbox's step (`srun --exact`), which
 Slurm holds to its resources, bound to threads, since Slurm can give a request of one CPU
 both hardware threads of a core. runsc runs with `--ignore-cgroups` and reads the limit of
-the nearest cgroup above it that has a `memory.max` (Orbit's `--enclosing-memory-cgroup`),
-without joining or changing it: with `--ignore-cgroups` alone, one allocating process could
-take down the whole Sentry. Each job has private XDG, graph, run and temporary directories,
-and the worker holds Podman's pause namespace through cleanup, so concurrent jobs of one
-account end independently. A guest session's step on another node is unbuffered, as `srun`
-otherwise passes output on at newlines, which a binary protocol's frames need not hold.
+the nearest cgroup above it that has a `memory.max` (Orbit's `--enclosing-cgroup`), without
+joining or changing it: with `--ignore-cgroups` alone, one allocating process could take
+down the whole Sentry. Where that cgroup has a CPU quota, as a delegated job's Sandbox's
+does, the Sandbox counts its quota's CPUs; otherwise its affinity's. Each job has private
+XDG, graph, run and temporary directories, and the worker holds Podman's pause namespace
+through cleanup, so concurrent jobs of one account end independently. A guest session's step
+on another node is unbuffered, as `srun` otherwise passes output on at newlines, which a
+binary protocol's frames need not hold.
 
 ## A job's store outlives it
 
@@ -323,3 +326,36 @@ leave Orbit beside the worker or in its subtree: the job's cgroup then holds no 
 nothing the worker kills is Orbit's. A job whose cgroup holds another process, or that the
 account may not write, is refused before any Sandbox starts, naming why, rather than run
 Sandboxes that only the job's limit holds.
+
+## Kubernetes Jobs hold one Pod
+
+**Decision.** A Job holds one Pod on one node, as a PBS or LSF job holds one node: a Sandbox
+of several nodes needs InfiniBand, which a Pod network does not carry. The Pod's container
+runs Orbit as its one process, and the worker splits the container's cgroup, the root of its
+cgroup namespace, as it splits a PBS job's; the Pod shares its process namespace, so that
+the pause container, its first process, reaps what Podman's monitors leave. A Pod gets no
+service account token, so the Provider in the Job, like Slurm's, submits no Job.
+
+**Decision.** The Pod requests `ephemeral-storage` for its images and its Sandboxes'
+`storage_mb` and limits neither it nor its `emptyDir`: past either limit the kubelet evicts
+the whole Pod, and the episode with it, while past its own disk a Sandbox gets ENOSPC and
+goes on. An eviction ends the episode as a failure that names the kubelet's reason, never as
+a preemption.
+
+**Decision.** The wall time is the Pod's `activeDeadlineSeconds`, `walltime_minutes` and
+`drain_minutes`, not the Job's: a Job's `startTime` is set as it is created, while its Pod
+still waits to be scheduled (measured), so its deadline would count the wait in the queue,
+up to `queue_timeout_sec` for an episode's first job and without bound for a later one. A
+Pod's runs from before its image is pulled, which the drain covers. A Pod on a lost node
+still shows itself running, so a Job's status reads the Job's conditions, which its
+controller sets failed, after a Pod that ended: on kind, a Job ended so 352 s after its
+node stopped, the default 300 s of the node's taint included.
+
+**Decision.** One public image, `orbit-kubernetes-worker`, serves every account: the Pod
+runs as the submitting account's UID and GID, and the image's entrypoint gives that account
+an entry and subordinate IDs, as rootless Podman needs, before it runs Orbit.
+
+**Background.** On kind (Kubernetes 1.37, containerd 2.3, runc 1.4, Linux 6.12), with the
+README's RuntimeClass, a containerd handler with `cgroup_writable` and a base spec that adds
+`/dev/fuse` and `/dev/net/tun`, and no privileged Pod, the conformance suite passed in a
+worker Pod, as did a snapshot-verified episode and a Sandbox whose disk filled.

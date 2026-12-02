@@ -62,6 +62,33 @@ def test_the_worker_holds_sandboxes_in_the_subtree_orbit_gave_it(tmp_path, monke
     assert opened == [tmp_path]
 
 
+@pytest.mark.parametrize(("seen", "pinned"), [(4, "0,1"), (64, "")])
+def test_a_job_that_sees_more_cpus_than_it_holds_pins_none(tmp_path, monkeypatch, seen, pinned):
+    """A Pod without Kubernetes' static CPU manager sees every CPU of its node: its
+    Sandboxes are held by their CPU quota alone, never pinned to the node's first CPUs."""
+    monkeypatch.setenv("ORBIT_KUBERNETES_JOB", "orbit-1")
+    monkeypatch.setattr(worker.os, "sched_getaffinity", lambda pid: set(range(seen)))
+    monkeypatch.setattr(worker.Allocation, "open", lambda self: None)
+    started = []
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda argv, env, **kw: started.append(env))
+    context = worker.Delegated(
+        {
+            "workload_manager": "kubernetes",
+            "job_variable": "ORBIT_KUBERNETES_JOB",
+            "gpus": 0,
+            "cpus": 4,
+            "cgroup": str(tmp_path),
+        }
+    )
+    context.open([])
+    request = {"nodes": ["pod"], "cpus": 2, "gpus": 0, "memory_mb": 512}
+    context.allocation.launch("1", request, "worker.py", None)
+    (env,) = started
+    assert env["ORBIT_BATCH_CPUS"] == pinned
+    step = Path(env["ORBIT_BATCH_STEP_CGROUP"])
+    assert (step / "cpu.max").read_text() == "200000 100000"
+
+
 def test_worker_keeps_only_assigned_gpu_ids(monkeypatch):
     monkeypatch.setenv("LSB_JOBID", "100")
     monkeypatch.setenv("ORBIT_BATCH_STEP_GPUS", "GPU-b")

@@ -44,6 +44,8 @@ __all__ = [
     "FleetConfig",
     "GatewayLimits",
     "GceProviderConfig",
+    "KubernetesProviderConfig",
+    "KubernetesQueue",
     "LLMJudgeConfig",
     "LSFProviderConfig",
     "LSFQueue",
@@ -56,6 +58,7 @@ __all__ = [
     "RunTimeouts",
     "SandboxConfig",
     "SandboxRetentionConfig",
+    "SingleNodeQueue",
     "SlurmPartition",
     "SlurmProviderConfig",
     "VerificationConfig",
@@ -297,7 +300,7 @@ class SandboxRetentionConfig(BaseModel):
 
 #: The batch clusters' Providers: each of a Run's episodes runs in a job of the cluster, which
 #: holds every Sandbox of the episode.
-CLUSTER_PROVIDERS = ("slurm", "pbs", "lsf")
+CLUSTER_PROVIDERS = ("slurm", "pbs", "lsf", "kubernetes")
 
 #: Every Provider a Run can select. A leaf starts the final Sandbox directly. A scheduler
 #: places the request on machines it manages.
@@ -307,6 +310,7 @@ ProviderId = Literal[
     "slurm",
     "pbs",
     "lsf",
+    "kubernetes",
     "qemu",
     "firecracker",
     "orchard",
@@ -373,40 +377,39 @@ class SlurmPartition(ClusterPartition):
     """The node features its jobs ask for (``sbatch --constraint``)."""
 
 
-class PBSQueue(ClusterPartition):
-    """A PBS queue, whose jobs hold one node; its select chunk names ``chunk_resources``, and
-    a job holds the queue's whole of each resource it leaves out."""
+class SingleNodeQueue(ClusterPartition):
+    """A queue whose jobs hold one node, as PBS's, LSF's and Kubernetes' do."""
 
     max_nodes: Literal[1] = 1
     min_gpus: int = Field(default=0, ge=0)
     """Whole GPUs the queue charges each job, a CPU-only one's included."""
+
+    # --- validation ---
+
+    @model_validator(mode="after")
+    def _queue(self) -> Self:
+        if self.min_gpus > self.max_gpus:
+            raise ValueError("min_gpus must fit the GPU capacity of the queue")
+        return self
+
+
+class PBSQueue(SingleNodeQueue):
+    """A PBS queue; its select chunk names ``chunk_resources``, and a job holds the queue's
+    whole of each resource it leaves out."""
+
     chunk_resources: tuple[Literal["ncpus", "mem", "ngpus"], ...] = ("ncpus", "mem", "ngpus")
 
     # --- validation ---
 
     @model_validator(mode="after")
-    def _queue(self) -> Self:
-        if self.min_gpus > self.max_gpus:
-            raise ValueError("min_gpus must fit the GPU capacity of the queue")
+    def _chunk(self) -> Self:
         if len(set(self.chunk_resources)) != len(self.chunk_resources):
             raise ValueError("chunk_resources must name each PBS resource once")
         return self
 
 
-class LSFQueue(ClusterPartition):
-    """An LSF queue, whose jobs hold one node."""
-
-    max_nodes: Literal[1] = 1
-    min_gpus: int = Field(default=0, ge=0)
-    """Whole GPUs the queue charges each job, a CPU-only one's included."""
-
-    # --- validation ---
-
-    @model_validator(mode="after")
-    def _queue(self) -> Self:
-        if self.min_gpus > self.max_gpus:
-            raise ValueError("min_gpus must fit the GPU capacity of the queue")
-        return self
+class LSFQueue(SingleNodeQueue):
+    """An LSF queue."""
 
 
 class ClusterProviderConfig(BaseModel):
@@ -489,6 +492,45 @@ class LSFProviderConfig(ClusterProviderConfig):
     shared_fs_dir: str = Field(default="~/.cache/orbit/lsf", min_length=1)
 
 
+class KubernetesQueue(SingleNodeQueue):
+    """A node pool of a Kubernetes cluster, and the labels that place its Pods there."""
+
+    node_selector: dict[str, str] = Field(default_factory=dict)
+
+
+class KubernetesProviderConfig(ClusterProviderConfig):
+    """A namespace of a Kubernetes cluster whose Jobs run Orbit's worker image, with a
+    volume that the submitting host and every worker Pod see at ``shared_fs_dir``."""
+
+    workload_manager: ClassVar[str] = "kubernetes"
+    partitions: tuple[KubernetesQueue, ...] = ()
+    node_local_dir: str = "/scratch"
+    """Where each worker Pod mounts its ``emptyDir``, which holds its Podman store."""
+    namespace: str = Field(min_length=1)
+    worker_image: str | None = Field(default=None, min_length=1)
+    """The image every Job's Pod runs: by default Orbit's ``orbit-kubernetes-worker`` at the
+    engine's version."""
+    shared_claim: str = Field(min_length=1)
+    """The PersistentVolumeClaim mounted at ``shared_fs_dir`` in every worker Pod."""
+    runtime_class: str | None = Field(default=None, min_length=1)
+    context: str | None = Field(default=None, min_length=1)
+    """The kubeconfig context ``kubectl`` uses; by default its current one."""
+
+    @property
+    def node_labels(self) -> dict[str, str]:
+        """The platform of every worker Pod's node, which Orbit prepares images for."""
+        arch = "amd64" if self.architecture is Arch.X86_64 else "arm64"
+        return {"kubernetes.io/os": "linux", "kubernetes.io/arch": arch}
+
+    # --- validation ---
+
+    @field_validator("shared_fs_dir")
+    @classmethod
+    def _expanded(cls, value: str) -> str:
+        # Expanded where the Run is configured: a worker Pod has another home.
+        return str(Path(os.path.expandvars(value)).expanduser())
+
+
 class DaytonaProviderConfig(BaseModel):
     """Settings for the Daytona scheduler. The API key is read from the environment."""
 
@@ -549,6 +591,8 @@ class SandboxConfig(BaseModel):
     slurm: SlurmProviderConfig = SlurmProviderConfig()
     pbs: PBSProviderConfig = PBSProviderConfig()
     lsf: LSFProviderConfig = LSFProviderConfig()
+    kubernetes: KubernetesProviderConfig | None = None
+    """None unless configured: a Kubernetes cluster has no default namespace or image."""
     daytona: DaytonaProviderConfig = DaytonaProviderConfig()
     gce: GceProviderConfig = GceProviderConfig()
     fleet: FleetConfig = FleetConfig()
@@ -559,8 +603,8 @@ class SandboxConfig(BaseModel):
         return next(
             (
                 site
-                for site in (self.slurm, self.pbs, self.lsf)
-                if site.workload_manager in self.providers
+                for site in (self.slurm, self.pbs, self.lsf, self.kubernetes)
+                if site is not None and site.workload_manager in self.providers
             ),
             None,
         )
@@ -588,6 +632,8 @@ class SandboxConfig(BaseModel):
                 "a cluster's Provider runs each episode in a job of its own, so it is the "
                 "Run's only Provider"
             )
+        if "kubernetes" in self.providers and self.kubernetes is None:
+            raise ValueError("the kubernetes Provider needs sandbox.kubernetes")
         if (site := self.cluster) is not None and not site.partitions:
             name = site.workload_manager
             raise ValueError(f"the {name} Provider needs sandbox.{name}.partitions")

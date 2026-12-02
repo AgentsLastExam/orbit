@@ -6,7 +6,7 @@ command and watches it (:class:`Job`): an image's preparation, or an episode's j
 episode's job, the job is the allocation of every Sandbox of the episode (:class:`Allocation`):
 Orbit, on the job's first node, starts the worker's ``supervise`` there as a child of its
 own, which holds each node's store and starts each Sandbox. Each workload manager's own
-commands and variables are its module's (``slurm``, ``pbs``, ``lsf``).
+commands and variables are its module's (``slurm``, ``pbs``, ``lsf``, ``kubernetes``).
 """
 
 from __future__ import annotations
@@ -161,6 +161,8 @@ class Job:
     helpers: ClassVar[tuple[str, ...]] = ()
     #: Whether a Sandbox may span several nodes of a job.
     spans_nodes: ClassVar[bool] = False
+    #: Whether a job asks for room on its nodes' own disks (:meth:`submit`'s ``storage_mb``).
+    schedules_disk: ClassVar[bool] = False
 
     @classmethod
     async def preflight(
@@ -203,12 +205,15 @@ class Job:
         gpus: int,
         minutes: int,
         nodes: int = 1,
+        storage_mb: int = 0,
         argv: Sequence[str],
     ) -> None:
         """Submit the job of ``nodes`` nodes, each with ``cpus``, ``memory_mb`` and ``gpus``,
         for ``minutes``, which runs ``argv`` in its directory (:func:`command_line`) on its
-        first node, never again once it ends. Before it submits, it records that it does, so
-        that :meth:`stop` finds a job by its unique name whose submission's reply was lost."""
+        first node, never again once it ends; ``storage_mb`` is what its images and its
+        Sandboxes' disks may take of the node's own, where it :attr:`schedules_disk`. Before
+        it submits, it records that it does, so that :meth:`stop` finds
+        a job by its unique name whose submission's reply was lost."""
         raise NotImplementedError
 
     async def stop(self, *, cancel: bool = False) -> None:

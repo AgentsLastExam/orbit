@@ -87,7 +87,16 @@ def dispatch(tmp_path, monkeypatch):
     monkeypatch.setattr(episodes, "POLL_SEC", 0)
     config = SlurmProviderConfig(shared_fs_dir=str(tmp_path / "cache"))
     size = type(
-        "Size", (), {"partition": None, "cpus": 3, "memory_mb": 6656, "gpus": 0, "nodes": 1}
+        "Size",
+        (),
+        {
+            "partition": None,
+            "cpus": 3,
+            "memory_mb": 6656,
+            "gpus": 0,
+            "nodes": 1,
+            "storage_mb": 20480,
+        },
     )
     return episodes.Dispatcher(config, Path("/engine/python3")), size, behaviours
 
@@ -118,11 +127,8 @@ async def test_an_attempt_is_one_job_that_writes_the_result(tmp_path, dispatch):
     assert job.submitted["argv"] == [
         "/engine/python3", "-I", "-m", "orbit.run.cli", "episode-job", ".",
     ]  # fmt: skip
-    assert (job.submitted["cpus"], job.submitted["memory_mb"], job.submitted["minutes"]) == (
-        3,
-        6656,
-        60,
-    )
+    submitted = (job.submitted[name] for name in ("cpus", "memory_mb", "minutes", "storage_mb"))
+    assert tuple(submitted) == (3, 6656, 60, 20480)
     credentials = job.directory / episodes.CREDENTIALS
     assert stat.S_IMODE(credentials.stat().st_mode) == 0o600
     # It wrote its outcome and ends by itself: it is waited for, not cancelled.

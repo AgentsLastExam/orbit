@@ -75,6 +75,7 @@ class SlurmJob(Job):
         gpus: int,
         minutes: int,
         nodes: int = 1,
+        storage_mb: int = 0,
         argv: Sequence[str],
     ) -> None:
         """Submit the job of ``nodes`` nodes, each with ``cpus``, ``memory_mb`` and ``gpus``,
