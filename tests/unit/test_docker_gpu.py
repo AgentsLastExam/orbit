@@ -39,7 +39,7 @@ from orbit.core.sandbox import (
     SandboxState,
 )
 from orbit.core.taskspec import NetworkMode, NetworkPolicy, Resources
-from orbit.run.providers.docker import gpu_sharing, gvisor, storage, subnets
+from orbit.run.providers.docker import gpu_sharing, gvisor, subnets
 from orbit.run.providers.docker.gpu_sharing import GpuProcess, Holder, Overrun
 from orbit.run.providers.docker.provider import (
     DockerProvider,
@@ -474,9 +474,7 @@ def _watched_sandbox(
     sandbox.container_id = A
     sandbox._sessions = sessions
     sandbox._watcher = None
-    sandbox._stopping = None
     sandbox._watchdog = watchdog or gpu_sharing.Watchdog()
-    sandbox._storage = None
     sandbox._context = contextvars.copy_context()
     sandbox.state = SandboxState.READY
     sandbox.allocation = ResourceAllocation(
@@ -861,24 +859,6 @@ class Daemon:
         return [call for call in self.calls if call[0] == "create"]
 
 
-@pytest.fixture(autouse=True)
-def _layer(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every Sandbox's writable layer, as Docker names it."""
-
-    async def layer(container: str) -> str:
-        return "/var/lib/docker/overlay2/c1/diff"
-
-    monkeypatch.setattr(storage, "layer", layer)
-
-
-class _Meter:
-    async def written(self) -> int:
-        return 0
-
-    async def stop(self) -> None:
-        pass
-
-
 async def _reserved(free_mb: int) -> int:
     return free_mb
 
@@ -898,7 +878,7 @@ async def _roomy(_path: str) -> tuple[int, int, int]:
 
 def _starts(monkeypatch: pytest.MonkeyPatch, runtime: str) -> None:
     """A Sandbox that Docker started is driven through stand-ins: guestd, its contract, its
-    GPUs (G2 as nvproxy shows it), its confinement, its memory watcher and its meter."""
+    GPUs (G2 as nvproxy shows it), its confinement and its memory watcher."""
 
     async def connect(_provider: DockerProvider, container: str, *_: object) -> _Session:
         session = _Session([], container, 1024)
@@ -919,12 +899,7 @@ def _starts(monkeypatch: pytest.MonkeyPatch, runtime: str) -> None:
     async def no_watcher(*_: object) -> None:
         """gVisor's memory watcher, which runs in the sandbox."""
 
-    async def meter(*_: object) -> _Meter:
-        """The helper that measures what a Sandbox writes, which would run in Docker."""
-        return _Meter()
-
     monkeypatch.setattr(DockerProvider, "_connect", connect)
-    monkeypatch.setattr(storage.Meter, "start", staticmethod(meter))
     monkeypatch.setattr(DockerProvider, "_guest_contract", contract)
     monkeypatch.setattr(DockerProvider, "_container_gpus", container_gpus)
     monkeypatch.setattr("orbit.run.providers.docker.provider.set_and_prove_elevation", nothing)

@@ -28,7 +28,6 @@ from orbit.core.errors import (
     MemoryExhaustedError,
     OrbitError,
     ProviderCapabilityError,
-    StorageExhaustedError,
 )
 from orbit.core.sandbox import (
     SANDBOX_GATEWAY_PORT,
@@ -357,10 +356,6 @@ class ProviderConformance:
     Run's resolution ask for: one the backend's desktops offer, as a display may offer only
     some sizes, and refuse others."""
 
-    storage_sec: float = 60.0
-    """How long after it wrote past its ``storage_mb`` a Sandbox that a Provider holds to it by
-    measuring what it writes may go on before it ends."""
-
     pids_limit: int | None = SANDBOX_PIDS_LIMIT
     """The tasks, processes and their threads together, a Sandbox of this backend holds at
     most; None for one whose tasks are its own kernel's in a VM, which only its memory
@@ -590,12 +585,9 @@ class ProviderConformance:
     @pytest.mark.asyncio
     async def test_a_sandbox_is_held_to_its_storage(self) -> None:
         """A Sandbox has its ``storage_mb`` to write over its image and no more, as a machine
-        with a disk of that size does. Either its own storage shows that much free and the
-        64 MiB more the Task authoring spec adds, as its allocation records, a write past the
-        free space fails as on a full disk, and the Sandbox goes on; or, where a Provider
-        measures instead, it sees more room than that, and once it writes past its allocation
-        the Provider ends it within :attr:`storage_sec`, its calls raising
-        :class:`StorageExhaustedError`."""
+        with a disk of that size does: its own storage shows that much free and the 64 MiB more
+        the Task authoring spec adds, as its allocation records, a write past the free space
+        fails as on a full disk, and the Sandbox goes on."""
         resources = Resources(cpus=1, memory_mb=1024, storage_mb=512)
         sandbox = await self.provider.create(await self.request(resources=resources))
         fill = str(PurePosixPath(sandbox.agent_home) / "fill")
@@ -607,50 +599,32 @@ class ProviderConformance:
             )
             assert free.ok, free.stderr
             assert int(free.stdout) >= resources.storage_mb, f"{free.stdout} MiB free"
-            own = int(free.stdout) <= allotted + 1
-            if own:
-                # What the guest writes after it is ready takes from the 64 MiB, not from more;
-                # a window of one of gVisor's 4 MiB reservation blocks.
-                assert resources.storage_mb + 60 <= allotted <= resources.storage_mb + 68, allotted
-            size = int(free.stdout) + 64 if own else allotted + 256
-            try:
-                result = await sandbox.exec(
-                    ["python3", "-c", _FILL, fill, str(size)],
-                    identity=Identity.AGENT,
-                    timeout_sec=600,
-                )
-            except StorageExhaustedError as ended:
-                assert not own and f"{allotted} MiB" in str(ended), ended
-                return
+            assert int(free.stdout) <= allotted + 1, f"{free.stdout} MiB free of {allotted}"
+            # What the guest writes after it is ready takes from the 64 MiB, not from more; a
+            # window of one of gVisor's 4 MiB reservation blocks.
+            assert resources.storage_mb + 60 <= allotted <= resources.storage_mb + 68, allotted
+            result = await sandbox.exec(
+                ["python3", "-c", _FILL, fill, str(int(free.stdout) + 64)],
+                identity=Identity.AGENT,
+                timeout_sec=600,
+            )
             assert result.ok, result.stderr
             outcome, count = result.stdout.split()
-            if own:
-                assert outcome == "full", f"wrote {count} MiB, past what df said was free"
-                # What the guest's system writes meanwhile takes from it, as macOS's caches
-                # took over 100 MiB in the seconds after ready.
-                assert int(count) >= resources.storage_mb - 128, f"full at {count} MiB"
-                assert (await sandbox.exec(["true"])).ok
-                assert (await sandbox.exec(["rm", "-f", fill])).ok
-                # gVisor gives a deleted file's blocks back a moment later, as a disk may.
-                for _ in range(20):
-                    again = await sandbox.exec(
-                        ["python3", "-c", _FREE, sandbox.agent_home], identity=Identity.AGENT
-                    )
-                    if again.ok and int(again.stdout) >= resources.storage_mb:
-                        break
-                    await asyncio.sleep(0.5)
-                assert again.ok and int(again.stdout) >= resources.storage_mb, again.stdout
-                return
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + self.storage_sec
-            while loop.time() < deadline:
-                try:
-                    await sandbox.exec(["true"], timeout_sec=30)
-                except StorageExhaustedError as ended:
-                    assert f"{allotted} MiB" in str(ended), ended
-                    return
-                await asyncio.sleep(1)
-            pytest.fail(f"it wrote {count} MiB, past its storage_mb of {allotted}, and went on")
+            assert outcome == "full", f"wrote {count} MiB, past what df said was free"
+            # What the guest's system writes meanwhile takes from it, as macOS's caches took
+            # over 100 MiB in the seconds after ready.
+            assert int(count) >= resources.storage_mb - 128, f"full at {count} MiB"
+            assert (await sandbox.exec(["true"])).ok
+            assert (await sandbox.exec(["rm", "-f", fill])).ok
+            # gVisor gives a deleted file's blocks back a moment later, as a disk may.
+            for _ in range(20):
+                again = await sandbox.exec(
+                    ["python3", "-c", _FREE, sandbox.agent_home], identity=Identity.AGENT
+                )
+                if again.ok and int(again.stdout) >= resources.storage_mb:
+                    break
+                await asyncio.sleep(0.5)
+            assert again.ok and int(again.stdout) >= resources.storage_mb, again.stdout
         finally:
             await sandbox.destroy()
 

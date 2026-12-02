@@ -30,11 +30,10 @@ from tests.support import (
     VM_PROVIDERS,
     VM_RESOURCES,
     ScriptedCliHarness,
+    docker_leaf,
     edit_task_config,
     provider_in_job,
     provider_registry,
-    skip_without_gvisor,
-    skip_without_kata,
     vm_provider,
     write_task,
 )
@@ -109,15 +108,8 @@ def _orbit_volumes(owner: str) -> list[str]:
     return [line for line in listed if owner in line]
 
 
-def _runtime(runtime: str) -> None:
-    if runtime == "gvisor":
-        skip_without_gvisor()
-    if runtime == "kata":
-        skip_without_kata()
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("runtime", ["runc", "kata", "gvisor"])
+@pytest.mark.parametrize("runtime", ["runc", "gvisor"])
 @pytest.mark.parametrize(
     ("mode", "validation"),
     [("shared", None), ("snapshot", None), ("separate", None), ("shared", "separate")],
@@ -125,8 +117,7 @@ def _runtime(runtime: str) -> None:
 async def test_an_agent_works_in_a_volume_every_verifier_sees_through_a_view_of_its_own(
     tmp_path: Path, mode: str, validation: str | None, runtime: str
 ) -> None:
-    _runtime(runtime)
-    result = await _episode(tmp_path, mode, validation, DockerProvider(runtime=runtime))
+    result = await _episode(tmp_path, mode, validation, docker_leaf(runtime))
     _check(result, mode, validation)
     assert _orbit_volumes(result.episode_id) == []
 
@@ -318,16 +309,13 @@ async def _request(**overrides: object) -> SandboxRequest:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("runtime", ["runc", "kata", "gvisor"])
+@pytest.mark.parametrize("runtime", ["runc", "gvisor"])
 async def test_what_a_sandbox_writes_to_its_volume_counts_against_its_storage(
     runtime: str,
 ) -> None:
     """On the Sandbox's disk, which its root shares: past storage_mb a write to either fails
     as on a full disk, and the Sandbox goes on."""
-    _runtime(runtime)
-    provider = DockerProvider(runtime=runtime)
-    if await provider._rootless() and runtime != "gvisor":
-        pytest.skip("a rootless daemon's runc Sandbox has no disk (providers/README.md)")
+    provider = docker_leaf(runtime)
     request = await _request(
         volumes=("/srv",), resources=Resources(cpus=1, memory_mb=1024, storage_mb=256)
     )
@@ -357,10 +345,7 @@ async def test_a_directory_replaced_in_a_volume_stays_replaced_through_snapshots
     """A Sandbox on a disk of its own, booted from a snapshot, that replaces a directory of a
     volume and deletes a file of it finds both so in a Sandbox booted from its own snapshot:
     the upper layer kept on its disk keeps the directory opaque and the file's whiteout."""
-    _runtime(runtime)
-    provider = DockerProvider(runtime=runtime)
-    if await provider._rootless() and runtime != "gvisor":
-        pytest.skip("a rootless daemon's runc Sandbox has no disk (providers/README.md)")
+    provider = docker_leaf(runtime)
     request = (await _request(volumes=("/srv",))).model_copy(update={"retention": "snapshot"})
     saved: list[str] = []
     try:
@@ -414,12 +399,9 @@ async def test_a_container_engines_images_survive_its_sandboxs_snapshot(
     copy of the engine's storage keeps its whiteouts, where a view would hide them. On Slurm
     the snapshot, kept by its Run, is written out with its volumes, and the Sandbox booted
     from it loads them in a job's allocation of its own, as the episode's next job would."""
-    provider: DockerProvider | ClusterProvider
-    if leaf == "slurm":
-        provider = provider_in_job()
-    else:
-        skip_without_gvisor()
-        provider = DockerProvider(runtime="gvisor")
+    provider: DockerProvider | ClusterProvider = (
+        provider_in_job() if leaf == "slurm" else docker_leaf("gvisor")
+    )
     root = scaffold_task(tmp_path / "engine")
     (root / "environment" / "Dockerfile").write_text(ENGINE.format(base=CONTAINER_BASE))
     prepared = await prepare_task_image(load_tasks(root)[0], provider)

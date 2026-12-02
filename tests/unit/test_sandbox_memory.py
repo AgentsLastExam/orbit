@@ -20,7 +20,7 @@ pytestmark = pytest.mark.unit
 @pytest.mark.parametrize(
     ("counts", "seen"),
     [
-        # Under Kata the microVM runs out before the container's cgroup reaches its limit.
+        # Memory ran out around the cgroup before it reached its own limit.
         ("oom 0 oom_kill 5", "5 OOM kills and 0 times"),
         ("oom 2 oom_kill 0", "0 OOM kills and 2 times"),
         ("oom 0 oom_kill 0", None),

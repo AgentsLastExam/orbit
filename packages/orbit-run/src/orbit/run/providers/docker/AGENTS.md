@@ -41,13 +41,11 @@ helper is started with `--runtime runc` (`orbit.run.HELPER_RUNTIME`).
 **Decisions.**
 - The check runs on every started container, not once in preflight: it observes what ran,
   as the RunLock records it, whatever the daemon was told.
-- The preflight still finds the leaf's runtime, so a Run or a Node with a leaf whose runtime
-  this Host lacks stops before any Sandbox starts: a runtime the daemon registers is among
-  the names `docker info` lists, and a containerd shim's, such as Kata's, is a
-  `containerd-shim-<name>-<version>` on the PATH Docker runs it from.
+- The preflight still finds the leaf's runtime among the names `docker info` lists, so a Run
+  or a Node with a leaf whose runtime this Host lacks stops before any Sandbox starts.
 - Helpers always use runc, which Docker always registers, whichever leaf they serve.
 
-## Container features under runc and Kata
+## Container features under runc
 
 **Problem.** Under runc, root in a Sandbox gets `EPERM` from `perf_event_open`, `bpf`,
 `io_uring_setup`, `unshare` of a user or mount namespace and `mount` (measured with
@@ -56,20 +54,15 @@ cannot run there.
 
 **Context.** Docker's default seccomp filter and capability set deny those calls, and
 lifting them for a runc container (`--security-opt seccomp=unconfined`,
-`--cap-add SYS_ADMIN`) hands the Sandbox more of the Host's own kernel. Kata runs each
-container in a microVM whose guest runs no seccomp filter, so all of them but `mount` pass
-there without a flag; `mount` needs `CAP_SYS_ADMIN`, which Docker drops by default, and
-that capability stays inside the guest.
+`--cap-add SYS_ADMIN`) hands the Sandbox more of the Host's own kernel.
 
 **Solution.** `docker:runc` declares only `raw_sockets`, which every Docker container has.
-`docker:kata` declares `perf`, `bpf`, `io_uring`, `raw_sockets`, `user_namespaces` and
-`mount`, and adds `--cap-add SYS_ADMIN` only to a Sandbox that names `mount`.
 
 **Decisions.**
 - runc never widens its filter or capabilities for a feature: the cost lands on the kernel
   every other Sandbox and the Host share. A Task that needs one runs on another leaf.
-- Kata grants `CAP_SYS_ADMIN` only on request, so a Sandbox has no privilege its Task did
-  not name, even inside its own VM.
+- No Kata leaf: no Task used its `perf`, `bpf` or `io_uring`, which Firecracker and QEMU
+  offer, and it carried network, memory, pids and storage special cases of its own.
 
 ## A gVisor sandbox's packets bypass the namespace's netfilter
 
@@ -93,12 +86,7 @@ filters.
 - The filters that pass frames to the Host match the sandbox's own MAC and address and the
   bridge's MAC, and the ARP filter the sandbox's own ARP for the Host: one matching only
   the Host's address and port passed a packet with a forged source from a sandbox with raw
-  sockets, and in a Kata VM, whose root writes any frame, a frame to another MAC and an
-  ARP reply claiming another address too (measured, November 2026). Both runtimes share
-  them (`tc.py`).
-- Kata's filters toward the VM match the bridge's MAC and the Host's address, IP frames the
-  sandbox's MAC too, which the guest takes from the veth; ARP's destination stays open,
-  since the Host's requests are broadcast.
+  sockets (measured, November 2026).
 - Each filter is put with `tc filter replace`, the drops as flower filters with no key,
   which tc replaces in place where it cannot replace a matchall: sealing a sealed sandbox
   never takes its drop away first.
@@ -108,24 +96,23 @@ filters.
 - `REJECT` rather than removing the default route: it fails every sealed connection at once,
   another Host port included, where route removal left that port waiting for its timeout.
 - `ORBIT_HOST` refuses the replies to connections the Host opens, and `FORWARD` jumps to the
-  chains too, so the sandbox is confined as on the other runtimes.
+  chains too, so the sandbox is confined as under runc.
 
-## A Kata or gVisor sandbox's neighbours and DNS
+## A gVisor sandbox's neighbours and DNS
 
 **Problem.** On Docker's default bridge, a container with raw sockets wrote frames as the
-Host, from the bridge's MAC and the Host's address, that reached a Kata or gVisor sandbox's
-veth, 20 of 20, and a sealed Kata VM's filters passed them (November 2026). On any network
-but the default bridge, a name lookup in either failed.
+Host, from the bridge's MAC and the Host's address, that reached a gVisor sandbox's veth, 20
+of 20 (November 2026). On any network but the default bridge, a name lookup in it failed.
 
 **Context.** A Linux bridge forwards a frame from any port whatever its source MAC, so in
 a sandbox's namespace nothing tells such a frame from the Host's; gVisor's netstack reads a
-frame on its packet socket before tc's ingress could drop it. Neither runtime sees a
-network attached after it boots, so it cannot move from an internal network to one with a
+frame on its packet socket before tc's ingress could drop it. gVisor sees no network
+attached after it boots, so a sandbox cannot move from an internal network to one with a
 route off the Host when its egress opens, as a runc sandbox does. Off the default bridge,
 Docker names its embedded DNS server, `127.0.0.11`, which it serves through netfilter in
-the sandbox's namespace, out of reach of a VM's guest and of netstack.
+the sandbox's namespace, out of reach of netstack.
 
-**Solution.** Every Kata or gVisor Sandbox, an `open` Task's included, boots on a bridge
+**Solution.** Every gVisor Sandbox, an `open` Task's included, boots on a bridge
 network of its own, `orbit-net-<sandbox id>`, which no other container joins and which goes
 with the Sandbox: frames another container writes as the Host never reach it (measured).
 As the Sandbox starts, the Provider writes over its `/etc/resolv.conf` the one Docker gives
@@ -153,8 +140,8 @@ a container on the default bridge, which names the Host's upstream servers.
 
 ## Sandbox networks and Docker's address pools
 
-**Problem.** Every Kata or gVisor Sandbox, and every runc one that is not `open`, has a
-bridge network of its own, which Docker took from its default address pools: `172.17.0.0/16`
+**Problem.** Every gVisor Sandbox, and every runc one that is not `open`, has a bridge
+network of its own, which Docker took from its default address pools: `172.17.0.0/16`
 to `172.31.0.0/16` and `192.168.0.0/16` in /20s, about 31 networks with the default
 bridge's. A daemon running about 30 such Sandboxes at once, several Runs' and test suites'
 together, started no more, and smaller pools needed `daemon.json` and a restart.
@@ -250,8 +237,8 @@ implements neither perf events, BPF nor io_uring.
 - Every registration has `--allow-flag-override`, so that a container's annotations set any
   flag, as a rootless daemon's Sandbox sets its overlay: whoever creates containers already
   holds the daemon's rights.
-- `perf`, `bpf` and `io_uring` are not offered; a Task that needs one runs on Kata or
-  Firecracker.
+- `perf`, `bpf` and `io_uring` are not offered; a Task that needs one runs on Firecracker or
+  QEMU.
 
 ## A container engine in a gVisor sandbox
 
@@ -271,8 +258,8 @@ root, the Host's overlayfs, refuses to create.
 **Decision.** A Sandbox that asks for `nested_containers` runs under `runsc-nested`,
 registered with `--TESTONLY-nftables` and without `--net-raw`, with `--cap-add NET_ADMIN`,
 `SYS_ADMIN` and `SYS_RESOURCE`, and with a Docker volume of its own on each of
-`/var/lib/docker`, `/var/lib/containerd` and `/var/lib/containers` (`gvisor.py`). Patches
-0006 to 0008 close netstack's gaps.
+`/var/lib/docker`, `/var/lib/containerd` and `/var/lib/containers` (`gvisor.py`). Orbit's
+gVisor closes netstack's gaps.
 - nf_tables in the Sentry rather than iptables-legacy in the Sandbox: it holds for any
   distribution and for Docker however it is installed and started, where switching to
   iptables-legacy misses an init script that sets its own PATH, an engine set to nftables,
@@ -290,8 +277,8 @@ registered with `--TESTONLY-nftables` and without `--net-raw`, with `--cap-add N
 - Volumes rather than a tmpfs, which would charge every image layer to the Sandbox's memory.
   A snapshot keeps them as volumes, since an engine's whiteouts cannot be part of an image's
   layer ([Volumes](#volumes)).
-- gVisor's own gaps are closed as Orbit patches that do what Linux does, so that a Task
-  needs nothing for gVisor.
+- gVisor's own gaps are closed by commits in Orbit's fork that do what Linux does, so that a
+  Task needs nothing for gVisor.
 - Orbit's chains stay in iptables rather than move to nf_tables, whose gVisor implementation
   has no `REJECT`.
 - Podman's own networks are not offered: gVisor refuses the recursive bind of a namespace
@@ -315,9 +302,6 @@ Linux VMs have no swap.
 - No swap rather than an allowance of it: an allowance holds only as far as the Host's free
   swap at that moment, so a Task would still get different memory on different Hosts, or on
   one Host at different times.
-- On every runtime: under Kata the flag only sets the guest container's `memory.swap.max` to
-  0, where the microVM has no swap anyway, and leaves its size and its cgroup on the Host as
-  they were (measured, Kata 4.3.1).
 
 ## A gVisor sandbox's memory and death
 
@@ -334,13 +318,13 @@ returns once the container has stopped, which took up to 10.5 s after the sessio
 a loaded rootless daemon.
 
 **Decision.** Orbit's runtime keeps a sandbox's memory below its cgroup's limit and kills in
-the Sentry, one process at a time, as a guest kernel would (patch 0009), and a watcher
+the Sentry, one process at a time, as a guest kernel would, and a watcher
 reports those kills ([below](#a-sandbox-that-runs-out-of-its-memory)). The Provider adds the
 Sentry's memory to `--memory` (`gvisor.memory_mb`), passes `--oom-score-adj 500` for the
 Host's OOM killer, which still acts on memory the Sentry does not see, and, on every Docker
 leaf, waits on a container whose guestd session ended unasked and reports from its state why
 the sandbox died.
-- A patch to the Sentry, not swap: swap only delays the same loss until it fills, and makes
+- A change to the Sentry, not swap: swap only delays the same loss until it fills, and makes
   a Task's memory depend on the Host ([A Sandbox's swap](#a-sandboxs-swap)).
 - The Sentry kills rather than releases a stub's memory faster after the Host's kill: the
   Sentry itself allocates while it handles the death, and that charge takes the next
@@ -364,19 +348,17 @@ the sandbox died.
 
 **Problem.** A Sandbox whose processes used up its memory, and died of it, ended its episode
 as an environment error, which is retried: an agent could fill memory to turn a failing
-episode into a fresh one. Docker records none of the OOM kills of Kata's guest kernel, nor
-of gVisor's Sentry.
+episode into a fresh one. Docker records none of the OOM kills of gVisor's Sentry.
 
-**Context.** Measured with the container base (November 2026; at 1024 MiB with Linux 7.0,
-Docker 29.1.3 and Kata 4.3.1; at 512 MiB, no swap, with Linux 6.12, rootless Docker 29.9.3
-and Orbit's runsc 0.1.2):
+**Context.** Measured with the container base (November 2026; at 1024 MiB with Linux 7.0
+and Docker 29.1.3; at 512 MiB, no swap, with Linux 6.12, rootless Docker 29.9.3 and Orbit's
+runsc 0.1.2):
 - One process allocating past the limit is killed alone on every leaf, and the Sandbox
   lives.
 - 400 forked 16 MiB processes end the whole sandbox under runc (the OOM killer reached
-  supervisord: exit 137); under Kata the guest, and under gVisor the Sentry, kills them one
-  by one and the sandbox lives. A tmpfs mounted with `mount` and written full ends a Kata
-  sandbox, and in a gVisor one every process the Sentry may choose, guestd among them;
-  `/dev/shm`, then 64 MiB under runc and gVisor and half the VM under Kata, filled without
+  supervisord: exit 137); under gVisor the Sentry kills them one by one and the sandbox
+  lives. A tmpfs mounted with `mount` and written full ends, in a gVisor sandbox, every
+  process the Sentry may choose, guestd among them; `/dev/shm`, then 64 MiB, filled without
   harm; it now holds half the Task's memory ([The size of `/dev/shm`](#the-size-of-devshm)).
 - Docker's `OOMKilled` turns true at the first OOM kill of any process of the container,
   one `docker exec` started included, and stays true while the container runs on and after
@@ -388,23 +370,13 @@ and Orbit's runsc 0.1.2):
 - The Sentry's kills are no OOM kill of the container's cgroup on the Host: its
   `memory.events` and Docker's `OOMKilled` count none of them, and the Sentry counts them
   in `memory.oom_control` in the sandbox.
-- Under Kata `OOMKilled` stays false although the container's cgroup in the guest counted
-  `oom_kill 1`. In the guest the microVM runs out before the container's cgroup does
-  (`global_oom`, `CONSTRAINT_NONE`), so its `oom` stays 0 while `oom_kill` counts every
-  kill.
-- A Kata hypervisor killed from outside, as the Host's OOM killer would, left the container
-  exited (255) within 5 s but its `docker exec` sessions open, so a command waited out its
-  timeout, which in an episode is the agent's final `timeout`.
 
 **Solution.** The container's state, which the Provider reads once a guestd session ended
-unasked (above), says whether the Host's kernel killed in it: `OOMKilled`. Under Kata,
-whose guest kernel kills, and gVisor, whose Sentry does, a watcher in the sandbox
-([`memory.py`](../memory.py)) writes that kernel's count to a `docker exec` session at every
-change: the container's `memory.events` in the guest, where any `oom_kill` or `oom` counts,
-or the Sentry's `memory.oom_control`, where any `oom_kill` does. A loss after such a kill
-raises `MemoryExhaustedError`, whose message gives Docker's record, the watcher's count or
-both. Under Kata the Sandbox also waits on its container and ends guestd's sessions once it
-stops.
+unasked (above), says whether the Host's kernel killed in it: `OOMKilled`. Under gVisor,
+whose Sentry kills, a watcher in the sandbox ([`memory.py`](../memory.py)) writes the
+Sentry's `memory.oom_control` to a `docker exec` session at every change, where any
+`oom_kill` counts. A loss after such a kill raises `MemoryExhaustedError`, whose message
+gives Docker's record, the watcher's count or both.
 
 **Decisions.**
 - Docker's record, read once when the Sandbox is lost, rather than the container's cgroup
@@ -419,14 +391,11 @@ stops.
   started can, and was lost later is lost to memory.
 - A loss after an OOM kill is a memory death whatever the exit code: the Sentry ended once
   with 139, and what killed the main process followed from the memory.
-- Under Kata every kill in the guest counts, since the microVM's memory is the Task's, and
-  under gVisor every kill of the Sentry's, which kills only for the sandbox's own limit. The
-  watcher is in the sandbox, where root could end it; that only hides an exhaustion behind a
-  lost session, as root ending guestd does. A hypervisor the Host's OOM killer ends leaves
-  no record in the guest, and its loss stays a lost guest.
-- A stop by Orbit, by its GPU watchdog or its storage watch
-  ([Writable storage](#writable-storage)), is reported as what Orbit stopped the Sandbox
-  for, without reading its state or its watcher: an earlier OOM kill of one process, after
+- Under gVisor every kill of the Sentry's counts, which kills only for the sandbox's own
+  limit. The watcher is in the sandbox, where root could end it; that only hides an
+  exhaustion behind a lost session, as root ending guestd does.
+- A stop by Orbit, by its GPU watchdog, is reported as what Orbit stopped the Sandbox for,
+  without reading its state or its watcher: an earlier OOM kill of one process, after
   which the Sandbox went on, leaves `OOMKilled` set or a count raised, which would make
   Orbit's stop a loss to memory.
 
@@ -439,21 +408,15 @@ of the same memory ran it.
 **Context.** Docker gives every container a 64 MiB `/dev/shm` (`size=65536k`), whatever its
 `--memory`. Without `--ipc=shareable`, runsc mounts Docker's as a tmpfs of the Sentry of the
 size Docker gave (`--shm-size 512m` gave `size=524288k`; Orbit's runsc 0.1.0, by `docker
-run`). Kata's guest mounts its own `/dev/shm` without a size, half the microVM, and ignores
-`--shm-size` (Kata 4.3.1). A tmpfs's pages are charged to the cgroup of whoever writes them,
-so `--memory` holds them as it holds a process's. Linux sizes a tmpfs at half its memory by
-default.
+run`). A tmpfs's pages are charged to the cgroup of whoever writes them, so `--memory` holds
+them as it holds a process's. Linux sizes a tmpfs at half its memory by default.
 
 **Solution.** Every Sandbox gets `--shm-size` of half its Task's `memory_mb`
-([`memory.shm_mb`](../memory.py)). Measured with the container base at 2048 MiB (rootful
-Docker 29.1.3, Linux 7.0, Kata 4.3.1, November 2026):
-
-| | runc | Kata |
-|---|---|---|
-| `/dev/shm` | 1024 MiB, `size=1048576k` | 1049 MiB, half the 2195 MiB microVM |
-| Written until a write failed with `ENOSPC` | 1024 MiB | 1048 MiB |
-| Then one process allocating | held 608 MiB, killed alone; the Sandbox answered | held 592 MiB, killed alone; the Sandbox answered |
-| Then 400 processes of 16 MiB | the Sandbox died, `MemoryExhaustedError`, as with `/dev/shm` empty | the guest killed them one by one; the Sandbox lived |
+([`memory.shm_mb`](../memory.py)). Measured with the container base at 2048 MiB under runc
+(rootful Docker 29.1.3, Linux 7.0, November 2026): `/dev/shm` was 1024 MiB
+(`size=1048576k`) and a write past it failed with `ENOSPC`; then one process allocating held
+608 MiB and was killed alone, the Sandbox answering, and 400 processes of 16 MiB ended the
+Sandbox (`MemoryExhaustedError`), as with `/dev/shm` empty.
 
 The DataLoader above, on CPU with 8 CPUs under runc, failed at 64 MiB and ran at 2320
 samples/s in a 16 GiB Sandbox (8 GiB of `/dev/shm`) and 2745 in a 4 GiB one (2 GiB).
@@ -461,7 +424,7 @@ samples/s in a 16 GiB Sandbox (8 GiB of `/dev/shm`) and 2745 in a 4 GiB one (2 G
 Under gVisor, a Sandbox's IPC namespace is shareable (`--ipc=shareable`): Docker then mounts
 its `/dev/shm` as a tmpfs on the Host, which runsc reaches through its gofer, rather than a
 private namespace's tmpfs in the Sentry. What it holds is the container's memory either way,
-and a POSIX semaphore there works between processes with patch 0015.
+and a POSIX semaphore there works between processes under Orbit's runsc.
 
 **Decisions.**
 - Half the memory, not a fixed size: what `/dev/shm` holds is the Sandbox's memory either
@@ -470,8 +433,6 @@ and a POSIX semaphore there works between processes with patch 0015.
   one's memory.
 - Half the Task's `memory_mb`, not of `--memory`, which under gVisor adds the Sentry's
   allowance.
-- Passed under Kata too, which ignores it, so that every runtime starts from one argument
-  list.
 - Under gVisor, a tmpfs on the Host rather than the Sentry's: a DataLoader passed about
   twice as many samples per second through it.
 
@@ -490,7 +451,7 @@ online CPUs by glibc's online count, so Python's `os.cpu_count()` before 3.13 an
 `multiprocessing`, and by hwloc; `/proc/cpuinfo` and `/proc/stat` by scripts and Node's
 `os.cpus()`. A `--cpuset-cpus` of 4 made the mask's readers count 4 and left the online
 list's at 128 (Docker 26.1.5, Linux 6.12, Python 3.12 and 3.13, PyTorch 2.15 for CPU).
-gVisor counted 4 everywhere, and a Kata VM of 4 its 5 vCPUs.
+gVisor counted 4 everywhere.
 
 **Solution.** The variables OpenMP, Python and Go read before the mask, on every runtime,
 and under runc an online list of the Sandbox's own over the kernel's ([cpus](cpus.py),
@@ -544,8 +505,7 @@ the idlest CPUs, sampled just before; medians, with the slowest:
   them to the commands it runs, as on every command, with no rule of Orbit's between them.
   `GOMAXPROCS` because Go 1.24 set it to 128; Go 1.25 reads the quota itself.
 - One rule for every runtime: the variables on every Sandbox, the list only where the
-  Sandbox sees the Host's online CPUs. Under gVisor they name what its kernel counts; under
-  Kata they hold OpenMP and Python 3.13 to `cpus` where the VM has a vCPU more.
+  Sandbox sees the Host's online CPUs. Under gVisor they name what its kernel counts.
 - The list's directory is readable by anyone: it is the first entry of Orbit's cache the
   Docker daemon itself reads, which a root daemon on a root-squashed share reads as nobody.
 - `sudo` resets the environment, so a process it starts counts OpenMP's and Python 3.13's
@@ -577,8 +537,8 @@ unprivileged user, every user's compute processes by Host PID (driver 570, Novem
 PID's cgroup names its container. Under runc each CUDA process is a row; under gVisor the
 whole sandbox is one, its Sentry, whose memory is nvproxy's count. Other tenants allocate up
 front, grow in steps and start or stop in larger ones (the README's admission has the
-measures). Under rootful Docker Orbit's user cannot signal a container's processes. runsc
-with patch 0004 limits a sandbox's device memory on each GPU by an annotation; nothing
+measures). Under rootful Docker Orbit's user cannot signal a container's processes. Orbit's
+runsc limits a sandbox's device memory on each GPU by an annotation; nothing
 limits a runc container's.
 
 **Solution.** [GPU memory](../README.md#gpu-memory): `gpu_memory_mb` shares a GPU among the
@@ -669,10 +629,11 @@ so `/` and every volume share one limit.
   files.
 - A commit counts what the disk holds over what it held once laid: what came from the image
   is the image's.
-- Under a rootless daemon `docker:runc` is measured ([`storage.py`](storage.py)) by a helper
-  that mounts its layer and volumes read-only, as often as its room left asks: on Linux 6.12 an
-  overlay over a FUSE upper breaks `npm ci` and creates files about 5x slower, so a runc root
-  gets no FUSE disk; revisit on Linux 6.14+.
+- Under a rootless daemon `docker:runc` refuses every Task, naming `docker:gvisor`: such a
+  daemon mounts no disk image, every Task names a `storage_mb`, and on Linux 6.12 a runc
+  root over a FUSE disk broke `npm ci` and created files about 5x slower (revisit on 6.14+).
+  The refusal is a reason a Run's selection reads, so the Run takes the next leaf it lists
+  before it prepares any image.
 
 ## ptq's security
 
@@ -682,7 +643,7 @@ account, so a request it resolved wrongly would reach the Host's files.
 **Decision.** ptq runs only in an unprivileged user namespace, whose limits on it the
 [runtime's README](../../../../../../../images/runtimes/gvisor/README.md#ptq) lists, and its
 directory changes only through its mount. Its patch of libfuse's `passthrough_hp`,
-[`ptq.patch`](../../../../../../../images/runtimes/gvisor/patches/ptq.patch), resolves each
+[`ptq.patch`](../../../../../../../images/runtimes/gvisor/ptq.patch), resolves each
 request's one name, never `/`, `.` or `..`, against a descriptor inside the directory, where
 upstream resolved an `O_TMPFILE`'s `/` from the Host's root; its header lists the rest.
 
@@ -694,15 +655,6 @@ snapshot held.
 **Decision.** A commit labels the image `orbit.written` with what the Sandbox wrote, to its
 layer and its volumes alike, plus what its own snapshot held, and a Sandbox booted from it
 has that much less room.
-
-## A Sandbox's layer took a minute to measure under fuse-overlayfs
-
-**Problem.** `docker container inspect --size` took over a minute under fuse-overlayfs, so
-snapshots failed and the storage watch never measured.
-
-**Decision.** A meter container counts the blocks of the writable layer's upper directory
-and the volumes with `du`, for the watch and a commit alike, and Docker's own count only
-where a driver keeps no upper directory.
 
 ## A commit cut short could leave a snapshot no record names
 
@@ -745,12 +697,13 @@ descriptor in ptq for every file it reached, and on Linux 6.12 a clone or `npm c
 could fail or leave a damaged tree.
 
 **Decision.** Every volume but an engine's storage is overlaid by gVisor itself
-(`--overlay2=all`, limited to the volumes by patch 0019), its file store on the Sandbox's
-disk beside the root's, over the volume Docker fills or over a read-only view of its layers.
-A snapshot exports each overlay's upper layer (patch 0018) into a layer of its own.
+(`--overlay2=all`, limited to the volumes by Orbit's annotation), its file store on the
+Sandbox's disk beside the root's, over the volume Docker fills or over a read-only view of
+its layers. A snapshot exports each overlay's upper layer (Orbit's `runsc tar rootfs-upper
+--mount`) into a layer of its own.
 - gVisor's overlay rather than a kernel overlay over FUSE: ptq then serves a few file stores
   per Sandbox, not every file of a view, and nothing races in the Host's overlayfs.
-- Disk space is reserved in 4 MiB blocks (patch 0017): one `fallocate` per block keeps small
+- Orbit's gVisor reserves disk space in 4 MiB blocks: one `fallocate` per block keeps small
   files as fast as without reservations.
 - An engine's storage is not overlaid: an inner engine needs a filesystem it can overlay and
   whiteout in itself.

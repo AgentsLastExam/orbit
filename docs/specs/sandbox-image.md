@@ -424,9 +424,7 @@ Task content (the engine).
   `MemoryExhaustedError` with what showed it, and a loss nothing records is a lost guest
   ([Memory](../../packages/orbit-run/src/orbit/run/providers/README.md#memory)).
 - **Storage.** A ready Sandbox has its `storage_mb` free over its image on a disk of its
-  own, where a write past it fails as on a full disk; a Provider that cannot give one
-  measures what was written from outside the Sandbox, never by asking it, and ends the
-  Sandbox past `storage_mb` with `StorageExhaustedError`
+  own, where a write past it fails as on a full disk
   ([Writable storage](../../packages/orbit-run/src/orbit/run/providers/README.md#writable-storage)).
 - **Lifecycle.** Destroy is idempotent. Retained Sandboxes and snapshots are listed and
   destroyed through their Provider, a snapshot never under a Sandbox booted from it. Any

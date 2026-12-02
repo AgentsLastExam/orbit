@@ -1,13 +1,6 @@
-"""What Providers share in holding a Sandbox to its ``storage_mb``: the room a Host keeps
-free beside the Sandboxes' disks, and when a Provider that holds a Sandbox to its
-``storage_mb`` by measuring what it wrote measures it next.
-
-A measurement walks what the Sandbox wrote, which costs more the more files it holds, and
-between two measurements the Sandbox can write past its limit as fast as the disk takes it.
-So the next one comes when the Sandbox could first reach its limit at that speed: often
-where little is left, rarely where much is, within bounds. A Sandbox of a small limit, or
-near a large one, is measured every :data:`MIN_SEC`.
-"""
+"""What Providers share in giving a Sandbox its ``storage_mb``: the size of a disk Orbit makes
+for it, the room a Host keeps free beside the Sandboxes' disks, and what a disk of ptq's needs
+of the filesystem its files are on."""
 
 from __future__ import annotations
 
@@ -23,15 +16,11 @@ from orbit.run.guestd.protocol import RESERVE_MB
 __all__ = [
     "HOST_RESERVE_MB",
     "MARGIN_MB",
-    "MAX_SEC",
     "METADATA_SHARE",
-    "MIN_SEC",
-    "WRITE_RATE",
     "check_block_map",
     "check_host_room",
     "disk_mb",
     "host_full",
-    "interval",
 ]
 
 #: What a Host's filesystem keeps free, in MiB. A Sandbox's disk there is sparse and takes the
@@ -44,18 +33,6 @@ HOST_RESERVE_MB = 10240
 #: written, and Orbit's reserve holds whatever the agent may not use of it.
 METADATA_SHARE = 32
 MARGIN_MB = 1024
-
-#: The fastest a Sandbox writes to a disk, in bytes a second: measured, one writing with
-#: ``dd`` reached bursts of 2 GiB a second on an NVMe disk (Providers README).
-WRITE_RATE = 2 << 30
-#: The bounds: at most one walk every 5 s, and nothing it holds unseen for over 5 minutes.
-MIN_SEC = 5.0
-MAX_SEC = 300.0
-
-
-def interval(headroom: int) -> float:
-    """Seconds until the next measurement of a Sandbox ``headroom`` bytes below its limit."""
-    return min(max(headroom / WRITE_RATE, MIN_SEC), MAX_SEC)
 
 
 def check_host_room(path: Path) -> None:

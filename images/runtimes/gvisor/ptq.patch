@@ -9,7 +9,7 @@ room and inode come back when its last link and descriptor are gone. A write
 past the room left fills the blocks the file holds already, else as many whole
 blocks as are left; a range fallocate() reserved counts as held, by FIEMAP,
 though SEEK_HOLE calls it a hole until it is written, so that the host's
-writeback of pages gVisor's file store reserved (patch 0017) never fails on a
+writeback of pages Orbit's gVisor reserved for a file store never fails on a
 full disk. A backing filesystem without FIEMAP counts no range as held.
 - mkdir, symlink, link, rename and setxattr, which may grow a directory or
   take a block for attributes, fail with ENOSPC when less than 4 KiB is left.

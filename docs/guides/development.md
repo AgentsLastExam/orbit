@@ -46,16 +46,15 @@ only the standard library, so it works before `uv sync`.
 
 | Backend | Requirement | Status check |
 |---|---|---|
-| container (`docker:runc`, default) | Docker Engine reachable, with its `runc` runtime | `just doctor` |
-| container in a Kata microVM (`docker:kata`) | Docker, `/dev/kvm`, Kata's shim on the daemon's PATH and `vhost_vsock` ([Kata](../../packages/orbit-run/src/orbit/run/providers/README.md#docker-on-kata-containers)) | `just doctor` for KVM; the Run's preflight names a missing shim or `/dev/kvm` |
+| container (`docker:runc`, default) | a rootful Docker Engine reachable, with its `runc` runtime | `just doctor`; a Run passes over it under a rootless daemon |
 | container on gVisor (`docker:gvisor`) | Docker with Orbit's `runsc` registered as `runsc`, `runsc-net-raw` and `runsc-nested` ([install](../../images/runtimes/gvisor/README.md#install-on-a-host)) | the Run's preflight names what is missing |
 | virtual machine (`qemu`, default) | Docker, `/dev/kvm` and `qemu-img` | `just doctor`; the Run's preflight names what is missing |
 | microVM (`firecracker`) | Docker, `/dev/kvm`, `/dev/net/tun` and the runner image `images/build.sh orbit-firecracker-runner` builds | `just doctor` for KVM; the Provider names anything else missing |
 | macOS VM (`orchard`, default) | an Apple Silicon Mac running the local Orchard of `scripts/setup_macos.py` | `uv run scripts/setup_macos.py --check` |
 
 An x86-64 machine without KVM still runs every Linux container Task that `docker:runc` or
-`docker:gvisor` serves, but not one that needs `perf`, `bpf` or `io_uring`, which only Kata
-and Firecracker give here; one without a container runtime cannot run the default path.
+`docker:gvisor` serves, but not one that needs `perf`, `bpf` or `io_uring`, which only
+Firecracker gives here; one without a container runtime cannot run the default path.
 The Linux Tasks of Agents' Last Exam are x86-64, so Docker on an arm64 machine, such as an
 Apple silicon Mac, runs none of them.
 
@@ -84,8 +83,8 @@ start ([GPU memory](../../packages/orbit-run/src/orbit/run/providers/README.md#g
 A rootful Docker daemon's Sandbox takes a sparse disk of its own on the Host's disk, which
 takes the Host's blocks as it is written, so leave the Host room for what its Sandboxes write,
 up to their `storage_mb`; one with less than 10 GiB free refuses a new Sandbox. A rootless
-daemon's `docker:runc` measures what a Sandbox writes instead, which may pass the limit by a
-few GiB between two measurements
+daemon gives `docker:runc` no disk, so it serves no Task there: list `docker:gvisor` after
+it or in its place
 ([Docker writable storage](../../packages/orbit-run/src/orbit/run/providers/README.md#docker-writable-storage)).
 
 | Provider id | Starts |
@@ -93,7 +92,6 @@ few GiB between two measurements
 | `docker:runc` | Linux containers in local Docker |
 | `pbs`, `lsf` | Linux containers in the single-node batch job each episode runs in, on PBS Professional or Spectrum LSF ([queue configuration](../../packages/orbit-run/src/orbit/run/providers/README.md#pbs-professional-and-spectrum-lsf)) |
 | `slurm` | Linux containers, on one node or several, in the batch job each episode runs in, submitted from the login node Orbit runs on ([configure partitions](../../packages/orbit-run/src/orbit/run/providers/README.md#clusters)) |
-| `docker:kata` | each Linux container in a Kata microVM of its own, in local Docker |
 | `docker:gvisor` | each Linux container on gVisor's kernel in user space, in local Docker |
 | `firecracker` | each Linux container as a Firecracker microVM |
 | `qemu` | Linux and Windows VMs |
@@ -105,9 +103,9 @@ few GiB between two measurements
 What each one gives, [container features](../specs/task-authoring.md#container-features)
 included, is in
 [Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#provider-ids-and-profiles).
-With `["docker:runc", "docker:kata", "qemu", "orchard"]`, a Task that needs a feature runc
-lacks, such as `perf`, runs on Kata while every other container Task stays on runc.
-`--set 'sandbox.providers=["docker:kata", "qemu"]'` replaces the list for one command.
+With `["docker:runc", "firecracker", "qemu", "orchard"]`, a Task that needs a feature runc
+lacks, such as `perf`, runs on Firecracker while every other container Task stays on runc.
+`--set 'sandbox.providers=["docker:gvisor", "qemu"]'` replaces the list for one command.
 
 A Run with a Sandbox that no listed Provider serves is refused before anything is
 prepared, with each Provider's reason. `orbit prepare` prints the Provider chosen for each

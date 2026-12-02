@@ -58,10 +58,10 @@ __all__ = [
 #: An agent may keep its endpoint in its native session, and a later episode continues
 #: that session in the kept Sandbox or in one booted from its snapshot, with its own Gateway.
 SANDBOX_GATEWAY_PORT = 7412
-#: About the tasks, processes and their threads together, a container Sandbox but Kata's may
-#: hold at once, so that a runaway fork fails in it rather than filling the Host's process
-#: table beside other Sandboxes. Daytona's own limit, which Orbit cannot change, so that a
-#: Task gets the same on every such Provider; a busy Sandbox holds a few hundred.
+#: About the tasks, processes and their threads together, a container Sandbox may hold at
+#: once, so that a runaway fork fails in it rather than filling the Host's process table
+#: beside other Sandboxes. Daytona's own limit, which Orbit cannot change, so that a Task gets
+#: the same on every such Provider; a busy Sandbox holds a few hundred.
 SANDBOX_PIDS_LIMIT = 16384
 
 
@@ -454,9 +454,7 @@ class ResourceAllocation(BaseModel):
     memory_mb: int = Field(ge=1)
     storage_mb: int = Field(ge=0)
     """What the agent can write in the Sandbox over its image, in MiB, as it found it ready:
-    its disk's free space, none on one booted from a snapshot that filled it, or, where a
-    Provider measures rather than limits, what its ``storage_mb`` leaves beside what the
-    snapshot it booted from holds."""
+    its disk's free space, none on one booted from a snapshot that filled it."""
     gpu: GpuAllocation | None = None
     sudo: bool
     network_mode: NetworkMode
@@ -467,9 +465,9 @@ class ResourceAllocation(BaseModel):
     """The provider id of the profile that served it: the Provider's own for a leaf, the
     Node's leaf under the Fleet, and Daytona's own, which names no machine of its."""
     runtime: str | None = None
-    """The runtime that ran a container Sandbox, as Docker reports it: ``runc``,
-    ``io.containerd.kata.v2`` for a Kata microVM, or ``runsc``, ``runsc-net-raw`` or
-    ``runsc-nested`` under gVisor. None where the Provider has no choice."""
+    """The runtime that ran a container Sandbox, as Docker reports it: ``runc``, or
+    ``runsc``, ``runsc-net-raw`` or ``runsc-nested`` under gVisor. None where the Provider has
+    no choice."""
     node: str | None = None
     """The compute node, when known. Fleet records its Node and leaf as ``<node>/<leaf>``."""
     nodes: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)

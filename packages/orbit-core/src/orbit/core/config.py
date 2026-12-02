@@ -303,7 +303,6 @@ CLUSTER_PROVIDERS = ("slurm", "pbs", "lsf")
 #: places the request on machines it manages.
 ProviderId = Literal[
     "docker:runc",
-    "docker:kata",
     "docker:gvisor",
     "slurm",
     "pbs",

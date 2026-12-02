@@ -481,28 +481,25 @@ class TestProvider:
         with pytest.raises(GuestUnreachableError):
             await sandbox.exec(["true"])
 
-    async def test_a_sandbox_its_nodes_leaf_ended_raises_the_same_error_here(
+    async def test_a_full_disk_a_nodes_leaf_finds_raises_the_same_error_here(
         self, fleet: Fleet, provider: FleetProvider, image: PreparedTaskImage
     ) -> None:
-        """A Node's leaf ends a Sandbox that wrote past its storage_mb as a Run's own leaf
-        would, and its error crosses by name, so the episode records storage_exhausted."""
+        """A Node's leaf finds a Sandbox's disk full as a Run's own leaf would, and its error
+        crosses by name, so the episode records storage_exhausted."""
         await fleet.add_node("node-a")
         sandbox = await provider.create(request(image))
         node = fleet.providers["node-a"]
         assert isinstance(node, MemoryProvider)
         (held,) = node.sandboxes
-        ended = (
-            "Orbit stopped the sandbox: it wrote 1025 MiB over its image, past the 1024 MiB its "
-            "Task declares"
-        )
+        full = "the Sandbox's disk is full: guest operation 'exec' failed [no_space]: full"
 
-        async def stopped(*_: object, **__: object) -> None:
-            raise StorageExhaustedError(ended)
+        async def fails(*_: object, **__: object) -> None:
+            raise StorageExhaustedError(full)
 
-        held.exec = stopped  # type: ignore[method-assign]
+        held.exec = fails  # type: ignore[method-assign]
         with pytest.raises(StorageExhaustedError) as lost:
             await sandbox.exec(["true"])
-        assert str(lost.value) == ended
+        assert str(lost.value) == full
         await sandbox.destroy()
 
     async def test_a_node_prepares_a_task_image_once_from_the_context_the_run_sent(

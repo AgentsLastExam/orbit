@@ -1717,15 +1717,6 @@ def test_a_shared_directory_its_owner_may_not_list_is_removed_too(tmp_path):
     assert not root.exists()
 
 
-def test_a_sandbox_far_below_its_storage_is_measured_rarely_and_near_it_often():
-    from orbit.run.providers import storage
-
-    assert storage.interval(0) == storage.interval(-5) == storage.MIN_SEC
-    assert storage.interval(10 << 30) == storage.MIN_SEC
-    assert storage.interval(100 << 30) == 50.0
-    assert storage.interval(10 << 40) == storage.MAX_SEC
-
-
 @pytest.mark.asyncio
 async def test_a_job_runs_its_command_in_its_directory_as_the_account_and_queue_ask(
     monkeypatch, tmp_path

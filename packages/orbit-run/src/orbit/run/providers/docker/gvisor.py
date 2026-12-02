@@ -76,7 +76,8 @@ NESTED = "runsc-nested"
 #: and ``--allow-suid`` honours setuid programs, ``sudo`` among them, as runc does.
 #: ``--allow-flag-override`` lets a container's annotations set flags, as a rootless
 #: daemon's Sandbox sets its overlay (:func:`overlaid`); whoever creates containers already
-#: holds the daemon's rights.
+#: holds the daemon's rights. ``--oci-seccomp=false`` keeps the engine's seccomp profile,
+#: written for runc, out of the Sentry, which implements the calls it denies itself.
 #: ``--TESTONLY-nftables`` gives netstack the nf_tables a distribution's iptables and
 #: container engines set their rules through; without ``--net-raw``, since a dockerd that
 #: can open a packet socket but not write one fails to start a container.
@@ -86,12 +87,14 @@ ARGUMENTS = {
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
         "--allow-flag-override",
+        "--oci-seccomp=false",
     ),
     NET_RAW: (
         "--overlay2=none",
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
         "--allow-flag-override",
+        "--oci-seccomp=false",
         "--net-raw",
     ),
     NESTED: (
@@ -99,6 +102,7 @@ ARGUMENTS = {
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
         "--allow-flag-override",
+        "--oci-seccomp=false",
         "--TESTONLY-nftables",
     ),
 }
@@ -115,13 +119,13 @@ ENGINE_STORAGE = ("/var/lib/docker", "/var/lib/containerd", "/var/lib/containers
 #: images/runtimes/gvisor/build.sh; the id of that build, which ``build.sh --id`` prints and
 #: which tells the builds of one version apart; and what ``runsc --version`` reports of it.
 VERSION = "0.1.0"
-BUILD_ID = "835e51d6f20b"
+BUILD_ID = "85997f08bfbe"
 BUILD = f"+orbit.{VERSION}.{BUILD_ID}"
 #: The ``runsc`` command that lists the NVIDIA driver versions nvproxy supports.
 DRIVERS = ("nvproxy", "list-supported-drivers")
 #: What the kernel log of every gVisor sandbox starts with.
 BANNER = "Starting gVisor"
-#: The flag of Orbit's runsc (patch 0004) that limits the device memory a sandbox allocates
+#: The flag of Orbit's runsc that limits the device memory a sandbox allocates
 #: through nvproxy on each of its GPUs, which ``runsc flags`` lists. A sandbox's annotation
 #: sets it for that sandbox alone.
 GPU_MEMORY_FLAG = "nvproxy-gpu-memory-limit"
@@ -131,10 +135,10 @@ GPU_MEMORY_FLAG = "nvproxy-gpu-memory-limit"
 #: ``--ipc=shareable``: Docker mounts ``/dev/shm`` as a tmpfs on the Host, which runsc reaches
 #: through its gofer, rather than keeping a private namespace's in the Sentry, through which
 #: a DataLoader passes about half as much (``docker/AGENTS.md``); semaphores in it work with
-#: patch 0015.
+#: Orbit's runsc.
 FLAGS = ("--oom-score-adj", "500", "--ipc=shareable")
 #: Where the Sentry counts, in ``oom_kill``, the processes it ended to keep the sandbox
-#: below its cgroup's limit on the Host (patch 0009): the root of the cgroup v1 memory
+#: below its cgroup's limit on the Host: the root of the cgroup v1 memory
 #: hierarchy a Docker container sees, which the Host's cgroup never learns of.
 OOM_KILLS = "/sys/fs/cgroup/memory/memory.oom_control"
 #: Where the Sentry holds the sandbox's tasks to a number, refusing a fork or a thread past
@@ -157,7 +161,7 @@ def memory_mb(memory_mb: int) -> int:
     """The container memory that leaves a gVisor sandbox's processes what its Task declared.
 
     The Sentry, the gofer and the stubs are charged to the container, the Sentry keeps 16 MiB
-    of it free (patch 0009), and the memory watcher runs beside guestd. Beside the framework's
+    of it free, and the memory watcher runs beside guestd. Beside the framework's
     processes alone, one process got 24 to 72 MiB less than under runc with 60 MiB and 1 MiB
     per GiB added, at 512 MiB, 2, 4 and 8 GiB alike, as the Sentry's own memory varied from
     run to run: 108 MiB puts runc's share in the middle of that spread.
@@ -315,7 +319,7 @@ def set_netstack(container: str, state: dict[str, object]) -> list[str]:
 def overlaid(files: str, mounts: Sequence[str]) -> list[str]:
     """The annotations that give a rootless daemon's Sandbox gVisor's own overlay of its root
     and of the volumes at ``mounts``, their file stores in the directory ``files`` of its disk
-    (disk.py), whose size and free space Orbit's runsc reports as theirs (patches 0016, 0019)."""
+    (disk.py), whose size and free space Orbit's runsc reports as theirs."""
     return [f"dev.gvisor.flag.overlay2=all:dir={files}", f"{OVERLAID}={':'.join(mounts)}"]
 
 
@@ -383,7 +387,7 @@ async def export_upper[T](
 ) -> T:
     """What ``consume`` makes of the upper layer of the root overlay of the sandbox
     ``container_id``, or of the overlay at ``mount``, as a tar (``runsc tar rootfs-upper``,
-    ``--mount``, patch 0018): whiteouts as character devices
+    ``--mount``, Orbit's): whiteouts as character devices
     0:0, opaque directories by their ``trusted.overlay.opaque`` attribute, hard and symbolic
     links, owners, modes and user attributes, sparse files whole.
 

@@ -687,13 +687,13 @@ def test_a_snapshot_continues_in_a_new_solver_with_this_tasks_resources(tmp_path
                     "resources": make_lock().resources.model_copy(
                         update={
                             "effective": make_lock().resources.effective.model_copy(
-                                update={"provider": "docker:kata", "leaf": "docker:kata"}
+                                update={"provider": "firecracker", "leaf": "firecracker"}
                             )
                         }
                     )
                 }
             },
-            "docker:kata kept its solver, and sandbox.providers selects docker:runc",
+            "firecracker kept its solver, and sandbox.providers selects docker:runc",
         ),
         (
             {
@@ -909,11 +909,11 @@ async def test_a_continued_solver_is_selected_to_its_keeper_before_anything_is_p
         await _prepare_images([task], registry, continued)
     assert prepared == ["docker:runc"]
     registry = ProviderRegistry(
-        RunConfig.model_validate({"sandbox": {"providers": ["docker:kata", "docker:runc"]}})
+        RunConfig.model_validate({"sandbox": {"providers": ["firecracker", "docker:runc"]}})
     )
     with pytest.raises(
         TaskDefinitionError,
-        match=r"docker:runc kept its solver, and sandbox\.providers selects docker:kata",
+        match=r"docker:runc kept its solver, and sandbox\.providers selects firecracker",
     ):
         await _prepare_images([task], registry, continued)
     assert prepared == ["docker:runc"]

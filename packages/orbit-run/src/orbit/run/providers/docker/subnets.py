@@ -1,7 +1,7 @@
 """The subnets of the networks the Docker Provider creates for its Sandboxes.
 
-A Kata or gVisor Sandbox, and a runc one whose network is not ``open``, has a bridge
-network of its own while it lives. Docker's default address pools give out about 31
+A gVisor Sandbox, and a runc one whose network is not ``open``, has a bridge network of its
+own while it lives. Docker's default address pools give out about 31
 networks, so each of these networks takes a /29 of :data:`BLOCK` instead, which those pools
 leave alone, and which no route in the daemon's network namespace overlaps.
 """

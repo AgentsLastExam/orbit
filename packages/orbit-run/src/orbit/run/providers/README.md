@@ -4,7 +4,7 @@ Providers turn prepared Task images into Sandboxes. Orbit ships these backends:
 
 | Package | Backend | Prepared input |
 |---|---|---|
-| `docker/` | local Docker container, a Kata microVM per container ([Kata](#docker-on-kata-containers)), or a container on gVisor ([gVisor](#docker-on-gvisor)) | immutable OCI image identity |
+| `docker/` | local Docker container, or a container on gVisor ([gVisor](#docker-on-gvisor)) | immutable OCI image identity |
 | `cluster/` | a Linux gVisor container on each node a Sandbox spans, in the batch job its episode runs in, on Slurm, PBS Professional or Spectrum LSF ([Clusters](#clusters)) | immutable OCI image identity |
 | `qemu/` | QEMU/KVM guest runner | qcow2 disk, or a chain of [layers](#disk-layers) on one |
 | `firecracker/` | Linux microVM on Firecracker/KVM | immutable OCI image identity, converted once to an ext4 disk |
@@ -38,8 +38,7 @@ Each Provider states its capability profiles in `profiles()`, compared by
 
 | Provider id | Starts | GPUs | Snapshots | Container features | Also refuses |
 |---|---|---|---|---|---|
-| `docker:runc` | Linux containers, on the machine's architecture | the Host's NVIDIA GPUs that `sandbox.docker.gpus` allows, by the models and memory nvidia-smi reports, shared by `gpu_memory_mb` and watched ([GPU memory](#gpu-memory)); none without a working nvidia-smi | yes | `raw_sockets` | — |
-| `docker:kata` | Linux containers, on the machine's architecture | none | yes | `perf`, `bpf`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | — |
+| `docker:runc` | Linux containers, on the machine's architecture, under a rootful daemon ([Docker writable storage](#docker-writable-storage)) | the Host's NVIDIA GPUs that `sandbox.docker.gpus` allows, by the models and memory nvidia-smi reports, shared by `gpu_memory_mb` and watched ([GPU memory](#gpu-memory)); none without a working nvidia-smi | yes | `raw_sockets` | — |
 | `docker:gvisor` | Linux containers, on the machine's architecture | as `docker:runc`'s, shared under a limit | yes | `user_namespaces`, `fuse` and `mount`, with `raw_sockets` in one profile and `nested_containers` in another | — |
 | `slurm`, `pbs`, `lsf` | Linux containers on the cluster's `architecture`, x86-64 by default; a Slurm Sandbox on up to a partition's `max_nodes` nodes ([Slurm nodes](#slurm-nodes)) | whole GPUs of the partition's model, on each node | yes | as `docker:gvisor`'s | an episode whose job no configured partition holds, with the verifier booted from the solver's snapshot |
 | `firecracker` | Linux containers on x86-64, up to 32 CPUs | none | eight in a row | `perf`, `bpf`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | — |
@@ -59,10 +58,10 @@ the CPUs and memory the Node lends in all; a Node lends Docker under any of its 
 QEMU and Orchard.
 
 `docker:runc` shares the Host's kernel with its Sandboxes, so a kernel exploit in one
-reaches the Host. `docker:kata` and `firecracker` give each Sandbox a VM's kernel and attach
-no GPU, so a GPU Task passes them for the next leaf listed; `docker:gvisor` gives each
-gVisor's kernel in user space and attaches GPUs through nvproxy, gVisor's proxy of the
-NVIDIA driver, whose calls still reach the Host's driver. A Run whose `sandbox.providers`
+reaches the Host. `firecracker` gives each Sandbox a VM's kernel and attaches no GPU, so a
+GPU Task passes it for the next leaf listed; `docker:gvisor` gives each gVisor's kernel in
+user space and attaches GPUs through nvproxy, gVisor's proxy of the NVIDIA driver, whose
+calls still reach the Host's driver. A Run whose `sandbox.providers`
 leaves `docker:runc` out keeps every container Task on a kernel of its own
 ([Security](../../../../../../docs/specs/security.md)).
 
@@ -74,7 +73,7 @@ Host serves it on; where a tunnel carries it, the egress proxy of an `allowlist`
 
 | Provider | Where the fixed port leads |
 |---|---|
-| Docker | `orbit-gateway.internal` names the Host's address on the container's bridge. The helper that holds `NET_ADMIN` in the container's network namespace keeps an `ORBIT_GATEWAY` nat chain sending that address's port 7412 to the Gateway's port; a reattaching run flushes and refills it. `open` Tasks run the helper for this rule alone. Under Kata the helper rewrites the port with tc filters instead ([Kata](#docker-on-kata-containers)); under gVisor the same chain is in the sandbox's own network stack, written by a privileged `docker exec` ([gVisor](#docker-on-gvisor)). Under rootless Docker, whose bridges are in a network namespace of rootlesskit's, the Provider listens at the Gateway's port there and relays each connection to the Host ([Docker runtimes](#docker-runtimes)) |
+| Docker | `orbit-gateway.internal` names the Host's address on the container's bridge. The helper that holds `NET_ADMIN` in the container's network namespace keeps an `ORBIT_GATEWAY` nat chain sending that address's port 7412 to the Gateway's port; a reattaching run flushes and refills it. `open` Tasks run the helper for this rule alone. Under gVisor the same chain is in the sandbox's own network stack, written by a privileged `docker exec` ([gVisor](#docker-on-gvisor)). Under rootless Docker, whose bridges are in a network namespace of rootlesskit's, the Provider listens at the Gateway's port there and relays each connection to the Host ([Docker runtimes](#docker-runtimes)) |
 | QEMU, Firecracker | `172.30.0.1:7412`, the runner's guest bridge, which the runner's `ORBIT_GATEWAY` nat chain sends to the Gateway's port on the Host |
 | Daytona, GCE | `127.0.0.1:7412`, where `guestd/tunnel.py` listens on the guest's loopback; its pipe is an SSH session on Daytona and a guestd connection the Host opens on GCE ([`tunnel.py`](tunnel.py)) |
 | Slurm, PBS, LSF | the same listener in the container, carried by `podman exec`, or from another node by a step of the job, to Orbit's process in the job |
@@ -168,8 +167,8 @@ fit in one page. A Sandbox that asks for `nested_containers` keeps `/var/lib/doc
 `/var/lib/containerd` and `/var/lib/containers` on volumes too, which a Sandbox booted from
 its snapshot copies rather than views. Under rootless gVisor a volume is gVisor's overlay,
 whose upper layer a snapshot exports into a volume of its own, and a view is the stack
-read-only under a new overlay. Kata shares a view with its microVM through virtio-fs and
-gVisor through its gofer, as any volume.
+read-only under a new overlay. gVisor shares a view with its sandbox through its gofer, as
+any volume.
 
 ## Shown stage
 
@@ -188,7 +187,7 @@ same machine, such as a restarted Fleet node agent, drives it again or destroys 
 
 | Provider | How `reattach` and `discard` find a Sandbox by its handle |
 |---|---|
-| Docker | `docker:<container>`: `docker inspect` finds the container, whose labels must name it Orbit's, and it must be running the recorded image. Reattaching confines it by the network mode its `orbit.network` label records, which it was started with, whatever the reattaching run asks, re-applies the [Gateway route](#gateway-address) as a reattaching run does and reads the seal back from the container: a runc one is sealed when it is off the default bridge, a Kata one when the seal's drop filter is on `tap0_kata`, a gVisor one when it is on `eth0`'s egress, whose netstack chains are then written again to match. `discard` removes the container and its network; one that is already gone needs nothing |
+| Docker | `docker:<container>`: `docker inspect` finds the container, whose labels must name it Orbit's, and it must be running the recorded image. Reattaching confines it by the network mode its `orbit.network` label records, which it was started with, whatever the reattaching run asks, re-applies the [Gateway route](#gateway-address) as a reattaching run does and reads the seal back from the container: a runc one is sealed when it is off the default bridge, a gVisor one when the seal's drop filter is on `eth0`'s egress, whose netstack chains are then written again to match. `discard` removes the container and its network; one that is already gone needs nothing |
 | QEMU | `qemu:<runner>`: the same for the runner container, whose overlay must sit on the recorded disk. Reattaching refills the runner's `ORBIT_GATEWAY` chain and reads the seal back from its `FORWARD` drop rule. `discard` removes the runner and its overlay |
 | Orchard | `orchard:<name>:<uid>`: the VM by its name, which must still have that UID and run the image recorded on this Mac. Reattaching opens new guest sessions; the Gateway relay started at boot outlives the old ones. `discard` deletes the VM unless Orchard replaced it |
 | Daytona, Firecracker, GCE, Fleet, clusters | None: their Sandboxes have no handle, and `reattach` refuses |
@@ -201,7 +200,7 @@ models it got with `orbit.core.capability.accepts_model`, which applies that rul
 
 | Provider | How it gives only the models the Task accepts |
 |---|---|
-| Docker | Reads the Host's GPUs with `nvidia-smi` and leases only those among `sandbox.docker.gpus`, or among all when it is unset, of an accepted model, whole or by memory ([GPU memory](#gpu-memory)). Too few refuses the Sandbox before it starts, and the container must then show exactly the leased UUIDs. `docker:kata` attaches none: `--gpus` does not reach the microVM; `docker:gvisor` attaches them as runc does ([gVisor](#docker-on-gvisor)). The allocation records each GPU as the Host's `nvidia-smi` reports it |
+| Docker | Reads the Host's GPUs with `nvidia-smi` and leases only those among `sandbox.docker.gpus`, or among all when it is unset, of an accepted model, whole or by memory ([GPU memory](#gpu-memory)). Too few refuses the Sandbox before it starts, and the container must then show exactly the leased UUIDs. `docker:gvisor` attaches them as runc does ([gVisor](#docker-on-gvisor)). The allocation records each GPU as the Host's `nvidia-smi` reports it |
 | Slurm, PBS, LSF | A partition names its one model (`gpu_model`); the job's GPUs are checked against the Task's names, the partition's model and the devices the guest sees |
 | GCE | Knows each model by the name `nvidia-smi` gives it (`machines.GPUS`) and asks for those the Task's names accept, in the order of its names, or, when it names none, every model, cheapest first; a Windows Sandbox only T4 and L4, as virtual workstations. The guest's `nvidia-smi` is read once it boots: another count, or a model the Task does not accept, destroys the Sandbox before any Task code runs |
 | Daytona | Maps the names to Daytona's GPU types as Harbor does: `h100` and `nvidia-h100-80gb` to `H100`, `h200` and `nvidia-h200-141gb` to `H200`, `rtx-pro-6000` and `nvidia-rtx-pro-6000` to `RTX-PRO-6000`, `rtx-4090` and `rtx-5090` to themselves, ignoring case, and asks for them in the Task's order, which Daytona tries in turn. A Task left with no type is refused before anything is created; one naming no model sends none, so Daytona chooses. `MI355X` is never asked for, as `nvidia-smi` cannot see it to record it |
@@ -294,7 +293,6 @@ out.
 |---|---|---|---|---|
 | `docker:runc` | its cgroup on the Host | killed alone | many processes: the OOM killer reaches supervisord; `/dev/shm`, half its memory, is too small to | Docker's `OOMKilled`, which it sets at any OOM kill in the container and keeps after it stops ([Docker](docker/AGENTS.md#a-sandbox-that-runs-out-of-its-memory)) |
 | `docker:gvisor` | its cgroup on the Host, the Sentry's memory included, which the Sentry keeps 16 MiB below | killed alone, by the Sentry | a mounted tmpfs written full: the Sentry ends every process it may choose, guestd among them | the Sentry's `oom_kill`, which a watcher in the sandbox reports, and Docker's `OOMKilled` for the Host's OOM killer ([gVisor](../../../../../../images/runtimes/gvisor/README.md#out-of-memory)) |
-| `docker:kata` | the microVM's memory | killed alone | a mounted tmpfs written full; many processes are killed one by one | `oom_kill` or `oom` in the container's `memory.events` in the guest, which a watcher there writes to a `docker exec` session: Docker records no OOM kill in the guest |
 | `slurm`, `pbs`, `lsf` | the Sandbox's step on Slurm, its cgroup in the job on PBS and LSF, the Sentry's memory included | killed alone, by the Sentry | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports |
 | `firecracker`, `qemu`, Linux | the VM's memory | killed alone | a tmpfs written full; many processes are killed one by one, guestd at times among them | the kernel's OOM-killer lines on the guest's serial console since it booted ([QEMU](qemu/AGENTS.md#a-vm-that-runs-out-of-its-memory)) |
 | `gce`, Linux | the VM's memory, which may be more than `memory_mb` ([GCE machines](#gce-machines)) | as under `qemu` | as under `qemu` | the same lines, read through GCE's API (`getSerialPortOutput`) |
@@ -312,7 +310,6 @@ with it full, a write fails as on a full disk.
 |---|---|
 | `docker:runc` | `--shm-size`, a tmpfs charged to the container's cgroup |
 | `docker:gvisor` | `--shm-size` with `--ipc=shareable`, a tmpfs on the Host that runsc reaches through its gofer, charged to the container's cgroup ([Docker](docker/AGENTS.md#the-size-of-devshm)) |
-| `docker:kata` | half the microVM, its guest's own: Kata ignores `--shm-size` ([Docker](docker/AGENTS.md#the-size-of-devshm)) |
 | `slurm`, `pbs`, `lsf` | Podman's `--shm-size`, a tmpfs on the node that runsc reaches through its gofer, charged to the Sandbox's step or cgroup |
 | `firecracker`, `qemu`, `gce`, Linux | half the guest's memory, its kernel's default |
 | `daytona` | a tmpfs that root mounts over Daytona's 64 MiB one at start, charged to the sandbox's cgroup ([Daytona](daytona/AGENTS.md#devshm-is-64-mib)) |
@@ -327,18 +324,16 @@ delete files, as on a machine short of disk.
 No Sandbox swaps to the Host. Every Docker leaf starts a Sandbox with `--memory-swap` equal
 to `--memory`, under every runtime. Docker's default, twice `--memory`, let one process of a
 512 MiB runc Sandbox hold 1008 MiB on a Host with 8 GiB of swap, and 504 MiB in another run
-there, against 504 MiB without swap; one of a 512 MiB gVisor Sandbox held 1112 MiB. Under
-Kata the flag only sets the guest container's `memory.swap.max` to 0: the microVM has no swap
-and its size is unchanged, and Kata's cgroup on the Host has no limit either way. The Linux
-VMs have no swap: the VM base, built from `ubuntu:24.04`, and Firecracker's microVM, built
-from the Task's image, have neither a swap file nor a swap partition. Windows keeps its page
-file and macOS its swap on the guest's own disk, part of what the VM holds.
+there, against 504 MiB without swap; one of a 512 MiB gVisor Sandbox held 1112 MiB. The
+Linux VMs have no swap: the VM base, built from `ubuntu:24.04`, and Firecracker's microVM,
+built from the Task's image, have neither a swap file nor a swap partition. Windows keeps
+its page file and macOS its swap on the guest's own disk, part of what the VM holds.
 
 ## Processes
 
-Every container Sandbox but Kata's holds about 16,384 tasks, its processes and their threads
-together (`SANDBOX_PIDS_LIMIT` in `orbit.core.sandbox`), as a Daytona sandbox does: past it
-a fork or a new thread fails with `EAGAIN` and the Sandbox goes on. Every Sandbox on a Host
+Every container Sandbox holds about 16,384 tasks, its processes and their threads together
+(`SANDBOX_PIDS_LIMIT` in `orbit.core.sandbox`), as a Daytona sandbox does: past it a fork or
+a new thread fails with `EAGAIN` and the Sandbox goes on. Every Sandbox on a Host
 still shares its process table, and every one whose processes run as one uid that uid's
 process limit.
 
@@ -346,7 +341,6 @@ process limit.
 |---|---|
 | `docker:runc` | `--pids-limit 16384`, the container's cgroup on the Host |
 | `docker:gvisor` | the Sentry's own `pids.max`, which the Provider sets through guestd before setup, and `--pids-limit 50176` on the Host for the Sentry, the gofer and the stubs ([Docker](docker/AGENTS.md#a-gvisor-sandbox-at-its-pids-limit-exited-whole)); gVisor also kills a process past 4,095 threads |
-| `docker:kata` | none: the microVM's tasks are its kernel's, which `--pids-limit` does not reach (300 forks went on under a limit of 100) and only its memory bounds; none is on the Host's process table |
 | `slurm`, `pbs`, `lsf` | the Sentry's own, as on `docker:gvisor` |
 | `daytona` | Daytona's: its sandbox's cgroup has a `pids.max` of 16,384, which Orbit cannot change |
 | `firecracker`, `qemu`, `gce`, `orchard` | none: a guest's tasks are its kernel's, which only its memory bounds |
@@ -362,9 +356,9 @@ authoring](../../../../../../docs/specs/task-authoring.md#resources-and-network)
 
 | Provider | The disk |
 |---|---|
-| `docker:runc`, `docker:gvisor`, `docker:kata` on a rootful daemon | a sparse ext4 image of its own, laid over its writable layer, its volumes on it and filled from the image ([Docker writable storage](#docker-writable-storage)) |
+| `docker:runc`, `docker:gvisor` on a rootful daemon | a sparse ext4 image of its own, laid over its writable layer, its volumes on it and filled from the image ([Docker writable storage](#docker-writable-storage)) |
 | `docker:gvisor` on a rootless daemon, `slurm`, `pbs`, `lsf` | a directory that ptq, Orbit's quota FUSE server, serves as a disk of its own, on which gVisor's overlays of its root and its volumes keep their files ([Docker writable storage](#docker-writable-storage), [Slurm writable storage](#slurm-writable-storage)) |
-| `docker:runc` on a rootless daemon | none: the leaf measures what the Sandbox writes and ends it past `storage_mb` ([Docker writable storage](#docker-writable-storage)) |
+| `docker:runc` on a rootless daemon | none, so the leaf refuses every Sandbox ([Docker writable storage](#docker-writable-storage)) |
 | `qemu`, `gce` | the VM's disk, made to hold what its image's root holds, the Sandbox's room and the reserve, and never smaller than the image's disk; the guest extends its root over it when the root is short of that room. A VM image's build has 64 GiB free (`BUILD_VM_STORAGE_MB`) whatever the Task's `storage_mb` |
 | `firecracker` | a sparse ext4 the root overlays, keeping no blocks for root ([Firecracker](#firecracker)) |
 | `orchard` | the VM's disk, its APFS container grown in the guest ([Orchard disks](#orchard-disks)) |
@@ -399,10 +393,11 @@ scheduler's only by its conformance suite.
 | Provider | Gives | How | Lacks, as probed |
 |---|---|---|---|
 | `docker:runc` | `raw_sockets` | Docker's default capabilities hold `NET_RAW`, so every container has it and none gets a flag | `perf`, `bpf`, `io_uring`, `user_namespaces` and `mount` (`EPERM`, Docker's seccomp filter and capabilities); `fuse` (no `/dev/fuse`) |
-| `docker:kata` | `perf`, `bpf`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | The microVM (guest kernel 6.18) runs no seccomp filter, so the first five need no flag; `mount` adds `--cap-add SYS_ADMIN` to the container that asks, without which it fails with `EPERM` | `fuse` (no `/dev/fuse`) |
 | `docker:gvisor` | `user_namespaces`, `fuse`, `mount`, `raw_sockets`, `nested_containers` | The Sentry implements user namespaces and its own `/dev/fuse`; `mount` adds `--cap-add SYS_ADMIN`; `raw_sockets` runs the container under `runsc-net-raw` and `nested_containers` under `runsc-nested`, so a Sandbox has one of the two ([gVisor](#docker-on-gvisor)) | `perf` (`ENODEV`), `bpf` (`EPERM`) and `io_uring` (`ENOSYS`), whatever is granted |
 | `firecracker` | `perf`, `bpf`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | The guest's root holds every capability of its own kernel (6.1) | `fuse` (no `/dev/fuse`) |
 | `daytona` | `nested_containers`, `fuse`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | A sandbox runs in a user namespace whose root holds every capability, with `/dev/fuse`; Daytona grants nothing per sandbox | `perf` (`EACCES`) and `bpf` (`EPERM`), from the runner's kernel; its GPU runners were not probed |
+
+A Task that needs `perf`, `bpf` or `io_uring` runs on Firecracker, or as a VM on QEMU.
 
 ## Desktop resolution
 
@@ -465,6 +460,9 @@ Daytona mounts its Host's whole driver into a GPU sandbox, as the CDI path does,
 Vulkan load nothing until the Provider runs `ldconfig` as root, which it does before it
 reads the GPUs.
 
+Under gVisor nvproxy serves the same files, and rendering gives frames identical to runc's;
+NVIDIA OVRTX takes up to about twice as long as under runc.
+
 A GCE VM's driver is the guest's own, which the Provider installs into a GPU Sandbox's image
 before the Task's build runs ([GCE images](#gce-images)): on Windows NVIDIA's whole GRID
 driver; on Linux the kernel modules, `nvidia-smi`, and the compute, graphics and video codec
@@ -479,25 +477,23 @@ checks. Every Docker leaf keeps the Provider name `docker` in its handles.
 
 Its preflight finds each runtime name the Run's Sandboxes need (everything its profiles
 declare, for a Node) among those `docker info` lists, registered with exactly the arguments
-the runtime takes when Orbit builds it, or, for a containerd shim's name such as
-`io.containerd.kata.v2`, the shim `containerd-shim-kata-v2` on the PATH Docker runs it
-from, and checks its devices. It starts every Sandbox with `--runtime` naming the runtime
-its features need, `runc` included, and refuses one for which `docker inspect` reports
-another, so a Host whose daemon defaults to another runtime never runs a Sandbox there
-unnoticed. Orbit's own helper containers always run under `runc`.
+the runtime takes when Orbit builds it; under a rootless daemon `docker:runc` fails it
+([Docker writable storage](#docker-writable-storage)). It starts every Sandbox with
+`--runtime` naming the runtime its features need, `runc` included, and refuses one for which
+`docker inspect` reports another, so a Host whose daemon defaults to another runtime never
+runs a Sandbox there unnoticed. Orbit's own helper containers always run under `runc`.
 
 When a guestd session ends unasked, the Provider waits up to 30 s for the container to stop
-and reads its state: a Sandbox in which Docker recorded an OOM kill, or under gVisor or Kata
-its watcher counted one, was lost to memory ([Memory](#memory)); another stopped container
+and reads its state: a Sandbox in which Docker recorded an OOM kill, or under gVisor its
+watcher counted one, was lost to memory ([Memory](#memory)); another stopped container
 is reported as the sandbox itself dying, killed from outside on exit code 137 or its main
 process exiting with its code; one still running lost only the session. A Sandbox Orbit
-stopped itself, by the GPU watchdog or the storage watch, is reported as what Orbit stopped
-it for.
+stopped itself, by the GPU watchdog, is reported as what Orbit stopped it for.
 
 A sandbox runs its image's command before the Provider confines it, until the network
 helper's first run returns, about 0.4 s after `docker run`. A runc sandbox's internal
-network has no route off the Host meanwhile, but the Host's ports answer it; a Kata or
-gVisor sandbox is on its own network unsealed. Only a Sandbox booted from a snapshot runs
+network has no route off the Host meanwhile, but the Host's ports answer it; a gVisor
+sandbox is on its own network unsealed. Only a Sandbox booted from a snapshot runs
 code an agent wrote in that time, and its setup phase has the network anyway.
 
 A rootless daemon's bridges are in a network namespace of rootlesskit's, which reaches no
@@ -508,7 +504,7 @@ the Host's loopback ([`docker/rootless.py`](docker/rootless.py)); the seal still
 those ports of the Host's address. A relayed connection costs a few tens of microseconds a
 round trip, which model traffic does not notice.
 
-Every Kata or gVisor Sandbox, and every runc one whose network is not `open`, takes a bridge
+Every gVisor Sandbox, and every runc one whose network is not `open`, takes a bridge
 network of its own while it lives: a /29 of `10.77.0.0/16` with the Host at its first
 address ([`subnets.py`](docker/subnets.py)), chosen at random among those no route in the
 daemon's network namespace overlaps, so Docker's own address pools, about 31 networks, stay
@@ -520,11 +516,10 @@ every new network.
 ## Docker CPU count
 
 A runc Sandbox gets its Task's `cpus` as a CFS quota (`--cpus`), which holds its processes
-to that much CPU time but leaves every count of CPUs a program reads at the Host's, and a
-Kata VM has a vCPU more than `cpus`. A program that starts a thread or process per CPU
-would start one per Host CPU and be throttled to the quota. The Provider makes programs
-count the Sandbox's CPUs without changing where its threads run
-([`docker/cpus.py`](docker/cpus.py)):
+to that much CPU time but leaves every count of CPUs a program reads at the Host's. A
+program that starts a thread or process per CPU would start one per Host CPU and be
+throttled to the quota. The Provider makes programs count the Sandbox's CPUs without
+changing where its threads run ([`docker/cpus.py`](docker/cpus.py)):
 
 - Every Docker Sandbox gets `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT` and `GOMAXPROCS` of
   `cpus` in its container's environment, which replaces an image's own values. OpenMP
@@ -541,9 +536,8 @@ count the Sandbox's CPUs without changing where its threads run
   `std::thread::hardware_concurrency()`, Python's `os.cpu_count()` before 3.13 and
   `multiprocessing` count `cpus`, and so does hwloc, which reads it too. The file is made once per count at
   `docker-cpu-online/<count>/online` in Orbit's cache, readable by anyone, since the daemon
-  reads it, as root on a root-squashed share too. gVisor's kernel lists the quota's CPUs
-  and a Kata VM its own, so neither gets the file: a Kata Sandbox's `os.cpu_count()` before
-  Python 3.13 counts `cpus + 1`.
+  reads it, as root on a root-squashed share too. gVisor's kernel lists the quota's CPUs,
+  so a gVisor Sandbox gets no file.
 
 What a runc Sandbox of 4 CPUs counts on a Host of 128 (Docker 26.1.5,
 Linux 6.12):
@@ -597,113 +591,11 @@ has not. A single writer's `fsync`ed writes run at about a third of their speed 
 disk, as FUSE caps a request at 1 MiB; untarring many small files and installing packages
 cost little.
 
-Under a rootless daemon `docker:runc` holds a Sandbox to its `storage_mb` as Kubernetes
-holds a Pod to its `ephemeral-storage`
-([`docker/storage.py`](docker/storage.py)): while a Run or a Node drives it, as often as the
-room it has left asks ([`storage.py`](storage.py)), the leaf counts what the Sandbox has
-written over its image, from outside its reach. A helper container of its own,
-`orbit-meter-<sandbox id>`, mounts the directory of its writable layer on the Host
-read-only, with its volumes, and counts their blocks with `du`. That directory is the upper
-directory a classic graph driver names, and under the containerd image store, whose
-Sandboxes Docker 29 names none for, the `upperdir` of the overlay mounted as the container's
-root, which the mount table of the process answering on the daemon's socket shows while the
-container runs. A driver that keeps no upper directory, zfs, btrfs or vfs, or the
-containerd store's native snapshotter, leaves the layer to Docker's own count, `SizeRw` of
-`docker container inspect --size` ([Docker](docker/AGENTS.md#a-sandboxs-layer-took-a-minute-to-measure-under-fuse-overlayfs)).
-Once what it wrote passes `storage_mb` MiB the leaf kills the container and logs, in the
-phase of the command that ran last, `Orbit's storage watch stopped the Sandbox: it wrote
-4102 MiB over its image, past the 4096 MiB its Task declares`; the Sandbox's next call, and
-one that waits on it then, raises `StorageExhaustedError` with the same sizes, which ends the
-Episode as `storage_exhausted`
-([Episode protocol](../../../../../../docs/specs/episode-protocol.md#agent-or-oracle)). A
-Node's leaf measures as a Run's does, and the error crosses to the Run by name. Under the
-containerd image store Docker's count is the meter's to the byte; measured by it, Docker
-29.1.3 rootful and 29.9.3 rootless, both on ext4, counted alike, and so did every runtime:
-
-| Written in the Sandbox | Counted |
-|---|---|
-| A file | its blocks, at the next measurement: 200 MiB written with `dd` were counted 0.2 to 1 s after `dd` began |
-| A file deleted | no longer |
-| A sparse file | the blocks it holds: 10 GiB made with `truncate` count nothing, 300 MiB made with `fallocate` count 300 MiB |
-| Empty files | their directories' blocks: 100,000 count 2.5 MiB |
-| A file deleted while a process holds it open | nothing, though it holds the Host's disk until it is closed |
-| `/dev/shm` or another tmpfs | nothing: it is memory, which `memory_mb` holds |
-| A [volume](#volumes), a volume artifact's or a container engine's storage | its blocks, at the same measurement, by a helper container that mounts the volume read-only, less what it held as the Sandbox started: Docker sizes a volume only in `docker system df -v`, which sizes every volume and layer of the daemon, in 4 to 6 s with 80 volumes, and fails when a container goes meanwhile |
-
-What Orbit writes counts as the Sandbox's own, as on a disk of that size: a ready Sandbox of
-the container base has written 3.4 MiB, and 16 MiB 30 s later, the framework's Python
-caches and the desktop's start, before setup and the Harness's installation add theirs.
-
-A measurement walks the writable layer and the volumes, so its cost grows with the files in
-them, and a Sandbox goes on writing until the next one. One measurement of a Sandbox of the
-container base by its meter, and in brackets Docker's own count, in November 2026:
-
-| Daemon | Nothing written | Files of 1 KiB |
-|---|---|---|
-| Docker 29.1.3, rootful, containerd image store, NVMe (Linux 7.0, 112 cores) | 0.06 s (0.03 s) | 100,000: 0.37 s (0.49 s) |
-| Docker 26.1.5, rootful, `overlay2`, ext4 (Linux 6.12, 128 cores) | 0.18 s (0.05 s) | 100,000: 0.51 s (0.49 s) |
-| Docker 29.1.3, rootless, fuse-overlayfs, ZFS (Linux 7.0, 112 cores) | 0.07 s (60 s) | 10,000: 0.11 s (38 s) |
-
-On a ZFS data root a file's blocks are counted once ZFS commits them, 4 to 5 s after they are
-written. A Sandbox writing with `dd` as fast as it can wrote 0.95 GB/s under runc, in bursts
-of up to 2 GiB a second, 0.85 GB/s under gVisor and 0.4 GB/s under Kata on a rootful NVMe
-Host, and about 0.2 GB/s for 10 s, then 0.05 GB/s, under rootless Docker 29.9.3 on a busy
-disk array. So a Sandbox may write about 5 GiB past its limit on a fast disk before it
-ends, and all of a Host's Sandboxes together no more than its disk takes in 5 s, which the
-Host keeps free.
-In the Sandbox, `df` shows the Host's disk, and a write past the limit succeeds until the next
-measurement ends it.
-
-## Docker on Kata Containers
-
-The `docker:kata` leaf starts each of its sandboxes with `--runtime
-io.containerd.kata.v2`: each container is then a QEMU microVM with a guest
-kernel of its own, so a kernel exploit in the sandbox reaches that kernel and must still
-escape QEMU to reach the Host. The image, guestd over `docker exec`, files, uploads, the
-desktop and snapshots work as on runc, and the allocation records the runtime Docker
-reports. Each row below was measured with Kata 4.3.1
-(its Rust runtime, QEMU, guest kernel 6.18.56) under Docker 29.1.3 and containerd 2.2.2.
-
-A Host enables it without touching the daemon: unpack Kata's `kata-static` release into
-`/opt/kata`, link `/opt/kata/runtime-rs/bin/containerd-shim-kata-v2` into `/usr/local/bin`,
-which is on the daemon's PATH, and load `vhost_vsock`. Docker runs a containerd shim named
-in `--runtime` from its PATH, so `daemon.json` and a restart are not needed. Kata's default
-configuration is used as it ships.
-
-| Kata | What the Provider does |
-|---|---|
-| Moves every frame between the VM's tap (`tap0_kata`) and the container's veth with tc filters, at preference 49152, so netfilter in the sandbox's namespace never sees the guest's traffic: the runc helper's rules would neither route the Gateway nor confine the Host | The same helper puts tc filters ahead of Kata's, in that namespace, outside the VM. Port 7412 to the Host's address is rewritten to the Gateway's port, and replies back (`pedit` and `csum`; 64 MiB each way came through intact). A sandbox that is not `open` reaches no other port of that address, and its proxy port only under `allowlist`. Root in the VM writes any frame, so these filters pass only a frame from the sandbox's own MAC and address to the bridge's MAC: one with another source, one to another MAC and an ARP reply claiming another address are dropped (measured). Toward the VM they pass only a frame from the bridge's MAC and the Host's address to the sandbox's MAC, which the guest takes from the veth (measured), and the Host's own ARP. A reattaching run replaces only the Gateway and proxy filters |
-| Hands the VM its networks at boot: `docker network connect` succeeds and the VM never sees the network | The sandbox boots on a bridge network of its own, `orbit-net-<sandbox id>`, which no other container joins, so frames another container writes as the Host never reach it (measured). The network is not internal, an `open` Task's included: egress opens by removing the seal and leaves through the network's NAT. Sealing adds filters that drop every frame but those to and from the Host's address, ARP included, so it reaches neither the Internet nor another container; while it is open, the Host's other addresses are reached as any other host is. A sandbox that is not `open` starts sealed: the filters are in place before guestd connects, though the image's own command starts before them. Sealing again replaces each filter in place, so a drop is never missing; opening egress removes them and checks that no drop filter is left. Destroying the sandbox removes its network |
-| Docker's embedded DNS server, `127.0.0.11` on any network but the default bridge, is served through netfilter in the namespace and out of the guest's reach: a lookup failed | As the sandbox starts, the Provider writes over its `/etc/resolv.conf` the one Docker gives a container on the default bridge, which names the Host's upstream servers, read once by a helper there, so the daemon needs its default bridge; the file stays the container's own and writable |
-| Makes the VM exactly the container's memory limit; the guest kernel and agent take about 96 MiB plus 2.5 % of it (512 MiB declared left 395 MiB usable, against 504 MiB on runc) | Starts the VM with `memory_mb + 96 + memory_mb / 40` MiB, which leaves the Task's processes at least what runc gives them; the allocation records `memory_mb`. With the base image's desktop running in 512 MiB, one process then held 312–320 MiB against 240–288 MiB on runc: in a VM the kernel's own work for the desktop is not charged to the container |
-| Gives the VM one vCPU more than `--cpus` and applies the quota in the guest's cgroup | Nothing: the quota holds, and `nproc` and OpenMP count `cpus` by the variables every Docker Sandbox gets ([Docker CPU count](#docker-cpu-count)); `os.cpu_count()` before Python 3.13 counts `cpus + 1` |
-| Cannot take Docker's `--gpus` | Its profile attaches no GPUs |
-| Drops what a filter drops: tc cannot answer with a rejection, so a sealed guest's DNS lookup took 112 s to fail, and broke sudo's first use when the guest did not yet list its own host name | A sandbox that can be sealed gets `NET_ADMIN`, and the framework removes the guest's default route while it is sealed and restores it when it opens. What runc's internal network refuses then fails at once here too; only a blocked port of the Host's address, which stays on-link, times out. The capability works inside the VM only: root there that re-adds the route makes failures slow again, and still reaches nothing. The framework removes the route through guestd, which holds only the container's own capabilities, so root that replaces the framework's Python gains nothing at its next start |
-| Runs no seccomp filter in the guest (`disable_guest_seccomp`) | Nothing: the VM is the boundary, and the filters are outside it |
-| Writes Docker's `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` into the container's own files, where runc mounts them | A snapshot keeps them; a Sandbox booted from it gets its own, a moment after it starts |
-| Shares the container's root filesystem with the guest over virtio-fs | Nothing; see the costs below |
-| Leaves `docker exec` running after the microVM's hypervisor was killed from outside, as by the Host's OOM killer, though Docker reports the container exited | Waits on each Kata container and ends guestd's sessions once it stops, so the loss is explained as on runc |
-
-What it costs, measured on the `example-task` and `tool-smoke` Tasks of ale-tasks-base
-(the container base with its desktop; 1 CPU, 4096 MB, `block`), five sandboxes of each per
-runtime, one at a time, on a 112-core Host whose load stayed between 26 and 38 from other
-work. Medians, with the range:
-
-| | runc | Kata |
-|---|---|---|
-| `create` until ready, Gateway route and seal included | 8.0 s (7.4–10.1) | 10.1 s (8.7–11.4) |
-| Host memory of an idle sandbox (its cgroup, QEMU and virtiofsd included) | 459 MiB (458–474) | 1119 MiB (1080–1146) |
-| Host memory after writing and reading 1 GiB and reading `/usr` | 627 MiB | 3230 MiB: the guest's page cache is not returned |
-| guestd `exec` of `true`, round trip | 1.5 ms (1.2–2.0) | 9.0 ms (6.5–11.5) |
-| CPU: Python loop; SHA-256 | 2.53 s; 362 MiB/s | 2.06 s; 341 MiB/s |
-| 1 GiB written and `fsync`ed; read back | 1256; 8209 MiB/s | 203; 1724 MiB/s |
-| 4 KiB files created; read; deleted, per second | 18802; 77791; 73307 | 3122; 4198; 7079 |
-| `/usr` read on first touch | 21186 files/s, 428 MiB/s | 2702 files/s, 55 MiB/s |
-| Snapshot (`docker stop`, `docker commit`) | 23.6 s (20.7–24.3) | 27.0 s (25.2–30.1) |
-
-Compute runs at native speed; the root filesystem over virtio-fs, with Kata's default
-`virtio_fs_cache = "auto"`, is 5 to 20 times slower than overlayfs, and file-heavy Tasks
-pay for it most.
+A rootless daemon gives `docker:runc` no disk
+([Docker](docker/AGENTS.md#writable-storage)). Every Task has a `storage_mb`, 16 GiB unless
+it names another, so under a rootless daemon `docker:runc` serves no Sandbox and names
+`docker:gvisor`, whose Sandboxes get a disk there: a Run gives each Sandbox to the next leaf
+it lists before it prepares any image, and a Node does not lend `docker:runc`.
 
 ## Docker on gVisor
 
@@ -722,11 +614,12 @@ Sandbox runs under `runsc` unless it asks for `raw_sockets` or `nested_container
 profile gives both. The preflight checks that each name the Run's Sandboxes run under is
 registered so, that `runsc --version` reports the build this engine runs
 (`+orbit.0.1.0.<build>`; a stock `runsc` lacks the rootless and out-of-memory fixes),
-that `runsc nvproxy list-supported-drivers` lists the Host's NVIDIA driver whenever GPUs may
-be attached, and that `runsc flags` lists `-nvproxy-gpu-memory-limit` whenever a Sandbox
-may share GPUs. The first Sandbox of the leaf, a probe of its features or one started for
-this alone, must log `Starting gVisor`. A Run with no Task that asks for a container
-feature starts that Sandbox for the check alone, about 15 s with the container base.
+and that `runsc flags` lists `-nvproxy-gpu-memory-limit` whenever a Sandbox may share GPUs.
+Where `runsc nvproxy list-supported-drivers` does not list the Host's NVIDIA driver, its
+profiles offer no GPUs, as its log says: CPU Tasks still run there and GPU Tasks elsewhere.
+The first Sandbox of the leaf, a probe of its features or one started for this alone, must
+log `Starting gVisor`. A Run with no Task that asks for a container feature starts that
+Sandbox for the check alone, about 15 s with the container base.
 
 What differs from runc, as a Task sees it ([`docker/AGENTS.md`](docker/AGENTS.md) records
 why):

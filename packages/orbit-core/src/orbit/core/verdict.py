@@ -52,10 +52,10 @@ class Status(StrEnum):
 
 
 #: The measured agent's own outcomes, which another attempt must not replace: a completed
-#: zero is a score, and a limit, a Sandbox lost to memory or to storage it wrote past its
-#: limit, or a refusal ends the agent's work, so retrying would grant a fresh limit, fresh
-#: memory or fresh storage. One of them without rewards, its Sandbox gone before
-#: verification, scores zero.
+#: zero is a score, and a limit, a Sandbox lost to memory or to a disk it filled, or a
+#: refusal ends the agent's work, so retrying would grant a fresh limit, fresh memory or
+#: fresh storage. One of them without rewards, its Sandbox gone before verification, scores
+#: zero.
 FINAL_STATUSES = frozenset(
     {
         Status.COMPLETED,

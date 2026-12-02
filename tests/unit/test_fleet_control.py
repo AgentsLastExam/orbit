@@ -219,13 +219,13 @@ class TestPlacement:
     ) -> None:
         """A plain container goes to the Node's first leaf; one that needs ``perf`` to the
         first that gives it; one no leaf gives it to fails, naming what it needs."""
-        kata = DOCKER.model_copy(
+        firecracker = DOCKER.model_copy(
             update={
-                "provider": "docker:kata",
+                "provider": "firecracker",
                 "container_features": frozenset({ContainerFeature.PERF, ContainerFeature.MOUNT}),
             }
         )
-        control.register(linux("box").model_copy(update={"profiles": (DOCKER, kata)}))
+        control.register(linux("box").model_copy(update={"profiles": (DOCKER, firecracker)}))
         assert ask(control, 1, container(cpus=1)).status is SandboxStatus.PLACED
         assert control.sandboxes["sandbox-0001"].provider == "docker:runc"
         perf = container(cpus=1).model_copy(
@@ -236,7 +236,7 @@ class TestPlacement:
             }
         )
         assert ask(control, 2, perf).status is SandboxStatus.PLACED
-        assert control.sandboxes["sandbox-0002"].provider == "docker:kata"
+        assert control.sandboxes["sandbox-0002"].provider == "firecracker"
         fuse = perf.model_copy(
             update={
                 "resources": perf.resources.model_copy(
@@ -1106,13 +1106,13 @@ class TestRetention:
         and none of its container features, goes to the leaf that saved it, though another of
         its Node's would serve it first."""
         runc = DOCKER.model_copy(update={"snapshot": True})
-        kata = runc.model_copy(
+        firecracker = runc.model_copy(
             update={
-                "provider": "docker:kata",
+                "provider": "firecracker",
                 "container_features": frozenset({ContainerFeature.PERF}),
             }
         )
-        control.register(linux("box").model_copy(update={"profiles": (runc, kata)}))
+        control.register(linux("box").model_copy(update={"profiles": (runc, firecracker)}))
         solver = container(retention="snapshot")
         solver = solver.model_copy(
             update={
@@ -1122,20 +1122,20 @@ class TestRetention:
             }
         )
         source = ask(control, 1, solver)
-        assert control.sandboxes[source.sandbox_id].provider == "docker:kata"
+        assert control.sandboxes[source.sandbox_id].provider == "firecracker"
         beat(control, "box", (source.sandbox_id, "ready"))
         control.snapshot(source.sandbox_id, KEPT)
         control.release(source.sandbox_id)
         continued = ask(control, 2, container(snapshot=source.sandbox_id, cpus=8))
         assert continued.node == "box"
-        assert control.sandboxes[continued.sandbox_id].provider == "docker:kata"
+        assert control.sandboxes[continued.sandbox_id].provider == "firecracker"
         # One the leaf that saved it cannot serve fails at once, naming why.
         gpu = container(snapshot=source.sandbox_id)
         gpu = gpu.model_copy(update={"resources": gpu.resources.model_copy(update={"gpus": 1})})
         refused = ask(control, 3, gpu)
         assert refused.status is SandboxStatus.FAILED
         assert refused.reason.startswith(
-            f"snapshot {source.sandbox_id} is docker:kata's on box, which does not serve"
+            f"snapshot {source.sandbox_id} is firecracker's on box, which does not serve"
         )
 
     def test_a_snapshot_boot_larger_than_its_node_fails_at_once(
@@ -1190,15 +1190,15 @@ class TestRetention:
         gpus = NodeResources(
             cpus=16, memory_mb=65536, disk_gb=1000, gpus=(GpuPool(model=H100, count=2),)
         )
-        kata = DOCKER.model_copy(update={"provider": "docker:kata", "snapshot": True})
+        firecracker = DOCKER.model_copy(update={"provider": "firecracker", "snapshot": True})
         runc = DOCKER.model_copy(
             update={"snapshot": True, "gpus": True, "gpu_models": (GpuModel(name=H100),)}
         )
         control.register(
-            linux("box").model_copy(update={"resources": gpus, "profiles": (kata, runc)})
+            linux("box").model_copy(update={"resources": gpus, "profiles": (firecracker, runc)})
         )
         alone = ask(control, 1, container(retention="snapshot"))
-        assert control.sandboxes[alone.sandbox_id].provider == "docker:kata"
+        assert control.sandboxes[alone.sandbox_id].provider == "firecracker"
         verified = container().model_copy(
             update={"verifier": Resources(cpus=8, memory_mb=16384, gpus=2)}
         )

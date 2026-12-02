@@ -2,12 +2,12 @@
 
 runc holds a Sandbox to its Task's ``cpus`` by a CFS quota, which limits CPU time but leaves
 every count of CPUs a program reads at the Host's, so a program that starts a thread or
-process per CPU starts one per Host CPU and is throttled to the quota; a Kata VM counts a
-vCPU more. The Provider makes programs count the Sandbox's CPUs without narrowing where its
-threads run, since pinning them slows a Sandbox on a busy shared Host (the Providers README,
-"Docker CPU count"): every Sandbox gets variables that name the count to the runtimes that
-read one before the affinity mask, and a runc Sandbox a file that lists its CPUs over the
-kernel's list of online CPUs, which glibc counts by.
+process per CPU starts one per Host CPU and is throttled to the quota. The Provider makes
+programs count the Sandbox's CPUs without narrowing where its threads run, since pinning
+them slows a Sandbox on a busy shared Host (the Providers README, "Docker CPU count"): every
+Sandbox gets variables that name the count to the runtimes that read one before the affinity
+mask, and a runc Sandbox a file that lists its CPUs over the kernel's list of online CPUs,
+which glibc counts by.
 """
 
 from __future__ import annotations
