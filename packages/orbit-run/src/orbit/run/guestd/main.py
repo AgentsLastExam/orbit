@@ -158,6 +158,10 @@ class Handler:
         popen_kwargs: dict[str, Any] = {
             "cwd": cwd,
             "env": env,
+            # A command has no input of its own. guestd's own stdin may be the session that
+            # carries requests, and a command killed at its deadline (Node, for one) can
+            # leave that pipe non-blocking, which guestd's next read takes as its end.
+            "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
         }

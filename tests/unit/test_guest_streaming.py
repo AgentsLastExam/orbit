@@ -19,7 +19,7 @@ import pytest
 import orbit.run.guestd.main as guestd_main
 from orbit.core.errors import OutputStreamError
 from orbit.run.guestd.main import Handler, _Descriptor, _Server, _TCPHandler
-from orbit.run.transport import GuestClient
+from orbit.run.transport import GuestClient, StdioTransport
 
 pytestmark = pytest.mark.unit
 
@@ -111,6 +111,30 @@ def test_guest_timeout_reaps_children_after_launcher_exit() -> None:
     )
     assert result["data"] == {"exit_code": None, "timed_out": True}
     assert time.monotonic() - started < 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="the session's requests arrive on a pipe")
+async def test_a_command_killed_at_its_deadline_leaves_the_stdio_session_open() -> None:
+    """A command that makes its stdin non-blocking, as Node does, and is killed before it
+    can restore it must not touch the pipe guestd reads its requests from."""
+    transport = StdioTransport([sys.executable, "-I", str(Path(guestd_main.__file__)), "--stdio"])
+    await transport.start()
+    client = GuestClient(transport)
+    try:
+        result = await asyncio.wait_for(
+            client.exec(
+                [sys.executable, "-c", "import os,time; os.set_blocking(0, False); time.sleep(60)"],
+                timeout_sec=1,
+            ),
+            10,
+        )
+        assert result[3] is True
+        # Let guestd wait for its next request, as it does between a Host's commands.
+        await asyncio.sleep(0.5)
+        assert (await asyncio.wait_for(client.health(), 5))["proto"] >= 2
+    finally:
+        await client.close()
 
 
 class FakeTransport:
