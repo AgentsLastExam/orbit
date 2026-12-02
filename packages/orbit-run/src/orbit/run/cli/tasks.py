@@ -1225,7 +1225,7 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
             )
             observation = CaseCalibrationObservation(
                 name=case.name,
-                expect=case.expect,
+                expect=case.expectations(),
                 attempt=_calibration_attempt(result, run_dir),
                 observed=observed,
                 failures=case_failures,
@@ -1870,10 +1870,10 @@ def _calibration_check(
 ) -> tuple[dict[str, float | None], tuple[CalibrationNotice, ...]]:
     """What a case's episode observed of each value the case expects, and how it differs.
 
-    ``reward`` is the episode's stored reward, already rounded to two decimals; any other key
-    names a top-level number of the Verification Result in ``episode_dir``, read only for
-    this comparison. An episode that did not complete fails its case, since a failure is not
-    a score.
+    ``reward`` is the episode's stored reward, already rounded to two decimals; any other path
+    names a number of the Verification Result in ``episode_dir``, read only for this
+    comparison. An episode that did not complete fails its case, since a failure is not a
+    score.
     """
     if verdict.status is not Status.COMPLETED or verdict.rewards is None:
         message = f"the episode ended with {_episode_outcome(verdict)}"
@@ -1889,7 +1889,7 @@ def _validation_check(
     """What ``stage``, the one that validates, gave a case's final state, which its episode
     ran once before ``tests/`` scored it, against ``expect_validation``, or ``expect``
     without one."""
-    expect = case.validation_expect
+    expect = case.expectations(validation=True)
     scored = next(iter(record.validation_rounds), None)
     observed: dict[str, float | None] = {}
     if scored is None:
@@ -1914,31 +1914,43 @@ def _expected_values(
     case: CalibrationCase, reward: float | None, result: Path, *, validation: bool
 ) -> tuple[dict[str, float | None], tuple[CalibrationNotice, ...]]:
     """Each value a case expects of one verifier's result, ``reward`` and the numbers the
-    Verification Result at ``result`` holds, and how they differ from it."""
-    expect = case.validation_expect if validation else case.expect
-    values: dict[str, object] = {}
-    if any(key != "reward" for key in expect):
-        values = json.loads(result.read_text(encoding="utf-8")) if result.is_file() else {}
-    values["reward"] = reward
+    Verification Result at ``result`` holds at the other paths, and how they differ from it."""
+    expect = case.expectations(validation=validation)
+    document: object = {}
+    if any(path != "reward" for path in expect):
+        document = json.loads(result.read_text(encoding="utf-8")) if result.is_file() else {}
     observed: dict[str, float | None] = {}
     failures: list[CalibrationNotice] = []
-    for key, expected in expect.items():
-        value = values.get(key)
-        if key not in values:
-            observed[key] = None
-            message = f"{key} in the Verification Result is missing"
+    for path, expected in expect.items():
+        value, absent = (reward, None) if path == "reward" else _result_value(document, path)
+        if absent is not None:
+            observed[path] = None
+            message = f"{path} in the Verification Result {absent}"
             failures.append(CalibrationNotice(code="missing_value", message=message))
             continue
         if isinstance(value, bool) or not isinstance(value, int | float):
-            observed[key] = None
-            message = f"{key} in the Verification Result is not a number: {value!r:.80}"
+            observed[path] = None
+            message = f"{path} in the Verification Result is not a number: {value!r:.80}"
             failures.append(CalibrationNotice(code="not_a_number", message=message))
             continue
-        observed[key] = float(value)
-        if not case.admits(key, value, validation=validation):
-            message = f"{key} is {value}, expected {_expectation_text(expected)}"
+        observed[path] = float(value)
+        if not case.admits(path, value, validation=validation):
+            message = f"{path} is {value}, expected {_expectation_text(expected)}"
             failures.append(CalibrationNotice(code="unexpected_value", message=message))
     return observed, tuple(failures)
+
+
+def _result_value(document: object, path: str) -> tuple[object, str | None]:
+    """The value at ``path`` in a Verification Result, else why it has none."""
+    names = path.split(".")
+    value = document
+    for depth, name in enumerate(names):
+        if not isinstance(value, dict):
+            return None, f"is missing: {'.'.join(names[:depth])} is not an object"
+        if name not in value:
+            return None, "is missing"
+        value = value[name]
+    return value, None
 
 
 def _expectation_text(expected: Expectation) -> str:

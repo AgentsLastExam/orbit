@@ -66,8 +66,9 @@ class CalibrationAttempt(BaseModel):
 
 class CalibrationCheck(BaseModel):
     """What the stage that validates, ``validation/`` or else ``tests/``, gave a case's final
-    state: what the case expects of it, each expected key's value, ``None`` where its
-    Verification Result has no number by that name, and how it differs."""
+    state: what the case expects of it, each expected number's value, ``None`` where its
+    Verification Result has no number at that path, and how it differs. ``expect`` and
+    ``observed`` name a number by its path, as :meth:`CalibrationCase.expectations` does."""
 
     model_config = _FROZEN
 
@@ -90,9 +91,11 @@ class CalibrationCheck(BaseModel):
 class CaseCalibrationObservation(BaseModel):
     """One calibration case: what it expects, the episode that ran it, and what it observed.
 
-    ``observed`` holds each expected key's value from a completed episode, ``None`` where
-    the Verification Result has no number by that name. ``validation`` checks the same final
-    state with the stage that validates, when the Task has a validation check.
+    ``expect`` and ``observed`` name a number by its path, as
+    :meth:`CalibrationCase.expectations` does. ``observed`` holds each expected number's
+    value from a completed episode, ``None`` where the Verification Result has no number at
+    that path. ``validation`` checks the same final state with the stage that validates,
+    when the Task has a validation check.
     """
 
     model_config = _FROZEN

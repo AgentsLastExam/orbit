@@ -18,7 +18,10 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    TypeAdapter,
     ValidationError,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
     field_validator,
     model_validator,
 )
@@ -38,6 +41,7 @@ __all__ = [
     "ContainerFeature",
     "EnvironmentTable",
     "Expectation",
+    "Expectations",
     "Healthcheck",
     "ImageKind",
     "ImageSpec",
@@ -692,6 +696,40 @@ def _expectation(value: Any) -> Any:
 #: What a calibration case expects of one value: that number exactly, or a closed interval.
 Expectation = Annotated[float | tuple[float, float], BeforeValidator(_expectation)]
 
+
+def _expected(value: Any, _handler: ValidatorFunctionWrapHandler) -> Any:
+    """What one name of a table of expectations holds: an expectation, or a table that is not
+    empty. Checked here rather than by its union of types, which would report an error once
+    for each type."""
+    if not isinstance(value, dict):
+        return _expectation(value)
+    if not value:
+        raise ValueError("an empty table checks no number")
+    return _EXPECTATIONS.validate_python(value)
+
+
+def _names(table: Any) -> Any:
+    """A table of expectations, none of whose names holds a ``.``."""
+    for name in table if isinstance(table, dict) else ():
+        if "." in name:
+            raise ValueError(
+                f"the name {name!r} holds a '.', which would make its path ambiguous; for a "
+                "nested number, write the key unquoted or as a table"
+            )
+    return table
+
+
+#: What a calibration case expects of a verifier's result, by name: an :data:`Expectation` of
+#: the number of that name, or a table of the same for the object of that name.
+type Expectations = Annotated[
+    dict[
+        Annotated[str, Field(min_length=1)],
+        Annotated[float | tuple[float, float] | Expectations, WrapValidator(_expected)],
+    ],
+    BeforeValidator(_names),
+]
+_EXPECTATIONS: TypeAdapter[Expectations] = TypeAdapter(Expectations)
+
 #: A calibration case's name: a lowercase slug, as each part of a Task id is.
 _CASE_NAME = r"^[a-z0-9][a-z0-9_-]*$"
 #: The precision of a stored reward.
@@ -706,23 +744,35 @@ class CalibrationCase(BaseModel):
     model_config = _FROZEN
 
     name: str = Field(pattern=_CASE_NAME)
-    expect: dict[Annotated[str, Field(min_length=1)], Expectation]
-    """``reward`` and any other top-level number of the Verification Result, each with the
-    number it must equal or the closed interval it must fall in."""
-    expect_validation: dict[Annotated[str, Field(min_length=1)], Expectation] | None = None
+    expect: Expectations
+    """``reward`` and any other number of the Verification Result, each with the number it
+    must equal or the closed interval it must fall in; a table under an object's name holds
+    those of that object."""
+    expect_validation: Expectations | None = None
     """What ``validation/``'s result must be, by the same rules, where it differs from
     ``expect``."""
 
-    @property
-    def validation_expect(self) -> dict[str, float | tuple[float, float]]:
-        """What the validation check's result must be: ``expect_validation``, else
-        ``expect``."""
-        return self.expect if self.expect_validation is None else self.expect_validation
+    def expectations(self, *, validation: bool = False) -> dict[str, Expectation]:
+        """What this case expects of each number of a verifier's result, of the validation
+        check's when ``validation``, by its path: its name, after those of the objects holding
+        it, joined by ``.``."""
 
-    def admits(self, key: str, value: float, *, validation: bool = False) -> bool:
-        """Whether ``value`` is what this case expects of ``key``, of the validation check's
-        result when ``validation``."""
-        expected = (self.validation_expect if validation else self.expect)[key]
+        def paths(table: Expectations, within: str) -> Iterable[tuple[str, Expectation]]:
+            for name, expected in table.items():
+                if isinstance(expected, dict):
+                    yield from paths(expected, f"{within}{name}.")
+                else:
+                    yield f"{within}{name}", expected
+
+        table = self.expect
+        if validation and self.expect_validation is not None:
+            table = self.expect_validation
+        return dict(paths(table, ""))
+
+    def admits(self, path: str, value: float, *, validation: bool = False) -> bool:
+        """Whether ``value`` is what this case expects of the number at ``path``, of the
+        validation check's result when ``validation``."""
+        expected = self.expectations(validation=validation)[path]
         if isinstance(expected, tuple):
             return expected[0] <= value <= expected[1]
         return value == expected
@@ -731,14 +781,16 @@ class CalibrationCase(BaseModel):
 
     @field_validator("expect", "expect_validation")
     @classmethod
-    def _reward(
-        cls, expect: dict[str, float | tuple[float, float]] | None
-    ) -> dict[str, float | tuple[float, float]] | None:
+    def _reward(cls, expect: Expectations | None) -> Expectations | None:
         if expect is None:
             return None
         reward = expect.get("reward")
         if reward is None:
             raise ValueError("must include reward")
+        if isinstance(reward, dict):
+            raise ValueError(
+                "reward is the stored reward: a number or an interval [lo, hi], not a table"
+            )
         bounds = reward if isinstance(reward, tuple) else (reward,)
         if not all(0 <= bound <= 1 for bound in bounds):
             raise ValueError("reward must lie from 0 through 1")

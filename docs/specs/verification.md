@@ -33,8 +33,8 @@ exit fails verification even after a result was written.
 
 On the Host, `verification.json` holds the complete result (`reward.json`'s object when the
 verifier wrote no other). Episode rewards contain only `reward`; status and failure are in
-`result.json`. `orbit calibrate` reads other top-level numbers only to check a
-[calibration case](task-authoring.md#calibration)'s expectation, never to score.
+`result.json`. `orbit calibrate` reads the result's other numbers, at any depth, only to
+check a [calibration case](task-authoring.md#calibration)'s expectation, never to score.
 
 ### Feedback
 
