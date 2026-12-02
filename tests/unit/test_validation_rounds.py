@@ -306,6 +306,26 @@ def test_the_terms_below_the_instruction_follow_its_rounds_and_time(
     assert episode_protocol._terms(rounds, seconds) == terms + "\n"  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    ("seconds", "terms"),
+    [
+        (
+            600,
+            "Your time limit is 10 minutes. If your time runs out first, you are stopped at "
+            "once.\n",
+        ),
+        (None, ""),
+    ],
+    ids=["time", "no-time"],
+)
+def test_terms_of_a_run_that_skips_verification_promise_no_score(
+    seconds: float | None, terms: str
+) -> None:
+    """Nothing is submitted or scored when the Run skips verification, so the terms give the
+    agent's time alone, and nothing where it is unlimited."""
+    assert episode_protocol._terms(0, seconds, scored=False) == terms
+
+
 LIMITS = (
     "Tools that report the machine's size can show more of the host than that; these are your "
     "limits."
