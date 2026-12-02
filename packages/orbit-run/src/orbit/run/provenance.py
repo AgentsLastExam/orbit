@@ -199,6 +199,7 @@ def agent_provenance(
         version=harness.version(),  # type: ignore[attr-defined]
         integrity=harness.integrity(),  # type: ignore[attr-defined]
         model=model,
+        native_model=harness.native_model(model),  # type: ignore[attr-defined]
         preset=preset,
         settings=harness_settings,
         native_limits=native_limits,

@@ -7,7 +7,6 @@ import shlex
 from pathlib import PurePosixPath
 from typing import Any
 
-from orbit.core.errors import AgentUnsupportedError
 from orbit.core.harness import EffectiveAgentResources, HarnessSession, TrajectoryParseContext
 from orbit.core.sandbox import Identity, Sandbox
 from orbit.core.taskspec import OperatingSystem, StdioMcpServer
@@ -62,14 +61,15 @@ RELEASE_ASSETS = {
     ),
 }
 
-#: The Gemini API models agy 1.4.7 offers in API-key mode (`agy models`): the run's model
-#: is what the Gateway sends upstream, agy selects it by its catalog family and effort.
-_MODELS: dict[str, tuple[str, frozenset[str]]] = {
-    "gemini-4-argon": ("gemini-4-argon", frozenset({"low", "medium", "high"})),
-    "gemini-3.8-flash": ("gemini-3.8-flash", frozenset({"low", "medium", "high"})),
-    "gemini-3.7-flash": ("gemini-3.7-flash", frozenset({"low", "medium", "high"})),
-    "gemini-3.6-flash": ("gemini-3.6-flash", frozenset({"low", "medium", "high"})),
-    "gemini-3.1-pro-preview": ("gemini-3.1-pro", frozenset({"low", "high"})),
+#: The catalog agy 1.4.7 offers in API-key mode (`agy models`), by the Gemini API model each
+#: entry requests. An entry sets the request parameters agy sends, such as its thinking
+#: configuration and output limit; agy's prompts and tools are the same for every model.
+CATALOG = {
+    "gemini-4-argon": "gemini-4-argon",
+    "gemini-3.8-flash": "gemini-3.8-flash",
+    "gemini-3.7-flash": "gemini-3.7-flash",
+    "gemini-3.6-flash": "gemini-3.6-flash",
+    "gemini-3.1-pro-preview": "gemini-3.1-pro",
 }
 
 # Wraps the recorded prompt file as the one stream-json input message agy documents, so the
@@ -115,7 +115,6 @@ class AntigravityCliHarness(CliHarness):
         session: HarnessSession,
         resources: EffectiveAgentResources,
     ) -> None:
-        self._check_model(session.model)
         gemini = agent_path(session.home) / ".gemini"
         skills_root = gemini / "antigravity-cli" / "skills"
         # As the agent, so agy can create its own state beside the files written here.
@@ -191,7 +190,7 @@ class AntigravityCliHarness(CliHarness):
             "--output-format",
             "stream-json",
             "--model",
-            _MODELS[session.model][0] if session.model in _MODELS else session.model,
+            self.native_model(session.model) or session.model,
         ]
         if self.settings.effort != "default":
             argv.extend(["--effort", self.settings.effort])
@@ -221,19 +220,12 @@ class AntigravityCliHarness(CliHarness):
     def parse_trajectory(self, context: TrajectoryParseContext) -> AtifTrajectory:
         return trajectory.parse_trajectory(context)
 
-    def _check_model(self, model: str) -> None:
-        """Fail before launch unless agy's catalog serves the model at the chosen effort."""
-        if model not in _MODELS:
-            raise AgentUnsupportedError(
-                f"antigravity-cli {self.version()} serves {model!r} under no catalog model; "
-                f"use one of {', '.join(sorted(_MODELS))}"
-            )
-        efforts = _MODELS[model][1]
-        if self.settings.effort != "default" and self.settings.effort not in efforts:
-            raise AgentUnsupportedError(
-                f"agy offers {model} at effort {', '.join(sorted(efforts))}, "
-                f"not {self.settings.effort}"
-            )
+    def native_model(self, model: str) -> str | None:
+        """agy runs only a model it can name: the run's model's catalog entry or, outside
+        the catalog, agy's custom model of that name. The Gateway sends the run's model
+        upstream whatever agy names."""
+        name = CATALOG.get(model, f"gemini-api://{model}")
+        return None if name == model else name
 
 
 def _binary(home: str) -> str:

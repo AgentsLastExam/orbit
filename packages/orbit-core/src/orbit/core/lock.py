@@ -222,6 +222,10 @@ class AgentProvenance(BaseModel):
         description="What pins the binary: an image digest, a package hash, or a commit"
     )
     model: str
+    native_model: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    """The model the program ran as, where it is not ``model``: the Gateway sent ``model``
+    upstream, and this name set the program's own behaviour, such as its request
+    parameters."""
     preset: HarnessPresetProvenance | None = None
     settings: dict[str, Any] = Field(default_factory=dict)
     """The settings the Run asked for."""

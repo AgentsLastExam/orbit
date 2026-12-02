@@ -116,13 +116,16 @@ agent home, an undeclared resource or a subscription profile into it.
 **Launch.** `launch()` runs the program as the agent, routes every model call to
 `session.gateway_url` with the episode token `session.token` in every authentication mode,
 uses `session.model` as the model, writes evidence under the episode home, and returns
-`AgentRun`, classifying known refusals and native limits as typed errors. A prompt reaches
-the program as exact bytes, from a file through stdin or a native prompt-file option where
-the CLI has one, never through an environment variable or shell quoting; a prompt longer
-than the OS allows as an argument fails at launch rather than being cut. Every invocation
-appends to one set of evidence logs and records its prompt and requested session, and a
-result is read only from the current invocation's output. The CLI starts from a non-login
-shell, so the program's environment is the image's declared one.
+`AgentRun`, classifying known refusals and native limits as typed errors. Where the program
+accepts only names it knows, it is told the name `native_model()` returns for the model,
+which the RunLock records beside it; the Gateway still imposes `session.model`, so a Harness
+never refuses a model. A prompt reaches the program as exact bytes, from a file through
+stdin or a native prompt-file option where the CLI has one, never through an environment
+variable or shell quoting; a prompt longer than the OS allows as an argument fails at launch
+rather than being cut. Every invocation appends to one set of evidence logs and records its
+prompt and requested session, and a result is read only from the current invocation's
+output. The CLI starts from a non-login shell, so the program's environment is the image's
+declared one.
 
 A failed launch keeps the exit code and a bounded, redacted diagnostic from native error
 events and stderr. A terminal native error is a failure even when the process exits zero;
