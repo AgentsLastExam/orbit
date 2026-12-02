@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -11,6 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 from tests.support import edit_task_config
 from tests.unit.test_runtime_contracts import DIGEST, make_lock
+from typer.testing import CliRunner
 
 from orbit.core.config import RunConfig, SandboxRetentionConfig
 from orbit.core.errors import (
@@ -926,3 +928,67 @@ def test_only_one_episode_of_one_task_continues(tmp_path: Path) -> None:
         continuation(episode, [task, task], RunConfig(), harness)
     with pytest.raises(ConfigError, match="one episode of one Task"):
         continuation(episode, [task], RunConfig(episodes=2), harness)
+
+
+# --- the message ---
+
+
+def test_a_message_is_recorded_with_the_episode_it_continues(tmp_path: Path) -> None:
+    episode, task = _source(tmp_path)
+    harness = SimpleNamespace(name="claude-code", version=lambda: "2.1.170")
+    continued = _continued(episode, [task], RunConfig())
+    continued.require_keeper(task)
+    resume = _continuation(continued, task, RunConfig(), harness, PROVIDERS, "Now add tests.")
+    assert resume.source == ResumedFrom(
+        episode_id="earlier",
+        retention="keep",
+        handle="docker:kept",
+        continuation=CONTINUATION,
+        message="Now add tests.",
+    )
+
+
+def test_a_message_is_the_first_prompt_in_place_of_the_instruction(tmp_path: Path) -> None:
+    spec = load_tasks(scaffold_task(tmp_path / "continued"))[0].spec
+    ctx = SimpleNamespace(spec=spec, resource_allocation=None)
+    source = ResumedFrom(
+        episode_id="earlier",
+        retention="snapshot",
+        handle="docker:snapshot:kept",
+        continuation=CONTINUATION,
+    )
+
+    def first_prompt(message: str | None) -> str:
+        protocol = EpisodeProtocol(
+            ClaudeCodeHarness(),
+            resume=Resume(source=source.model_copy(update={"message": message}), trajectory=None),
+            instruction_prefix="First.",
+            instruction_suffix="Last.",
+        )
+        return protocol._instruction(ctx)  # type: ignore[arg-type]
+
+    instruction, terms = first_prompt(None).split("\n\n---\n\n")
+    assert instruction.startswith("First.") and spec.instruction in instruction
+    # The message alone, verbatim, with the same terms below it.
+    assert first_prompt("Now add tests.\n") == "Now add tests.\n\n\n---\n\n" + terms
+
+
+def test_a_message_is_told_only_to_a_continued_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = import_module("orbit.run.cli.main")
+    given: list[tuple[object, ...]] = []
+
+    async def run_one(*args: object) -> int:
+        given.append(args[-2:])
+        return 0
+
+    monkeypatch.setattr(cli, "_run_one", run_one)
+    refused = CliRunner().invoke(cli.app, ["run", "task", "--message", "Now add tests."])
+    assert refused.exit_code == 2
+    assert "needs --continue-from" in refused.output
+    assert given == []
+    options = ["--continue-from", str(tmp_path), "--message", "Now add tests."]
+    continued = CliRunner().invoke(cli.app, ["run", "task", *options])
+    assert continued.exit_code == 0, continued.output
+    assert given == [(tmp_path, "Now add tests.")]
