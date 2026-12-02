@@ -477,7 +477,7 @@ def test_docker_image_is_harbor_s_name_for_image() -> None:
                 ({"X Bad": "1"}, "not an HTTP header name"),
                 ({"X-Region": "a\nb"}, "line break"),
                 ({"X-Region": "${region"}, "must start"),
-                ({"X-Region": "${ORBIT_REGION}"}, "cannot refer"),
+                ({"X-Region": "${ORBIT_REGION}"}, "never enters a Sandbox"),
             )
         ),
         (

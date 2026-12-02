@@ -145,6 +145,7 @@ def agent_provenance(
     resources: EffectiveAgentResources | None = None,
     authentication: AuthenticationProvenance | None = None,
     agent_env: tuple[AgentVariableProvenance, ...] | None = None,
+    agent_mcp_headers: tuple[AgentVariableProvenance, ...] = (),
 ) -> AgentProvenance:
     """Read a harness's identity off the harness itself.
 
@@ -152,7 +153,7 @@ def agent_provenance(
     point of it living there: provenance records what actually ran. ``agent_env`` is where
     each of the Run's ``[agent.env]`` values came from, for an agent, to which the Run also
     gives its instruction's prefix and suffix; ``None`` for an oracle, which receives none
-    of them.
+    of them. ``agent_mcp_headers`` is where each header of the Run's MCP servers came from.
     """
     preset = (
         HarnessPresetProvenance(name=settings.preset_name, digest=settings.preset_digest)
@@ -207,6 +208,7 @@ def agent_provenance(
         instruction_prefix=given.instruction_prefix if given else "",
         instruction_suffix=given.instruction_suffix if given else "",
         env=agent_env or (),
+        mcp_headers=agent_mcp_headers,
     )
 
 

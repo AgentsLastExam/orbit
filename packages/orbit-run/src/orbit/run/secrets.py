@@ -128,9 +128,10 @@ def resolve_task_variables(
     oracle: bool,
     protected: Mapping[str, str],
     agent: Mapping[str, str] | None = None,
-) -> tuple[AgentVariableProvenance, ...]:
-    """Resolve every Task's variables, and the Run's ``agent`` env, from the checkout's
-    environment file, or fail.
+    agent_mcp_headers: Mapping[str, Mapping[str, str]] | None = None,
+) -> tuple[tuple[AgentVariableProvenance, ...], tuple[AgentVariableProvenance, ...]]:
+    """Resolve every Task's variables, and the Run's ``agent`` env and MCP headers, from the
+    checkout's environment file, or fail.
 
     Runs before any image is built, Sandbox started or model called, and names every
     missing variable of every Task at once. ``[solution].env`` is resolved only for the
@@ -138,7 +139,9 @@ def resolve_task_variables(
     and Judge keys reach a model through the Gateway only, never through a variable.
     ``agent``, the Run's ``[agent.env]``, is resolved once for every Task's agent, and a name
     one of the Task's own ``env`` tables also sets fails, naming both, so neither silently
-    wins. Return where each of ``agent``'s values came from.
+    wins. ``agent_mcp_headers``, what the Run's MCP servers send by server, resolves as a
+    Task's do. Return where each of ``agent``'s values came from, and each header, named
+    ``server.header``.
     """
     file = find_env_file()
     values = read_env_file(file) if file is not None else {}
@@ -147,6 +150,7 @@ def resolve_task_variables(
     agent = agent or {}
     run = _Resolver(values, held)
     agent_values, agent_sources = run.table("[agent.env]", agent)
+    run_headers, header_sources = run.headers(agent_mcp_headers or {})
     if run.missing:
         problems.append(f"the Run: {', '.join(run.missing)} not set")
     problems.extend(f"the Run: {item}" for item in run.leaked)
@@ -165,6 +169,7 @@ def resolve_task_variables(
         task.variables = replace(
             resolved,
             agent=agent_values,
+            agent_mcp_headers=run_headers,
             secrets=tuple(sorted({*resolved.secrets, *run.secrets})),
         )
     if problems:
@@ -172,7 +177,10 @@ def resolve_task_variables(
         raise ConfigError(
             f"Variables cannot be resolved from {source}:\n  " + "\n  ".join(problems)
         )
-    return tuple(AgentVariableProvenance(name=name, source=kind) for name, kind in agent_sources)
+    return (
+        tuple(AgentVariableProvenance(name=name, source=kind) for name, kind in agent_sources),
+        tuple(AgentVariableProvenance(name=name, source=kind) for name, kind in header_sources),
+    )
 
 
 _Source = Literal["literal", "env_file", "default"]
@@ -228,6 +236,44 @@ class _Resolver:
             sources.append((key, source))
         return resolved, sources
 
+    def headers(
+        self, declared: Mapping[str, Mapping[str, str]]
+    ) -> tuple[dict[str, dict[str, str]], list[tuple[str, _Source]]]:
+        """MCP servers' headers by server, with every reference in a value resolved, of
+        those that resolved, and where each came from, named ``server.header``."""
+        resolved: dict[str, dict[str, str]] = {}
+        sources: list[tuple[str, _Source]] = []
+        for server, headers in declared.items():
+            for header, value in headers.items():
+                where = f"MCP server {server} header {header}"
+                credential = is_credential_header(header)
+                references = dict.fromkeys(VariableReference.embedded(value))
+                hits = {
+                    reference: hit
+                    for reference in references
+                    if (hit := self.lookup(reference, where, credential=credential)) is not None
+                }
+                if len(hits) < len(references):
+                    continue
+                sent = VariableReference.substitute(
+                    value, {reference: text for reference, (text, _) in hits.items()}
+                )
+                self.leaked.extend(
+                    f"{where} holds the Host credential {name}, which reaches a model through "
+                    "the Gateway only"
+                    for text, name in self.held.items()
+                    if text in sent
+                )
+                resolved.setdefault(server, {})[header] = sent
+                kinds = {kind for _, kind in hits.values()}
+                sources.append(
+                    (
+                        f"{server}.{header}",
+                        "env_file" if "env_file" in kinds else "default" if kinds else "literal",
+                    )
+                )
+        return resolved, sources
+
 
 def _resolve(declared: TaskVariables, resolver: _Resolver, oracle: bool) -> ResolvedVariables:
     tables: dict[str, dict[str, str]] = {}
@@ -242,36 +288,11 @@ def _resolve(declared: TaskVariables, resolver: _Resolver, oracle: bool) -> Reso
         )
 
     # An oracle has no MCP client, so it needs none of these.
-    mcp_headers: dict[str, dict[str, str]] = {}
-    for server, headers in {} if oracle else declared.mcp_headers.items():
-        for header, value in headers.items():
-            where = f"MCP server {server} header {header}"
-            credential = is_credential_header(header)
-            references = dict.fromkeys(VariableReference.embedded(value))
-            hits = {
-                reference: hit
-                for reference in references
-                if (hit := resolver.lookup(reference, where, credential=credential)) is not None
-            }
-            if len(hits) < len(references):
-                continue
-            resolver.leaked.extend(
-                f"{where} holds the Host credential {resolver.held[text]}, which reaches a model "
-                "through the Gateway only"
-                for text, _ in hits.values()
-                if text in resolver.held
-            )
-            mcp_headers.setdefault(server, {})[header] = VariableReference.substitute(
-                value, {reference: text for reference, (text, _) in hits.items()}
-            )
-            kinds = {kind for _, kind in hits.values()}
-            provenance.append(
-                TaskVariableProvenance(
-                    table="environment.mcp_servers",
-                    name=f"{server}.{header}",
-                    source="env_file" if "env_file" in kinds else "default" if kinds else "literal",
-                )
-            )
+    mcp_headers, sources = resolver.headers({} if oracle else declared.mcp_headers)
+    provenance.extend(
+        TaskVariableProvenance(table="environment.mcp_servers", name=name, source=source)
+        for name, source in sources
+    )
 
     variables = TaskVariables(
         environment=tables["environment"],

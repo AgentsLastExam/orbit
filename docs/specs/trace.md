@@ -88,10 +88,10 @@ comes. Its event kinds are `phase_started`, `phase_finished`, `command_started`,
 Agent-owned tool calls belong only in ATIF.
 
 Large command output becomes a text BlobRef. Credentials, tokens, configured secrets and the
-credential variables of the Task and of `[agent.env]` are redacted before text reaches disk;
-mirrored native logs are redacted when the agent stops, before conversion. A binary native
-log, such as a session database, cannot be redacted; native logs are kept only as
-[Retention](#retention) says. A timed-out command's
+credential variables of the Task and of the Run, MCP headers included, are redacted before
+text reaches disk; mirrored native logs are redacted when the agent stops, before
+conversion. A binary native log, such as a session database, cannot be redacted; native logs
+are kept only as [Retention](#retention) says. A timed-out command's
 process group is killed and its output kept with `complete=false`. A torn JSONL suffix is
 reported, never silently repaired.
 

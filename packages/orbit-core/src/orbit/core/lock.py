@@ -197,12 +197,13 @@ class AuthenticationProvenance(BaseModel):
 
 
 class AgentVariableProvenance(BaseModel):
-    """Where one of the Run's ``[agent.env]`` values came from. The value itself is never
-    recorded."""
+    """Where one of the Run's ``[agent.env]`` values, or one header its MCP servers send,
+    came from. The value itself is never recorded."""
 
     model_config = _FROZEN
 
     name: str = Field(min_length=1)
+    """The variable's name; ``server.header`` for an MCP header."""
     source: Literal["literal", "env_file", "default"]
 
 
@@ -233,6 +234,10 @@ class AgentProvenance(BaseModel):
     """The Run's text below it, above what the framework states."""
     env: tuple[AgentVariableProvenance, ...] = Field(default=(), exclude_if=lambda value: not value)
     """The Run's ``[agent.env]``, given to every command of the agent's turns."""
+    mcp_headers: tuple[AgentVariableProvenance, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    """Where each header the Run's MCP servers send came from."""
 
 
 class HarnessPresetProvenance(BaseModel):

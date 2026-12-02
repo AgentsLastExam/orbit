@@ -149,12 +149,14 @@ when the episode ends. This trusts reviewed Task verifier code with the episode'
 sessions; a malicious Task author is outside this threat model.
 
 The one credential a Sandbox can receive beyond episode tokens is one its Task declares in
-an `env` table or its Run gives the agent in `[agent.env]`
-([Task authoring](task-authoring.md#variables)). It comes from Orbit's `.env` only, reaches
-only the commands its table names, is redacted from every record, and can neither refer to
-an `ORBIT_` variable nor equal a Host credential, so no model or Judge key leaves the
-Gateway this way. What the agent receives it can read and, with network, send anywhere, so
-give it only keys scoped to the experiment.
+an `env` table or its Run gives the agent in `[agent.env]`, or either gives an MCP server in
+its `headers` ([Task authoring](task-authoring.md#variables)). It comes from Orbit's `.env`
+only, reaches only the commands its table names or the agent's MCP configuration, is
+redacted from every record, and can neither refer to an `ORBIT_` variable nor equal a Host
+credential, so no model or Judge key leaves the Gateway this way. An MCP header is the
+Task's or the Run's own credential for that one server, so the agent's MCP client sends it
+directly; the Gateway relays model calls only. What the agent receives it can read and, with
+network, send anywhere, so give it only keys scoped to the experiment.
 
 ## 4. The agent cannot change what it is measured under
 
@@ -263,7 +265,7 @@ replacing a Task resource of the same name for that run; same-name operator reso
 different digests fail before provisioning. An operator's stdio MCP descriptors and the code
 beside them are staged privately below the agent home, where `{mcp}` resolves. A remote MCP
 server must be a host the Task's network policy admits, and is authenticated only by the
-`headers` the Task declares. `cua-desktop` is opt-in like any other MCP server.
+`headers` its Task or Run declares. `cua-desktop` is opt-in like any other MCP server.
 
 ## 9. Native continuation follows the retained solver
 

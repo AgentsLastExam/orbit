@@ -21,7 +21,7 @@ from orbit.core.taskspec import (
     ToolProvision,
 )
 from orbit.run import guestd
-from orbit.run.agent_resources import resolve_agent_resources
+from orbit.run.agent_resources import declared_mcp_headers, resolve_agent_resources
 
 pytestmark = pytest.mark.unit
 
@@ -173,7 +173,7 @@ def test_a_task_server_carries_its_resolved_headers_outside_every_record() -> No
         task=ToolProvision(mcp_servers=(remote(),)),
         task_source=source(),
         network=NetworkPolicy(mode=NetworkMode.OPEN),
-        mcp_headers={"remote": {"Authorization": "Bearer sk-value"}},
+        task_mcp_headers={"remote": {"Authorization": "Bearer sk-value"}},
     )
     assert resources.mcp_servers[0].headers == {"Authorization": "Bearer sk-value"}
     assert resources.digest == plain.digest
@@ -265,6 +265,24 @@ name = "bad"
 transport = "stdio"
 command = "python3"
 """,
+        """
+name = "bad"
+transport = "stdio"
+command = "python3"
+headers = { X-Region = "eu" }
+""",
+        """
+name = "bad"
+transport = "streamable-http"
+url = "http://mcp.example.com/mcp"
+headers = { Authorization = "Bearer ${TOKEN}" }
+""",
+        """
+name = "bad"
+transport = "sse"
+url = "https://mcp.example.com/sse"
+headers = { X-Key = "${ORBIT_OPENAI_API_KEY}" }
+""",
     ],
 )
 def test_invalid_transport_auth_and_unknown_fields_fail(tmp_path: Path, body: str) -> None:
@@ -272,6 +290,90 @@ def test_invalid_transport_auth_and_unknown_fields_fail(tmp_path: Path, body: st
         resolve_descriptors(
             mcp(tmp_path / "bad.toml", body), network=NetworkPolicy(mode=NetworkMode.OPEN)
         )
+
+
+HEADERS_DESCRIPTOR = """
+name = "catalog"
+transport = "streamable-http"
+url = "{url}"
+headers = {{ Authorization = "Bearer ${{CATALOG_TOKEN}}", X-Region = "eu" }}
+"""
+
+
+def test_a_remote_descriptor_sends_its_resolved_headers_outside_every_record(
+    tmp_path: Path,
+) -> None:
+    descriptor = mcp(
+        tmp_path / "catalog.toml", HEADERS_DESCRIPTOR.format(url="https://mcp.example.com/mcp")
+    )
+    sources = (McpSource(path=str(descriptor), origin="run"),)
+    assert declared_mcp_headers(sources) == {
+        "catalog": {"Authorization": "Bearer ${CATALOG_TOKEN}", "X-Region": "eu"}
+    }
+
+    def resolved(token: str):
+        return resolve_agent_resources(
+            task=ToolProvision(),
+            agent_mcp_servers=sources,
+            task_source=source(),
+            network=NetworkPolicy(mode=NetworkMode.OPEN),
+            agent_mcp_headers={"catalog": {"Authorization": f"Bearer {token}", "X-Region": "eu"}},
+        )
+
+    resources = resolved("sk-first")
+    (server,) = resources.mcp_servers
+    # A server without headers is identified as it was before servers had them.
+    assert "headers" not in remote().model_dump()
+    assert server.headers == {"Authorization": "Bearer sk-first", "X-Region": "eu"}
+    assert "sk-first" not in resources.model_dump_json()
+    assert "sk-first" not in repr(resources)
+    # The declaration is the server's identity; the value its variable holds is not.
+    assert resolved("sk-second").digest == resources.digest
+    plain = mcp(
+        tmp_path / "plain" / "catalog.toml",
+        'name = "catalog"\ntransport = "streamable-http"\nurl = "https://mcp.example.com/mcp"\n',
+    )
+    assert resolve_descriptors(plain, network=NetworkPolicy(mode=NetworkMode.OPEN)).digest != (
+        resources.digest
+    )
+
+
+def test_a_remote_descriptor_whose_headers_were_not_resolved_fails(tmp_path: Path) -> None:
+    descriptor = mcp(
+        tmp_path / "catalog.toml", HEADERS_DESCRIPTOR.format(url="http://127.0.0.1:8765/mcp")
+    )
+    with pytest.raises(AgentResourceError, match="'catalog': its headers were not resolved"):
+        resolve_descriptors(descriptor, network=NetworkPolicy(mode=NetworkMode.OPEN))
+
+
+def test_a_descriptor_s_error_never_repeats_a_credential_it_refuses(tmp_path: Path) -> None:
+    descriptor = mcp(
+        tmp_path / "leak.toml",
+        'name = "leak"\ntransport = "streamable-http"\nurl = "https://mcp.example.com/mcp"\n'
+        'headers = { X-Api-Key = "tok-written-down" }\n',
+    )
+    with pytest.raises(AgentResourceError, match="X-Api-Key holds a credential") as failure:
+        declared_mcp_headers((McpSource(path=str(descriptor), origin="run"),))
+    assert "tok-written-down" not in str(failure.value)
+
+
+def test_one_server_declared_with_different_headers_conflicts(tmp_path: Path) -> None:
+    sources = tuple(
+        McpSource(
+            path=str(
+                mcp(
+                    tmp_path / layer / "catalog.toml",
+                    HEADERS_DESCRIPTOR.format(url="https://mcp.example.com/mcp").replace(
+                        "X-Region", header
+                    ),
+                )
+            ),
+            origin=layer,
+        )
+        for layer, header in (("preset", "X-Region"), ("run", "X-Zone"))
+    )
+    with pytest.raises(AgentResourceConflictError, match="'catalog' is declared with different"):
+        declared_mcp_headers(sources)
 
 
 def test_an_allowlisted_remote_server_needs_tls() -> None:

@@ -404,6 +404,55 @@ class McpSource(BaseModel):
         return self
 
 
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+#: The one shape a credential header takes: an optional scheme, then only references.
+_CREDENTIAL_HEADER = re.compile(
+    r"\s*(?:[A-Za-z]+\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}(?:[\s:-]*\$\{[A-Za-z_][A-Za-z0-9_]*\})*\s*"
+)
+
+
+def is_credential_header(name: str) -> bool:
+    return is_credential_name(name) or name.lower() in {"cookie", "set-cookie"}
+
+
+def _valid_headers(headers: dict[str, str]) -> dict[str, str]:
+    for name, value in headers.items():
+        if not _HEADER_NAME.fullmatch(name):
+            raise ValueError(f"{name!r} is not an HTTP header name")
+        if "\r" in value or "\n" in value:
+            raise ValueError(f"header {name} must not contain a line break")
+        try:
+            references = VariableReference.embedded(value)
+        except ValueError as error:
+            raise ValueError(f"header {name}: {error}") from error
+        for reference in references:
+            if reference.name.upper().startswith(_RESERVED_PREFIX):
+                raise ValueError(
+                    f"header {name}: the Host's {reference.name} never enters a Sandbox"
+                )
+        if is_credential_header(name) and not _CREDENTIAL_HEADER.fullmatch(value):
+            # A task.toml or a Run's MCP descriptor is written down, so it holds the
+            # variable, never the credential.
+            raise ValueError(
+                f"header {name} holds a credential; write it as ${{NAME}} or Bearer ${{NAME}}, "
+                "with no default, and set NAME in the checkout's .env"
+            )
+    return headers
+
+
+#: An MCP server's HTTP headers: literal text with ``${NAME}`` references inside it.
+McpHeaders = Annotated[dict[str, str], AfterValidator(_valid_headers)]
+
+
+def _check_credential_transport(url: str, headers: Mapping[str, str]) -> None:
+    """A credential header crosses the network only encrypted, unless the server is on the
+    Sandbox's loopback."""
+    parts = urlsplit(url)
+    if parts.scheme == "http" and not _is_loopback(parts.hostname or ""):
+        for name in filter(is_credential_header, headers):
+            raise ValueError(f"header {name} would cross the network unencrypted; use https")
+
+
 class StdioMcpServer(BaseModel):
     model_config = _FROZEN
 
@@ -434,6 +483,16 @@ class StreamableHttpMcpServer(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9._-]+$")
     transport: Literal["streamable-http"]
     url: str = Field(pattern=r"^https?://")
+    headers: McpHeaders = Field(default_factory=dict, exclude_if=lambda value: not value)
+    """What the agent's MCP client sends with every request, ``${NAME}`` references
+    unresolved; :class:`~orbit.core.harness.ResolvedMcpServer` holds the values."""
+
+    # --- validation ---
+
+    @model_validator(mode="after")
+    def _credentials_stay_encrypted(self) -> Self:
+        _check_credential_transport(self.url, self.headers)
+        return self
 
 
 class SseMcpServer(BaseModel):
@@ -445,6 +504,15 @@ class SseMcpServer(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9._-]+$")
     transport: Literal["sse"]
     url: str = Field(pattern=r"^https?://")
+    headers: McpHeaders = Field(default_factory=dict, exclude_if=lambda value: not value)
+    """As a Streamable HTTP server's."""
+
+    # --- validation ---
+
+    @model_validator(mode="after")
+    def _credentials_stay_encrypted(self) -> Self:
+        _check_credential_transport(self.url, self.headers)
+        return self
 
 
 McpServer = Annotated[
@@ -610,11 +678,6 @@ TaskEnv = Annotated[dict[str, str], AfterValidator(_valid_env)]
 #: A name that marks a credential, as Harbor recognizes one; ``MAX_TOKENS`` is a count and
 #: ``TOKENIZERS_PARALLELISM``, of Hugging Face's tokenizers, a switch.
 _CREDENTIAL_NAME = re.compile(r"KEY|SECRET|TOKEN(?!S|IZE)|PASSWORD|CREDENTIAL|AUTH", re.IGNORECASE)
-_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
-#: The one shape a credential header takes: an optional scheme, then only references.
-_CREDENTIAL_HEADER = re.compile(
-    r"\s*(?:[A-Za-z]+\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}(?:[\s:-]*\$\{[A-Za-z_][A-Za-z0-9_]*\})*\s*"
-)
 
 
 def is_credential_name(name: str) -> bool:
@@ -645,36 +708,6 @@ def env_problem(name: str, value: str) -> str | None:
             "stays as written"
         )
     return None
-
-
-def is_credential_header(name: str) -> bool:
-    return is_credential_name(name) or name.lower() in {"cookie", "set-cookie"}
-
-
-def _valid_headers(headers: dict[str, str]) -> dict[str, str]:
-    for name, value in headers.items():
-        if not _HEADER_NAME.fullmatch(name):
-            raise ValueError(f"{name!r} is not an HTTP header name")
-        if "\r" in value or "\n" in value:
-            raise ValueError(f"header {name} must not contain a line break")
-        try:
-            references = VariableReference.embedded(value)
-        except ValueError as error:
-            raise ValueError(f"header {name}: {error}") from error
-        for reference in references:
-            if reference.name.upper().startswith(_RESERVED_PREFIX):
-                raise ValueError(f"header {name}: a Task cannot refer to {reference.name}")
-        if is_credential_header(name) and not _CREDENTIAL_HEADER.fullmatch(value):
-            # A task.toml is committed, so it holds the variable, never the credential.
-            raise ValueError(
-                f"header {name} holds a credential; write it as ${{NAME}} or Bearer ${{NAME}}, "
-                "with no default, and set NAME in the checkout's .env"
-            )
-    return headers
-
-
-#: An MCP server's HTTP headers: literal text with ``${NAME}`` references inside it.
-McpHeaders = Annotated[dict[str, str], AfterValidator(_valid_headers)]
 
 
 def _expectation(value: Any) -> Any:
@@ -1106,8 +1139,10 @@ class McpServerTable(BaseModel):
             )
         assert self.url is not None
         if self.transport == "sse":
-            return SseMcpServer(name=self.name, transport="sse", url=self.url)
-        return StreamableHttpMcpServer(name=self.name, transport="streamable-http", url=self.url)
+            return SseMcpServer(name=self.name, transport="sse", url=self.url, headers=self.headers)
+        return StreamableHttpMcpServer(
+            name=self.name, transport="streamable-http", url=self.url, headers=self.headers
+        )
 
     # --- validation ---
 
@@ -1130,10 +1165,7 @@ class McpServerTable(BaseModel):
 
     @model_validator(mode="after")
     def _credentials_stay_encrypted(self) -> Self:
-        parts = urlsplit(self.url or "")
-        if parts.scheme == "http" and not _is_loopback(parts.hostname or ""):
-            for name in filter(is_credential_header, self.headers):
-                raise ValueError(f"header {name} would cross the network unencrypted; use https")
+        _check_credential_transport(self.url or "", self.headers)
         return self
 
 
