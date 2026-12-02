@@ -153,6 +153,12 @@ snapshot, on the leaf that saved it, with the verifier's resources and the solve
 account: the solver's whole disk is there, without copying it through the Host or changing
 the solver.
 
+Releasing the solver before a verifier of its own boots, and each verifier when it is done,
+a validation round's included, spends none of a verifier's budget, since a Provider may
+take a minute to destroy a Sandbox. Like teardown, it has no limit of its own: a guest or
+Provider that stops answering leaves the episode for a person to debug, rather than Orbit
+giving up on its Sandbox.
+
 Verification runs as framework-controlled Task code in every mode, as the framework's
 elevated identity unless the Task names a `[verifier].user`, and with the verifier's network
 ([Task authoring](task-authoring.md#resources-and-network)), which Orbit applies just before

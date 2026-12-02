@@ -232,8 +232,8 @@ while it runs, and Orbit's reserve holds the rest.
 
 ## Deleting a VM takes a minute
 
-**Problem.** A Linux snapshot verifier with `timeout_sec = 120` ran out of time: deleting
-the verifier, 45 to 80 s while its guest shut down, counted against it.
+**Problem.** Deleting a VM takes 45 to 80 s while its guest shuts down, and an episode
+waits for each Sandbox it releases.
 
 **Decision.** `destroy()` returns once GCE has accepted the deletion; a view's disk goes
 with the instance. A deletion that never happens is still bounded by the instance's
