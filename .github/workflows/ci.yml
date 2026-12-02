@@ -12,9 +12,12 @@ permissions:
   contents: read
   pull-requests: read
 
+# A pull request's newer push cancels its older run. main's runs finish one after another
+# instead: a run cancelled mid-test leaves its Sandboxes on the self-hosted runner, where
+# the next run's tests find them.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   UV_FROZEN: "1"
