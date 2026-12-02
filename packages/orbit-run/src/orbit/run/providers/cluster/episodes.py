@@ -70,6 +70,9 @@ class EpisodeJobSpec(BaseModel):
     """The previous job's continuation, copied into this job's directory."""
     continue_from: str | None = None
     """The earlier episode's directory whose kept solver and session this one continues."""
+    message: str | None = None
+    """What the continued agent is told in place of the Task's instruction, where the Run
+    gave it a message."""
 
 
 class Outcome(BaseModel):

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from orbit.core.ids import content_hash
+from orbit.core.lock import ResumedFrom
 from orbit.core.result import ResultRecord
 from orbit.core.task import TaskAssetObservation
 from orbit.core.taskspec import TaskSpec
@@ -73,7 +74,7 @@ def episode_identity(
     reuse_hash: str,
     resources_digest: str = "",
     assets: TaskAssetObservation | None = None,
-    resumed_from: str | None = None,
+    resumed_from: ResumedFrom | None = None,
 ) -> str:
     fields: dict[str, object] = {
         "spec": spec.spec_hash,
@@ -86,8 +87,11 @@ def episode_identity(
         "assets": asdict(assets) if assets is not None else None,
     }
     if resumed_from is not None:
-        # Continuing different episodes is different work, even with the same Task.
-        fields["resumed_from"] = resumed_from
+        # Continuing different episodes, or telling the agent something else, is different
+        # work, even with the same Task.
+        fields["resumed_from"] = resumed_from.episode_id
+        if resumed_from.message is not None:
+            fields["message"] = resumed_from.message
     return content_hash(fields)
 
 

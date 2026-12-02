@@ -177,6 +177,9 @@ class ResumedFrom(BaseModel):
     """Whether the episode adopted the kept solver or booted one from its snapshot."""
     handle: str
     continuation: NativeContinuation
+    message: str | None = None
+    """What the agent was told in place of the Task's instruction, where the Run gave it a
+    message."""
 
 
 class AuthenticationProvenance(BaseModel):

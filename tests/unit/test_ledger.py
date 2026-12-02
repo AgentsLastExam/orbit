@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from orbit.core.lock import AssetProvenance
+from orbit.core.harness import NativeContinuation
+from orbit.core.lock import AssetProvenance, ResumedFrom
 from orbit.core.result import FailureInfo, ResultRecord
 from orbit.core.task import TaskAssetObservation
 from orbit.core.taskspec import TaskSpec
@@ -93,6 +94,24 @@ class TestEpisodeIdentity:
     def test_different_effective_resources_are_different_work(self) -> None:
         assert identity(spec(), resources_digest="sha256:aa") != identity(
             spec(), resources_digest="sha256:bb"
+        )
+
+    def test_a_continuation_with_another_episode_or_message_is_different_work(self) -> None:
+        earlier = ResumedFrom(
+            episode_id="earlier",
+            retention="snapshot",
+            handle="docker:snapshot:kept",
+            continuation=NativeContinuation(harness="claude-code", native_session_id="s"),
+        )
+        told = earlier.model_copy(update={"message": "Now add tests."})
+        assert identity(spec(), resumed_from=earlier) == identity(spec(), resumed_from=earlier)
+        assert identity(spec(), resumed_from=earlier) != identity(spec())
+        assert identity(spec(), resumed_from=earlier) != identity(
+            spec(), resumed_from=earlier.model_copy(update={"episode_id": "other"})
+        )
+        assert identity(spec(), resumed_from=told) != identity(spec(), resumed_from=earlier)
+        assert identity(spec(), resumed_from=told) != identity(
+            spec(), resumed_from=told.model_copy(update={"message": "Now add docs."})
         )
 
 

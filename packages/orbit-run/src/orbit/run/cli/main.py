@@ -155,14 +155,23 @@ def run(
             help="Episode directory whose retained solver and agent session this run continues",
         ),
     ] = None,
+    message: Annotated[
+        str | None,
+        typer.Option(
+            "--message",
+            help="What the continued agent is told in place of the Task's instruction",
+        ),
+    ] = None,
 ) -> None:
     """Run a task and report its verdict.
 
     Re-invoking with the same ``--run-id`` continues where an interrupted run stopped:
     episodes are matched by what they are, not by when they ran. ``--continue-from``
-    instead gives the Task's instruction to the agent of an earlier episode whose solver
-    was kept, in that Sandbox and native session.
+    instead gives the Task's instruction, or ``--message`` in its place, to the agent of an
+    earlier episode whose solver was kept, in that Sandbox and native session.
     """
+    if message is not None and continue_from is None:
+        raise typer.BadParameter("needs --continue-from", param_hint="'--message'")
     flags = [*(overrides or []), f"episodes={episodes}", f"concurrency={concurrency}"]
     if episode_retries is not None:
         flags.append(f"episode_retries={episode_retries}")
@@ -176,7 +185,7 @@ def run(
         flags.append(f"gateway.api_key_env={api_key_env}")
     settings = _config(config, flags, agent=agent, model=model)
     exit_code = run_async(
-        _run_one(reference, settings, runs_dir, run_id, require_reportable, continue_from)
+        _run_one(reference, settings, runs_dir, run_id, require_reportable, continue_from, message)
     )
     raise typer.Exit(exit_code)
 

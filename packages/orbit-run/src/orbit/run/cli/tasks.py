@@ -313,6 +313,7 @@ async def _run_one(
     run_id: str | None = None,
     require_reportable: bool = False,
     continue_from: Path | None = None,
+    message: str | None = None,
 ) -> int:
     try:
         authentication = resolve_authentication(settings.agent)
@@ -349,7 +350,7 @@ async def _run_one(
         )
         await _prepare_images(tasks, providers, continued)
         resume = (
-            _continuation(continued, tasks[0], settings, harness, providers)
+            _continuation(continued, tasks[0], settings, harness, providers, message)
             if continued is not None
             else None
         )
@@ -427,6 +428,7 @@ async def _run_one(
                     inputs=inputs,
                     secrets=secrets,
                     continue_from=continue_from,
+                    message=message,
                 )
             result = await run_episode(
                 task,
@@ -528,7 +530,7 @@ async def _run_one(
                 reuse_hash=settings.reuse_hash,
                 resources_digest=agent_resources.digest,
                 assets=task.asset_observation,
-                resumed_from=resume.source.episode_id if resume is not None else None,
+                resumed_from=resume.source if resume is not None else None,
             )
             done = (
                 sum(
@@ -1022,8 +1024,10 @@ def _continuation(
     settings: RunConfig,
     harness: Harness,
     providers: ProviderRegistry,
+    message: str | None = None,
 ) -> Resume:
-    """How this Run continues ``continued``, once its Task's images are prepared."""
+    """How this Run continues ``continued``, once its Task's images are prepared, telling
+    the agent ``message`` in place of the Task's instruction where it is given."""
     result, lock, retained, handle = (
         continued.result,
         continued.lock,
@@ -1068,6 +1072,7 @@ def _continuation(
             retention="keep" if kept else "snapshot",
             handle=handle,
             continuation=result.continuation,
+            message=message,
         ),
         trajectory=continued.trajectory,
         attach=(
@@ -1452,6 +1457,7 @@ async def _dispatched(
     inputs: ProvenanceInputs,
     secrets: str,
     continue_from: Path | None,
+    message: str | None,
 ) -> EpisodeResult:
     """Run one attempt of an episode in its cluster's jobs, and read its result."""
     assert isinstance(provider, ClusterProvider)
@@ -1500,6 +1506,7 @@ async def _dispatched(
         nodes=size.nodes,
         walltime_minutes=dispatcher.config.walltime_minutes,
         continue_from=str(continue_from.expanduser().resolve()) if continue_from else None,
+        message=message,
     )
     await dispatcher.attempt(spec, size, secrets)
     return _recorded(run_dir / episode_id)
@@ -1617,6 +1624,7 @@ async def episode_job(directory: Path) -> int:
                 settings,
                 harness,
                 registry,
+                spec.message,
             )
             if spec.continue_from is not None
             else None

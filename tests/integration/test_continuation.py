@@ -6,7 +6,8 @@ through a real Gateway of each episode's own, as separate runs would, against a 
 model, so each turn calls the shell once and then finishes. Each turn appends a line to a
 file in the agent's home, and the Task's verification scores a quarter per line: the score
 proves the Sandbox carried over, and each trajectory shows only its own turn of the one
-native session.
+native session. One continuation is given a message, which the model receives in place of
+the Task's instruction.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 
@@ -51,6 +52,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.needs_docker]
 
 DIALECT = "openai-chat-completions"
 MODEL = "scripted-model"
+MESSAGE = "Append the next turn, as before."
 #: Where each turn is recorded; pi's shell is Git Bash on Windows.
 OUTPUT = {
     "container": "/home/user/output",
@@ -190,10 +192,12 @@ class _Chain:
         self.retained.extend(item.handle for item in result.record.sandboxes if item.handle)
         return result
 
-    def continuing(self, result: EpisodeResult) -> Resume:
+    def continuing(self, result: EpisodeResult, message: str | None = None) -> Resume:
         continued = _continued(result.run_dir, [self.task], RunConfig())
         continued.require_keeper(self.task)
-        return _continuation(continued, self.task, RunConfig(), self.harness, self.registry)
+        return _continuation(
+            continued, self.task, RunConfig(), self.harness, self.registry, message
+        )
 
 
 @asynccontextmanager
@@ -236,6 +240,22 @@ def _trajectory(result: EpisodeResult) -> AtifTrajectory:
     return AtifTrajectory.model_validate_json((result.run_dir / "trajectory.json").read_text())
 
 
+def _text(content: object) -> str:
+    """A message's text, given as a string or as parts."""
+    if isinstance(content, str):
+        return content
+    return "".join(
+        str(getattr(part, "text", None) or (part.get("text") if isinstance(part, dict) else ""))
+        for part in content or ()  # type: ignore[attr-defined]
+    )
+
+
+def _told(body: dict[str, Any]) -> str:
+    """The last user message of a Chat Completions request: the turn's prompt."""
+    users = [message for message in body.get("messages") or () if message.get("role") == "user"]
+    return _text(users[-1].get("content")) if users else ""
+
+
 KINDS = [
     pytest.param("container", None, id="container"),
     *(
@@ -262,9 +282,15 @@ async def test_kept_episodes_continue_and_a_superseded_one_is_refused(
         assert first.record.continuation is not None
         (kept_first,) = [item.handle for item in first.record.sandboxes if item.handle]
         assert await _kept_stages(kept_first, chain.task, first.run_dir, chain.registry) == []
-        second = await chain.episode("second", resume=chain.continuing(first), retention="keep")
+        asked = len(chain.model.requests)
+        second = await chain.episode(
+            "second", resume=chain.continuing(first, MESSAGE), retention="keep"
+        )
         assert second.verdict.status is Status.COMPLETED, second.verdict.failure
         assert second.verdict.rewards == {"reward": 0.5}
+        # The model was told the message in place of the instruction, in the one session.
+        told = [_told(body) for _, body in chain.model.requests[asked:]]
+        assert told and all(prompt.startswith(f"{MESSAGE}\n\n---\n\n") for prompt in told), told
 
         # The earlier record still names the Sandbox, which now holds the second agent's
         # state; continuing from it is refused without touching that Sandbox.
@@ -282,6 +308,9 @@ async def test_kept_episodes_continue_and_a_superseded_one_is_refused(
     assert lock.resumed_from is not None
     assert lock.resumed_from.episode_id == second.record.episode_id
     assert lock.resumed_from.retention == "keep"
+    assert lock.resumed_from.message is None
+    told = RunLock.model_validate_json((second.run_dir / "lock.json").read_text()).resumed_from
+    assert told is not None and told.message == MESSAGE
     assert [item.outcome for item in third.record.sandboxes] == ["destroyed"]
 
     # One native session, one trajectory segment per episode, each beginning at its prompt.
@@ -290,6 +319,14 @@ async def test_kept_episodes_continue_and_a_superseded_one_is_refused(
     for segment in segments:
         assert segment.steps[0].source == "user"
         assert sum(step.source == "user" for step in segment.steps) == 1
+    # Each records the prompt it was sent: the message where the Run gave one.
+    prompts = [_text(segment.steps[0].message) for segment in segments]
+    instruction = chain.task.spec.instruction
+    assert [prompt.split("\n\n---\n\n")[0] for prompt in prompts] == [
+        instruction,
+        MESSAGE,
+        instruction,
+    ]
     links = [((segment.extra or {}).get("orbit") or {}).get("resumed_from") for segment in segments]
     assert links[0] is None
     assert links[1] == {

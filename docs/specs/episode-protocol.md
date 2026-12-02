@@ -81,8 +81,9 @@ the image's agent account.
 The agent's first prompt is the Task's instruction, verbatim, between the Run's
 `[agent].instruction_prefix` and `instruction_suffix` where it sets them; a Policy Harness
 receives the same text as its first observation's instruction. The framework composes it,
-so every Harness receives it alike. Later prompts, the oracle and the verifier's
-`instruction.md` never carry the prefix or suffix.
+so every Harness receives it alike. A [continuation](#continuation) given a message has the
+message alone, verbatim, in place of all three. Later prompts, the oracle and the
+verifier's `instruction.md` never carry the prefix or suffix.
 
 Below that text, the first prompt of an autonomous Harness states the terms of the work:
 that ending its turn submits it, what each [validation round](#validation-rounds) gives it,
@@ -315,11 +316,15 @@ model, settings, instruction and verification may differ; the RunLock records th
 own and names the earlier one in `resumed_from`. After shared verification the agent goes on
 from the state verification left.
 
+`--message TEXT` tells the agent `TEXT` in place of the Task's instruction, so a follow-up
+turn needs no Task of its own; `resumed_from` records it, and the Task's verification,
+`instruction.md` included, stays as it is, since the message is the Run's, not the Task's.
+
 A kept solver is adopted, so this episode's retention decides its fate; a snapshot is left
 as it was, so it can be continued any number of times, concurrently. Setup runs again, the
 Harness is given this episode's Gateway session at the address the agent already knows, and
-it resumes the native session with the instruction. A continuation of a kept solver is not
-retried, since its attempt already changed the solver.
+it resumes the native session with the instruction or the message. A continuation of a
+kept solver is not retried, since its attempt already changed the solver.
 
 ## Calibration
 

@@ -1879,14 +1879,17 @@ class EpisodeProtocol:
         )
 
     def _instruction(self, ctx: EpisodeContext) -> str:
-        """The first prompt: the instruction as the Run gives it, and below it the terms of
-        the agent's work, its rounds and its time, and the machine the solver was given, as
-        provisioning recorded it."""
+        """The first prompt: the instruction as the Run gives it, or the message a
+        continuation was given in its place, and below it the terms of the agent's work, its
+        rounds and its time, and the machine the solver was given, as provisioning recorded
+        it."""
         spec = ctx.spec
         below = [_terms(self.validation_rounds, self.timeouts.agent_time(spec))]
         if ctx.resource_allocation is not None:
             below.append(_machine(ctx.resource_allocation))
-        return self._given(spec.instruction) + "\n\n---\n\n" + "".join(below)
+        message = self.resume.source.message if self.resume is not None else None
+        given = self._given(spec.instruction) if message is None else message
+        return given + "\n\n---\n\n" + "".join(below)
 
     def _given(self, instruction: str) -> str:
         """The Task's instruction, verbatim, between the Run's prefix and suffix, each a blank
