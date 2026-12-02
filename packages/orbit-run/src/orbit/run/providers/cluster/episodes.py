@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from orbit.core.config import ClusterProviderConfig
+from orbit.core.config import ClusterProviderConfig, RunConfig
 from orbit.core.errors import ProviderStartError
 from orbit.core.result import FailureInfo, ResultRecord
 from orbit.core.verdict import Status
@@ -202,6 +202,7 @@ def _lost(spec: EpisodeJobSpec, started: datetime, message: str, error: str) -> 
         failure=FailureInfo(error_type=error, message=message),
         started_at=started,
         finished_at=datetime.now(UTC),
+        verification_skipped=RunConfig.model_validate(spec.config).verification.skip,
     )
     (episode / "result.json").write_text(record.model_dump_json(indent=2))
 

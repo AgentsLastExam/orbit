@@ -191,6 +191,9 @@ class ResultRecord(BaseModel):
     """Each validation round in order; ``rewards`` are ``tests/``'s alone."""
     segments: tuple[Segment, ...] = ()
     """Each solver Sandbox the agent worked in, in order; none where no agent ran."""
+    verification_skipped: bool = False
+    """Its Run skipped verification, so it has no rewards whatever its status, nor a score
+    where an export takes one."""
 
     @field_validator("rewards")
     @classmethod
@@ -216,9 +219,14 @@ class ResultRecord(BaseModel):
     def _terminal_consistency(self) -> Self:
         if self.finished_at < self.started_at:
             raise ValueError("finished_at precedes started_at")
+        if self.verification_skipped and self.rewards is not None:
+            raise ValueError("a result whose Run skipped verification has no rewards")
         if self.status is Status.COMPLETED:
-            if self.rewards is None or self.failure is not None:
-                raise ValueError("completed result requires rewards and no failure")
+            if self.failure is not None or (self.rewards is None and not self.verification_skipped):
+                raise ValueError(
+                    "completed result requires no failure, and rewards unless its Run skipped "
+                    "verification"
+                )
         elif self.failure is None:
             raise ValueError("failed result requires failure")
         return self

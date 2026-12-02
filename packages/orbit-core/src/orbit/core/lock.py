@@ -291,6 +291,9 @@ class VerificationProvenance(BaseModel):
     resources: ResourceProvenance | None = None
     network: NetworkPolicy = NetworkPolicy(mode=NetworkMode.OPEN)
     """The network the verifier ran with."""
+    skipped: bool = False
+    """The Run skipped verification: no verifier ran, so ``mode`` and ``network`` are only
+    the Task's, and nothing scored the episode."""
 
 
 class OrbitVerifyProvenance(BaseModel):
@@ -403,6 +406,8 @@ class RunLock(BaseModel):
             problems.append("framework commit was not resolved")
         if self.resources is None:
             problems.append("effective resource allocation was not recorded")
+        if self.verification.skipped:
+            problems.append("the Run skipped verification, so nothing scored the episode")
         if self.asset is not None and (self.asset.dirty or self.asset.commit is None):
             problems.append("Task assets are dirty or have no synchronized commit")
         for resource in self.agent.resources:

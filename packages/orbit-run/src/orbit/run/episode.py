@@ -937,7 +937,11 @@ class _Artifacts(ArtifactSink):
 
 
 def check_retention(
-    spec: TaskSpec, retention: SandboxRetentionConfig, *, validates: bool = False
+    spec: TaskSpec,
+    retention: SandboxRetentionConfig,
+    *,
+    validates: bool = False,
+    skip_verification: bool = False,
 ) -> None:
     """Refuse, before anything is prepared, a retention that cannot hold for ``spec``, whose
     episodes validate when it ``validates``.
@@ -946,7 +950,8 @@ def check_retention(
     the solver, so it cannot be kept; a kept verifier still runs on the snapshot, which no
     Provider destroys under it, so the snapshot must be kept too. A solver that validates
     boots its next turn's solver from a snapshot of its own, which is never kept and which a
-    kept solver would still run on, whichever setting keeps it.
+    kept solver would still run on, whichever setting keeps it. A Run that skips verification
+    saves nothing for a verifier.
     """
     shared = spec.verify.environment_mode is VerificationMode.SHARED
     # The Sandbox that holds the solver: under shared verification the verifier's policy
@@ -963,7 +968,7 @@ def check_retention(
             f"solver after it boots, and which a kept solver would still run on: {setting} "
             "cannot be 'keep'; sandbox_retention.solver = 'snapshot' keeps its disk"
         )
-    if spec.verify.environment_mode is not VerificationMode.SNAPSHOT:
+    if skip_verification or spec.verify.environment_mode is not VerificationMode.SNAPSHOT:
         return
     if retention.solver == "keep":
         raise ConfigError(
@@ -1035,7 +1040,12 @@ async def run_episode(
     alone = task.provider is None
     if alone:
         task.validations = protocol.validations
-        check_retention(task.spec, sandbox_retention, validates=task.validates)
+        check_retention(
+            task.spec,
+            sandbox_retention,
+            validates=task.validates,
+            skip_verification=protocol.skip_verification,
+        )
         await providers.select([task], snapshots=sandbox_retention.solver == "snapshot")
     assert task.provider is not None
     if task.prepared_image is None:
@@ -1099,6 +1109,7 @@ async def run_episode(
             # until the agent's next run opens it.
             session.restore(continuation.gateway)
             session.suspended = True
+    skipped = protocol.skip_verification
     judge_sessions = (
         open_judge_sessions(
             gateway,
@@ -1106,7 +1117,7 @@ async def run_episode(
             episode_id=episode_id,
             trace=recording.transport,
         )
-        if gateway is not None and verification_config is not None
+        if gateway is not None and verification_config is not None and not skipped
         else {}
     )
     for opened in judge_sessions.values():
@@ -1126,7 +1137,7 @@ async def run_episode(
         elif session_registry is not None:
             egress = session_registry.open(candidate)
 
-    separate = task.spec.verify.environment_mode is VerificationMode.SEPARATE
+    separate = task.spec.verify.environment_mode is VerificationMode.SEPARATE and not skipped
     sink = _Artifacts(
         episode_dir, enabled=collect_artifacts or separate, retained=collect_artifacts
     )
@@ -1233,6 +1244,7 @@ async def run_episode(
             phase=phase,
             message=redact(str(exc)),
             rewards=ctx.stopped_rewards,
+            verification_skipped=skipped,
         )
         recording.execution.append(
             ExecutionFailure(
@@ -1290,6 +1302,7 @@ async def run_episode(
                 finalization_error,
                 phase="teardown",
                 message=redact(str(finalization_error)),
+                verification_skipped=skipped,
             )
 
     if handed is not None:
@@ -1310,12 +1323,22 @@ async def run_episode(
     lock = None
     try:
         recording.verify_blob_references()
-        lock = _write_lock(ctx, task, provenance, seed=seed) if provenance else None
+        lock = (
+            _write_lock(ctx, task, provenance, seed=seed, verification_skipped=skipped)
+            if provenance
+            else None
+        )
         if lock is not None:
             recording.write_lock(lock)
     except Exception as exc:
         finalize_outcome = "failed"
-        verdict = Verdict.failed(Status.ENV_ERROR, exc, phase="finalize", message=redact(str(exc)))
+        verdict = Verdict.failed(
+            Status.ENV_ERROR,
+            exc,
+            phase="finalize",
+            message=redact(str(exc)),
+            verification_skipped=skipped,
+        )
         recording.execution.append(
             ExecutionFailure(
                 episode_id=episode_id,
@@ -1332,7 +1355,11 @@ async def run_episode(
             await lease.destroy_retained()
         except RetentionFinalizationError as exc:
             verdict = Verdict.failed(
-                Status.ENV_ERROR, exc, phase="teardown", message=redact(str(exc))
+                Status.ENV_ERROR,
+                exc,
+                phase="teardown",
+                message=redact(str(exc)),
+                verification_skipped=skipped,
             )
         ctx.sandbox_outcomes = tuple(lease.outcomes)
         if lock is not None:
@@ -1370,6 +1397,7 @@ async def run_episode(
         continuation=ctx.agent_run.continuation if ctx.agent_run is not None else None,
         validation_rounds=tuple(ctx.validation_rounds),
         segments=tuple(ctx.segments),
+        verification_skipped=verdict.verification_skipped,
     )
     recording.write_result(record)
     recording.execution.append(
@@ -1487,7 +1515,12 @@ def _continue(ctx: EpisodeContext, continuation: EpisodeContinuation) -> None:
 
 
 def _write_lock(
-    ctx: EpisodeContext, task: Task, inputs: ProvenanceInputs, *, seed: int
+    ctx: EpisodeContext,
+    task: Task,
+    inputs: ProvenanceInputs,
+    *,
+    seed: int,
+    verification_skipped: bool = False,
 ) -> RunLock | None:
     """Bind the verdict to everything that produced it.
 
@@ -1548,6 +1581,7 @@ def _write_lock(
         harbor=task.harbor,
         warnings=task.warnings,
         seed=seed,
+        verification_skipped=verification_skipped,
         # The agent was to receive rounds, or calibration's validation check ran.
         validation_stage="tests"
         if ctx.validation_stage is Stage.TESTS

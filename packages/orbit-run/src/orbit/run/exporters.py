@@ -58,7 +58,9 @@ def scalar_reward(
 ) -> float:
     """One number for an episode: its rewards aggregated by the caller's policy, zero for the
     agent's own final outcome without rewards, such as ``memory_exhausted``. An episode the
-    environment or the Task failed has no score."""
+    environment or the Task failed, or whose Run skipped verification, has no score."""
+    if result.verification_skipped:
+        raise ValueError(f"episode {result.episode_id} has no score: its Run skipped verification")
     if result.rewards is None:
         if result.status in FINAL_STATUSES:
             return 0.0
@@ -131,6 +133,8 @@ def prime_verifiers_record(
         "info": {
             "orbit": {
                 "trajectory_id": trajectory.trajectory_id,
+                # Its empty rewards are no score: nothing checked the episode.
+                **({"verification_skipped": True} if result.verification_skipped else {}),
                 "phases": [
                     phase.model_dump(mode="json", exclude_none=True) for phase in result.phases
                 ],

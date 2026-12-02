@@ -105,13 +105,15 @@ within the episode, and canonical JSON never embeds base64.
 ## Result and run status
 
 `result.json` is the episode's terminal truth. A completed result has rewards, `tests/`'s
-finite `reward`, and no failure. A failed result has failure information, and
-rewards exactly when verification still completed after the agent
+finite `reward`, unless its Run skipped verification, and no failure. A failed result has
+failure information, and rewards exactly when verification still completed after the agent
 [stopped early](episode-protocol.md#agent-or-oracle). Orbit supplies no aggregation policy.
 Where a result becomes one number, as in an export for training, the agent's own outcome
 without rewards, such as `memory_exhausted`, counts as zero, since the agent failed the
 Task; any other result without rewards, such as an `env_error` or a `task_error`, has no
-score, since the environment or the Task failed.
+score, since the environment or the Task failed. A result whose Run
+[skipped verification](episode-protocol.md#verify) has no score either, whatever its
+status: it has no rewards and records `verification_skipped`.
 
 `validation_rounds` lists each [validation round](episode-protocol.md#validation-rounds):
 its status, reward, failure, times and the feedback file the agent was shown.

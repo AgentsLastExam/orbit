@@ -86,6 +86,7 @@ class LoggedProtocol:
     """Stands in for the episode protocol: records evidence through the context only."""
 
     name = "test/logged"
+    skip_verification = False
 
     async def run(self, task: Task, ctx: EpisodeContext) -> Verdict:
         assert ctx.execution is not None

@@ -287,6 +287,9 @@ class AgentJudgeConfig(_JudgeConfig):
 class VerificationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    skip: bool = False
+    """End each episode once the agent's evidence is captured, with no verifier, validation
+    round or reward, where there is nothing to verify."""
     llm: LLMJudgeConfig | None = None
     agent: AgentJudgeConfig | None = None
 

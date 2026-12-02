@@ -247,12 +247,12 @@ from, network policies, verification topology, configuration hash, seed and the 
 commit. Leaves of one kind isolate a Task differently, so a result names the one that ran
 it.
 
-A reportable result can be published, such as on a leaderboard, because it can be
-reproduced exactly. Its Task is committed in a Git repository with no uncommitted changes
-under the Task path, and the lock records the origin URL without credentials, the commit and
-the Task path, with the engine commit, effective resources and committed assets. A run whose
-lock cannot back a reportable result says why; `--require-reportable` makes that a non-zero
-exit.
+A reportable result can be published, such as on a leaderboard, because it was verified
+and can be reproduced exactly. Its Run did not skip verification, its Task is committed in a
+Git repository with no uncommitted changes under the Task path, and the lock records the
+origin URL without credentials, the commit and the Task path, with the engine commit,
+effective resources and committed assets. A run whose lock cannot back a reportable result
+says why; `--require-reportable` makes that a non-zero exit.
 
 ## 8. Agent resources are declared, not discovered
 

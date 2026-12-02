@@ -1227,7 +1227,8 @@ async def test_an_episode_checks_on_this_host_only_the_leaves_it_selected_itself
     assert checked == [[task]] and task.provider == "docker:runc"
     # Selected now, as by a Run: the episode runs (and here fails) without a check of its
     # own.
-    await run_episode(task, None, registry, run_dir=tmp_path / "runs")  # type: ignore[arg-type]
+    protocol = SimpleNamespace(skip_verification=False)  # with no run, which fails
+    await run_episode(task, protocol, registry, run_dir=tmp_path / "runs")  # type: ignore[arg-type]
     assert checked == [[task]]
 
 

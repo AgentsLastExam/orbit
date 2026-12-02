@@ -337,14 +337,18 @@ async def _run_one(
         for task in tasks:
             harness.validate_os(task.spec.os)
             rounds[str(task.spec.name)] = validation_rounds(
-                task, harness, settings.validation_rounds
+                task,
+                harness,
+                settings.validation_rounds,
+                skip_verification=settings.verification.skip,
             )
             # What its Sandboxes plan for: every round, or the next where they are unlimited.
             planned = rounds[str(task.spec.name)]
             task.validations = 1 if planned == "unlimited" else planned
         oracle = settings.agent.name == "oracle"
         agent_env = _resolve_variables(tasks, settings, oracle=oracle, agent=not oracle)
-        await preflight_judges(_verify_dirs(tasks), settings.verification)
+        if not settings.verification.skip:
+            await preflight_judges(_verify_dirs(tasks), settings.verification)
         continued = (
             _continued(continue_from, tasks, settings) if continue_from is not None else None
         )
@@ -1005,7 +1009,10 @@ def _continued(episode_dir: Path, tasks: list[ManifestTask], settings: RunConfig
             f"episode {result.episode_id} kept its solver as a failed verifier stage left it, "
             "for debugging; no Run continues from it"
         )
-    snapshot = tasks[0].spec.verify.environment_mode is VerificationMode.SNAPSHOT
+    snapshot = (
+        tasks[0].spec.verify.environment_mode is VerificationMode.SNAPSHOT
+        and not settings.verification.skip
+    )
     if retained.outcome == "retained" and (snapshot or tasks[0].validations):
         # Its verifier, or its first validation round, would boot from a snapshot of it,
         # whose save stops the kept solver.
@@ -1147,6 +1154,8 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
     """Run every calibration case of every selected Task, and record what each scored."""
     providers = ProviderRegistry(settings)
     try:
+        if settings.verification.skip:
+            raise ConfigError("calibration verifies every case: verification.skip cannot apply")
         resolved = resolve(reference)
         tasks = _load(resolved.task_dir)
         for task in tasks:
@@ -1417,7 +1426,7 @@ async def _services(
                 for key, value in settings.gateway.limits.model_dump().items()
             }
         )
-    elif (judges := await _judge_gateway(settings, host)) is not None:
+    elif not settings.verification.skip and (judges := await _judge_gateway(settings, host)):
         services.gateway, services.gateway_url = judges, judges.base_url
     services.proxy, services.sessions = await _egress_proxy(tasks, services.gateway, host)
     return services
@@ -1443,6 +1452,7 @@ def _protocol(
         validation_rounds=rounds,
         instruction_prefix=settings.agent.instruction_prefix,
         instruction_suffix=settings.agent.instruction_suffix,
+        skip_verification=settings.verification.skip,
     )
 
 
@@ -1533,6 +1543,7 @@ def _recorded(episode: Path) -> EpisodeResult:
             )
             if record.failure is not None
             else None,
+            verification_skipped=record.verification_skipped,
         ),
         run_dir=episode,
         duration_sec=(record.finished_at - record.started_at).total_seconds(),
@@ -1766,8 +1777,14 @@ async def _prepare_images(
     Provider that kept it, which alone holds its Sandbox or snapshot. A retention that cannot
     hold for a Task is refused first.
     """
+    settings = providers.settings
     for task in tasks:
-        check_retention(task.spec, providers.settings.sandbox_retention, validates=task.validates)
+        check_retention(
+            task.spec,
+            settings.sandbox_retention,
+            validates=task.validates,
+            skip_verification=settings.verification.skip,
+        )
     await resolve_image_kinds(tasks)
     _note(
         await providers.select(
@@ -2094,6 +2111,8 @@ def _report(result: EpisodeResult) -> None:
     typer.echo(f"{verdict.status.value}  {result.episode_id}  ({result.duration_sec:.1f}s)")
     if verdict.rewards:
         typer.echo(f"  rewards: {verdict.rewards}")
+    if verdict.verification_skipped:
+        typer.echo("  no rewards: the Run skipped verification")
     if verdict.failure:
         typer.echo(f"  {verdict.failure.error_class}: {verdict.failure.message}")
     typer.echo(f"  run dir: {result.run_dir}")
