@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import json
 import shlex
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import ClassVar
 
 from orbit.core.harness import EffectiveAgentResources, HarnessSession, TrajectoryParseContext
 from orbit.core.sandbox import Identity, Sandbox
 from orbit.core.taskspec import StdioMcpServer
 from orbit.core.trajectory import AtifTrajectory
-from orbit.run.harnesses._agent import agent_env, agent_path
+from orbit.run.harnesses._agent import agent_env, agent_path, agent_python
 from orbit.run.harnesses._install import PlatformPackages
 from orbit.run.harnesses.base import (
     LOG_ROOT,
@@ -26,6 +26,7 @@ from . import trajectory
 from .settings import CodexCliSettings
 
 DEFAULT_CLI_VERSION = "0.146.0"
+_PRUNE_TRACE = Path(__file__).with_name("_prune_trace.py").read_bytes()
 
 
 class CodexCliHarness(CliHarness):
@@ -138,15 +139,26 @@ class CodexCliHarness(CliHarness):
             argv.extend(["resume", native_session_id])
         # `-` reads the prompt from stdin.
         argv.append("-")
+        home = agent_path(session.home)
+        traces = home / trajectory.TRACES
+        # Beside Codex, which cannot be told to leave each model call's whole request out of
+        # its trace, a script empties what the parser never reads (`_prune_trace.py`).
+        pruner = home / ".codex-orbit/orbit-prune-trace.py"
+        stop = shlex.quote(str(home / ".codex-orbit/orbit-prune-trace.stop"))
+        await sandbox.write_file(str(pruner), _PRUNE_TRACE, identity=Identity.AGENT)
+        prune = shlex.join([agent_python(session.os), "-I", str(pruner), str(traces)])
         script = (
             "unset OPENAI_API_KEY OPENAI_BASE_URL CODEX_ACCESS_TOKEN; "
-            f"{shlex.join(argv)} < {shlex.quote(prompt_path)}"
+            f"rm -f {stop}; {prune} {stop} > /dev/null & pruning=$!; "
+            f"{shlex.join(argv)} < {shlex.quote(prompt_path)}; status=$?; "
+            # `true`, not `:`: a special built-in's failed redirection would end the shell.
+            f"true > {stop} || kill $pruning; wait $pruning; exit $status"
         )
         env = {
             **await agent_env(sandbox, session.home),
-            "CODEX_HOME": str(agent_path(session.home) / ".codex-orbit"),
+            "CODEX_HOME": str(home / ".codex-orbit"),
             # The rollout keeps no record of a code-mode script's shell commands; this does.
-            "CODEX_ROLLOUT_TRACE_ROOT": str(agent_path(session.home) / trajectory.TRACES),
+            "CODEX_ROLLOUT_TRACE_ROOT": str(traces),
             "NO_COLOR": "1",
             "ORBIT_GATEWAY_TOKEN": session.token,
         }
