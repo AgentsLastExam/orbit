@@ -24,5 +24,3 @@ with agy's message, as it does with the API's own error.
 - agy inlines only a small MCP image. A larger one, such as a full desktop screenshot,
   is saved to a file whose path the model receives, and reaches the model only when it
   opens that file with `read_file`.
-- agy asks `gemini-3.1-flash-lite-preview` to title a conversation; the Gateway answers
-  with the run's model, and the call makes no step.

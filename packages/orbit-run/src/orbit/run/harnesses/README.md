@@ -21,7 +21,7 @@ Policy Harnesses run an agent-owned rollout against Orbit's stepwise Sandbox env
 | `forgecode` | ForgeCode v2.14.0 release binaries | `anthropic` | `anthropic`, `openai-chat-completions`, `openai-responses` | no |
 | `openhands-cli` | OpenHands CLI 1.16.0 release binaries | `anthropic` | `anthropic`, `openai-chat-completions`, `openai-responses` | no |
 | `hermes` | Hermes Agent v0.22.5, installer at commit `bf0203a7` | `openai` | `openai-chat-completions`, `anthropic`, `openai-responses` | no |
-| `antigravity-cli` | Antigravity CLI 1.4.7 release binaries | `gemini` | `gemini` | no |
+| `antigravity-cli` | Antigravity CLI 1.5.22 release binaries | `gemini` | `gemini` | no |
 | `opencode` | `@opencode/cli@2.3.2` | `openai` | `openai-chat-completions`, `anthropic`, `openai-responses`, `gemini` | no |
 | `computer-use` | none (Policy Harness) | `anthropic` (the default) | `anthropic` | no |
 | `oracle`, `nop` | none (built in) | none | none | no |

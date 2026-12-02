@@ -26,45 +26,48 @@ from orbit.run.tools import CUA_DESKTOP_NAME, stage_cua_desktop
 from . import trajectory
 from .settings import AntigravityCliSettings
 
-DEFAULT_CLI_VERSION = "1.4.7"
+DEFAULT_CLI_VERSION = "1.5.22"
 _RELEASE = (
-    "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.7-5900205422411776"
+    "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608"
 )
-#: Google's 1.4.7 builds, from its updater manifests (`/manifests/<os>_<arch>.json`), which
+#: Google's 1.5.22 builds, from its updater manifests (`/manifests/<os>_<arch>.json`), which
 #: name only the latest build. Linux and macOS ship a tar.gz holding the one executable.
 RELEASE_ASSETS = {
     (OperatingSystem.LINUX, "x86_64"): ReleaseAsset(
         f"{_RELEASE}/linux-x64/cli_linux_x64.tar.gz",
-        "67fd4e70be739b1f8b18f90b511da8cd2a7aef24e888e5837402e025bf7fdbfc",
+        "20bb40340b92eaa59adac40b4b7afa02da0d10eed87faeac46d89bea009c648b",
         member="antigravity",
-        member_sha256="40349135371a8ed1f1af1e9f8b741de99174ae9fce6380b96c2d1f543480af7a",
+        member_sha256="315ce537334df8812d7936b417e2e1adb6327fd4671b1826227b954b8163fb7f",
     ),
     (OperatingSystem.LINUX, "aarch64"): ReleaseAsset(
         f"{_RELEASE}/linux-arm/cli_linux_arm64.tar.gz",
-        "b273c791b7647f680598fa1dbdf9c8086bdc42374b2276fa70e900bf8120e1d5",
+        "e30a9c3967d83cbd133db82270f2f594cecf2d69b015d233687c0b9554478df1",
         member="antigravity",
-        member_sha256="484f6bacb0828a4d6c2768ce94d02a3cc347e72e67572d6b97ab0ff9025474fb",
+        member_sha256="7168f58a1793e4aa793206aef3b5b250b4d0db22f145a631235f71953d4723bf",
     ),
     (OperatingSystem.WINDOWS, "x86_64"): ReleaseAsset(
         f"{_RELEASE}/windows-x64/cli_windows_x64.exe",
-        "22588b6d5a6f6d2d66091c73dfb9255edc7bdafe9aff9dd20d958ce116496695",
+        "8e631bf61272f62311feae6e02bb4981e086b1186a460d05c9e11959090a5fe3",
     ),
     (OperatingSystem.WINDOWS, "aarch64"): ReleaseAsset(
         f"{_RELEASE}/windows-arm/cli_windows_arm64.exe",
-        "eafcb0ccd9afd60c78983dc7d64d859635bb065bce1bb05817b0422f334d1b1e",
+        "658f4ef4d9030f3f81ebb981f9ee3dfab57216e617eb2413981f702a94363304",
     ),
     (OperatingSystem.MACOS, "aarch64"): ReleaseAsset(
         f"{_RELEASE}/darwin-arm/cli_mac_arm64.tar.gz",
-        "9fed7bfe90cb158ac00b5b2da64dd54af732f7c062259e68ebd060b827fd0d88",
+        "41c133a87705e7ac33c5cb79f180c57ab1749468874fc11d1517f4e2b5f7e3ef",
         member="antigravity",
-        member_sha256="b7a13e53c9f49921692676ef8edc2e60ceb67064c00bc732d9a364ec3ad75b32",
+        member_sha256="3c7890dbe3ecd9311ff89a0b68d82acc3438d4cdd1990e5c178b412e5ed0f90d",
     ),
 }
 
-#: The catalog agy 1.4.7 offers in API-key mode (`agy models`), by the Gemini API model each
+#: The catalog agy 1.5.22 offers in API-key mode (`agy models`), by the Gemini API model each
 #: entry requests. An entry sets the request parameters agy sends, such as its thinking
 #: configuration and output limit; agy's prompts and tools are the same for every model.
 CATALOG = {
+    "gemini-4-neon": "gemini-4-neon",
+    "gemini-4-carbon": "gemini-4-carbon",
+    "gemini-4-hydrogen": "gemini-4-hydrogen",
     "gemini-4-argon": "gemini-4-argon",
     "gemini-3.8-flash": "gemini-3.8-flash",
     "gemini-3.7-flash": "gemini-3.7-flash",

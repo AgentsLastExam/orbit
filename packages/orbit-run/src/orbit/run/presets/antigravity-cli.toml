@@ -1,7 +1,7 @@
 [agent]
 name = "antigravity-cli"
 model = "gemini-3.8-flash"
-version = "1.4.7"
+version = "1.5.22"
 skills = []
 mcp_servers = []
 

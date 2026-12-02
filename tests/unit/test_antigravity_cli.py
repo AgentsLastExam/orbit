@@ -56,9 +56,9 @@ def test_settings_are_strict(settings: dict[str, object]) -> None:
 
 
 def test_only_the_pinned_build_is_accepted() -> None:
-    assert AntigravityCliHarness(cli_version="1.4.7").version() == "1.4.7"
-    with pytest.raises(ConfigError, match=r"1\.4\.7 only"):
-        AntigravityCliHarness(cli_version="1.4.6")
+    assert AntigravityCliHarness(cli_version="1.5.22").version() == "1.5.22"
+    with pytest.raises(ConfigError, match=r"1\.5\.22 only"):
+        AntigravityCliHarness(cli_version="1.4.7")
 
 
 def test_release_table_pins_every_official_build() -> None:
@@ -400,7 +400,7 @@ def _logs(
         instruction="unused: the invocation record names the prompt",
         logs_dir=logs,
         model=MODEL,
-        agent_version="1.4.7",
+        agent_version="1.5.22",
         blobs=BlobStore(tmp_path / "blobs"),
     )
 
