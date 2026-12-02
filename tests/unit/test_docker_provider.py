@@ -1415,6 +1415,17 @@ def test_gvisor_is_registered_as_its_readme_shows() -> None:
     }
 
 
+def test_a_ci_runners_installer_registers_gvisor_as_its_readme_shows() -> None:
+    """The root-owned installer a self-hosted runner runs holds the same arguments."""
+    script = Path(orbit.run.__file__).parents[5] / "images/runtimes/gvisor/install-published.sh"
+    text = script.read_text()
+    held = json.loads(re.search(r"common='(\[.*?\])'", text, re.DOTALL)[1])  # type: ignore[index]
+    assert tuple(held) == gvisor.ARGUMENTS[gvisor.RUNTIME]
+    for name, flag in ((gvisor.NET_RAW, "--net-raw"), (gvisor.NESTED, "--TESTONLY-nftables")):
+        assert f'"{name}": {{path: $runsc, runtimeArgs: ($common + ["{flag}"])}}' in text
+        assert gvisor.ARGUMENTS[name] == (*held, flag)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("runtime", "watched"),

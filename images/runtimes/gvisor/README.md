@@ -195,6 +195,13 @@ systemd cgroup driver and a user manager that delegates the `memory`, `cpu` and 
 controllers; `runsc` reaches the manager over the session bus at
 `$DBUS_SESSION_BUS_ADDRESS`, else `$XDG_RUNTIME_DIR/bus`, else `/run/user/<uid>/bus`.
 
+A self-hosted CI runner, whose account may not run a script of the job's checkout, which
+any job could change, as root, runs a root-owned copy of
+[`install-published.sh`](install-published.sh) with `sudo` instead: it takes only a version
+and a build id, installs only that build's published image, holds the runtime arguments
+itself, and backs up `daemon.json` before changing it. Its header shows how it is
+installed; a change to the arguments needs that copy updated too.
+
 ## ptq
 
 `ptq` is the server of a rootless Sandbox's disk: libfuse 3.18.3's `passthrough_hp` with
