@@ -384,6 +384,7 @@ The `env` tables set environment variables for the Task's commands, and a Run's
 | `[solution].env` | the oracle |
 | `[[environment.mcp_servers]].headers` | the agent's MCP client |
 | the Run's `[agent.env]` | every command of the agent's turns |
+| the `headers` of the Run's MCP servers | the agent's MCP client |
 
 A verifier of its own without `[verifier.environment]` receives `[environment].env`, as it
 takes `[environment]` whole. `[verifier].env` and `[solution].env` win over the table
@@ -542,7 +543,10 @@ fails before any Sandbox exists rather than arriving changed.
 
 An operator can add Skills and MCP servers for a Run without rebuilding the image. They
 replace a Task's of the same name, and the RunLock records what the Run used
-([Security](security.md#8-agent-resources-are-declared-not-discovered)).
+([Security](security.md#8-agent-resources-are-declared-not-discovered)). A Run's remote
+server takes `headers` under the same rules, resolved with its `[agent.env]`, so a token it
+needs lives in the `.env`, not in the server's file; the RunLock names each header and where
+its value came from, never the value.
 
 ## tests/
 

@@ -65,7 +65,7 @@ from orbit.core.taskspec import CalibrationCase, Expectation, VerificationMode
 from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import FailureInfo as VerdictFailure
 from orbit.core.verdict import Status, Verdict
-from orbit.run.agent_resources import resolve_agent_resources
+from orbit.run.agent_resources import declared_mcp_headers, resolve_agent_resources
 from orbit.run.assets import observe_task_assets
 from orbit.run.episode import (
     EpisodeResult,
@@ -346,7 +346,9 @@ async def _run_one(
             planned = rounds[str(task.spec.name)]
             task.validations = 1 if planned == "unlimited" else planned
         oracle = settings.agent.name == "oracle"
-        agent_env = _resolve_variables(tasks, settings, oracle=oracle, agent=not oracle)
+        agent_env, agent_mcp_headers = _resolve_variables(
+            tasks, settings, oracle=oracle, agent=not oracle
+        ) or (None, ())
         if not settings.verification.skip:
             await preflight_judges(_verify_dirs(tasks), settings.verification)
         continued = (
@@ -502,7 +504,8 @@ async def _run_one(
                 task_source=resolved.source,
                 network=task.spec.network,
                 operating_system=task.spec.os,
-                mcp_headers=task.variables.values.mcp_headers if task.variables else None,
+                task_mcp_headers=task.variables.values.mcp_headers if task.variables else None,
+                agent_mcp_headers=task.variables.agent_mcp_headers if task.variables else None,
             )
             harness.validate_resources(agent_resources)
             inputs = ProvenanceInputs(
@@ -517,6 +520,7 @@ async def _run_one(
                         cli_version=harness.version(),
                     ),
                     agent_env=agent_env,
+                    agent_mcp_headers=agent_mcp_headers,
                 ),
                 gateway=gateway_provenance(settings),
                 config_hash=settings.config_hash,
@@ -597,8 +601,9 @@ async def _reverify(
         providers = ProviderRegistry(settings)
         by_name = {str(task.spec.name): task for task in tasks}
         sources = _retained_source_episodes(source_run)
-        # A kept solver can hold what its agent received, so the Run's [agent.env] is
-        # resolved for its credentials to be redacted; no command here receives it.
+        # A kept solver can hold what its agent received, so the Run's [agent.env] and MCP
+        # headers are resolved for their credentials to be redacted; no command here
+        # receives them.
         _resolve_variables(tasks, settings, oracle=False, agent=True)
         await preflight_judges(_verify_dirs(tasks), settings.verification)
         matched = []
@@ -1598,7 +1603,8 @@ async def episode_job(directory: Path) -> int:
             task_source=source,
             network=task.spec.network,
             operating_system=task.spec.os,
-            mcp_headers=task.variables.values.mcp_headers if task.variables else None,
+            task_mcp_headers=task.variables.values.mcp_headers if task.variables else None,
+            agent_mcp_headers=task.variables.agent_mcp_headers if task.variables else None,
         )
         inputs = ProvenanceInputs(
             source=source,
@@ -1728,15 +1734,16 @@ async def _egress_proxy(
 
 def _resolve_variables(
     tasks: list[ManifestTask], settings: RunConfig, *, oracle: bool, agent: bool = False
-) -> tuple[AgentVariableProvenance, ...] | None:
-    """Every Task's variables, and with ``agent`` the Run's ``[agent.env]``, before any image,
-    Sandbox or model call; see ``secrets``. Return where each ``[agent.env]`` value came
-    from, or ``None`` without ``agent``."""
+) -> tuple[tuple[AgentVariableProvenance, ...], tuple[AgentVariableProvenance, ...]] | None:
+    """Every Task's variables, and with ``agent`` the Run's ``[agent.env]`` and its MCP
+    servers' headers, before any image, Sandbox or model call; see ``secrets``. Return where
+    each ``[agent.env]`` value and each header came from, or ``None`` without ``agent``."""
     resolved = resolve_task_variables(
         tasks,
         oracle=oracle,
         protected=host_credentials(_protected(settings)),
         agent=settings.agent.env if agent else None,
+        agent_mcp_headers=declared_mcp_headers(settings.agent.mcp_servers) if agent else None,
     )
     return resolved if agent else None
 

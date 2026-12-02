@@ -26,7 +26,7 @@ from orbit.core.taskspec import (
     ToolProvision,
 )
 
-__all__ = ["resolve_agent_resources"]
+__all__ = ["declared_mcp_headers", "resolve_agent_resources"]
 
 
 def resolve_agent_resources(
@@ -37,13 +37,15 @@ def resolve_agent_resources(
     task_source: TaskSource,
     network: NetworkPolicy | None = None,
     operating_system: OperatingSystem = OperatingSystem.LINUX,
-    mcp_headers: Mapping[str, dict[str, str]] | None = None,
+    task_mcp_headers: Mapping[str, Mapping[str, str]] | None = None,
+    agent_mcp_headers: Mapping[str, Mapping[str, str]] | None = None,
 ) -> EffectiveAgentResources:
     """Resolve all declarations before a provider or sandbox is created.
 
     A Task's Skills and MCP servers are in its image, so only their declarations are here.
     What an operator adds comes from the Host, and an operator's server replaces a Task's of
-    the same name, as in Harbor.
+    the same name, as in Harbor. ``task_mcp_headers`` and ``agent_mcp_headers`` are the
+    Task's and the operator's servers' headers, by server, as their variables resolved.
     """
     policy = network or NetworkPolicy()
     skills = _merge_skills(
@@ -51,7 +53,12 @@ def resolve_agent_resources(
     )
     added = _merge_mcp(
         [
-            _resolve_mcp_source(source, network=policy, operating_system=operating_system)
+            _resolve_mcp_source(
+                source,
+                network=policy,
+                operating_system=operating_system,
+                headers=agent_mcp_headers or {},
+            )
             for source in agent_mcp_servers
         ]
     )
@@ -64,7 +71,7 @@ def resolve_agent_resources(
                     server,
                     task_source=task_source,
                     network=policy,
-                    headers=(mcp_headers or {}).get(server.name, {}),
+                    headers=(task_mcp_headers or {}).get(server.name, {}),
                 )
                 for server in task.mcp_servers
                 if server.name not in names
@@ -213,11 +220,51 @@ def _resolve_task_server(
     )
 
 
+def declared_mcp_headers(sources: tuple[McpSource, ...]) -> dict[str, dict[str, str]]:
+    """The headers the operator's remote MCP servers declare, by server, unresolved: what
+    the Run's variables resolve along with its ``[agent.env]``."""
+    declared: dict[str, dict[str, str]] = {}
+    for source in sources:
+        if source.path is None:
+            continue
+        server = _descriptor(source)
+        if not isinstance(server, RemoteMcpServer) or not server.headers:
+            continue
+        if declared.setdefault(server.name, dict(server.headers)) != server.headers:
+            raise AgentResourceConflictError(
+                f"MCP server {server.name!r} is declared with different headers"
+            )
+    return declared
+
+
+def _descriptor(source: McpSource) -> McpServer:
+    """The server a descriptor file declares."""
+    assert source.path is not None
+    declared = source.declared or source.path
+    path = Path(source.path).resolve()
+    if not path.is_file():
+        raise AgentResourceError(f"MCP descriptor is not a file: {declared}")
+    try:
+        with path.open("rb") as handle:
+            raw = tomllib.load(handle)
+        return TypeAdapter(McpServer).validate_python(raw)
+    except tomllib.TOMLDecodeError as exc:
+        raise AgentResourceError(f"invalid MCP descriptor {declared!r}: {exc}") from exc
+    except ValidationError as exc:
+        # Pydantic's own message repeats each input, which may be a credential.
+        problems = "; ".join(
+            f"{'.'.join(map(str, item['loc']))}: {str(item['msg']).removeprefix('Value error, ')}"
+            for item in exc.errors()
+        )
+        raise AgentResourceError(f"invalid MCP descriptor {declared!r}: {problems}") from None
+
+
 def _resolve_mcp_source(
     source: McpSource,
     *,
     network: NetworkPolicy,
     operating_system: OperatingSystem,
+    headers: Mapping[str, Mapping[str, str]],
 ) -> ResolvedMcpServer:
     origin = source.origin or "run"
     declared = source.declared or source.path or source.builtin or ""
@@ -236,22 +283,18 @@ def _resolve_mcp_source(
             }
         )
 
-    assert source.path is not None
-    path = Path(source.path).resolve()
-    if not path.is_file():
-        raise AgentResourceError(f"MCP descriptor is not a file: {declared}")
-
-    try:
-        with path.open("rb") as handle:
-            raw = tomllib.load(handle)
-        server = TypeAdapter(McpServer).validate_python(raw)
-    except (tomllib.TOMLDecodeError, ValidationError) as exc:
-        raise AgentResourceError(f"invalid MCP descriptor {declared!r}: {exc}") from exc
+    server = _descriptor(source)
     _check_network(server, network)
 
     staged_files = None
     if isinstance(server, StdioMcpServer):
-        staged_files = path.parent
+        staged_files = Path(str(source.path)).resolve().parent
+    sent: dict[str, str] = {}
+    if isinstance(server, RemoteMcpServer):
+        sent = dict(headers.get(server.name, {}))
+        if sent.keys() != server.headers.keys():
+            # Written without them, the server would refuse the agent with no word of why.
+            raise AgentResourceError(f"MCP server {server.name!r}: its headers were not resolved")
 
     files_digest = _directory_digest(staged_files, staged_files)[0] if staged_files else None
     return ResolvedMcpServer(
@@ -268,6 +311,7 @@ def _resolve_mcp_source(
             else _operator_resource_reason(origin)
         ),
         staged_files=staged_files,
+        headers=sent,
     )
 
 

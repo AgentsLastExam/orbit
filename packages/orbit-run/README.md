@@ -47,9 +47,13 @@ setting without a dedicated flag. `sandbox.providers` lists the Providers that s
 Sandboxes ([Choose Providers](../../docs/guides/development.md#choose-providers)).
 `agent.instruction_prefix` and `agent.instruction_suffix` put the Run's text around every
 Task's instruction in the agent's first prompt
-([Episode protocol](../../docs/specs/episode-protocol.md#agent-or-oracle)), and
+([Episode protocol](../../docs/specs/episode-protocol.md#agent-or-oracle)),
 `[agent.env]` sets variables for every Task's agent
-([Variables](../../docs/specs/task-authoring.md#variables)). Model
+([Variables](../../docs/specs/task-authoring.md#variables)), and `agent.mcp_servers` adds
+MCP servers, each `{ builtin = "cua-desktop" }` or `{ path = "server.toml" }`, a file
+declaring one server's `name`, its `transport` (`stdio`, `streamable-http` or `sse`), and
+its `command`, `args`, `cwd` and `environment` or its `url` and `headers`
+([Skills and MCP servers](../../docs/specs/task-authoring.md#skills-and-mcp-servers)). Model
 provider API keys belong in the checkout's gitignored `.env` under the `ORBIT_` names in
 [`../../.env.example`](../../.env.example); subscription setup is documented in
 [`../../docs/guides/subscription-auth.md`](../../docs/guides/subscription-auth.md).

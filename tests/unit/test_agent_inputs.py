@@ -17,6 +17,7 @@ from tests.support import (
     RoundsProvider,
     TurnsHarness,
     Verifiers,
+    edit_task_config,
     provider_registry,
     rounds_task,
     write_task,
@@ -24,13 +25,15 @@ from tests.support import (
 from tests.unit.test_episode_retries import write_result
 from tests.unit.test_runtime_contracts import DIGEST, make_lock
 
-from orbit.core.config import RunConfig, load_run_config
+from orbit.core.config import LoggingPolicy, RunConfig, load_run_config
 from orbit.core.errors import ConfigError
-from orbit.core.harness import AgentRun, HarnessSession
+from orbit.core.harness import AgentRun, EffectiveAgentResources, HarnessSession
 from orbit.core.lock import AgentVariableProvenance, RunLock
 from orbit.core.sandbox import ExecResult, PreparedTaskImage
+from orbit.core.taskspec import McpSource, NetworkMode, NetworkPolicy
 from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import Status
+from orbit.run.agent_resources import declared_mcp_headers, resolve_agent_resources
 from orbit.run.episode import run_episode
 from orbit.run.harnesses.builtin import NopHarness, OracleHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
@@ -240,7 +243,8 @@ def test_agent_env_resolves_once_for_every_task_from_the_env_file(
     tasks = [
         _plain_task(tmp_path / name, {}, f"agentslastexam/{name}") for name in ("first", "second")
     ]
-    sources = resolve_task_variables(tasks, oracle=False, protected={}, agent=agent)
+    sources, headers = resolve_task_variables(tasks, oracle=False, protected={}, agent=agent)
+    assert headers == ()
     assert [(item.name, item.source) for item in sources] == [
         ("WANDB_API_KEY", "env_file"),
         ("WANDB_ENTITY", "env_file"),
@@ -317,6 +321,168 @@ def test_a_name_a_task_also_sets_fails_naming_both(
         "agentslastexam/demo: [agent.env] WANDB_API_KEY is also set by [verifier].env",
         "agentslastexam/demo: [agent.env] ANSWER is also set by [solution].env",
     ]
+
+
+# --- the Run's MCP headers ---
+
+TOKEN = "mcp-0123456789abcdef"
+CATALOG = """\
+name = "catalog"
+transport = "streamable-http"
+url = "https://catalog.example.org/mcp"
+headers = { Authorization = "Bearer ${CATALOG_TOKEN}", X-Region = "${REGION:-eu}" }
+"""
+
+
+def _catalog(tmp_path: Path) -> McpSource:
+    path = tmp_path / "mcp" / "catalog.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(CATALOG)
+    return McpSource(path=str(path), origin="run")
+
+
+def test_the_run_s_mcp_headers_resolve_from_the_env_file(
+    tmp_path: Path, env_file: Callable[[str], None]
+) -> None:
+    declared = declared_mcp_headers((_catalog(tmp_path),))
+    assert declared == {
+        "catalog": {"Authorization": "Bearer ${CATALOG_TOKEN}", "X-Region": "${REGION:-eu}"}
+    }
+    env_file(f"CATALOG_TOKEN={TOKEN}\n")
+    task = _plain_task(tmp_path / "task", {}, "agentslastexam/demo")
+    env, headers = resolve_task_variables(
+        [task], oracle=False, protected={}, agent_mcp_headers=declared
+    )
+    assert env == ()
+    assert [(item.name, item.source) for item in headers] == [
+        ("catalog.Authorization", "env_file"),
+        ("catalog.X-Region", "default"),
+    ]
+    assert task.variables is not None
+    assert task.variables.agent_mcp_headers == {
+        "catalog": {"Authorization": f"Bearer {TOKEN}", "X-Region": "eu"}
+    }
+    assert task.variables.secrets == (TOKEN,)
+
+    env_file("")
+    with pytest.raises(ConfigError) as raised:
+        resolve_task_variables([task], oracle=False, protected={}, agent_mcp_headers=declared)
+    assert "the Run: CATALOG_TOKEN (MCP server catalog header Authorization) not set" in str(
+        raised.value
+    )
+
+    env_file("CATALOG_TOKEN=sk-host-model-key\n")
+    with pytest.raises(ConfigError) as raised:
+        resolve_task_variables(
+            [task],
+            oracle=False,
+            protected={"ORBIT_OPENAI_API_KEY": "sk-host-model-key"},
+            agent_mcp_headers=declared,
+        )
+    message = str(raised.value)
+    assert (
+        "the Run: MCP server catalog header Authorization holds the Host credential "
+        "ORBIT_OPENAI_API_KEY" in message
+    )
+    assert "sk-host-model-key" not in message
+    # Written in the server's file, as much as through a variable.
+    with pytest.raises(ConfigError, match="X-Upstream holds the Host credential ORBIT_OPENAI"):
+        resolve_task_variables(
+            [task],
+            oracle=False,
+            protected={"ORBIT_OPENAI_API_KEY": "sk-host-model-key"},
+            agent_mcp_headers={"catalog": {"X-Upstream": "sk-host-model-key"}},
+        )
+
+
+class _Configured(TurnsHarness):
+    """Writes each remote MCP server's headers into a native configuration among its logs,
+    as a CLI writes them into its own, and says what it sent."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sent: list[dict[str, str]] = []
+
+    def validate_resources(self, resources: EffectiveAgentResources) -> None:
+        return None
+
+    async def install_resources(
+        self, sandbox: Any, session: HarnessSession, resources: EffectiveAgentResources
+    ) -> None:
+        native = {server.name: server.headers for server in resources.mcp_servers}
+        self.sent.extend(native.values())
+        await sandbox.write_file("/home/user/.turns/mcp.json", json.dumps(native).encode())
+
+    async def _turn(
+        self, prompt: str, sandbox: Any, session: HarnessSession, timeout_sec: float
+    ) -> AgentRun:
+        run = await super()._turn(prompt, sandbox, session, timeout_sec)
+        sent = self.sent[-1]["Authorization"]
+        *earlier, last = (await sandbox.read_file(TURNS_LOG)).decode().splitlines()
+        event = json.loads(last)
+        event["agent"] += f" sent {sent}"
+        await sandbox.write_file(
+            TURNS_LOG, "".join(f"{line}\n" for line in (*earlier, json.dumps(event))).encode()
+        )
+        return AgentRun(exit_code=0, final_message=event["agent"], continuation=run.continuation)
+
+
+@pytest.mark.asyncio
+async def test_the_run_s_mcp_headers_reach_the_agent_s_client_and_no_record(
+    tmp_path: Path, env_file: Callable[[str], None], verifiers: Verifiers
+) -> None:
+    env_file(f"CATALOG_TOKEN={TOKEN}\n")
+    catalog = _catalog(tmp_path)
+    task = _task(tmp_path, rounds=0)
+    _, headers = resolve_task_variables(
+        [task], oracle=False, protected={}, agent_mcp_headers=declared_mcp_headers((catalog,))
+    )
+    assert task.variables is not None
+    resources = resolve_agent_resources(
+        task=task.spec.tools,
+        agent_mcp_servers=(catalog,),
+        task_source=make_lock().task.source,
+        network=NetworkPolicy(mode=NetworkMode.OPEN),
+        agent_mcp_headers=task.variables.agent_mcp_headers,
+    )
+    harness = _Configured()
+    lock = make_lock()
+    result = await run_episode(
+        task,
+        EpisodeProtocol(harness, validation_rounds=0),
+        provider_registry(RoundsProvider()),
+        run_dir=tmp_path / "runs",
+        agent_resources=resources,
+        logging_policy=LoggingPolicy(native_logs="debug"),
+        provenance=ProvenanceInputs(
+            source=lock.task.source,
+            agent=agent_provenance(
+                harness, "model", resources=resources, agent_env=(), agent_mcp_headers=headers
+            ),
+            gateway=lock.gateway,
+            config_hash=lock.config_hash,
+            framework=lock.framework,
+        ),
+    )
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+
+    # The agent's MCP client was given the value; no record of the episode holds it.
+    assert harness.sent == [{"Authorization": f"Bearer {TOKEN}", "X-Region": "eu"}]
+    holding = [
+        str(path.relative_to(result.run_dir))
+        for path in result.run_dir.rglob("*")
+        if path.is_file() and TOKEN.encode() in path.read_bytes()
+    ]
+    assert holding == []
+    assert "sent Bearer [REDACTED]" in (result.run_dir / "trajectory.json").read_text()
+    native = result.run_dir / "logs" / harness.name / ".turns" / "mcp.json"
+    assert json.loads(native.read_text())["catalog"]["Authorization"] == "Bearer [REDACTED]"
+    # The lock names each header and where its value came from.
+    recorded = RunLock.model_validate_json((result.run_dir / "lock.json").read_text())
+    assert recorded.agent.mcp_headers == (
+        AgentVariableProvenance(name="catalog.Authorization", source="env_file"),
+        AgentVariableProvenance(name="catalog.X-Region", source="default"),
+    )
 
 
 class _Printing(TurnsHarness):
@@ -471,6 +637,40 @@ async def test_orbit_run_gives_the_env_to_an_agent_and_none_to_the_oracle(
 
 
 @pytest.mark.asyncio
+async def test_orbit_run_resolves_the_run_s_mcp_headers_before_anything_runs(
+    tmp_path: Path, env_file: Callable[[str], None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_cli = import_module("orbit.run.cli.tasks")
+    env_file(f"CATALOG_TOKEN={TOKEN}\n")
+    seen: list[tuple[Any, Any, Any]] = []
+
+    async def execute(task: Any, protocol: Any, _providers: Any, **kwargs: Any) -> Any:
+        seen.append((task.variables, kwargs["agent_resources"], kwargs["provenance"].agent))
+        return write_result(kwargs["run_dir"] / kwargs["episode_id"], Status.COMPLETED, 1)
+
+    monkeypatch.setattr(task_cli, "_prepare_images", _prepared)
+    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr(ProviderRegistry, "preflight", AsyncMock())
+    # Nop takes no resources; what it would be given is what this checks.
+    monkeypatch.setattr(NopHarness, "validate_resources", lambda self, resources: None)
+    settings = RunConfig.model_validate(
+        {"agent": {"name": "nop", "mcp_servers": [_catalog(tmp_path).model_dump()]}}
+    )
+    task = scaffold_task(tmp_path / "task")
+    edit_task_config(task, {"agent": {"network_mode": "public"}})
+    assert await task_cli._run_one(str(task), settings, tmp_path / "runs", "run") == 0
+    ((variables, resources, provenance),) = seen
+    (server,) = resources.mcp_servers
+    assert server.headers == {"Authorization": f"Bearer {TOKEN}", "X-Region": "eu"}
+    assert TOKEN in variables.secrets
+    assert [item.name for item in provenance.mcp_headers] == [
+        "catalog.Authorization",
+        "catalog.X-Region",
+    ]
+    assert TOKEN not in provenance.model_dump_json()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("command", "resolved"), [("calibrate", False), ("reverify", True)])
 async def test_calibrate_never_resolves_agent_env_and_reverify_does_to_redact(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, resolved: bool
@@ -478,8 +678,15 @@ async def test_calibrate_never_resolves_agent_env_and_reverify_does_to_redact(
     task_cli = import_module("orbit.run.cli.tasks")
     agents: list[Any] = []
 
-    def resolve(tasks: Any, *, oracle: bool, protected: Any, agent: Any = None) -> Any:
-        agents.append(agent)
+    def resolve(
+        tasks: Any,
+        *,
+        oracle: bool,
+        protected: Any,
+        agent: Any = None,
+        agent_mcp_headers: Any = None,
+    ) -> Any:
+        agents.append((agent, agent_mcp_headers))
         raise ConfigError("resolution observed")
 
     monkeypatch.setattr(task_cli, "resolve_task_variables", resolve)
@@ -492,4 +699,4 @@ async def test_calibrate_never_resolves_agent_env_and_reverify_does_to_redact(
     else:
         code = await task_cli._reverify(task, tmp_path / "source", settings, runs)
     assert code != 0
-    assert agents == [{"WANDB_MODE": "online"} if resolved else None]
+    assert agents == [({"WANDB_MODE": "online"}, {}) if resolved else (None, None)]

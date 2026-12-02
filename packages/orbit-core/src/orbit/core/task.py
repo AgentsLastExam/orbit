@@ -52,8 +52,12 @@ class ResolvedVariables:
     agent: Mapping[str, str] = field(default_factory=dict)
     """The Run's ``[agent.env]``: what each command of the agent's turns receives besides
     ``[environment].env``, and no other command."""
+    agent_mcp_headers: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    """What the Run's MCP servers send, by server: the Harness writes them into the agent's
+    MCP configuration."""
     secrets: tuple[str, ...] = ()
-    """Values every record leaves out: the credentials among them and among ``agent``."""
+    """Values every record leaves out: the credentials among them, among ``agent`` and among
+    ``agent_mcp_headers``."""
     provenance: tuple[TaskVariableProvenance, ...] = ()
 
 
