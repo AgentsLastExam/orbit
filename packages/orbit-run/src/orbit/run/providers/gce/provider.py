@@ -894,8 +894,7 @@ class GceSandbox(TunneledSandbox):
         """Idempotent: teardown also runs on failure paths, sometimes twice, and a teardown
         that was cut short is done again. A snapshot's disk outlives it; the instance and the
         disk of a view, which goes with it, do not. It returns once GCE has begun the
-        deletion, which takes about a minute as the guest shuts down (AGENTS.md) and which a
-        verifier's time would otherwise pay for."""
+        deletion, which takes about a minute as the guest shuts down (AGENTS.md)."""
         if self.state is SandboxState.DESTROYED:
             return
         try:
@@ -903,7 +902,7 @@ class GceSandbox(TunneledSandbox):
             await self._api.delete_instance(self.zone, self.name, wait=False)
             self.state = SandboxState.DESTROYED
         finally:
-            # Its token, whatever ended the teardown: a verifier's limit may cancel it.
+            # Its token, whatever ended the teardown, a cancellation included.
             shutil.rmtree(self._storage, ignore_errors=True)
             self.release_resources()
 
