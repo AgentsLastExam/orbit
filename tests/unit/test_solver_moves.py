@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import shlex
 from collections.abc import Sequence
@@ -97,12 +98,20 @@ class WorkHarness(TurnsHarness):
         self.works = list(works)
         self.done = 0.0
         self.reports = reports
+        #: What each run's Sandbox had left of its deadline as the run began (inf without
+        #: one), which a run's limit is measured against: setting a Sandbox up takes a slow
+        #: runner a while.
+        self.left: list[float] = []
 
     async def _turn(
         self, prompt: str, sandbox: Any, session: HarnessSession, timeout_sec: float
     ) -> AgentRun:
         self.prompts.append(prompt)
         self.timeouts.append(timeout_sec)
+        deadline = sandbox.deadline
+        self.left.append(
+            math.inf if deadline is None else (deadline - datetime.now(UTC)).total_seconds()
+        )
         self.sandboxes.append(sandbox.sandbox_id)
         left = self.works[0] - self.done
         spent = min(timeout_sec, left)
@@ -211,7 +220,8 @@ async def test_a_turn_that_outlasts_its_sandbox_goes_on_in_one_episode(
     ]
     assert sum(item.agent_sec for item in segments) == pytest.approx(1.0, abs=0.15)
     # Each run had what its Sandbox had left, less than the agent's time.
-    assert harness.timeouts == pytest.approx([0.4, 0.4, 0.4], abs=0.05)
+    assert harness.timeouts == pytest.approx(harness.left, abs=0.05)
+    assert all(timeout <= 0.4 for timeout in harness.timeouts)
     # One trajectory, the prompts that resumed it marked where each segment began.
     assert _marked(result, "moved") == [None, 2, 3]
     agent = [item.outcome for item in result.record.phases if item.phase == "agent"]
@@ -402,8 +412,9 @@ async def test_the_last_turn_keeps_its_sandbox_for_a_shared_verifier(
     result = await _run(tmp_path, provider, task, harness, RunTimeouts(verify=0.3))
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    # Each run had its Sandbox's 0.8 s less the 0.3 s kept, so the work took two of them.
-    assert harness.timeouts[0] == pytest.approx(0.5, abs=0.05)
+    # Each run had what its Sandbox had left of 0.8 s less the 0.3 s kept, so the work took
+    # two of them.
+    assert harness.timeouts[0] == pytest.approx(harness.left[0] - 0.3, abs=0.05)
     assert [item.began for item in result.record.segments] == ["provisioned", "moved"]
     tested = [sandbox for stage, sandbox in verifiers.runs if stage == "/opt/orbit/tests"]
     solvers = _solvers(provider)
@@ -433,7 +444,7 @@ async def test_only_a_shared_verifier_keeps_its_sandbox_from_the_agent(
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     kept = 0.3 if mode == "shared" else 0.0
-    assert harness.timeouts == pytest.approx([0.8 - kept] * (rounds + 1), abs=0.05)
+    assert harness.timeouts == pytest.approx([left - kept for left in harness.left], abs=0.05)
 
 
 @pytest.mark.asyncio
@@ -448,7 +459,7 @@ async def test_a_snapshot_verifier_the_sandbox_would_not_last_moves_the_solver_f
     result = await _run(tmp_path, provider, task, harness, RunTimeouts(verify=0.3))
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    assert harness.timeouts[0] == pytest.approx(0.8, abs=0.05)
+    assert harness.timeouts[0] == pytest.approx(harness.left[0], abs=0.05)
     assert [item.began for item in result.record.segments] == ["provisioned"]
     solvers = _solvers(provider)
     assert len(solvers) == 2 and solvers[1].request.duration_sec == 0.3
