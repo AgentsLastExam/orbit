@@ -995,3 +995,33 @@ def test_a_message_is_told_only_to_a_continued_agent(
     continued = CliRunner().invoke(cli.app, ["run", "task", *options])
     assert continued.exit_code == 0, continued.output
     assert given == [(tmp_path, "Now add tests.")]
+
+
+def test_a_message_file_is_read_verbatim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cli = import_module("orbit.run.cli.main")
+    given: list[tuple[object, ...]] = []
+
+    async def run_one(*args: object) -> int:
+        given.append(args[-2:])
+        return 0
+
+    monkeypatch.setattr(cli, "_run_one", run_one)
+    # Longer than any one argument of a command line may be, with its line endings kept.
+    text = "Revise the plan:\r\n" + "é" * 200_000 + "\n"
+    path = tmp_path / "message.txt"
+    path.write_bytes(text.encode())
+    options = ["--continue-from", str(tmp_path), "--message-file", str(path)]
+    continued = CliRunner().invoke(cli.app, ["run", "task", *options])
+    assert continued.exit_code == 0, continued.output
+    assert given == [(tmp_path, text)]
+
+    both = CliRunner().invoke(cli.app, ["run", "task", *options, "--message", "Now add tests."])
+    assert both.exit_code == 2 and "not with --message-file" in both.output
+    alone = CliRunner().invoke(cli.app, ["run", "task", "--message-file", str(path)])
+    assert alone.exit_code == 2 and "needs --continue-from" in alone.output
+    path.write_bytes(b"\xff\xfe")
+    undecodable = CliRunner().invoke(cli.app, ["run", "task", *options])
+    assert undecodable.exit_code == 2 and "utf-8" in undecodable.output
+    missing = [*options[:2], "--message-file", str(tmp_path / "absent.txt")]
+    assert CliRunner().invoke(cli.app, ["run", "task", *missing]).exit_code == 2
+    assert len(given) == 1

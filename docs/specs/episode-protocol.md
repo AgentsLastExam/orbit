@@ -329,6 +329,8 @@ from the state verification left.
 `--message TEXT` tells the agent `TEXT` in place of the Task's instruction, so a follow-up
 turn needs no Task of its own; `resumed_from` records it, and the Task's verification,
 `instruction.md` included, stays as it is, since the message is the Run's, not the Task's.
+`--message-file PATH` gives a file's text instead, since a command line holds no argument
+over 128 KiB and other accounts on the machine may read it.
 
 A kept solver is adopted, so this episode's retention decides its fate; a snapshot is left
 as it was, so it can be continued any number of times, concurrently. Setup runs again, the
