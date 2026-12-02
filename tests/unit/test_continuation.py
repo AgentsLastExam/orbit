@@ -742,6 +742,9 @@ def test_a_kept_solver_is_not_continued_under_snapshot_verification(tmp_path: Pa
     (task,) = load_tasks(task.folder.root)
     with pytest.raises(TaskDefinitionError, match="continue from a snapshot of it instead"):
         _continued(episode, [task], RunConfig())
+    # A Run that skips verification saves nothing, so it continues the kept solver.
+    skipping = RunConfig.model_validate({"verification": {"skip": True}})
+    assert _continued(episode, [task], skipping).retained == kept
     snapshot = kept.model_copy(
         update={
             "requested": "snapshot",

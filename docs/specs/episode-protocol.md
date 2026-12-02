@@ -170,6 +170,16 @@ agent's, which is why such a solver is created able to apply both
 configuration, empties the verifier directory, and runs the OS entry; the entry, its Python
 and its [result](verification.md#result) are in [Task authoring](task-authoring.md#tests).
 
+A Run with nothing to check, such as one that collects trajectories or a continuation's
+intermediate turns, sets `verification.skip` (`orbit run --skip-verification`). Its agent
+receives no validation rounds; once the agent's evidence is captured, no verifier runs and
+nothing is saved for one, so the solver is kept, saved or destroyed only as its retention
+asks. Its results have no rewards and record `verification_skipped`, since a reward no
+verifier gave would be read as the agent's score, and are not
+[reportable](security.md#7-a-result-carries-what-produced-it). Its solver is selected
+and requested as a verifying Run's, so one it kept as the Task's verification needs can be
+[reverified](#reverification), or continued by a verifying Run, later.
+
 ### Teardown and retention
 
 `sandbox_retention.solver` and `.verifier` default to `destroy`. `keep` leaves the Sandbox

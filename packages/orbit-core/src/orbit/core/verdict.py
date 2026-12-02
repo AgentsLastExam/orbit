@@ -20,7 +20,8 @@ class Status(StrEnum):
     """How an episode ended. Exactly one applies, and all of them are terminal."""
 
     COMPLETED = "completed"
-    """The agent finished and verification produced a score."""
+    """The agent finished and verification produced a score, or its Run skipped
+    verification."""
 
     AGENT_ERROR = "agent_error"
     """The agent failed in a way attributable to the agent."""
@@ -55,7 +56,7 @@ class Status(StrEnum):
 #: zero is a score, and a limit, a Sandbox lost to memory or to a disk it filled, or a
 #: refusal ends the agent's work, so retrying would grant a fresh limit, fresh memory or
 #: fresh storage. One of them without rewards, its Sandbox gone before verification, scores
-#: zero.
+#: zero, unless its Run skipped verification.
 FINAL_STATUSES = frozenset(
     {
         Status.COMPLETED,
@@ -99,6 +100,10 @@ class Verdict(BaseModel):
         description="Diagnostics (durations, turn counts). Never part of the score.",
     )
     failure: FailureInfo | None = None
+    verification_skipped: bool = Field(
+        default=False,
+        description="Its Run skipped verification, so it has no rewards whatever its status",
+    )
 
     @classmethod
     def completed(cls, rewards: Rewards, *, metrics: dict[str, float] | None = None) -> Verdict:
@@ -110,6 +115,11 @@ class Verdict(BaseModel):
         )
 
     @classmethod
+    def unverified(cls, *, metrics: dict[str, float] | None = None) -> Verdict:
+        """Build the verdict of an agent that finished in a Run that skipped verification."""
+        return cls(status=Status.COMPLETED, metrics=metrics or {}, verification_skipped=True)
+
+    @classmethod
     def failed(
         cls,
         status: Status,
@@ -119,6 +129,7 @@ class Verdict(BaseModel):
         metrics: dict[str, float] | None = None,
         message: str | None = None,
         rewards: Rewards | None = None,
+        verification_skipped: bool = False,
     ) -> Verdict:
         """Build a verdict from a raised error; ``message`` replaces its text, redacted."""
         if status is Status.COMPLETED:
@@ -132,6 +143,7 @@ class Verdict(BaseModel):
                 message=str(error) if message is None else message,
                 phase=phase,
             ),
+            verification_skipped=verification_skipped,
         )
 
     # --- validation ---
@@ -146,8 +158,10 @@ class Verdict(BaseModel):
             if any(not math.isfinite(value) for value in self.rewards.values()):
                 raise ValueError("reward values must be finite")
 
+        if self.verification_skipped and self.rewards is not None:
+            raise ValueError("an episode whose Run skipped verification has no rewards")
         if self.status is Status.COMPLETED:
-            if self.rewards is None:
+            if self.rewards is None and not self.verification_skipped:
                 raise ValueError("a completed episode must carry rewards")
             if self.failure is not None:
                 raise ValueError("a completed episode must not carry failure info")

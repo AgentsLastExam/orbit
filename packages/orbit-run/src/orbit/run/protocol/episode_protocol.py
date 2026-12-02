@@ -716,7 +716,7 @@ def _reward_from_text(content: bytes) -> str:
 class EpisodeProtocol:
     """Linear provision → setup → agent → verify flow; with validation rounds, each turn of
     the agent but the last is followed by a save, ``validation/``, or ``tests/`` for a Task
-    without it, and a new solver."""
+    without it, and a new solver. A Run that skips verification ends after the agent."""
 
     component = "episode-protocol"
     #: The Sandbox and records of a verifier stage held as it failed, whose logs are copied
@@ -736,6 +736,7 @@ class EpisodeProtocol:
         check_validation: bool = False,
         instruction_prefix: str = "",
         instruction_suffix: str = "",
+        skip_verification: bool = False,
     ) -> None:
         self.harness = harness
         self.max_steps = max_steps
@@ -754,6 +755,8 @@ class EpisodeProtocol:
         """The Run's text above the Task's instruction in the first prompt alone."""
         self.instruction_suffix = instruction_suffix
         """The Run's text below it, above what the framework states there."""
+        self.skip_verification = skip_verification
+        """End once the agent's evidence is captured, with no verifier and no rewards."""
 
     @property
     def validations(self) -> int:
@@ -838,6 +841,18 @@ class EpisodeProtocol:
                 if self.agent_enabled:
                     self._segment_begins(ctx, solver, budget, "provisioned")
                     await self._work(task, ctx, solver, logs=logs, budget=budget)
+            if self.skip_verification:
+                # Nothing checks the agent's work: teardown keeps, saves or destroys its solver
+                # as the Run's retention says, and captures what a stopped agent left.
+                self._segment_ends(ctx, solver, budget)
+                if ctx.agent_stop is not None:
+                    raise ctx.agent_stop
+                try:
+                    await self._capture_solver_evidence(ctx, solver.sandbox, logs=logs)
+                except BaseException:
+                    ctx.failure_phase = Phase.AGENT
+                    raise
+                return Verdict.unverified(metrics=ctx.metrics)
             if self.validates and not verifying:
                 await self._validation_rounds(task, ctx, solver, logs=logs, budget=budget)
             scored_trajectory: Path | None = None
@@ -1564,8 +1579,12 @@ class EpisodeProtocol:
         ``tests/`` after it, which runs where the agent's processes still do: its limit, as the
         run may be the last. Every other verifier boots from a snapshot, a validation round's
         included, so the agent works until the deadline and the solver moves first where its
-        verifier would not last (:meth:`_verify_where_it_lasts`)."""
-        if ctx.spec.verify.environment_mode is not VerificationMode.SHARED:
+        verifier would not last (:meth:`_verify_where_it_lasts`). A Run that skips
+        verification leaves nothing."""
+        if (
+            self.skip_verification
+            or ctx.spec.verify.environment_mode is not VerificationMode.SHARED
+        ):
             return 0.0
         return self._verify_timeout(ctx) or 0.0
 
@@ -3557,6 +3576,7 @@ class ReverificationProtocol(EpisodeProtocol):
         # It runs tests/ alone: what the source episode's agent received is its own.
         self.validation_rounds = 0
         self.check_validation = False
+        self.skip_verification = False
 
     async def run(self, task: Task, ctx: EpisodeContext) -> Verdict:
         if isinstance(self.solver, SolverSnapshot):
@@ -3719,15 +3739,19 @@ async def _require_snapshot_episode(
 
 
 def validation_rounds(
-    task: Task, harness: Harness, override: int | Literal["unlimited"] | None
+    task: Task,
+    harness: Harness,
+    override: int | Literal["unlimited"] | None,
+    *,
+    skip_verification: bool = False,
 ) -> int | Literal["unlimited"]:
     """How many validation rounds an agent of ``harness`` receives in an episode of ``task``:
     the Run's ``override``, which may be ``"unlimited"``, else the Task's; none for the oracle
-    and nop, which never loop.
+    and nop, which never loop, nor in a Run that skips verification, since a round verifies.
 
     A count that cannot hold is refused, before anything is prepared.
     """
-    if isinstance(harness, (OracleHarness, NopHarness)):
+    if skip_verification or isinstance(harness, (OracleHarness, NopHarness)):
         return 0
     rounds = task.spec.validation_rounds if override is None else override
     if rounds:

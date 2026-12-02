@@ -297,7 +297,7 @@ async def test_runtime_cleans_sandboxes_for_late_failure_and_cancellation(
     monkeypatch.setattr(runtime, "_write_lock", fail_lock)
     episode = run_episode(
         task,
-        SimpleNamespace(run=protocol_run),  # type: ignore[arg-type]
+        SimpleNamespace(run=protocol_run, skip_verification=False),  # type: ignore[arg-type]
         SimpleNamespace(get=lambda *_: provider),  # type: ignore[arg-type]
         run_dir=tmp_path / "runs",
         episode_id="episode",

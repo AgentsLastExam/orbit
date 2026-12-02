@@ -162,6 +162,13 @@ def run(
             help="What the continued agent is told in place of the Task's instruction",
         ),
     ] = None,
+    skip_verification: Annotated[
+        bool,
+        typer.Option(
+            "--skip-verification",
+            help="End each episode after the agent, with no verifier and no rewards",
+        ),
+    ] = False,
 ) -> None:
     """Run a task and report its verdict.
 
@@ -177,6 +184,8 @@ def run(
         flags.append(f"episode_retries={episode_retries}")
     if no_resume:
         flags.append("resume=false")
+    if skip_verification:
+        flags.append("verification.skip=true")
     if auth:
         flags.append(f"agent.authentication={auth}")
     if base_url:

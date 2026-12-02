@@ -256,9 +256,11 @@ def build_lock(
     warnings: tuple[str, ...] = (),
     seed: int = 0,
     validation_stage: Literal["validation", "tests"] = "validation",
+    verification_skipped: bool = False,
 ) -> RunLock:
     """Bind one episode's result to everything that produced it: with the verifier of
-    validation rounds where it has its own and the episode ``validated``."""
+    validation rounds where it has its own and the episode ``validated``; where its Run
+    skipped verification, no verifier ran."""
     return RunLock(
         task=TaskProvenance(
             name=spec.name,
@@ -293,6 +295,7 @@ def build_lock(
             verifier_resolved_image,
             verifier_allocation,
             prepared_verifier_image,
+            skipped=verification_skipped,
         ),
         validation=(
             _verification(
@@ -317,12 +320,15 @@ def _verification(
     resolved: ResolvedImage | None,
     allocation: ResourceAllocation | None,
     prepared: PreparedTaskImage | None,
+    *,
+    skipped: bool = False,
 ) -> VerificationProvenance:
     """Where a verifier ``placed`` was, and the image and resources of its Sandbox of its
-    own, if it ran one."""
+    own, if it ran one; none ran where its Run ``skipped`` verification."""
     return VerificationProvenance(
         mode=placed.environment_mode,
         network=placed.network,
+        skipped=skipped,
         image=(
             _image_provenance(placed.image or spec.image, resolved, allocation, prepared)
             if resolved is not None and allocation is not None

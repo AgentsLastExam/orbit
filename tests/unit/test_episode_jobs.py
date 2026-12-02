@@ -161,16 +161,20 @@ async def test_each_hand_off_continues_in_a_new_job_from_the_last_continuation(t
     assert all(job.stopped for job in FakeJob.made)
 
 
-async def test_a_job_lost_without_its_outcome_fails_the_attempt(tmp_path, dispatch):
+@pytest.mark.parametrize("skip", [False, True])
+async def test_a_job_lost_without_its_outcome_fails_the_attempt(tmp_path, dispatch, skip):
     dispatcher, size, behaviours = dispatch
     behaviours.append(lambda job: None)
-    spec = _spec(tmp_path)
+    config = RunConfig.model_validate({"verification": {"skip": skip}})
+    spec = _spec(tmp_path).model_copy(update={"config": config.model_dump(mode="json")})
     await dispatcher.attempt(spec, size, "")
     record = ResultRecord.model_validate_json(
         (Path(spec.run_dir) / spec.episode_id / "result.json").read_text()
     )
     assert record.status is Status.ENV_ERROR
     assert "NODE_FAIL" in record.failure.message
+    # A Run that skipped verification says so even of an attempt that left no result.
+    assert record.verification_skipped is skip
     assert FakeJob.made[0].cancelled
 
 
