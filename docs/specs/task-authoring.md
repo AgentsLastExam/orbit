@@ -162,7 +162,7 @@ env = { CATALOG_TOKEN = "${CATALOG_TOKEN}" }  # the oracle only
 
 [[calibration]]                             # Orbit; one per added case or changed default
 name = "missing-summary"                    # lowercase slug: calibration/missing-summary/
-expect = { reward = [0.4, 0.6] }            # reward and other numbers: exact or [lo, hi]
+expect = { reward = [0.4, 0.6] }            # numbers at any depth: exact or [lo, hi]
 # expect_validation = { reward = 1 }        # validation/'s instead; default expect
 ```
 
@@ -682,9 +682,13 @@ nothing and that expects `{ reward = 0 }`.
 `expect` includes `reward`. Each value is a number the result must equal, or `[lo, hi]`, a
 closed interval it must lie in. `reward` is compared with the stored reward, which has two
 decimals ([Result](verification.md#result)), so an exact expected reward has at most two
-decimals and an interval holds at least one two-decimal value. Any other key names a
-top-level number of the Episode's Verification Result, so a measured value takes an
-interval; a missing key, or a value that is not a number, fails the case.
+decimals and an interval holds at least one two-decimal value. Any other key names a number
+of the Episode's Verification Result, so a measured value takes an interval. A table names
+an object of the result, and its keys name that object's numbers and objects in turn:
+`gap_closing.reward = [0.84, 0.88]`, the same as `gap_closing = { reward = [0.84, 0.88] }`,
+checks the `reward` inside `gap_closing`, an ordinary number. A missing path, one through a
+value that is not an object, or a value that is not a number fails the case. No key holds a
+`.`, so that a path is never ambiguous, and no table is empty.
 
 A Task that validates, with `validation/` or with `[agent].validation_rounds` above 0, also
 checks the stage that validates in every case: `orbit calibrate` runs it once on the case's

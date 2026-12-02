@@ -1525,15 +1525,30 @@ def test_a_case_may_expect_other_scores_of_validation(tmp_path: Path) -> None:
     from orbit.core.taskspec import CalibrationCase
 
     case = CalibrationCase.model_validate(
-        {"name": "solution", "expect": {"reward": 1}, "expect_validation": {"reward": [0.5, 1]}}
+        {
+            "name": "solution",
+            "expect": {"reward": 1},
+            "expect_validation": {"reward": [0.5, 1], "split": {"accuracy": [0.9, 1]}},
+        }
     )
-    assert case.validation_expect == {"reward": (0.5, 1.0)}
+    assert case.expectations(validation=True) == {
+        "reward": (0.5, 1.0),
+        "split.accuracy": (0.9, 1.0),
+    }
     assert case.admits("reward", 0.6, validation=True)
+    assert case.admits("split.accuracy", 0.95, validation=True)
     assert not case.admits("reward", 0.6)
-    assert CalibrationCase(name="x", expect={"reward": 0}).validation_expect == {"reward": 0}
-    with pytest.raises(ValidationError, match="must include reward"):
+    assert CalibrationCase(name="x", expect={"reward": 0}).expectations(validation=True) == {
+        "reward": 0
+    }
+    for expect_validation in ({"tflops": 1}, {"split": {"reward": 1}}):
+        with pytest.raises(ValidationError, match="must include reward"):
+            CalibrationCase.model_validate(
+                {"name": "x", "expect": {"reward": 0}, "expect_validation": expect_validation}
+            )
+    with pytest.raises(ValidationError, match=r"expect_validation\.split\n.*empty table"):
         CalibrationCase.model_validate(
-            {"name": "x", "expect": {"reward": 0}, "expect_validation": {"tflops": 1}}
+            {"name": "x", "expect": {"reward": 0}, "expect_validation": {"reward": 0, "split": {}}}
         )
     root = scaffold_task(tmp_path / "task")
     edit_task_config(
@@ -1570,7 +1585,11 @@ async def test_calibrate_checks_validation_of_every_case_against_its_expectation
         root,
         {
             "calibration": [
-                {"name": "solution", "expect": {"reward": 1}, "expect_validation": {"reward": 0.5}},
+                {
+                    "name": "solution",
+                    "expect": {"reward": 1},
+                    "expect_validation": {"reward": 0.5, "split": {"accuracy": [0.9, 1]}},
+                },
                 {"name": "partial", "expect": {"reward": 0.5}},
             ]
         },
@@ -1594,7 +1613,10 @@ async def test_calibrate_checks_validation_of_every_case_against_its_expectation
         directory = kwargs["run_dir"] / kwargs["episode_id"]
         now = datetime.now(UTC)
         reward = validation.get(case, 0.0)
-        atomic_write_json(directory / "validation/1/verification.json", {"reward": reward})
+        atomic_write_json(
+            directory / "validation/1/verification.json",
+            {"reward": reward, "split": {"accuracy": 0.9}},
+        )
         rewards = {"reward": tests.get(case, 0.0)}
         record = ResultRecord(
             episode_id=kwargs["episode_id"],
@@ -1626,10 +1648,10 @@ async def test_calibrate_checks_validation_of_every_case_against_its_expectation
     jsonschema.validate(observation, json.loads(schema.read_text()))
     cases = {case["name"]: case for case in observation["tasks"][0]["cases"]}
     solution, partial = cases["solution"], cases["partial"]
-    # expect_validation replaces expect for validation/ alone.
+    # expect_validation replaces expect for validation/ alone, a nested number by its path.
     assert solution["validation"] == {
-        "expect": {"reward": 0.5},
-        "observed": {"reward": 0.5},
+        "expect": {"reward": 0.5, "split.accuracy": [0.9, 1.0]},
+        "observed": {"reward": 0.5, "split.accuracy": 0.9},
         "failures": [],
         "passed": True,
     }

@@ -121,6 +121,14 @@ def test_a_case_accepts_what_a_stored_reward_and_a_result_can_meet(
         ({"reward": [0.5, 1.2]}, "from 0 through 1"),
         ({"reward": 0.125}, "at most two decimals"),
         ({"reward": [0.401, 0.409]}, "holds no two-decimal value"),
+        ({"reward": {"value": 1}}, "reward is the stored reward"),
+        ({"reward": 0, "gap": {"reward": "high"}}, r"expect\.gap\.reward\n.*expected a number"),
+        ({"reward": 0, "gap": {"steps": [3]}}, r"expect\.gap\.steps\n.*written \[lo, hi\]"),
+        ({"reward": 0, "gap": {}}, r"expect\.gap\n.*an empty table checks no number"),
+        ({"reward": 0, "gap": {"steps": {}}}, r"expect\.gap\.steps\n.*an empty table"),
+        ({"reward": 0, "gap.reward": 1}, "'gap.reward' holds a '.', which would make its path"),
+        ({"reward": 0, "gap": {"a.b": 1}}, r"expect\.gap\n.*'a\.b' holds a '\.'"),
+        ({"reward": 0, "gap": {"": 1}}, "at least 1 character"),
     ],
 )
 def test_a_case_refuses_what_no_stored_reward_or_number_could_meet(
@@ -128,6 +136,49 @@ def test_a_case_refuses_what_no_stored_reward_or_number_could_meet(
 ) -> None:
     with pytest.raises(ValidationError, match=problem):
         _config({"name": "x", "expect": expect})
+
+
+def test_a_table_expects_numbers_of_the_object_of_its_name_at_any_depth() -> None:
+    case = _case(reward=1, gap={"reward": 0.8612, "steps": {"count": [3, 5]}}, ms=4.5)
+    assert case.expectations() == {
+        "reward": 1.0,
+        "gap.reward": 0.8612,
+        "gap.steps.count": (3.0, 5.0),
+        "ms": 4.5,
+    }
+    assert case.admits("gap.steps.count", 4) and case.admits("gap.reward", 0.8612)
+    assert not case.admits("gap.reward", 0.86)
+    # Only the top-level reward is the stored reward: a nested one is an ordinary number.
+    assert _case(reward=0, gap={"reward": 12.345}).admits("gap.reward", 12.345)
+
+
+def _calibration_toml(task: Path, expect: str) -> CalibrationCase:
+    """The case ``solution`` of ``task`` once its ``task.toml`` ends with ``expect``."""
+    path = task / "task.toml"
+    path.write_text(f'{path.read_text()}\n[[calibration]]\nname = "solution"\n{expect}\n')
+    return load_tasks(task)[0].spec.calibration[0]
+
+
+def test_dotted_keys_and_tables_write_the_same_expectation(tmp_path: Path) -> None:
+    forms = [
+        "expect = { reward = 0.95, gap_closing.reward = [0.84, 0.88] }",
+        "expect = { reward = 0.95, gap_closing = { reward = [0.84, 0.88] } }",
+        "[calibration.expect]\nreward = 0.95\ngap_closing.reward = [0.84, 0.88]",
+    ]
+    cases = [
+        _calibration_toml(scaffold_task(tmp_path / str(index)), form)
+        for index, form in enumerate(forms)
+    ]
+    assert cases[0].expect == {"reward": 0.95, "gap_closing": {"reward": (0.84, 0.88)}}
+    assert all(case == cases[0] for case in cases)
+    assert cases[0].expectations() == {"reward": 0.95, "gap_closing.reward": (0.84, 0.88)}
+    # A quoted key holding a '.' could be one name or a path; a load error names the path.
+    task = scaffold_task(tmp_path / "quoted")
+    with pytest.raises(TaskDefinitionError, match=r"calibration\.0\.expect: the name 'gap\.r"):
+        _calibration_toml(task, 'expect = { reward = 1, "gap.reward" = 0.5 }')
+    task = scaffold_task(tmp_path / "text")
+    with pytest.raises(TaskDefinitionError, match=r"calibration\.0\.expect\.gap\.reward: expected"):
+        _calibration_toml(task, 'expect = { reward = 1, gap.reward = "high" }')
 
 
 @pytest.mark.parametrize(
@@ -711,6 +762,64 @@ async def test_a_case_meets_its_expectation_by_the_stored_reward_and_the_results
         "text": ({"reward": 0.5, "label": None}, ["not_a_number"]),
         "boolean": ({"reward": 0.5, "flag": None}, ["not_a_number"]),
     }
+
+
+@pytest.mark.asyncio
+async def test_a_case_checks_a_number_at_its_path_in_the_verification_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    expect = {"reward": 0.5, "gap": {"reward": [0.84, 0.88], "steps": 3}}
+    outcomes = {
+        "nested": {"reward": 0.5, "gap": {"reward": 0.8612, "steps": 3}},
+        "outside": {"reward": 0.5, "gap": {"reward": 0.9, "steps": 3}},
+        "missing": {"reward": 0.5, "gap": {"steps": 3}},
+        "not-an-object": {"reward": 0.5, "gap": 0.86},
+        "text": {"reward": 0.5, "gap": {"reward": "close", "steps": 3}},
+    }
+    code, (observed,), output, _, _ = await _calibrate(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        [{"name": name, "expect": expect} for name in outcomes],
+        outcomes,
+    )
+    assert code == 2
+    cases = _by_name(observed)
+    # Each number is reported by its path, and a nested reward keeps its precision.
+    assert cases["nested"]["expect"] == {"reward": 0.5, "gap.reward": [0.84, 0.88], "gap.steps": 3}
+    assert {
+        name: (
+            cases[name]["observed"],
+            [(notice["code"], notice["message"]) for notice in cases[name]["failures"]],
+        )
+        for name in outcomes
+    } == {
+        "nested": ({"reward": 0.5, "gap.reward": 0.8612, "gap.steps": 3.0}, []),
+        "outside": (
+            {"reward": 0.5, "gap.reward": 0.9, "gap.steps": 3.0},
+            [("unexpected_value", "gap.reward is 0.9, expected [0.84, 0.88]")],
+        ),
+        "missing": (
+            {"reward": 0.5, "gap.reward": None, "gap.steps": 3.0},
+            [("missing_value", "gap.reward in the Verification Result is missing")],
+        ),
+        "not-an-object": (
+            {"reward": 0.5, "gap.reward": None, "gap.steps": None},
+            [
+                (
+                    "missing_value",
+                    f"gap.{name} in the Verification Result is missing: gap is not an object",
+                )
+                for name in ("reward", "steps")
+            ],
+        ),
+        "text": (
+            {"reward": 0.5, "gap.reward": None, "gap.steps": 3.0},
+            [("not_a_number", "gap.reward in the Verification Result is not a number: 'close'")],
+        ),
+    }
+    line = "ok    agentslastexam/demo nested: reward=0.5, gap.reward=0.8612, gap.steps=3.0"
+    assert line in output
 
 
 def test_calibrate_accepts_run_level_judge_config(
