@@ -284,7 +284,7 @@ def test_skipping_verification_skips_the_tasks_and_the_runs_validation_rounds(
     task, harness = _task(tmp_path), TurnsHarness()
     assert validation_rounds(task, harness, None) == 2
     assert validation_rounds(task, harness, None, skip_verification=True) == 0
-    assert validation_rounds(task, harness, "unlimited", skip_verification=True) == 0
+    assert validation_rounds(task, harness, 5, skip_verification=True) == 0
 
 
 def test_the_run_option_skips_verification(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -593,18 +593,19 @@ optionally `verification.json` and [`feedback.md`](verification.md#feedback), an
 and the agent never sees it unless the Task shows it, as below.
 
 `[agent].validation_rounds`, `N`, is how many results of the stage that validates the agent
-receives; run policy may replace it with another number or `"unlimited"`. The agent then
-works in up to `N + 1` turns: each turn but the last ends with that stage scoring the state
-it left and the agent resuming with the result, and `tests/` scores the last turn's state
-once. The agent submits by ending its turn, its program finishing normally; a turn that a
-timeout, a limit or a failure ends is the last and submits nothing, so `tests/` scores the
-last submission or, before any, the state the agent stopped in. `[agent].timeout_sec` covers
-all turns, and nothing between them spends it. Between turns the Sandbox is saved and a new
-one booted from it without setup: its disk survives, but no tmpfs, desktop session or
-process, the agent's or one setup started, so a `tests/` of a Task with rounds relies on no
-process setup started. The framework tells the agent how its rounds work; what its work is
-checked against is the instruction's to say
-([Episode protocol](episode-protocol.md#validation-rounds)).
+receives; run policy may replace it with another number. The agent then works in up to
+`N + 1` turns: each turn but the last ends with that stage scoring the state it left and
+the agent resuming with the result, and `tests/` scores the last turn's state once. The
+agent submits by ending its turn, its program finishing normally; a turn that a timeout, a
+limit or a failure ends is the last and submits nothing, so `tests/` scores the last
+submission or, before any, the state the agent stopped in. `[agent].timeout_sec` covers all
+turns, and nothing between them spends it. Between turns the Sandbox is saved and a new one
+booted from it without setup: its disk survives, but no tmpfs, desktop session or process,
+the agent's or one setup started, so a `tests/` of a Task with rounds relies on no process
+setup started. The framework tells the agent how its rounds work; what its work is checked
+against is the instruction's to say ([Episode
+protocol](episode-protocol.md#validation-rounds)).
+
 
 Rounds run in `[verifier]`'s verifier unless Orbit's `[verifier.validation]` says otherwise,
 since a round often needs less, or other things, than the final score: a shorter limit, a

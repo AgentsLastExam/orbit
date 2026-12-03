@@ -212,12 +212,11 @@ class GatewayAccounting(BaseModel):
 
 
 class AgentTime(BaseModel):
-    """The agent's time: ``total`` across all its turns, ``None`` where unlimited, of which
-    ``used`` is spent."""
+    """The agent's time: ``total`` across all its turns, of which ``used`` is spent."""
 
     model_config = _STRICT
 
-    total: float | None = Field(ge=0)
+    total: float = Field(ge=0)
     used: float = Field(default=0.0, ge=0)
 
 

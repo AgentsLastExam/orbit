@@ -336,18 +336,15 @@ async def _run_one(
     try:
         resolved = resolve(reference)
         tasks = _load(resolved.task_dir)
-        rounds: dict[str, int | Literal["unlimited"]] = {}
         for task in tasks:
             harness.validate_os(task.spec.os)
-            rounds[str(task.spec.name)] = validation_rounds(
+            # Its Sandboxes plan for every round.
+            task.validations = validation_rounds(
                 task,
                 harness,
                 settings.validation_rounds,
                 skip_verification=settings.verification.skip,
             )
-            # What its Sandboxes plan for: every round, or the next where they are unlimited.
-            planned = rounds[str(task.spec.name)]
-            task.validations = 1 if planned == "unlimited" else planned
         oracle = settings.agent.name == "oracle"
         agent_env, agent_mcp_headers = _resolve_variables(
             tasks, settings, oracle=oracle, agent=not oracle
@@ -460,7 +457,7 @@ async def _run_one(
                 gateway=gateway_provenance(settings),
                 config_hash=settings.config_hash,
                 timeouts=settings.timeouts,
-                validation_rounds=rounds[str(task.spec.name)],
+                validation_rounds=task.validations,
             )
             if task.prepared_image is None:
                 raise TaskDefinitionError(f"solver image was not prepared for {task.spec.name}")
@@ -1486,7 +1483,7 @@ def _protocol(
     harness: Harness,
     settings: RunConfig,
     task: ManifestTask,
-    rounds: int | Literal["unlimited"],
+    rounds: int,
     resume: Resume | None,
     case: str | None = None,
 ) -> EpisodeProtocol:
