@@ -40,14 +40,18 @@ from orbit.core.sandbox import (
 )
 from orbit.core.taskspec import NetworkMode, NetworkPolicy, Resources
 from orbit.run.providers.docker import gpu_sharing, gvisor, subnets
-from orbit.run.providers.docker.gpu_sharing import GpuProcess, Holder, Overrun
+from orbit.run.providers.docker.gpu_sharing import (
+    GpuProcess,
+    Holder,
+    Overrun,
+    eligible,
+    parse_host_gpus,
+)
 from orbit.run.providers.docker.provider import (
     DockerProvider,
     DockerSandbox,
-    _eligible_gpus,
     _gpu_holders,
     _gpu_run_args,
-    _parse_host_nvidia_smi,
     _parse_nvidia_smi,
     _Session,
     _verify_docker_gpu,
@@ -70,7 +74,7 @@ def test_nvidia_smi_rows_are_strict_and_normalized() -> None:
 
 
 def test_host_nvidia_smi_rows_are_indexed_with_their_memory() -> None:
-    devices = _parse_host_nvidia_smi(
+    devices = parse_host_gpus(
         f"2, {UUID.upper()}, NVIDIA RTX 6000, 00000000:65:00.0, 570.1, 81559, 470, 52665\n"
         f"3, {OTHER}, NVIDIA RTX 6000, 00000000:66:00.0, 570.1, [N/A], [N/A], [N/A]\n"
     )
@@ -80,26 +84,26 @@ def test_host_nvidia_smi_rows_are_indexed_with_their_memory() -> None:
     assert (devices[3].memory_total_mb, devices[3].memory_free_mb) == (None, None)
     assert devices[3].memory_reserved_mb is None
     with pytest.raises(ProviderCapabilityError, match="nvidia-smi"):
-        _parse_host_nvidia_smi(f"2, {UUID}, NVIDIA RTX 6000, 00000000:65:00.0, 570.1\n")
+        parse_host_gpus(f"2, {UUID}, NVIDIA RTX 6000, 00000000:65:00.0, 570.1\n")
 
 
 def test_only_configured_gpus_of_a_model_the_task_accepts_are_leased() -> None:
-    host = _parse_host_nvidia_smi(
+    host = parse_host_gpus(
         f"0, {UUID}, NVIDIA H100 80GB HBM3, 00000000:01:00.0, 580.1, 81559, 470, 81000\n"
         f"1, {OTHER}, NVIDIA RTX PRO 6000 Blackwell Server Edition, 00000000:02:00.0, 580.1,"
         " 97887, 470, 97000\n"
     )
-    assert _eligible_gpus(host, (), Resources(gpus=1)) == (UUID, OTHER)
+    assert eligible(host, (), Resources(gpus=1), leaf="Docker") == (UUID, OTHER)
     rtx = Resources(gpus=1, gpu_types=("L40S", "RTX-PRO-6000"))
-    assert _eligible_gpus(host, (), rtx) == (OTHER,)
+    assert eligible(host, (), rtx, leaf="Docker") == (OTHER,)
     with pytest.raises(ProviderCapabilityError, match=r"Docker may use 1 NVIDIA H100 80GB HBM3$"):
-        _eligible_gpus(host, (0,), rtx)
+        eligible(host, (0,), rtx, leaf="Docker")
     # Too few without gpu_types is admission's to refuse, as it is when GPUs are busy.
-    assert _eligible_gpus(host, (), Resources(gpus=3)) == (UUID, OTHER)
+    assert eligible(host, (), Resources(gpus=3), leaf="Docker") == (UUID, OTHER)
     with pytest.raises(ProviderCapabilityError, match="needs 2 GPUs of gpu_types"):
-        _eligible_gpus(host, (), rtx.model_copy(update={"gpus": 2}))
+        eligible(host, (), rtx.model_copy(update={"gpus": 2}), leaf="Docker")
     with pytest.raises(ProviderCapabilityError, match="not discovered: 7"):
-        _eligible_gpus(host, (7,), rtx)
+        eligible(host, (7,), rtx, leaf="Docker")
 
 
 def test_docker_receives_only_selected_uuids() -> None:
@@ -121,7 +125,7 @@ def test_a_device_list_reaches_docker_as_one_field() -> None:
 def test_container_must_observe_exact_selected_uuids() -> None:
     """And the allocation records each as the Host does: nvidia-smi under gVisor's nvproxy
     reports no PCI address."""
-    host = _parse_host_nvidia_smi(
+    host = parse_host_gpus(
         f"0, {OTHER}, RTX, 00000000:64:00.0, 570.1, 81559, 470, 1000\n"
         f"1, {UUID}, RTX, 00000000:65:00.0, 570.1, 81559, 470, 2000\n"
     )
@@ -310,7 +314,7 @@ async def test_destroy_rejects_non_orbit_container(monkeypatch: pytest.MonkeyPat
 
 G0, G1, G2 = (f"GPU-{digit * 8}-0000-0000-0000-000000000000" for digit in "123")
 #: Three H100s as the Host's nvidia-smi reports them: memory.total, then memory.free.
-HOST = _parse_host_nvidia_smi(
+HOST = parse_host_gpus(
     f"0, {G0}, NVIDIA H100 80GB HBM3, 00000000:04:00.0, 570.195.03, 81559, 470, 52665\n"
     f"1, {G1}, NVIDIA H100 80GB HBM3, 00000000:23:00.0, 570.195.03, 81559, 470, 30000\n"
     f"2, {G2}, NVIDIA H100 80GB HBM3, 00000000:43:00.0, 570.195.03, 81559, 470, 70000\n"
@@ -325,23 +329,23 @@ def _process(container: str, gpu: str, used_mb: int, pid: int = 4242) -> GpuProc
 
 def _admit(
     holders: list[Holder],
-    processes: list[GpuProcess],
+    in_use: dict[tuple[str, str], int],
     *,
     count: int = 1,
     memory_mb: int | None = None,
     margin_mb: int = 4096,
 ) -> list[str]:
     admitted = gpu_sharing.admit(
-        DEVICES, holders, processes, count=count, memory_mb=memory_mb, margin_mb=margin_mb
+        DEVICES, holders, in_use, count=count, memory_mb=memory_mb, margin_mb=margin_mb
     )
     return [device.id for device in admitted]
 
 
 def test_a_sandbox_that_takes_its_gpus_whole_takes_none_an_orbit_sandbox_holds() -> None:
     holders = [Holder(A, "orbit-shared", (G0,), 20000), Holder(B, "orbit-whole", (G2,), None)]
-    assert _admit(holders, []) == [G1]
+    assert _admit(holders, {}) == [G1]
     with pytest.raises(ProviderCapacityError) as refused:
-        _admit(holders, [], count=2)
+        _admit(holders, {}, count=2)
     assert str(refused.value) == (
         "the Sandbox needs 2 GPUs no Orbit Sandbox holds; of the GPUs it may take here: "
         f"GPU 0 ({G0}): orbit-shared share it; GPU 1 ({G1}): eligible with 30000 MiB of "
@@ -357,7 +361,7 @@ def test_a_shared_sandbox_needs_headroom_beyond_what_orbit_reserved_and_a_margin
         Holder(B, "orbit-b", (G0, G1), 4000),  # uses 6000 on G0, more than it reserved
         Holder(C, "orbit-c", (G2,), None),
     ]
-    used = [_process(A, G0, 5000), _process(A, G0, 3000, pid=4243), _process(B, G0, 6000)]
+    used = {(A, G0): 8000, (B, G0): 6000}
     # 52665 - 12000 = 40665 on G0; 30000 - 4000 on G1; G2 is held whole.
     assert _admit(holders, used, memory_mb=36569) == [G0]
     with pytest.raises(ProviderCapacityError) as refused:
@@ -372,26 +376,26 @@ def test_a_shared_sandbox_needs_headroom_beyond_what_orbit_reserved_and_a_margin
     # The margin is the operator's.
     assert _admit(holders, used, memory_mb=40665, margin_mb=0) == [G0]
     # With nothing in use yet, all of what Orbit's Sandboxes reserved is still to come.
-    assert _admit(holders, [], memory_mb=24569) == [G0]
+    assert _admit(holders, {}, memory_mb=24569) == [G0]
     with pytest.raises(ProviderCapacityError, match="24000 MiB of it reserved"):
-        _admit(holders, [], memory_mb=24570)
+        _admit(holders, {}, memory_mb=24570)
 
 
 def test_a_shared_sandbox_goes_where_the_most_headroom_is_and_shares_with_its_kind() -> None:
     shared = [Holder(A, "orbit-a", (G2,), 30000)]
     # G2 has 40000 left, G0 52665, G1 30000.
-    assert _admit(shared, [], memory_mb=1000, count=3) == [G0, G2, G1]
+    assert _admit(shared, {}, memory_mb=1000, count=3) == [G0, G2, G1]
     # A GPU an Orbit Sandbox shares takes no Sandbox that wants it whole.
-    assert _admit(shared, [], count=2) == [G0, G1]
+    assert _admit(shared, {}, count=2) == [G0, G1]
 
 
 def test_a_gpu_whose_free_memory_nvidia_smi_does_not_report_takes_no_shared_sandbox() -> None:
-    host = _parse_host_nvidia_smi(
+    host = parse_host_gpus(
         f"0, {G0}, NVIDIA H100 80GB HBM3, 00000000:04:00.0, 570.195.03, [N/A], [N/A], [N/A]\n"
     )
     with pytest.raises(ProviderCapacityError, match="reports no free memory"):
-        gpu_sharing.admit(sorted(host.items()), [], [], count=1, memory_mb=1, margin_mb=0)
-    (whole,) = gpu_sharing.admit(sorted(host.items()), [], [], count=1, memory_mb=None, margin_mb=0)
+        gpu_sharing.admit(sorted(host.items()), [], {}, count=1, memory_mb=1, margin_mb=0)
+    (whole,) = gpu_sharing.admit(sorted(host.items()), [], {}, count=1, memory_mb=None, margin_mb=0)
     assert whole.id == G0
 
 

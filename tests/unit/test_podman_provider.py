@@ -3,6 +3,7 @@ Podman, its handles and records, and the volume layers it keeps."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import tomllib
@@ -10,12 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from orbit.core.capability import Arch
+from orbit.core.capability import Arch, GpuHold, GpuModel
 from orbit.core.config import PodmanProviderConfig, RunConfig
-from orbit.core.errors import ProviderCapabilityError, ProviderStartError
+from orbit.core.errors import ProviderCapabilityError, ProviderCapacityError, ProviderStartError
 from orbit.core.sandbox import ResourceAllocation
-from orbit.core.taskspec import ContainerFeature, NetworkMode
+from orbit.core.taskspec import ContainerFeature, NetworkMode, Resources
 from orbit.run.providers import ProviderRegistry, provider_named
+from orbit.run.providers.cluster import worker
+from orbit.run.providers.docker import gpu_sharing
 from orbit.run.providers.podman import PodmanProvider, provider
 from orbit.run.providers.podman import store as podman_store
 
@@ -124,6 +127,8 @@ def test_every_podman_command_gets_orbits_configuration_and_none_of_the_machines
     assert f'init_path = "{tree}/usr/local/lib/podman/catatonit"' in conf
     assert 'cgroup_manager = "cgroupfs"' in conf and "env_host = false" in conf
     assert 'lock_type = "file"' in conf
+    # The CDI specs its GPU check reads are those Podman reads.
+    assert tomllib.loads(conf)["engine"]["cdi_spec_dirs"] == list(podman_store.CDI_SPEC_DIRS)
     # Its own crun, never an older one of the machine's.
     runtimes = tomllib.loads(conf)["engine"]["runtimes"]
     assert runtimes["crun"] == [f"{tree}/usr/local/bin/crun"]
@@ -146,6 +151,14 @@ def test_the_podman_used_is_the_configured_then_the_one_on_path_then_orbits(monk
     found = podman_store.store(config, Arch.X86_64)
     assert found.program == tmp_path / "static/usr/local/bin/podman"
     assert found.tree == tmp_path / "static" and found.path == tmp_path / "s"
+
+
+def test_the_store_is_named_through_no_symbolic_link(tmp_path):
+    """runsc refuses to mount a Sandbox's disk by a path through one, as a linked home is."""
+    (tmp_path / "disk").mkdir()
+    (tmp_path / "home").symlink_to(tmp_path / "disk")
+    config = PodmanProviderConfig(store_dir=str(tmp_path / "home" / "store"))
+    assert podman_store.store_path(config) == tmp_path.resolve() / "disk" / "store"
 
 
 def test_handles_name_only_the_stores_own_containers_and_snapshots():
@@ -305,3 +318,195 @@ async def test_a_listing_skips_a_sandbox_another_process_destroys_as_it_lists(
     monkeypatch.setattr(PodmanProvider, "store", property(lambda self: _plain(tmp_path)))
     listed = await leaf.list_retained()
     assert [item["handle"] for item in listed] == ["podman:orbit-aaa"]
+
+
+# --- GPUs ----------------------------------------------------------------------------------
+
+G0, G1, G2 = (f"GPU-{digit * 8}-0000-0000-0000-000000000000" for digit in "123")
+#: Three H100s as the machine's nvidia-smi reports them: memory.total, reserved, then free.
+HOST = gpu_sharing.parse_host_gpus(
+    f"0, {G0}, NVIDIA H100 80GB HBM3, 00000000:04:00.0, 570.195.03, 81559, 470, 52665\n"
+    f"1, {G1}, NVIDIA H100 80GB HBM3, 00000000:23:00.0, 570.195.03, 81559, 470, 30000\n"
+    f"2, {G2}, NVIDIA H100 80GB HBM3, 00000000:43:00.0, 570.195.03, 81559, 470, 70000\n"
+)
+
+
+def _gpu_leaf(monkeypatch, tmp_path: Path, **config: object) -> PodmanProvider:
+    """A leaf whose store is at ``tmp_path`` on a machine with :data:`HOST`'s GPUs."""
+
+    async def host_gpus(self):
+        return HOST
+
+    monkeypatch.setattr(PodmanProvider, "_host_gpus", host_gpus)
+    monkeypatch.setattr(PodmanProvider, "store", property(lambda self: _plain(tmp_path)))
+    return PodmanProvider(PodmanProviderConfig(store_dir=str(tmp_path), **config))  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_its_profiles_offer_the_gpus_it_may_lease_shared_under_a_limit(monkeypatch, tmp_path):
+    profiles = await _gpu_leaf(monkeypatch, tmp_path, gpus=(1,)).profiles()
+    # The most a shared Sandbox is admitted with on an empty one: less what the driver
+    # reserves and the margin.
+    model = GpuModel(name="NVIDIA H100 80GB HBM3", memory_mb=81559 - 470 - 4096)
+    assert {(profile.gpus, profile.gpu_models, profile.gpu_hold) for profile in profiles} == {
+        (True, (model,), GpuHold.LIMIT)
+    }
+    with pytest.raises(ValueError, match="unique"):
+        PodmanProviderConfig(gpus=(1, 1))
+
+
+@pytest.mark.asyncio
+async def test_a_lease_takes_what_the_stores_records_leave_and_is_recorded(monkeypatch, tmp_path):
+    """Whole, a GPU no Sandbox of the store holds; shared, the one with the most headroom:
+    free memory less what each sharing Sandbox reserved and its Sentry does not use yet."""
+    leaf = _gpu_leaf(monkeypatch, tmp_path)
+    folder = tmp_path / "sandboxes"
+    folder.mkdir()
+    held = {
+        "a": {"gpus": [G2], "gpu_memory_mb": None, "pid": 300},
+        "b": {"gpus": [G0], "gpu_memory_mb": 30000, "pid": 301},
+    }
+    for identity, record in held.items():
+        (folder / f"{identity}.json").write_text(
+            json.dumps({"id": identity, "name": f"orbit-{identity}", **record})
+        )
+
+    async def compute_apps():
+        # b's Sentry uses 10000 of its 30000; another account's process is no Sandbox's.
+        return [(301, 10000, G0), (999, 5000, G0)]
+
+    monkeypatch.setattr(gpu_sharing, "compute_apps", compute_apps)
+    candidates = (G0, G1, G2)
+    record: dict[str, object] = {"id": "c", "name": "orbit-c"}
+    whole = await leaf._lease(record, Resources(gpus=1), candidates)
+    assert [device.id for device in whole] == [G1]
+    assert json.loads((folder / "c.json").read_text())["gpus"] == [G1]
+    # G0: 52665 free less the 20000 b has still to take; G1 is held whole now; G2 too.
+    shared = Resources(gpus=1, gpu_memory_mb=28569)
+    assert [
+        device.id
+        for device in await leaf._lease({"id": "d", "name": "orbit-d"}, shared, candidates)
+    ] == [G0]
+    record = json.loads((folder / "d.json").read_text())
+    assert (record["gpus"], record["gpu_memory_mb"]) == ([G0], 28569)
+    with pytest.raises(ProviderCapacityError, match="no Orbit Sandbox holds"):
+        await leaf._lease({"id": "e", "name": "orbit-e"}, Resources(gpus=1), candidates)
+    # Destroying a Sandbox ends its lease: its record goes.
+    (folder / "a.json").unlink()
+    taken = await leaf._lease({"id": "e", "name": "orbit-e"}, Resources(gpus=1), candidates)
+    assert [device.id for device in taken] == [G2]
+
+
+@pytest.mark.asyncio
+async def test_sandboxes_leasing_at_once_from_two_processes_take_different_gpus(
+    monkeypatch, tmp_path
+):
+    """Each holds the store's GPU lock from reading the records until its own is written."""
+    first, second = _gpu_leaf(monkeypatch, tmp_path), _gpu_leaf(monkeypatch, tmp_path)
+    reading = asyncio.Event()
+    host = PodmanProvider._host_gpus
+
+    async def slow(self):
+        reading.set()
+        await asyncio.sleep(0.3)
+        return await host(self)
+
+    monkeypatch.setattr(PodmanProvider, "_host_gpus", slow)
+    leases = await asyncio.gather(
+        first._lease({"id": "a", "name": "orbit-a"}, Resources(gpus=2), (G0, G1, G2)),
+        second._lease({"id": "b", "name": "orbit-b"}, Resources(gpus=1), (G0, G1, G2)),
+    )
+    taken = [device.id for lease in leases for device in lease]
+    assert sorted(taken) == [G0, G1, G2]
+
+
+@pytest.mark.asyncio
+async def test_a_gpu_it_cannot_attach_is_refused_saying_what_to_change(monkeypatch, tmp_path):
+    leaf = _gpu_leaf(monkeypatch, tmp_path, gpus=(0, 1))
+    named = {f"nvidia.com/gpu={G0}", "nvidia.com/gpu=0", "nvidia.com/gpu=all"}
+    monkeypatch.setattr(provider, "cdi_devices", lambda: named)
+    listed: list[tuple[str, ...]] = []
+
+    async def run(*argv, timeout=None):
+        listed.append(argv)
+        return 0, "565.57.01 570.195.03\n", ""
+
+    monkeypatch.setattr(provider, "run", run)
+    with pytest.raises(ProviderCapabilityError, match=f"names {G1}: .*nvidia-ctk cdi generate"):
+        await leaf._attachable(tmp_path / "runtime")
+    # The GPUs it may not lease need none.
+    leaf.config.gpus = (0,)
+    await leaf._attachable(tmp_path / "runtime")
+    assert listed == [(str(tmp_path / "runtime" / "runsc"), "nvproxy", "list-supported-drivers")]
+    await leaf._attachable(tmp_path / "runtime")  # checked once
+    assert len(listed) == 1
+
+    async def older(*argv, timeout=None):
+        return 0, "535.183.01\n", ""
+
+    monkeypatch.setattr(provider, "run", older)
+    leaf = _gpu_leaf(monkeypatch, tmp_path, gpus=(0,))
+    with pytest.raises(
+        ProviderCapabilityError, match=r"does not support NVIDIA driver 570\.195\.03"
+    ):
+        await leaf._attachable(tmp_path / "runtime")
+
+
+def test_cdi_devices_are_read_from_every_spec_by_kind_and_name(tmp_path):
+    (tmp_path / "nvidia.yaml").write_text(
+        "cdiVersion: 0.5.0\nkind: nvidia.com/gpu\ndevices:\n"
+        f"- name: '0'\n  containerEdits: {{}}\n- name: {G0}\n  containerEdits: {{}}\n"
+    )
+    (tmp_path / "other.json").write_text(
+        json.dumps({"kind": "vendor.com/fpga", "devices": [{"name": "a"}]})
+    )
+    (tmp_path / "broken.yaml").write_text("kind: [")
+    (tmp_path / "notes.txt").write_text("kind: x.com/y\ndevices: [{name: z}]")
+    assert podman_store.cdi_devices((str(tmp_path), str(tmp_path / "absent"))) == {
+        "nvidia.com/gpu=0",
+        f"nvidia.com/gpu={G0}",
+        "vendor.com/fpga=a",
+    }
+
+
+def test_a_container_is_given_its_gpus_by_uuid_through_nvproxy():
+    assert worker.attaching([G0, G1]) == [
+        "--runtime-flag=nvproxy",
+        "-e",
+        "NVIDIA_VISIBLE_DEVICES=void",
+        "--device",
+        f"nvidia.com/gpu={G0}",
+        "--device",
+        f"nvidia.com/gpu={G1}",
+    ]
+
+
+class _Guest:
+    """A Sandbox's guestd, whose nvidia-smi shows ``shown``."""
+
+    def __init__(self, shown: str) -> None:
+        self.shown = shown
+        self.ran: list[list[str]] = []
+
+    async def exec(self, argv, **_options):
+        self.ran.append(argv)
+        return (0, self.shown, "", False) if argv[0] == "nvidia-smi" else (0, "", "", False)
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_must_show_exactly_the_gpus_it_leased():
+    """After the driver's libraries are registered; each is recorded as the machine reported
+    it, since nvproxy shows no PCI address."""
+    guest = _Guest(f"{G1}\n")
+    allocation = await provider._gpu_allocation(
+        guest,
+        (HOST[1],),
+        Resources(gpus=1, gpu_memory_mb=8192),  # type: ignore[arg-type]
+    )
+    assert guest.ran[0] == ["ldconfig"]
+    assert allocation.observed_devices == (HOST[1],)
+    assert (allocation.hold, allocation.memory_mb) == (GpuHold.LIMIT, 8192)
+    whole = await provider._gpu_allocation(guest, (HOST[1],), Resources(gpus=1))  # type: ignore[arg-type]
+    assert (whole.hold, whole.memory_mb, whole.lease_keys) == (GpuHold.WHOLE, None, (G1,))
+    with pytest.raises(ProviderStartError, match=f"leased the GPUs {G0}, {G1} and shows {G1}"):
+        await provider._gpu_allocation(guest, (HOST[0], HOST[1]), Resources(gpus=2))  # type: ignore[arg-type]

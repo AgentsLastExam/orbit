@@ -49,7 +49,7 @@ from pathlib import Path, PurePosixPath
 from typing import IO, Any, Literal, Self
 from urllib.parse import urlsplit
 
-from orbit.core.capability import CapabilityProfile, GpuHold, GpuModel, SandboxNeeds, accepts_model
+from orbit.core.capability import CapabilityProfile, GpuHold, GpuModel, SandboxNeeds
 from orbit.core.config import GPU_MEMORY_MARGIN_MB
 from orbit.core.errors import (
     GuestUnreachableError,
@@ -169,7 +169,6 @@ print(log.raw[: max(size, 0)].decode("utf-8", "replace"))
 """
 
 _NVIDIA_QUERY = "uuid,name,pci.bus_id,driver_version"
-_HOST_NVIDIA_QUERY = f"index,{_NVIDIA_QUERY},memory.total,memory.reserved,memory.free"
 
 
 async def _gpu_holders() -> list[gpu_sharing.Holder]:
@@ -221,65 +220,6 @@ async def _docker(*argv: str, timeout: float = 120) -> tuple[int, str, str]:
 
 def _parse_nvidia_smi(output: str) -> tuple[GpuDevice, ...]:
     return parse_nvidia_smi(output)
-
-
-def _mib(value: str) -> int | None:
-    """A memory column of nvidia-smi's, which says ``[N/A]`` where it is not supported."""
-    value = value.strip()
-    return int(value) if value.isdigit() else None
-
-
-def _parse_host_nvidia_smi(output: str) -> dict[int, GpuDevice]:
-    devices: dict[int, GpuDevice] = {}
-    for line in output.splitlines():
-        if not line.strip():
-            continue
-        try:
-            raw_index, device_row = line.split(",", 1)
-            index = int(raw_index.strip())
-            device_row, total, reserved, free = device_row.rsplit(",", 3)
-        except ValueError as exc:
-            raise ProviderCapabilityError(
-                f"could not parse nvidia-smi's GPU row: {line!r}"
-            ) from exc
-        if index < 0 or index in devices:
-            raise ProviderCapabilityError(f"invalid or duplicate nvidia-smi GPU index: {index}")
-        devices[index] = parse_nvidia_smi(device_row)[0].model_copy(
-            update={
-                "memory_total_mb": _mib(total),
-                "memory_reserved_mb": _mib(reserved),
-                "memory_free_mb": _mib(free),
-            }
-        )
-    if not devices:
-        raise ProviderCapabilityError("nvidia-smi reported no physical GPUs")
-    return devices
-
-
-def _eligible_gpus(
-    host_devices: dict[int, GpuDevice], configured: tuple[int, ...], resources: Resources
-) -> tuple[str, ...]:
-    """The UUIDs of the host GPUs the Task accepts, among the configured indices or, when
-    none are configured, among all of them."""
-    indices = configured or tuple(sorted(host_devices))
-    unknown = sorted(set(indices) - set(host_devices))
-    if unknown:
-        raise ProviderCapabilityError(
-            "configured Docker GPU indices were not discovered: "
-            + ", ".join(str(index) for index in unknown)
-        )
-    eligible = tuple(
-        host_devices[index].id
-        for index in indices
-        if accepts_model(resources.gpu_types, host_devices[index].model)
-    )
-    if resources.gpu_types and len(eligible) < resources.gpus:
-        usable = Counter(host_devices[index].model for index in indices)
-        raise ProviderCapabilityError(
-            f"the Task needs {resources.gpus} GPUs of gpu_types {list(resources.gpu_types)}; "
-            "Docker may use " + ", ".join(f"{count} {model}" for model, count in usable.items())
-        )
-    return eligible
 
 
 def _gpu_run_args(uuids: tuple[str, ...]) -> list[str]:
@@ -1857,14 +1797,7 @@ class DockerProvider(Provider):
                     " ".join(RUNTIMES[self.runtime].drivers),
                 )
                 devices = {}
-            indices = self.gpus or tuple(devices)
-            self._gpu_models = tuple(
-                dict.fromkeys(
-                    GpuModel(name=devices[index].model, memory_mb=self._most(devices[index]))
-                    for index in indices
-                    if index in devices
-                )
-            )
+            self._gpu_models = gpu_sharing.models(devices, self.gpus, self.gpu_memory_margin_mb)
         return self._gpu_models
 
     async def _unsupported_drivers(self, devices: Mapping[int, GpuDevice]) -> list[str]:
@@ -1882,14 +1815,6 @@ class DockerProvider(Provider):
             return []
         drivers = {device.driver_version for device in devices.values()}
         return sorted(drivers - set(listed.split())) if code == 0 else []
-
-    def _most(self, device: GpuDevice) -> int | None:
-        """The most a shared Sandbox is admitted with on ``device`` when nothing else uses it;
-        None where nvidia-smi does not report its memory."""
-        total, reserved = device.memory_total_mb, device.memory_reserved_mb
-        if total is None or reserved is None:
-            return None
-        return max(total - reserved - self.gpu_memory_margin_mb, 1)
 
     async def preflight(self, needs: Sequence[SandboxNeeds] = ()) -> SandboxCheck | None:
         """Find each registered name the Sandboxes of ``needs`` run under, every one its
@@ -2026,7 +1951,9 @@ class DockerProvider(Provider):
         resources = request.resources
         candidates: tuple[str, ...] = ()
         if resources.gpus:
-            candidates = _eligible_gpus(await self._host_gpus(), self.gpus, resources)
+            candidates = gpu_sharing.eligible(
+                await self._host_gpus(), self.gpus, resources, leaf="Docker"
+            )
         #: What it reserves on each GPU, which it shares; None when it takes them whole.
         shared = resources.gpu_memory_mb if resources.gpus else None
         written = 0
@@ -2422,36 +2349,21 @@ class DockerProvider(Provider):
         host = await self._host_gpus()
         holders = await _gpu_holders()
         sharing = {holder.container for holder in holders if holder.memory_mb is not None}
-        processes = (
-            [
-                process
-                for process in await gpu_sharing.read_processes()
-                if process.container in sharing
-            ]
-            if sharing
-            else []
-        )
+        in_use: Counter[tuple[str, str]] = Counter()
+        for process in await gpu_sharing.read_processes() if sharing else ():
+            if process.container in sharing:
+                in_use[process.container, process.gpu] += process.used_mb
         return gpu_sharing.admit(
             [(index, device) for index, device in sorted(host.items()) if device.id in candidates],
             holders,
-            processes,
+            in_use,
             count=resources.gpus,
             memory_mb=resources.gpu_memory_mb,
             margin_mb=self.gpu_memory_margin_mb,
         )
 
     async def _host_gpus(self) -> dict[int, GpuDevice]:
-        if shutil.which("nvidia-smi") is None:
-            raise ProviderCapabilityError("nvidia-smi is not installed on the Docker host")
-        code, stdout, stderr = await run(
-            "nvidia-smi",
-            f"--query-gpu={_HOST_NVIDIA_QUERY}",
-            "--format=csv,noheader,nounits",
-            timeout=30,
-        )
-        if code != 0:
-            raise ProviderCapabilityError(f"host nvidia-smi failed: {stderr.strip()}")
-        return _parse_host_nvidia_smi(stdout)
+        return await gpu_sharing.host_gpus()
 
     async def _container_gpus(self, client: GuestClient) -> tuple[GpuDevice, ...]:
         code, stdout, stderr, _ = await client.exec(

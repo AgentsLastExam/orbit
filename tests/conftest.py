@@ -51,7 +51,7 @@ def x86_host_without_gpus(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
         return
 
     async def no_gpus(_provider: object) -> None:
-        raise ProviderCapabilityError("nvidia-smi is not installed on the Docker host")
+        raise ProviderCapabilityError("nvidia-smi is not installed on the Host")
 
     async def supported(_provider: object, _devices: object) -> list[str]:
         return []
@@ -60,6 +60,7 @@ def x86_host_without_gpus(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
     leaf = "orbit.run.providers.docker.provider.DockerProvider"
     monkeypatch.setattr(f"{leaf}._host_gpus", no_gpus)
     monkeypatch.setattr(f"{leaf}._unsupported_drivers", supported)
+    monkeypatch.setattr("orbit.run.providers.podman.provider.PodmanProvider._host_gpus", no_gpus)
 
 
 class _UnitDisk:

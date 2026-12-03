@@ -54,7 +54,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import IO
@@ -1606,6 +1606,15 @@ def creating(
     ]
 
 
+def attaching(gpus: Iterable[str]) -> list[str]:
+    """What attaches the NVIDIA GPUs ``gpus``, by UUID, to a container under Orbit's runsc:
+    gVisor's nvproxy and each one's CDI device, with NVIDIA's own runtime hook kept out."""
+    flags = ["--runtime-flag=nvproxy", "-e", "NVIDIA_VISIBLE_DEVICES=void"]
+    for gpu in gpus:
+        flags.extend(["--device", "nvidia.com/gpu=" + gpu])
+    return flags
+
+
 def run_container(
     command: list[str],
     flags: list[str],
@@ -1695,9 +1704,7 @@ def start(index: str) -> None:
         # Keep conmon and the runtime in this exact delegated job step.
         flags.append("--cgroups=no-conmon")
     if gpus:
-        flags += ["--runtime-flag=nvproxy", "-e", "NVIDIA_VISIBLE_DEVICES=void"]
-        for gpu in gpus:
-            flags.extend(["--device", "nvidia.com/gpu=" + str(gpu["id"])])
+        flags += attaching(str(gpu["id"]) for gpu in gpus)
     try:
         sealing, hcas = name, []
         if count == 1:
@@ -1940,9 +1947,10 @@ def layer_archive(image_archive: str, layer: str) -> str:
 def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
     """Start a Sandbox of a machine's own store ``directory``, outside any job: its container
     ``name`` under Orbit's runsc, over its disk and volumes, on its own network namespace of
-    pasta's, sealed where ``spec`` asks, its processes on ``spec``'s CPUs where it names them.
-    Nothing of this process's holds it: it runs until it is removed. Its volumes, the
-    runtime flags every later command of Podman's gives it, and its disk's server's pid."""
+    pasta's, sealed where ``spec`` asks, its processes on ``spec``'s CPUs and with its
+    ``gpus`` where it names them. Nothing of this process's holds it: it runs until it is
+    removed. Its volumes, the runtime flags every later command of Podman's gives it, its
+    disk's server's pid and its Sentry's, which the machine's ``nvidia-smi`` lists."""
     command = podman(directory)
     name, disk = str(spec["name"]), str(spec["disk_id"])
     stored = dict(directory=directory, runsc=str(spec["runsc"]), ptq=str(spec["ptq"]))
@@ -1960,6 +1968,8 @@ def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
     # pasta's network, on which the gateway's address is not the machine's loopback: a
     # Sandbox never reaches a service that listens there alone.
     flags.append("--network=pasta:--no-map-gw")
+    if spec.get("gpus"):
+        flags += attaching(str(gpu) for gpu in spec["gpus"])  # type: ignore[attr-defined]
     if spec.get("cpus"):
         # conmon, runsc and the Sentry inherit it, and gVisor counts its CPUs by it.
         os.sched_setaffinity(0, [int(cpu) for cpu in spec["cpus"]])  # type: ignore[attr-defined]
@@ -1967,11 +1977,12 @@ def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
         mounts, runtime_flags, server = run_container(command, flags, stored, name, disk, spec)
         if spec["sealed"]:
             network(command, name, sealed=True)
+        sentry = int(output(*command, "inspect", "--format", "{{.State.Pid}}", name))
     except BaseException:
         with contextlib.suppress(Exception):
             remove(command, directory, name, disk)
         raise
-    return dict(mounts=mounts, runtime_flags=runtime_flags, server=server)
+    return dict(mounts=mounts, runtime_flags=runtime_flags, server=server, pid=sentry)
 
 
 def remove(command: list[str], directory: str, name: str, disk: str) -> None:
