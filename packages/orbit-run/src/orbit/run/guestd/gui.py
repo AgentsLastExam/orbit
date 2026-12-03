@@ -25,6 +25,10 @@ _LINUX_LOG = "/tmp/orbit-cua-driver.log"
 ACCOUNT_SOCKET = ".orbit/run/cua-driver.sock"
 #: The pipe the Windows boot service (``service.py``) has Cua Driver serve on.
 _WINDOWS_PIPE = r"\\.\pipe\orbit-cua-driver"
+#: Where a Windows account whose desktop is one of several on a machine names its own
+#: Driver's pipe, below its profile, which only it and the system write: pipe names are the
+#: machine's, so each such Driver serves on one of its own.
+ACCOUNT_PIPE = ".orbit/run/cua-driver.pipe"
 #: Where the framework installs Cua Driver on Windows; a Linux image has it on PATH.
 _WINDOWS_DRIVER = os.path.join(
     os.environ.get("PROGRAMDATA", r"C:\ProgramData"), "Orbit", "cua-driver", "cua-driver.exe"
@@ -185,10 +189,18 @@ def _invoke(tool: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
         },
     ]
     client = _as_daemon_owner(socket)
+    stdin = "".join(json.dumps(message) + "\n" for message in messages)
+    if os.name == "nt" and served_account():
+        # Cua Driver answers only the account it serves, which this guestd is not: the
+        # client runs as that account, with its own environment and token (``windows.py``).
+        launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)), "windows.py")
+        request = {"argv": command, "env": dict(DRIVER_ENVIRONMENT), "account": True, "stdin": True}
+        stdin = json.dumps(request) + "\n" + stdin
+        command = [sys.executable, "-I", "-S", launcher]
     try:
         result = subprocess.run(
             command,
-            input="".join(json.dumps(message) + "\n" for message in messages),
+            input=stdin,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -253,8 +265,38 @@ def _socket() -> str | None:
     if configured:
         return configured
     if os.name == "nt":
-        return _WINDOWS_PIPE
+        return _account_pipe() or _WINDOWS_PIPE
     return _account_socket() or _LINUX_SOCKET
+
+
+def served_account() -> str | None:
+    """On Windows, the agent's account where this process serves it as another account, as
+    SYSTEM serves a Lane of a machine of several desktops: ``ORBIT_AGENT_USER`` names one
+    other than the account of this process's own token. None where it is that account."""
+    named = os.environ.get("ORBIT_AGENT_USER", "")
+    if os.name != "nt" or not named:
+        return None
+    import ctypes
+
+    size = ctypes.c_ulong(257)
+    buffer = ctypes.create_unicode_buffer(size.value)
+    if not ctypes.WinDLL("advapi32").GetUserNameW(buffer, ctypes.byref(size)):
+        return None
+    return named if buffer.value.casefold() != named.casefold() else None
+
+
+def _account_pipe() -> str | None:
+    """The Driver pipe this account's profile names, where it has one of its own on Windows:
+    a regular file in its own profile, never a link."""
+    path = os.path.join(os.environ.get("USERPROFILE") or os.path.expanduser("~"), ACCOUNT_PIPE)
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        with open(path, encoding="utf-8") as handle:
+            named = handle.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return named if named.startswith(_WINDOWS_PIPE + "-") else None
 
 
 def _account_socket() -> str | None:
