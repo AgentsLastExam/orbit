@@ -148,6 +148,14 @@ def test_the_podman_used_is_the_configured_then_the_one_on_path_then_orbits(monk
     assert found.tree == tmp_path / "static" and found.path == tmp_path / "s"
 
 
+def test_the_store_is_named_through_no_symbolic_link(tmp_path):
+    """runsc refuses to mount a Sandbox's disk by a path through one, as a linked home is."""
+    (tmp_path / "disk").mkdir()
+    (tmp_path / "home").symlink_to(tmp_path / "disk")
+    config = PodmanProviderConfig(store_dir=str(tmp_path / "home" / "store"))
+    assert podman_store.store_path(config) == tmp_path.resolve() / "disk" / "store"
+
+
 def test_handles_name_only_the_stores_own_containers_and_snapshots():
     assert provider._named("podman:orbit-0a1b2c") == "orbit-0a1b2c"
     for wrong in ("docker:orbit-1", "podman:other", "podman:orbit-../x", "podman:snapshot:1"):

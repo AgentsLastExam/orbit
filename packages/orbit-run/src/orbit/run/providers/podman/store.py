@@ -253,9 +253,11 @@ async def _ran(
 
 
 def store_path(config: PodmanProviderConfig) -> Path:
-    """The directory of the store ``config`` names."""
+    """The directory of the store ``config`` names, through no symbolic link: runsc refuses
+    to mount a Sandbox's disk by a path that leads through one, as a home linked elsewhere
+    does."""
     named = os.path.expanduser(os.path.expandvars(config.store_dir))
-    return Path(named).absolute() if named else cache_root() / "podman"
+    return (Path(named) if named else cache_root() / "podman").resolve()
 
 
 def store(config: PodmanProviderConfig, arch: Arch) -> Store:

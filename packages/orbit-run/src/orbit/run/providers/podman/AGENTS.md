@@ -2,8 +2,9 @@
 
 How this Provider works is in the Providers README: [Podman](../README.md#podman). This file
 records its problems and what we decided. Measurements were made in December 2026 on a
-Debian 13 workstation (Linux 6.12) and on an Ubuntu 24.04 Slurm compute node (Linux 6.8)
-whose AppArmor forbids an unprivileged user namespace, with podman-static 6.2.1.
+Debian 13 workstation (Linux 6.12), on an Ubuntu 24.04 Slurm compute node (Linux 6.8)
+whose AppArmor forbids an unprivileged user namespace, and on a shared Ubuntu 22.04 host
+with 8 H100s (Linux 6.8, driver 570), with podman-static 6.2.1.
 
 ## A cluster node's Sandbox, run by Orbit
 
@@ -79,6 +80,14 @@ supported`), and ptq needs a block map.
 
 **Decision.** The store's directory is configurable and the preflight refuses one on a
 network filesystem or without FIEMAP.
+
+## The store is named through no symbolic link
+
+**Problem.** On a host whose home directory is a symbolic link, every Sandbox of a store
+below it failed to start: runsc refused to mount its disk (`failed to safely mount: expected
+to open <home>/..., but found <link target>/...`).
+
+**Decision.** The store's path is resolved before anything uses it.
 
 ## CPUs are pinned, memory is shared
 
