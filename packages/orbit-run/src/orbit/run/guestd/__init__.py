@@ -19,6 +19,7 @@ FILES = (
     "tunnel.py",
     "egress.py",
     "nodes.py",
+    "screen.py",
 )
 #: The port a QEMU VM's guest service listens on, forwarded to an ephemeral Host port.
 PORT = 7411
