@@ -52,7 +52,6 @@ from orbit.run.providers.cluster.provider import (
     ENGINE_CPUS,
     ENGINE_OVERHEAD_MB,
     JOB_OVERHEAD_MB,
-    MAX_LAYERS,
     MIN_LEFT_SEC,
     ClusterProvider,
     EpisodeJob,
@@ -62,7 +61,6 @@ from orbit.run.providers.cluster.provider import (
     _parse,
     _profiles,
     _rooms,
-    _runtime,
     _Snapshot,
     step_memory_mb,
 )
@@ -168,7 +166,7 @@ async def test_any_number_of_snapshots_is_saved_in_a_row_container_engine_or_not
     slurm = provider()
     for feature in (None, "raw_sockets", "nested_containers"):
         resources = Resources(container_features=(feature,) if feature else ())
-        saved = needs(resources, saves=10 * MAX_LAYERS)
+        saved = needs(resources, saves=10 * worker.MAX_LAYERS)
         assert not await slurm.unserved(saved, user="user", role=SandboxRole.SOLVER)
 
 
@@ -199,7 +197,7 @@ def test_a_cluster_mounts_volumes_and_its_runtime_leaves_each_root_its_own_overl
     config = SlurmProviderConfig(partitions=[dict(name="cpu", max_cpus=8, max_memory_mb=8192)])
     assert all(profile.volumes for profile in _profiles(config.partitions[0], config))
     for features in ((), ("raw_sockets",), ("nested_containers",)):
-        _, args = _runtime(features)
+        _, args = gvisor.podman_runtime(features)
         assert not [arg for arg in args if "overlay2" in arg], args
         assert "--runtime-flag=allow-suid" in args
 
@@ -1257,15 +1255,14 @@ def _save(monkeypatch, tmp_path, *, stops=(0,), keep=None):
     monkeypatch.setattr(worker, "in_namespace", namespaced)
     monkeypatch.setattr(worker, "state_root", lambda sentry: "/state" if sentry == 41 else "")
     monkeypatch.setattr(worker, "layers_of", lambda command, image: 1)
-    own = tmp_path / "1" / "nodes" / "0"
-    own.mkdir(parents=True, exist_ok=True)
     stored = {"directory": str(tmp_path), "runsc": "/runsc"}
-    raised = None
+    raised = recorded = None
     try:
-        worker.save(
-            ["podman"], stored, "sandbox-1", own, ["--env=A=1"], "image", max_layers=200,
-            python="/opt/orbit-python/bin/python3", end_processes=gvisor.END_PROCESSES,
-            disk="1.0",
+        recorded = worker.save(
+            ["podman"], stored, "sandbox-1", ["--env=A=1"], "image",
+            tag=f"{worker.SNAPSHOT_REPOSITORY}:1", max_layers=200,
+            python="/opt/orbit-python/bin/python3",
+            end_processes=gvisor.END_PROCESSES, disk="1.0",
             mounts=[
                 dict(path="/out", number=0, kind="candidate", layers=["o"], fill=True),
                 dict(path="/var/lib/docker", number=1, kind="engine"),
@@ -1273,9 +1270,6 @@ def _save(monkeypatch, tmp_path, *, stops=(0,), keep=None):
         )  # fmt: skip
     except Exception as error:
         raised = error
-    saved = own / "saved"
-    recorded = json.loads(saved.read_text()) if saved.exists() else None
-    saved.unlink(missing_ok=True)
     return ran, recorded, raised
 
 

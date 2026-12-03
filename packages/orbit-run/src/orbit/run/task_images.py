@@ -77,6 +77,7 @@ from orbit.run.providers.gce.images import TaskBuild, build_gpus
 from orbit.run.providers.gce.provider import GceProvider
 from orbit.run.providers.orchard import OrchardProvider, OrchardSandbox
 from orbit.run.providers.orchard.client import CONTROL_ACCOUNT
+from orbit.run.providers.podman import PodmanProvider
 from orbit.run.providers.qemu.provider import (
     LINUX_DISCARD,
     NTFS_DISCARD,
@@ -227,8 +228,8 @@ async def prepare_task_image_result(task: Task, provider: Provider) -> ImagePrep
     folder = _task_folder(task)
     if isinstance(provider, FleetProvider):
         return _on_fleet(task, "solver", provider)
-    if isinstance(provider, ClusterProvider):
-        return await _on_cluster(task, "solver", provider)
+    if isinstance(provider, ClusterProvider | PodmanProvider):
+        return await _from_recipe(task, "solver", provider)
     if isinstance(provider, GceProvider):
         return await _on_gce(task, "solver", provider)
     if spec.base_ref is not None:
@@ -421,8 +422,8 @@ async def prepare_verifier_image_result(
     kind = _kind(declared)
     if isinstance(provider, FleetProvider):
         return _on_fleet(task, role, provider)
-    if isinstance(provider, ClusterProvider):
-        return await _on_cluster(task, role, provider)
+    if isinstance(provider, ClusterProvider | PodmanProvider):
+        return await _from_recipe(task, role, provider)
     if isinstance(provider, GceProvider):
         return await _on_gce(task, role, provider)
     if declared.ref is not None:
@@ -581,13 +582,13 @@ def _on_fleet(task: Task, role: ImageRole, provider: FleetProvider) -> ImagePrep
     )
 
 
-async def _on_cluster(
-    task: Task, role: ImageRole, provider: ClusterProvider
+async def _from_recipe(
+    task: Task, role: ImageRole, provider: ClusterProvider | PodmanProvider
 ) -> ImagePreparationResult:
-    """One of a Task's images as the cluster Provider prepares it, on the cluster, from what
-    the Task declares, as no container runtime runs where Orbit does: a named image pinned
-    by the digest its registry gives it now, or the Task's own build, with the framework
-    layer.
+    """One of a Task's images as a Provider of rootless Podman prepares it, a cluster's in a
+    job, as no container runtime runs where Orbit does, and a local one in its own store,
+    from what the Task declares: a named image pinned by the digest its registry gives it
+    now, or the Task's own build, with the framework layer.
 
     Its key covers what goes into it: the pinned name, or the build context as
     ``_context_identity`` observes it, and the framework for its account and command.
@@ -650,7 +651,7 @@ async def _on_cluster(
             f"{provider.name}-preparation",
             "reused" if reused else "executed",
             prepared.prepared_identity,
-            reference or "built from the Task's context on the cluster",
+            reference or "built from the Task's context",
         )
     ]
     if reference is not None:

@@ -48,6 +48,7 @@ only the standard library, so it works before `uv sync`.
 |---|---|---|
 | container (`docker:runc`, default) | a rootful Docker Engine reachable, with its `runc` runtime | `just doctor`; a Run passes over it under a rootless daemon |
 | container on gVisor (`docker:gvisor`) | Docker with Orbit's `runsc` registered as `runsc`, `runsc-net-raw` and `runsc-nested` ([install](../../images/runtimes/gvisor/README.md#install-on-a-host)) | the Run's preflight names what is missing |
+| container on rootless Podman (`podman:gvisor`) | setuid `newuidmap` and `newgidmap`, a subordinate ID range for the account, and a store on the machine's own disk; Orbit fetches Podman and runsc itself ([Podman](../../packages/orbit-run/src/orbit/run/providers/README.md#podman)) | the Run's preflight names what is missing |
 | virtual machine (`qemu`, default) | Docker, `/dev/kvm` and `qemu-img` | `just doctor`; the Run's preflight names what is missing |
 | microVM (`firecracker`) | Docker, `/dev/kvm`, `/dev/net/tun` and the runner image `images/build.sh orbit-firecracker-runner` builds | `just doctor` for KVM; the Provider names anything else missing |
 | macOS VM (`orchard`, default) | an Apple Silicon Mac running the local Orchard of `scripts/setup_macos.py` | `uv run scripts/setup_macos.py --check` |
@@ -94,6 +95,7 @@ it or in its place
 | `kubernetes` | Linux containers in the Job of one Pod each episode runs in, on a Kubernetes cluster ([cluster requirements](../../packages/orbit-run/src/orbit/run/providers/README.md#kubernetes)) |
 | `slurm` | Linux containers, on one node or several, in the batch job each episode runs in, submitted from the login node Orbit runs on ([configure partitions](../../packages/orbit-run/src/orbit/run/providers/README.md#clusters)) |
 | `docker:gvisor` | each Linux container on gVisor's kernel in user space, in local Docker |
+| `podman:gvisor` | each Linux container on gVisor's kernel, in rootless Podman on this machine, without root or Docker |
 | `firecracker` | each Linux container as a Firecracker microVM |
 | `qemu` | Linux and Windows VMs |
 | `gce` | Linux and Windows VMs on Google Compute Engine; see [GCE](gce.md) |

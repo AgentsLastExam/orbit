@@ -4,14 +4,19 @@ of the filesystem its files are on."""
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import shutil
 import struct
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from orbit.core.errors import ProviderStartError
 from orbit.run.guestd.protocol import RESERVE_MB
+
+if TYPE_CHECKING:
+    from orbit.run.transport import GuestClient
 
 __all__ = [
     "HOST_RESERVE_MB",
@@ -21,6 +26,7 @@ __all__ = [
     "check_host_room",
     "disk_mb",
     "host_full",
+    "settled",
 ]
 
 #: What a Host's filesystem keeps free, in MiB. A Sandbox's disk there is sparse and takes the
@@ -78,3 +84,18 @@ def check_block_map(path: Path, setting: str) -> None:
             f"{path} is on a filesystem without a block map (FIEMAP: {error.strerror}), such "
             f"as tmpfs, where a Sandbox's disk could lose what it wrote: move it with {setting}"
         ) from error
+
+
+async def settled(client: GuestClient) -> int:
+    """What a Sandbox's disk of ptq's holds, in bytes, once gVisor has given it back what was
+    just removed, which it does within seconds (measured: 385 of 1025 MiB still held right
+    after, none 10 s later): at the first of readings a second apart that holds no less than
+    the one before, at most 30."""
+    _, used, _ = await client.disk_usage("/")
+    for _ in range(30):
+        await asyncio.sleep(1)
+        _, now, _ = await client.disk_usage("/")
+        if now >= used:
+            return now
+        used = now
+    return used

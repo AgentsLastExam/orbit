@@ -24,6 +24,7 @@ from typing import IO, TYPE_CHECKING
 
 from orbit.core.errors import ProviderStartError
 from orbit.core.sandbox import SANDBOX_GATEWAY_PORT
+from orbit.core.taskspec import ContainerFeature
 from orbit.run import guestd, iptables
 from orbit.run.providers.docker import tc
 
@@ -59,6 +60,7 @@ __all__ = [
     "netstack",
     "overlaid",
     "pids_limit",
+    "podman_runtime",
     "seal",
     "set_netstack",
     "state_root",
@@ -155,6 +157,31 @@ _PROXY_PREF = 11
 _HOST_PREF = 12
 _SEAL_DROP_PREF = 21
 SEAL_PROBE = tc.show(VETH, "egress", _SEAL_DROP_PREF)
+
+
+def podman_runtime(features: Sequence[ContainerFeature]) -> tuple[str, list[str]]:
+    """The runtime Docker would run a Sandbox with ``features`` under, and what gives Podman's
+    container of it the same: that runtime's arguments as runtime flags, and its
+    capabilities. Podman's Sandboxes run under the one runsc, with the overlay each is given
+    rather than the registered ``--overlay2=none``."""
+    if ContainerFeature.NESTED_CONTAINERS in features:
+        runtime = NESTED
+        caps: tuple[str, ...] = (*ENGINE_CAPABILITIES, "MKNOD", "AUDIT_WRITE", "NET_RAW")
+    elif ContainerFeature.RAW_SOCKETS in features:
+        runtime = NET_RAW
+        caps = ("NET_RAW",)
+    else:
+        runtime = RUNTIME
+        caps = ()
+    args = [
+        "--runtime-flag=" + flag.removeprefix("--")
+        for flag in ARGUMENTS[runtime]
+        if not flag.startswith("--overlay2=")
+    ]
+    args.extend("--cap-add=" + cap for cap in caps)
+    if ContainerFeature.MOUNT in features and "SYS_ADMIN" not in caps:
+        args.append("--cap-add=SYS_ADMIN")
+    return runtime, args
 
 
 def memory_mb(memory_mb: int) -> int:

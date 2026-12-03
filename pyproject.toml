@@ -53,6 +53,7 @@ markers = [
     "conformance: contract suites run against a concrete implementation",
     "integration: end-to-end tests that provision real sandboxes",
     "needs_docker: requires a working container runtime",
+    "needs_podman: runs rootless Podman, which needs setuid newuidmap and a subordinate ID range",
     "needs_cli_install: installs pinned agent CLIs from their package registries; slow",
     "needs_daytona: requires a Daytona API key and creates billable cloud sandboxes",
     "needs_gce: requires a Google Cloud project set up for Orbit and creates billable VMs",

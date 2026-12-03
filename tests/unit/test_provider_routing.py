@@ -876,6 +876,8 @@ async def test_retained_sandbox_commands_route_by_the_provider_named_in_the_hand
         "orchard:z",
         "pbs:a",
         "pbs:z",
+        "podman:a",
+        "podman:z",
         "qemu:a",
         "qemu:z",
         "slurm:a",
@@ -884,6 +886,7 @@ async def test_retained_sandbox_commands_route_by_the_provider_named_in_the_hand
     await _destroy_retained_sandbox("docker:orbit-docker")
     await _destroy_retained_sandbox("firecracker:orbit-fc")
     await _destroy_retained_sandbox("qemu:orbit-qemu")
+    await _destroy_retained_sandbox("podman:orbit-0a1b2c")
     await _destroy_retained_sandbox("daytona:abc")
     await _destroy_retained_sandbox("orchard:orbit-vm:uid")
     await _destroy_retained_sandbox("orchard:snapshot:abc")
@@ -893,6 +896,7 @@ async def test_retained_sandbox_commands_route_by_the_provider_named_in_the_hand
         ("docker", "docker:orbit-docker"),
         ("firecracker", "firecracker:orbit-fc"),
         ("qemu", "qemu:orbit-qemu"),
+        ("podman", "podman:orbit-0a1b2c"),
         ("daytona", "daytona:abc"),
         ("orchard", "orchard:orbit-vm:uid"),
         ("orchard", "orchard:snapshot:abc"),

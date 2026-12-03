@@ -422,7 +422,9 @@ Task content (the engine).
 - **Memory.** A process past the Task's memory is ended alone where the kernel can, and the
   Sandbox goes on; a Sandbox or guest service lost after an OOM kill in it raises
   `MemoryExhaustedError` with what showed it, and a loss nothing records is a lost guest
-  ([Memory](../../packages/orbit-run/src/orbit/run/providers/README.md#memory)).
+  ([Memory](../../packages/orbit-run/src/orbit/run/providers/README.md#memory)). A leaf that
+  can set no limit for an ordinary account, as rootless Podman without a cgroup of its own,
+  records `memory_limited = false` in the allocation rather than claim one.
 - **Storage.** A ready Sandbox has its `storage_mb` free over its image on a disk of its
   own, where a write past it fails as on a full disk
   ([Writable storage](../../packages/orbit-run/src/orbit/run/providers/README.md#writable-storage)).

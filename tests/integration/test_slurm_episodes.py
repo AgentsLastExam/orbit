@@ -16,7 +16,7 @@ from orbit.run.gateway.server import Gateway
 from orbit.run.guestd.protocol import READY_MARGIN_MB
 from orbit.run.harnesses.base import CliCommand
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
-from orbit.run.providers.cluster import provider as slurm_provider
+from orbit.run.providers.cluster import worker
 from orbit.run.providers.cluster.job import Allocation
 from orbit.run.scaffold import scaffold_task
 from orbit.run.secrets import resolve_task_variables
@@ -277,7 +277,7 @@ async def test_a_snapshot_slurm_flattens_keeps_the_agents_work(
 ) -> None:
     """A commit that would pass the layers measured is flattened to one: here every save is,
     and each turn and the snapshot verifier go on from what the agent left on its disk."""
-    monkeypatch.setattr(slurm_provider, "MAX_LAYERS", 1)
+    monkeypatch.setattr(worker, "MAX_LAYERS", 1)
     saved: list[dict[str, object]] = []
     save = Allocation.save
 

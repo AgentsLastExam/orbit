@@ -329,6 +329,13 @@ async def _reach(
     return {target: states[target] == "open" for target in targets}
 
 
+def _held_to_its_memory(sandbox: Sandbox) -> None:
+    """Skip what tests a Sandbox's memory limit where its allocation records that it shares
+    its machine's memory: a process there would take the machine's."""
+    if not sandbox.allocation.memory_limited:
+        pytest.skip("its Sandboxes share the memory of their machine")
+
+
 class ProviderConformance:
     """Assertions every :class:`~orbit.core.sandbox.Provider` must satisfy."""
 
@@ -963,6 +970,7 @@ class ProviderConformance:
         """The kernel ends the process that takes more than the memory the Task declares, and
         the Sandbox goes on, as its episode does."""
         async with await self.provider.create(await self.request()) as sandbox:
+            _held_to_its_memory(sandbox)
             result = await sandbox.exec(
                 ["python3", "-c", _ALLOCATE], identity=Identity.AGENT, timeout_sec=900
             )
@@ -978,6 +986,7 @@ class ProviderConformance:
         asserts the loss where it was measured."""
         request = await self.request()
         async with await self.provider.create(request) as sandbox:
+            _held_to_its_memory(sandbox)
             try:
                 await sandbox.exec(
                     ["python3", "-c", _MANY, str(request.resources.memory_mb)],
@@ -1013,6 +1022,7 @@ class ProviderConformance:
             assert filled.ok, filled.stderr
             outcome, count = filled.stdout.split()
             assert outcome == "full" and int(count) >= int(free.stdout) - 8, filled.stdout
+            _held_to_its_memory(sandbox)
             allocated = await sandbox.exec(
                 ["python3", "-c", _ALLOCATE], identity=Identity.AGENT, timeout_sec=900
             )

@@ -29,6 +29,10 @@ directory, a directory of the shared file system at ``/shared``.
 
 A preparation job pulls a Task's image, or builds it from its context, adds the framework
 layer and saves the result to the shared cache, from which every job loads it.
+
+The same operations serve a machine's own store outside any job, the rootless Podman
+Provider's (``providers/podman``): Orbit runs its modes there itself, and nothing of this
+file's holds a Sandbox it starts.
 """
 
 from __future__ import annotations
@@ -82,6 +86,9 @@ FILES_AT_ONCE = 32
 #: How long a node waits for the others: their routers' keys, or their stores.
 GROUP_TIMEOUT_SEC = 600
 SNAPSHOT_REPOSITORY = "localhost/orbit-snapshot"
+#: Measured: a chain of 200 commits, each booted from the one before, over a one-layer image.
+#: A snapshot whose image stacks more is flattened to one.
+MAX_LAYERS = 200
 LOADED_REPOSITORY = "localhost/orbit-image"
 #: Below the cache: the images prepared for the cluster, each by its key.
 IMAGES = "images"
@@ -208,8 +215,18 @@ def podman(directory: str) -> list[str]:
     xdg.mkdir(mode=0o700, exist_ok=True)
     os.environ["XDG_RUNTIME_DIR"] = str(xdg)
     os.environ["TMPDIR"] = directory
+    # A machine's own store names its Podman program, which a node's job finds on its PATH.
+    program = os.environ.get("ORBIT_PODMAN", "podman")
     return [
-        *(delegated.podman_argv(directory) if delegated is not None else ["podman"]),
+        *(delegated.podman_argv(directory) if delegated is not None else [program]),
+        *store_options(directory),
+    ]
+
+
+def store_options(directory: str) -> list[str]:
+    """Podman's options that keep its store, its runtime state and its temporary files in
+    ``directory``, whatever its configuration says."""
+    return [
         "--root",
         directory + "/root",
         "--runroot",
@@ -429,7 +446,7 @@ def load_layers(command: list[str], directory: str, archives: dict[str, str]) ->
 def in_namespace(command: list[str], mode: str, *args: str) -> str:
     """Run this file's ``mode`` in Podman's namespace, where its mounts and owners are; its
     output."""
-    return output(*command, "unshare", "python3", "-I", __file__, mode, *args)
+    return output(*command, "unshare", sys.executable, "-I", __file__, mode, *args)
 
 
 def directories_in(root: str, paths: list[str]) -> list[str]:
@@ -791,12 +808,13 @@ def keep(
 
 def network(command: list[str], name: str, *, sealed: bool) -> None:
     """Seal or open the network namespace of the container ``name``, which holds a Sandbox
-    or, for one of several nodes, its pod's: drop or pass every packet of its slirp4netns
-    tap, outside gVisor. The group's interface, whose router passes only the group's
-    traffic, stays as it is."""
+    or, for one of several nodes, its pod's: drop or pass every packet of its interface,
+    slirp4netns's or pasta's, outside gVisor. The group's interface, whose router passes only
+    the group's traffic, stays as it is."""
     namespace = output(*command, "inspect", "-f", "{{.NetworkSettings.SandboxKey}}", name)
     net = [*command, "unshare", "nsenter", "--net=" + namespace]
-    # Slirp4netns gives this container one tap. gVisor has taken its routes into netstack.
+    # Its network, slirp4netns's or pasta's, gives this container one interface. gVisor has
+    # taken its routes into netstack.
     interfaces = [
         link["ifname"]
         for link in json.loads(output(*net, "ip", "-j", "link"))
@@ -1101,10 +1119,9 @@ def alive(pid: int) -> bool:
     return state not in {"Z", "X"}
 
 
-def runtime(command: list[str], version: str, build: str) -> Path:
-    """Orbit's gVisor build ``build`` of ``version``, copied once from GHCR into the cache,
-    which every node shares: the directory that holds its ``runsc``."""
-    cache = Path.cwd().parent
+def runtime(command: list[str], cache: Path, version: str, build: str) -> Path:
+    """Orbit's gVisor build ``build`` of ``version``, copied once from GHCR into ``cache``,
+    which every node of a cluster shares: the directory that holds its ``runsc``."""
     name = f"gvisor-{version}.{build}-{platform.machine()}"
     found = cache / name
     with (cache / (name + ".lock")).open("a") as lock:
@@ -1120,10 +1137,13 @@ def runtime(command: list[str], version: str, build: str) -> Path:
                     f"{image} on GHCR is build {published}, not this engine's {build}"
                 )
             source = output(*command, "create", image, "/bin/true")
-            with tempfile.TemporaryDirectory(dir=cache) as temporary:
-                dest = Path(temporary) / "gvisor"
-                subprocess.run([*command, "cp", f"{source}:/gvisor", str(dest)], check=True)
-                dest.rename(found)
+            try:
+                with tempfile.TemporaryDirectory(dir=cache) as temporary:
+                    dest = Path(temporary) / "gvisor"
+                    subprocess.run([*command, "cp", f"{source}:/gvisor", str(dest)], check=True)
+                    dest.rename(found)
+            finally:
+                subprocess.run([*command, "rm", source], check=False, stdout=subprocess.DEVNULL)
     return found
 
 
@@ -1321,26 +1341,62 @@ def prepare() -> None:
     describes, and save the result below the cache under the recipe's key; record what was
     prepared in ``prepared``, or in ``error`` which step failed and why."""
     recipe = json.loads(Path("recipe.json").read_text())
-    framework = recipe["framework"]
     directory, command, node_local_dir = store(recipe)
     archive = Path.cwd().parent / IMAGES / f"{recipe['key']}.tar.gz"
     job = delegated.job if delegated is not None else os.environ["SLURM_JOB_ID"]
     part = archive.with_name(f"{archive.name}.{job}.part")
+    try:
+        if delegated is not None:
+            delegated.runtime_available(command, sandbox=False)
+        hold_namespace(command, node_local_dir)
+        prepared = framed(command, recipe)
+        try:
+            archive.parent.mkdir(mode=0o700, exist_ok=True)
+            with part.open("wb") as file:
+                saver = subprocess.Popen(
+                    [*command, "save", str(prepared["image"])], stdout=subprocess.PIPE
+                )
+                assert saver.stdout is not None
+                gzip = subprocess.run(["gzip", "-1"], stdin=saver.stdout, stdout=file, check=False)
+                saver.stdout.close()
+                if saver.wait() or gzip.returncode:
+                    raise RuntimeError(f"could not save the prepared image {prepared['image']}")
+            part.replace(archive)
+        except BaseException:
+            write("failed", "save")
+            raise
+        size = int(output(*command, "image", "inspect", "-f", "{{.Size}}", str(prepared["image"])))
+        write("prepared", dict(prepared, size=size))
+    except BaseException as exc:
+        if not Path("failed").exists():
+            write("failed", "pull")
+        if isinstance(exc, SystemExit):
+            write("error", f"{json.loads(read('failed'))}: the job was ended")
+        raise
+    finally:
+        part.unlink(missing_ok=True)
+        clean(command, directory)
+
+
+def framed(command: list[str], recipe: dict[str, object]) -> dict[str, object]:
+    """Pull the image ``recipe`` names, or build its ``context`` beside this process, and add
+    the framework layer it describes, in the store ``command`` uses: the framed image, what
+    it was framed on and its registry's digests. A failure records its step in
+    ``failed``: the Task's own build failing is the Task's."""
+    framework = dict(recipe["framework"])  # type: ignore[call-overload]
     proxy = build_proxy()
     step = "pull"
     try:
         if delegated is not None:
             expected = delegated.native(recipe["architecture"])
-            delegated.runtime_available(command, sandbox=False)
-        hold_namespace(command, node_local_dir)
         reference = recipe.get("reference")
         if reference:
             subprocess.run(
-                [*command, "pull", "-q", reference], check=True, stdout=subprocess.DEVNULL
+                [*command, "pull", "-q", str(reference)], check=True, stdout=subprocess.DEVNULL
             )
-            base = output(*command, "image", "inspect", "-f", "{{.Id}}", reference)
+            base = output(*command, "image", "inspect", "-f", "{{.Id}}", str(reference))
             digests = json.loads(
-                output(*command, "image", "inspect", "-f", "{{json .RepoDigests}}", reference)
+                output(*command, "image", "inspect", "-f", "{{json .RepoDigests}}", str(reference))
             )
         else:
             step = "build"
@@ -1371,27 +1427,11 @@ def prepare() -> None:
             check=True,
             stdout=subprocess.DEVNULL,
         )  # fmt: skip
-        framed = "sha256:" + read("framed").removeprefix("sha256:")
-        step = "save"
-        archive.parent.mkdir(mode=0o700, exist_ok=True)
-        with part.open("wb") as file:
-            saver = subprocess.Popen([*command, "save", framed], stdout=subprocess.PIPE)
-            assert saver.stdout is not None
-            gzip = subprocess.run(["gzip", "-1"], stdin=saver.stdout, stdout=file, check=False)
-            saver.stdout.close()
-            if saver.wait() or gzip.returncode:
-                raise RuntimeError(f"could not save the prepared image {framed}")
-        part.replace(archive)
-        size = int(output(*command, "image", "inspect", "-f", "{{.Size}}", framed))
-        write("prepared", dict(image=framed, base=base, repo_digests=digests, size=size))
-    except BaseException as exc:
+        image = "sha256:" + read("framed").removeprefix("sha256:")
+    except BaseException:
         write("failed", step)
-        if isinstance(exc, SystemExit):
-            write("error", f"{step}: the job was ended")
         raise
-    finally:
-        part.unlink(missing_ok=True)
-        clean(command, directory)
+    return dict(image=image, base=base, repo_digests=digests)
 
 
 def set_up(command: list[str], directory: str, spec: dict[str, object], rank: int) -> str:
@@ -1400,7 +1440,7 @@ def set_up(command: list[str], directory: str, spec: dict[str, object], rank: in
     seed = spec["seeds"][rank]  # type: ignore[index]
     load(command, seed["archive"], seed["image"])
     load_layers(command, directory, dict(seed.get("layers") or {}))
-    found = runtime(command, str(spec["version"]), str(spec["build"]))
+    found = runtime(command, Path.cwd().parent, str(spec["version"]), str(spec["build"]))
     runsc = str(found / "runsc")
     version = output(runsc, "--version").splitlines()[0]
     if not version.endswith(f"+orbit.{spec['version']}.{spec['build']}"):
@@ -1534,6 +1574,68 @@ def hold() -> None:
         clean(command, directory)
 
 
+def creating(
+    command: list[str],
+    stored: dict[str, str],
+    name: str,
+    disk: str,
+    *,
+    environment: list[str],
+    shm_mb: int,
+    runtime_args: list[str],
+    limit: Path | None,
+) -> list[str]:
+    """How Podman creates the container ``name`` of a Sandbox's node under Orbit's runsc in
+    the store ``stored`` names, its root and volumes overlaid by gVisor with their file store
+    on its ``disk`` (:func:`lay_disk`). gVisor keeps it below the memory of the cgroup
+    ``limit``, where it has one; its own cgroups it ignores, as the account may create none."""
+    return [
+        *command,
+        "create",
+        "--name",
+        name,
+        *environment,
+        "--runtime",
+        stored["runsc"],
+        "--runtime-flag=ignore-cgroups",
+        *(["--runtime-flag=enclosing-cgroup=" + str(limit)] if limit is not None else []),
+        # gVisor's own overlay of the root and the volumes, its file store on the disk.
+        f"--runtime-flag=overlay2=all:dir={stored['directory']}/{DISKS}/{disk}/mnt/store",
+        f"--shm-size={shm_mb}m",
+        *runtime_args,
+    ]
+
+
+def run_container(
+    command: list[str],
+    flags: list[str],
+    stored: dict[str, str],
+    name: str,
+    disk: str,
+    node: dict[str, object],
+) -> tuple[list[dict[str, object]], list[str], int]:
+    """Lay a Sandbox node's ``disk`` and its volumes (:func:`lay_disk`), create its container
+    ``name`` over them as ``flags`` say, from ``node``'s image, and start it. Its volumes,
+    the runtime flags every later command of Podman's gives it, and the pid of its disk's
+    server."""
+    laid = json.loads(
+        in_namespace(
+            command, "disk", stored["directory"],
+            json.dumps(dict(node["disk"], id=disk, image=node["image"], ptq=stored["ptq"])),  # type: ignore[call-overload]
+        )
+    )  # fmt: skip
+    mounts = laid["mounts"]
+    volumes = [f"--volume={each['source']}:{each['path']}" for each in mounts]
+    overlaid = ":".join(each["path"] for each in mounts if each["kind"] != "engine")
+    volumes.append(f"--annotation={OVERLAID}={overlaid}")
+    subprocess.run([*flags, *volumes, str(node["image"])], check=True, stdout=subprocess.DEVNULL)
+    if output(*command, "inspect", "--format", "{{.Image}}", name) != node["image"]:
+        raise RuntimeError("Podman created a different image")
+    runtime_flags = [flag for flag in flags if flag.startswith("--runtime-flag=")]
+    subprocess.run([*command, *runtime_flags, "start", name], check=True, stdout=subprocess.DEVNULL)
+    return mounts, runtime_flags, int(laid["server"])
+
+
 def start(index: str) -> None:
     """Run node ``SLURM_PROCID`` of the Sandbox ``index``: its share of the group's network
     and the shared directory where it has several nodes or that directory, its disk and its
@@ -1579,21 +1681,16 @@ def start(index: str) -> None:
     # What the Sandbox's commands get, which its snapshot keeps: no proxy of the node's.
     environment = ["--http-proxy=false", *(["--env-host=false"] if delegated is not None else [])]
     environment += [f"--env={key}={value}" for key, value in dict(spec["env"]).items()]
-    flags = [
-        *command,
-        "create",
-        "--name",
+    flags = creating(
+        command,
+        stored,
         name,
-        *environment,
-        "--runtime",
-        stored["runsc"],
-        "--runtime-flag=ignore-cgroups",
-        "--runtime-flag=enclosing-cgroup=" + str(limit),
-        # gVisor's own overlay of the root and the volumes, its file store on the disk.
-        f"--runtime-flag=overlay2=all:dir={stored['directory']}/{DISKS}/{disk}/mnt/store",
-        f"--shm-size={spec['shm_mb']}m",
-        *spec["runtime_args"],
-    ]
+        disk,
+        environment=environment,
+        shm_mb=int(spec["shm_mb"]),
+        runtime_args=list(spec["runtime_args"]),
+        limit=limit,
+    )
     if delegated is not None:
         # Keep conmon and the runtime in this exact delegated job step.
         flags.append("--cgroups=no-conmon")
@@ -1627,28 +1724,8 @@ def start(index: str) -> None:
                 f"--volume={shared}:{SHARED}" + (":ro" if given["readonly"] else ""),
                 f"--runtime-flag=shared-mount={SHARED}={owner}",
             ]
-        laid = json.loads(
-            in_namespace(
-                command, "disk", stored["directory"],
-                json.dumps(dict(node["disk"], id=disk, image=node["image"], ptq=stored["ptq"])),
-            )
-        )  # fmt: skip
-        mounts = laid["mounts"]
-        within(int(laid["server"]), limit)
-        volumes = [f"--volume={each['source']}:{each['path']}" for each in mounts]
-        overlaid = ":".join(each["path"] for each in mounts if each["kind"] != "engine")
-        volumes.append(f"--annotation={OVERLAID}={overlaid}")
-        subprocess.run([*flags, *volumes, node["image"]], check=True, stdout=subprocess.DEVNULL)
-        if output(*command, "inspect", "--format", "{{.Image}}", name) != node["image"]:
-            raise RuntimeError("Podman created a different image")
-        runtime_flags = [
-            flag
-            for flag in (*spec["runtime_args"], *flags)  # type: ignore[misc]
-            if str(flag).startswith("--runtime-flag=")
-        ]
-        subprocess.run(
-            [*command, *runtime_flags, "start", name], check=True, stdout=subprocess.DEVNULL
-        )
+        mounts, runtime_flags, server = run_container(command, flags, stored, name, disk, node)
+        within(server, limit)
         if spec["sealed"]:
             network(command, sealing, sealed=True)
         conmon = int(output(*command, "inspect", "--format", "{{.State.ConmonPid}}", name))
@@ -1676,13 +1753,14 @@ def start(index: str) -> None:
             # first.
             order = read(box / "stop") if appeared(box / "stop") else ""
             if order == "save":
-                save(
+                saved = save(
                     command,
                     stored,
                     name,
-                    own,
                     environment,
                     node["image"],
+                    # By the Sandbox's index alone, which its handle names on every node.
+                    tag=f"{SNAPSHOT_REPOSITORY}:{index}",
                     max_layers=int(spec["max_layers"]),
                     python=str(spec["python"]),
                     end_processes=str(spec["end_processes"]),
@@ -1690,6 +1768,7 @@ def start(index: str) -> None:
                     disk=disk,
                     mounts=mounts,
                 )
+                write(own / "saved", saved)
                 return
             if order:
                 return
@@ -1717,17 +1796,17 @@ def save(
     command: list[str],
     stored: dict[str, str],
     name: str,
-    own: Path,
     environment: list[str],
     image: str,
     *,
+    tag: str,
     max_layers: int,
     python: str,
     end_processes: str,
     runtime_flags: list[str] = (),  # type: ignore[assignment]
     disk: str,
     mounts: list[dict[str, object]] = (),  # type: ignore[assignment]
-) -> None:
+) -> dict[str, object]:
     """Save a node of the Sandbox as an image in the node's store, which a Sandbox booted from
     the snapshot starts from there. Its processes end first, as a machine's do as it shuts
     down (``end_processes``, the engine's script, run by ``python``), but its first, which
@@ -1736,8 +1815,9 @@ def save(
     writes that overlay's upper layer out, which is applied, as it streams, to a container
     of ``image`` and the Sandbox's ``environment`` that never runs, through its mount, and
     that container is committed. A commit that a Sandbox booted from it would stack past
-    ``max_layers`` with its own layer is flattened to one. The snapshot keeps the top layer of
-    each of the Sandbox's volume ``mounts``, on its ``disk``, where it is (:func:`hand_over`)."""
+    ``max_layers`` with its own layer is flattened to one, which ``tag`` names. The snapshot
+    keeps the top layer of each of the Sandbox's volume ``mounts``, on its ``disk``, where it
+    is (:func:`hand_over`). The saved image's ID, its layers and each volume's stack."""
     directory = stored["directory"]
     holder = name + "-saved"
     subprocess.run(
@@ -1793,8 +1873,6 @@ def save(
                 json.dumps(dict(id=disk, mounts=mounts, max_layers=max_layers)),
             )
         )  # fmt: skip
-        # By the Sandbox's index alone, which its handle names on every node.
-        tag = f"{SNAPSHOT_REPOSITORY}:{own.parent.parent.name}"
         snapshot = output(*command, "commit", "-q", holder, tag)
     finally:
         subprocess.run(
@@ -1802,13 +1880,8 @@ def save(
         )
     if layers_of(command, snapshot) + 1 > max_layers:
         snapshot = squash(command, directory, snapshot, tag)
-    write(
-        own / "saved",
-        dict(
-            image=snapshot.removeprefix("sha256:"),
-            layers=layers_of(command, snapshot),
-            volumes=stacks,
-        ),
+    return dict(
+        image=snapshot.removeprefix("sha256:"), layers=layers_of(command, snapshot), volumes=stacks
     )
 
 
@@ -1862,6 +1935,85 @@ def export(
 def layer_archive(image_archive: str, layer: str) -> str:
     """The name of a written-out snapshot's layer, beside its image's archive."""
     return f"{image_archive.removesuffix('.tar')}.{layer}.tar"
+
+
+def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
+    """Start a Sandbox of a machine's own store ``directory``, outside any job: its container
+    ``name`` under Orbit's runsc, over its disk and volumes, on its own network namespace of
+    pasta's, sealed where ``spec`` asks, its processes on ``spec``'s CPUs where it names them.
+    Nothing of this process's holds it: it runs until it is removed. Its volumes, the
+    runtime flags every later command of Podman's gives it, and its disk's server's pid."""
+    command = podman(directory)
+    name, disk = str(spec["name"]), str(spec["disk_id"])
+    stored = dict(directory=directory, runsc=str(spec["runsc"]), ptq=str(spec["ptq"]))
+    limit = spec.get("limit")
+    flags = creating(
+        command,
+        stored,
+        name,
+        disk,
+        environment=list(spec["environment"]),  # type: ignore[call-overload]
+        shm_mb=int(spec["shm_mb"]),  # type: ignore[call-overload]
+        runtime_args=list(spec["runtime_args"]),  # type: ignore[call-overload]
+        limit=Path(str(limit)) if limit else None,
+    )
+    # pasta's network, on which the gateway's address is not the machine's loopback: a
+    # Sandbox never reaches a service that listens there alone.
+    flags.append("--network=pasta:--no-map-gw")
+    if spec.get("cpus"):
+        # conmon, runsc and the Sentry inherit it, and gVisor counts its CPUs by it.
+        os.sched_setaffinity(0, [int(cpu) for cpu in spec["cpus"]])  # type: ignore[attr-defined]
+    try:
+        mounts, runtime_flags, server = run_container(command, flags, stored, name, disk, spec)
+        if spec["sealed"]:
+            network(command, name, sealed=True)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            remove(command, directory, name, disk)
+        raise
+    return dict(mounts=mounts, runtime_flags=runtime_flags, server=server)
+
+
+def remove(command: list[str], directory: str, name: str, disk: str) -> None:
+    """Remove a Sandbox's container ``name`` and its ``disk``, but what its snapshot took;
+    either may be gone already. A container that is still there keeps its disk, and the
+    failure its record, by which a later removal tries again."""
+    removed = subprocess.run([*command, "rm", "-f", "-t", "1", name], stdout=subprocess.DEVNULL)
+    if (
+        removed.returncode
+        and not subprocess.run(
+            [*command, "container", "exists", name], stdout=subprocess.DEVNULL
+        ).returncode
+    ):
+        raise RuntimeError(f"podman could not remove the container {name}")
+    in_namespace(command, "unlay", directory, disk)
+
+
+def sealed(command: list[str], name: str) -> bool:
+    """Whether :func:`network` sealed the network namespace of the container ``name``: its
+    interface's egress drops every packet."""
+    namespace = output(*command, "inspect", "-f", "{{.NetworkSettings.SandboxKey}}", name)
+    net = [*command, "unshare", "nsenter", "--net=" + namespace]
+    for link in json.loads(output(*net, "ip", "-j", "link")):
+        if link["ifname"] not in ("lo", GROUP_INTERFACE):
+            shown = output(*net, "tc", "filter", "show", "dev", link["ifname"], "egress")
+            return "matchall" in shown and "action drop" in shown
+    return False
+
+
+def frame(directory: str) -> None:
+    """Prepare the image ``recipe.json`` describes in a machine's own store ``directory``, as
+    a preparation job does in its own (:func:`framed`), and keep it there, tagged, as Podman
+    removes an untagged image with the last image committed over it; record it in
+    ``prepared``."""
+    command = podman(directory)
+    prepared = framed(command, json.loads(Path("recipe.json").read_text()))
+    image = str(prepared["image"])
+    subprocess.run(
+        [*command, "tag", image, f"{LOADED_REPOSITORY}:{image.removeprefix('sha256:')[:12]}"],
+        check=True,
+    )
+    write("prepared", prepared)
 
 
 #: Where the system keeps its administration tools, tc, ip and nsenter among them, which a
@@ -1933,6 +2085,34 @@ def main() -> None:
         except Exception as exc:
             write(SANDBOXES / args[0] / "error", str(exc))
             raise
+        return
+    # A machine's own store, outside any job, which each of these names first: a Podman
+    # Provider's, run by Orbit itself.
+    if mode == "boot":
+        print(json.dumps(boot(args[0], json.loads(args[1]))))
+        return
+    if mode == "remove":
+        remove(podman(args[0]), *args)
+        return
+    if mode == "network":
+        command = podman(args[0])
+        if args[2] == "state":
+            print(json.dumps(sealed(command, args[1])))
+        else:
+            network(command, args[1], sealed=args[2] == "block")
+        return
+    if mode == "save":
+        given = json.loads(args[1])
+        command = podman(args[0])
+        stored = dict(directory=args[0], runsc=given.pop("runsc"))
+        print(json.dumps(save(command, stored, given.pop("name"), **given)))
+        return
+    if mode == "runtime":
+        found = runtime(podman(args[0]), Path(args[0]), args[1], args[2])
+        print(found)
+        return
+    if mode == "frame":
+        frame(args[0])
         return
     stored = node_store()
     command = podman(stored["directory"])
