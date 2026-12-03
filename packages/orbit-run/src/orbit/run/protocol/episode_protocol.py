@@ -884,7 +884,9 @@ class EpisodeProtocol:
                         ctx, snapshot=None if separate else handle, image=solver.image
                     )
                 if separate:
-                    await ctx.artifacts.restore(verifier)
+                    await ctx.artifacts.restore(
+                        verifier, ctx.spec.start_directory(verifier.agent_home)
+                    )
                     await self._prune_views(ctx, verifier, views)
                 return await self._verify(task, ctx, verifier, trajectory=scored_trajectory)
 
@@ -2173,7 +2175,7 @@ class EpisodeProtocol:
             else:
                 verifier = await self._provision_validation_verifier(ctx, handle, image, ())
             if artifacts is not None:
-                await artifacts.restore(verifier)
+                await artifacts.restore(verifier, ctx.spec.start_directory(verifier.agent_home))
                 await self._prune_views(ctx, verifier, views)
             try:
                 return await self._score(
@@ -2937,22 +2939,18 @@ class EpisodeProtocol:
         when it collects."""
         if not sink.enabled:
             return
-        path_type = PureWindowsPath if ctx.spec.os is OperatingSystem.WINDOWS else PurePosixPath
-        for index, artifact in enumerate(ctx.spec.artifacts):
+        start = ctx.spec.start_directory(ctx.home)
+        for artifact in ctx.spec.artifacts:
             if only is not None and artifact.source not in only:
                 continue
             view = artifact.source in viewed
             if view and not sink.retained:
                 # A separate verifier mounts a view of it: only a copy the Run keeps is made.
                 continue
-            path = ctx.spec.artifact_path(artifact, ctx.home)
-            name = path_type(path).name or f"artifact-{index}"
-            await sink.collect(
-                sandbox, path, name, artifact.exclude, artifact.destination, restored=not view
-            )
+            await sink.collect(sandbox, artifact, start, restored=not view)
             logging.getLogger("orbit.execution").info(
                 "artifact collection attempted",
-                extra={"orbit_data": {"source": path, "name": name}},
+                extra={"orbit_data": {"source": artifact.source, "start": start}},
             )
 
     async def _shielded_teardown(self, ctx: EpisodeContext, teardown: Awaitable[None]) -> None:
@@ -3024,16 +3022,17 @@ class EpisodeProtocol:
             ctx.sandboxes.mark_sanitized(sandbox, succeeded=True)
             return True
         # A retained solver may be handed to another agent, so no stage or result of this
-        # Task stays behind, only the agent's own state.
+        # Task stays behind, only the agent's own state, in its own account's home.
+        home = sandbox.agent_home
         result = await self._clear_stages(ctx, sandbox, (Stage.SETUP, Stage.TESTS))
         if result.ok:
             result = await self._remove_paths(
                 ctx,
                 sandbox,
                 (
-                    str(solution_dir(ctx.home, ctx.spec.os)),
+                    str(solution_dir(home, ctx.spec.os)),
                     *(
-                        _sandbox_path(ctx.spec.os, ctx.home, *path.split("/"))
+                        _sandbox_path(ctx.spec.os, home, *path.split("/"))
                         # A reverification has no Harness of its own.
                         for path in sorted(
                             {*credential_files(), *getattr(self.harness, "credentials", ())}
@@ -3250,7 +3249,9 @@ class EpisodeProtocol:
                 )
             ),
             "ORBIT_STAGE_DIR": str(directory),
-            "ORBIT_HOME": ctx.home,
+            # The home of the agent account of the Sandbox the stage runs in, a separate
+            # verifier's own: its start directory there holds the artifacts declared relative.
+            "ORBIT_HOME": sandbox.agent_home,
         }
         if phase is not Phase.SETUP:
             env.update(
@@ -3279,7 +3280,7 @@ class EpisodeProtocol:
         # directory for its verifier; its entry is then named by its full path.
         workdir = None if phase is Phase.SETUP else placed.workdir
         home = PureWindowsPath if ctx.spec.os is OperatingSystem.WINDOWS else PurePosixPath
-        cwd = str(directory) if workdir is None else str(home(ctx.home) / workdir)
+        cwd = str(directory) if workdir is None else str(home(sandbox.agent_home) / workdir)
         script = entry.name if workdir is None else str(entry)
         argv = (
             [
@@ -3593,7 +3594,7 @@ class ReverificationProtocol(EpisodeProtocol):
         async def verify() -> dict[str, float]:
             nonlocal verifier
             verifier = await self._provision_verifier(ctx)
-            await ctx.artifacts.restore(verifier)
+            await ctx.artifacts.restore(verifier, ctx.spec.start_directory(verifier.agent_home))
             return await self._verify(task, ctx, verifier)
 
         ctx.verified_rewards = await self._verify_then_release(ctx, verify, lambda: verifier)
@@ -3618,7 +3619,7 @@ class ReverificationProtocol(EpisodeProtocol):
                 verifier = await self._provision_verifier(
                     ctx, volumes_from=source.handle if viewed else None
                 )
-                await ctx.artifacts.restore(verifier)
+                await ctx.artifacts.restore(verifier, ctx.spec.start_directory(verifier.agent_home))
                 await self._prune_views(ctx, verifier, viewed)
                 return await self._verify(task, ctx, verifier)
             verifier = await self._provision_verifier(ctx, snapshot=source.handle)

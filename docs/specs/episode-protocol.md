@@ -146,8 +146,12 @@ budget covers only booting the verifier and its tests. A failure here is the sol
 
 Shared verification uploads `tests/` into the completed solver. Separate verification
 releases or retains the solver per run policy, provisions a fresh verifier, restores the
-captured artifacts to their original absolute paths and uploads `tests/`; it never reruns
-setup or copies the solver's filesystem. Where the solver's leaf serves it, the verifier
+captured artifacts and uploads `tests/`; it never reruns setup or copies the solver's
+filesystem. An artifact declared by an absolute path returns to that path; one declared
+relative goes below the verifier's start directory, `[agent].workdir` below its agent
+account's home, as it was below the solver's, since that account need not have the
+solver's home. Every stage receives its own Sandbox's agent home as `ORBIT_HOME`, so
+`tests/` finds those artifacts there. Where the solver's leaf serves it, the verifier
 mounts views of the solver's volumes from its snapshot instead of copies; where the leaf
 then refuses that verifier, Orbit copies the volumes and starts one without views, since
 views only spare a copy. Snapshot verification boots the verifier from the solver's
