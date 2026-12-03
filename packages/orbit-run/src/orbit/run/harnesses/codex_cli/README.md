@@ -14,10 +14,9 @@ Settings: `reasoning_effort` and `web_search` (default on).
 - Code mode runs the other tools from the JavaScript of one `exec` tool. Orbit records
   Codex's rollout trace (`CODEX_ROLLOUT_TRACE_ROOT`) to recover those calls: each becomes a
   step with `llm_call_count: 0` whose tool call names its `exec` call in
-  `extra.orbit.caller`. The trace also stores each model call's whole request, so it would
-  grow with the square of the calls: a script beside Codex empties every payload file but
-  the responses and those script calls, all the parser reads, within a second of Codex
-  naming it.
+  `extra.orbit.caller`. Codex keeps the trace within 256 MiB, storing each repeated value
+  once. Past that it records nothing more, and the trajectory reports
+  `rollout_trace_unfinished`.
 - Past the Gateway's own retries
   ([Provider failures](../../gateway/README.md#provider-failures)), Codex retries only a
   5xx or a failed connection, giving up within about 30 s. It does not retry a 429, nor a

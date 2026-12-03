@@ -5,9 +5,13 @@ from __future__ import annotations
 import base64
 import json
 import re
+import struct
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+import zstandard
 
 from orbit.core.harness import TrajectoryParseContext
 from orbit.core.trajectory import (
@@ -45,8 +49,9 @@ _CALL_TYPES = frozenset(
     ("function_call", "custom_tool_call", "web_search_call", "tool_search_call")
 )
 _OUTPUT_TYPES = frozenset(("function_call_output", "custom_tool_call_output", "tool_search_output"))
-#: The only payload paths a trace event may name; any other would read outside its bundle.
-_TRACE_PAYLOAD = re.compile(r"payloads/[0-9]+\.json")
+#: How many decoded payload shards of a bundle are kept while it is read; each holds up to
+#: 8 MiB unless one body alone is larger.
+_SHARDS_KEPT = 2
 #: Every other mirrored rollout, with the issues reading it raised.
 _Rollouts = dict[Path, tuple[list[dict[str, Any]], list[dict[str, Any]]]]
 #: How a code-mode script calls ``spawn_agent``.
@@ -75,6 +80,7 @@ class _TracedCall:
     started: dict[str, Any]
     #: When the trace recorded it starting.
     time: str | None = None
+    #: Its ``tool_call_runtime_started`` event, whose ``kind`` names an MCP call's server.
     runtime: dict[str, Any] = field(default_factory=dict)
     ended: dict[str, Any] = field(default_factory=dict)
 
@@ -690,6 +696,13 @@ def _read_traces(
             continue
         events, trace_issues = native_events(context, log)
         issues.extend(trace_issues)
+        payloads = _Payloads(context, bundle)
+        if not any(
+            (event.get("payload") or {}).get("type") == "recording_completed" for event in events
+        ):
+            # Codex stopped recording, at its size limit or when it was ended: later calls of
+            # its scripts are missing.
+            issues.append({"reason": "rollout_trace_unfinished", "source": payloads.source})
         cells: dict[tuple[str, str], str] = {}
         latest: dict[str, str] = {}
         calls: dict[str, _TracedCall] = {}
@@ -718,7 +731,7 @@ def _read_traces(
             elif kind == "inference_completed" and payload.get("response_id"):
                 # Of the response only its usage and its items' identities are read.
                 response_id = str(payload["response_id"])
-                body = _trace_payload(context, bundle, payload.get("response_payload"), issues)
+                body = payloads.json(payload.get("response_payload"), issues)
                 usage = body.get("token_usage")
                 items = body.get("output_items")
                 # A response that reported no usage has ``null``.
@@ -740,13 +753,13 @@ def _read_traces(
                         if known is not None and known.inference != traced.inference:
                             keys[key] = None
             elif (call := calls.get(str(payload.get("tool_call_id")))) is not None:
-                if kind in {"tool_call_runtime_started", "tool_call_runtime_ended"}:
+                if kind == "tool_call_runtime_started":
                     call.runtime = payload
                 elif kind == "tool_call_ended":
                     call.ended = payload
         for call in calls.values():
             found.setdefault(call.thread, {}).setdefault(call.after, []).append(
-                (*_script_call(context, bundle, call, issues), call.time)
+                (*_script_call(context, payloads, call, issues), call.time)
             )
     return _Traces(found, responses)
 
@@ -787,13 +800,13 @@ def _unplaced(scripts: _ScriptSteps, thread_id: str | None, issues: list[dict[st
 
 def _script_call(
     context: TrajectoryParseContext,
-    bundle: Path,
+    payloads: _Payloads,
     call: _TracedCall,
     issues: list[dict[str, Any]],
 ) -> tuple[AtifToolCall, AtifObservation | None]:
     """A script's call and what the script got back, named as the model would call it."""
     call_id = str(call.started.get("tool_call_id") or "")
-    request = _trace_payload(context, bundle, call.started.get("invocation_payload"), issues)
+    request = payloads.json(call.started.get("invocation_payload"), issues)
     name = str(request.get("tool_name") or "")
     namespace = str(request.get("tool_namespace") or "")
     body = _dict(request.get("payload"))
@@ -804,9 +817,8 @@ def _script_call(
     extra: dict[str, Any] = {"caller": call.caller} if call.caller else {}
     if namespace.startswith("mcp__"):
         # The namespace sanitizes the server name; Codex's record of the run keeps it.
-        runtime = _trace_payload(context, bundle, call.runtime.get("runtime_payload"), issues)
         server = str(
-            _dict(runtime.get("invocation")).get("server") or namespace.removeprefix("mcp__")
+            _dict(call.runtime.get("kind")).get("server") or namespace.removeprefix("mcp__")
         )
         function_name = f"mcp__{server}__{name}"
         extra["mcp"] = {"server": server, "tool": name}
@@ -818,7 +830,7 @@ def _script_call(
         arguments=arguments,
         extra={"orbit": extra} if extra else None,
     )
-    result = _trace_payload(context, bundle, call.ended.get("result_payload"), issues)
+    result = payloads.json(call.ended.get("result_payload"), issues)
     if result.get("type") == "code_mode_response":
         value = result.get("value")
         content = (
@@ -835,23 +847,112 @@ def _script_call(
     return tool_call, None
 
 
-def _trace_payload(
-    context: TrajectoryParseContext, bundle: Path, ref: Any, issues: list[dict[str, Any]]
-) -> dict[str, Any]:
-    """The payload a trace event names, read only from its own bundle's payload files."""
-    if not isinstance(ref, dict) or not ref.get("path"):
-        return {}
-    path = str(ref["path"])
-    source = f"{bundle.relative_to(context.logs_dir).as_posix()}/{path}"
-    if not _TRACE_PAYLOAD.fullmatch(path) or not (bundle / path).is_file():
-        issues.append({"reason": "trace_payload_unavailable", "source": source})
-        return {}
-    try:
-        value = json.loads((bundle / path).read_text(encoding="utf-8", errors="replace"))
-    except json.JSONDecodeError as exc:
-        issues.append({"reason": "invalid_trace_payload", "source": source, "detail": str(exc)})
-        return {}
-    return value if isinstance(value, dict) else {}
+class _Payloads:
+    """The payload bodies of one trace bundle, read only from its own Zstandard shards.
+
+    Each shard, ``payloads/<number>.zst``, is a stream of records: a little-endian u16 ID
+    length and u64 body length, then the ID and the body. A reference names its shard and
+    record. A body split into ``parts`` is a JSON list of text fragments between which each
+    part's own body goes. A part Codex left out at its size limit reads as ``null``, so the
+    rest of the body stays readable.
+    """
+
+    def __init__(self, context: TrajectoryParseContext, bundle: Path) -> None:
+        self._directory = bundle / "payloads"
+        self.source = bundle.relative_to(context.logs_dir).as_posix()
+        self._shards: OrderedDict[int, tuple[bytes, dict[str, tuple[int, int]]]] = OrderedDict()
+
+    def json(self, ref: Any, issues: list[dict[str, Any]]) -> dict[str, Any]:
+        """The JSON object ``ref`` names; empty, with an issue, where it cannot be read."""
+        if not isinstance(ref, dict) or not isinstance(ref.get("raw_payload_id"), str):
+            return {}
+        gaps: list[str] = []
+        try:
+            body = b"".join(self._assemble(ref, gaps))
+            value = json.loads(body)
+        except _UnreadableError as exc:
+            issues.append(self._issue("trace_payload_unavailable", ref, str(exc)))
+            return {}
+        except (ValueError, RecursionError, zstandard.ZstdError) as exc:
+            issues.append(self._issue("invalid_trace_payload", ref, str(exc)))
+            return {}
+        if gaps:
+            issues.append(self._issue("trace_payload_incomplete", ref, ", ".join(gaps)))
+        return value if isinstance(value, dict) else {}
+
+    def _assemble(self, ref: dict[str, Any], gaps: list[str]) -> list[bytes]:
+        capture = ref.get("capture")
+        if isinstance(capture, dict) and capture.get("status", "complete") != "complete":
+            gaps.append(str(ref.get("raw_payload_id")))
+            return [b"null"]
+        record = self._record(ref)
+        parts = ref.get("parts") or []
+        if not parts:
+            return [record]
+        fragments = json.loads(record)
+        if (
+            not isinstance(parts, list)
+            or not isinstance(fragments, list)
+            or len(fragments) != len(parts) + 1
+            or not all(isinstance(fragment, str) for fragment in fragments)
+            or not all(isinstance(part, dict) for part in parts)
+        ):
+            raise ValueError(f"{ref.get('raw_payload_id')} does not interleave its parts")
+        pieces = [fragments[0].encode()]
+        for part, fragment in zip(parts, fragments[1:], strict=True):
+            pieces.extend(self._assemble(part, gaps))
+            pieces.append(fragment.encode())
+        return pieces
+
+    def _record(self, ref: dict[str, Any]) -> bytes:
+        number, name = ref.get("shard"), ref.get("raw_payload_id")
+        if type(number) is not int or number < 0 or not isinstance(name, str):
+            raise _UnreadableError("no shard holds it")
+        if number not in self._shards:
+            path = self._directory / f"{number:06}.zst"
+            if not path.is_file():
+                raise _UnreadableError(f"payloads/{number:06}.zst is missing")
+            self._shards[number] = _decoded(path)
+            while len(self._shards) > _SHARDS_KEPT:
+                self._shards.popitem(last=False)
+        self._shards.move_to_end(number)
+        data, records = self._shards[number]
+        if (span := records.get(name)) is None:
+            raise _UnreadableError(f"payloads/{number:06}.zst does not hold it")
+        return data[span[0] : span[1]]
+
+    def _issue(self, reason: str, ref: dict[str, Any], detail: str) -> dict[str, Any]:
+        return {
+            "reason": reason,
+            "source": self.source,
+            "payload": ref.get("raw_payload_id"),
+            "detail": detail,
+        }
+
+
+class _UnreadableError(Exception):
+    """A payload reference names no record the bundle holds."""
+
+
+def _decoded(path: Path) -> tuple[bytes, dict[str, tuple[int, int]]]:
+    """A shard's bytes and where each complete record's body lies in them.
+
+    Codex flushes each record as it adds it, so a shard it is still writing, which has no
+    end of frame yet, decodes up to its last complete record.
+    """
+    with path.open("rb") as stream, zstandard.ZstdDecompressor().stream_reader(stream) as reader:
+        data = reader.read()
+    records: dict[str, tuple[int, int]] = {}
+    offset = 0
+    while len(data) - offset >= 10:
+        id_length, body_length = struct.unpack_from("<HQ", data, offset)
+        start = offset + 10 + id_length
+        end = start + body_length
+        if end > len(data):
+            break
+        records[data[offset + 10 : start].decode("utf-8", "replace")] = (start, end)
+        offset = end
+    return data, records
 
 
 def _observation(
