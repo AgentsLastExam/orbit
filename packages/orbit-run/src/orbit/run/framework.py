@@ -183,6 +183,14 @@ _CUA_DRIVER_BINARY = {
     "linux-arm64": "cua-driver",
     "windows": "cua-driver.exe",
 }
+#: Git for Windows, whose Git Bash a Windows Station's CLIs launch through, wherever the machine
+#: has none: its portable release, a self-extracting archive, and its published SHA-256.
+GIT_FOR_WINDOWS = "2.56.1.2"
+_PORTABLE_GIT = (
+    "v2.56.1.windows.2",
+    f"PortableGit-{GIT_FOR_WINDOWS}-64-bit.7z.exe",
+    "61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391",
+)
 #: Orbit's X11 for a Linux Station that lacks its own (``images/framework/station-x11/``):
 #: Xvfb, a window manager, a session bus and the libraries Cua Driver needs, at the engine's
 #: version, under ``/x11``. Published for x86-64.
@@ -397,6 +405,7 @@ def station_framework_identity(platform: str, program: Path) -> str:
             "cua_driver": _CUA_DRIVER[platform][1],
             "python": _PYTHON[platform][1],
             "program": hashlib.sha256(program.read_bytes()).hexdigest(),
+            **({"git": _PORTABLE_GIT[2]} if platform == "windows" else {}),
             **(
                 {
                     "x11": STATION_X11_IMAGE,
@@ -412,22 +421,29 @@ def station_framework_identity(platform: str, program: Path) -> str:
 def station_framework(platform: str, program: Path) -> tuple[str, Path]:
     """The framework a Station of ``platform`` installs into one directory, as its identity
     and a gzipped tar of that directory, made once per identity: the framework's Python in
-    ``python/``, Cua Driver in ``libexec/``, run from ``bin/`` with the X11 libraries of
-    ``x11/`` where the machine lacks them, on x86-64 Orbit's X11 in ``x11/``
-    (``STATION_X11_IMAGE``), guestd in ``guestd/``, and ``program`` (the Station's own control
-    program) at its top."""
+    ``python/``, Cua Driver (on Windows its whole release in ``cua-driver/``, as on every
+    Windows Sandbox; on Linux in ``libexec/``, run from ``bin/`` with the X11 libraries of
+    ``x11/`` where the machine lacks them), on x86-64 Linux Orbit's X11 in ``x11/``
+    (``STATION_X11_IMAGE``), on Windows Git for Windows' portable archive as ``git.7z.exe``,
+    which the Station unpacks itself, guestd in ``guestd/``, and ``program`` (the Station's own
+    control program) at its top."""
     identity = station_framework_identity(platform, program)
 
     def fill(into: Path) -> None:
         with tarfile.open(into / "framework.tar.gz", "w:gz", compresslevel=6) as bundle:
             bundle.add(_python(platform), arcname="python")
-            binary = _cua_driver(platform) / _CUA_DRIVER_BINARY[platform]
-            bundle.add(binary, arcname=f"libexec/{binary.name}")
-            wrapper = tarfile.TarInfo(f"bin/{binary.name}")
-            wrapper.size, wrapper.mode = len(_STATION_DRIVER.encode()), 0o755
-            bundle.addfile(wrapper, io.BytesIO(_STATION_DRIVER.encode()))
+            if platform == "windows":
+                bundle.add(_cua_driver(platform), arcname="cua-driver")
+            else:
+                binary = _cua_driver(platform) / _CUA_DRIVER_BINARY[platform]
+                bundle.add(binary, arcname=f"libexec/{binary.name}")
+                wrapper = tarfile.TarInfo(f"bin/{binary.name}")
+                wrapper.size, wrapper.mode = len(_STATION_DRIVER.encode()), 0o755
+                bundle.addfile(wrapper, io.BytesIO(_STATION_DRIVER.encode()))
             if platform in _STATION_X11:
                 bundle.add(_station_x11(platform), arcname="x11")
+            if platform == "windows":
+                bundle.add(_portable_git(), arcname="git.7z.exe")
             for name in guestd.FILES:
                 bundle.add(guestd.SOURCE / name, arcname=f"guestd/{name}")
             bundle.add(program, arcname=program.name)
@@ -947,6 +963,24 @@ def _python(platform: str) -> Path:
         )
         / "python"
     )
+
+
+def _portable_git() -> Path:
+    """Git for Windows' pinned portable release, downloaded once and verified: a 7-Zip archive
+    that unpacks itself on Windows, which Python's own library cannot unpack."""
+    tag, asset, sha256 = _PORTABLE_GIT
+
+    def keep(payload: bytes, into: Path) -> None:
+        (into / asset).write_bytes(payload)
+
+    files = fetched(
+        cache_root() / "git-for-windows" / GIT_FOR_WINDOWS,
+        f"https://github.com/git-for-windows/git/releases/download/{tag}/{asset}",
+        sha256,
+        keep,
+        what="Git for Windows",
+    )
+    return files / asset
 
 
 def macos_driver_archive() -> bytes:

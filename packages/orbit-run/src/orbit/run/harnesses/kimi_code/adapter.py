@@ -201,7 +201,7 @@ class KimiCodeHarness(CliHarness):
         }
         if is_windows(session.home):
             env.update(PROMPT_ARGUMENT_WINDOWS_ENV)
-            env["KIMI_SHELL_PATH"] = "C:/Program Files/Git/bin/bash.exe"
+            env["KIMI_SHELL_PATH"] = sandbox.git_bash
         # Kimi chooses a new session's ID itself, so only a resume asks for one.
         return CliCommand(script, env, native_session_id)
 

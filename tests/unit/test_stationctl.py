@@ -255,6 +255,78 @@ def test_engines_frameworks_share_the_machine_and_one_nothing_uses_goes(
     assert any(VERSION in line for line in began["done"])
 
 
+def test_a_run_windows_refuses_never_registers(
+    framework: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Run whose Remote Desktop accepts no connections fails before it holds a place on the
+    machine, so it neither blocks an uninstall nor counts as running."""
+
+    def refuse() -> list[str]:
+        raise stationctl.Refused("restart the machine once")
+
+    monkeypatch.setattr(stationctl.sys, "platform", "win32")
+    monkeypatch.setattr(stationctl, "begin_windows", refuse)
+    (framework.parent / "state" / "runs").mkdir(parents=True)
+    with pytest.raises(stationctl.Refused, match="restart"):
+        stationctl.begin(IDENTITY, "a" * 32)
+    assert stationctl.live_runs() == []
+
+
+def test_what_windows_writes_of_a_torn_down_lane_is_swept_for_ten_minutes(
+    framework: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """wlidsvc writes IdentityCRL records of an account minutes after it is gone: each sweep
+    removes them again, until its Lane was torn down long enough ago."""
+    state = framework.parent / "state"
+    state.mkdir()
+    now = time.time()
+    torn = [["orbit_old", "S-1-5-21-1-1001", now - 3600], ["orbit_new", "S-1-5-21-1-1002", now]]
+    (state / "torn-down.json").write_text(json.dumps(torn))
+    swept: list[str] = []
+    monkeypatch.setattr(
+        stationctl,
+        "registry_residue",
+        lambda sid: swept.append(sid) or {"removed": [f"IdentityCRL\\{sid}"]},
+    )
+    done = stationctl.sweep_torn_down(now - stationctl.LATE_WRITES_SEC)
+    assert swept == ["S-1-5-21-1-1001", "S-1-5-21-1-1002"] and len(done) == 2
+    assert json.loads((state / "torn-down.json").read_text()) == [torn[1]]
+    stationctl.sweep_torn_down(float("inf"))
+    assert json.loads((state / "torn-down.json").read_text()) == []
+
+
+def test_what_windows_keeps_of_a_deleted_account_is_found_by_its_sid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keys named by the SID, in braces too, values named by it below any key a pattern
+    names, and values whose data begins with it go; the machine's own accounts' stay."""
+    sid, other = "S-1-5-21-1-2-3-1010", "S-1-5-21-1-2-3-1001"
+    search = r"SOFTWARE\Microsoft\Windows Search\Gather\Windows\SystemIndex\Sites"
+    edge = r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\ClientStateMedium"
+    arp = r"SOFTWARE\Microsoft\Windows\CurrentVersion\UFH\ARP"
+    keys = {search: ["{" + sid + "}", "{" + other + "}"], edge: ["{56EB18F8}"]}
+    values = {
+        edge + r"\{56EB18F8}\LastWasDefault": [(sid, 1, 11), (other, 2, 11)],
+        arp: [("64", [sid + r"\Software\OneDrive", "x"], 7), ("1", ["Software\\Edge"], 7)],
+    }
+    deleted: list[str] = []
+    monkeypatch.setattr(stationctl, "_key_names", lambda path: keys.get(path, []))
+    monkeypatch.setattr(stationctl, "_key_values", lambda path: values.get(path, []))
+    monkeypatch.setattr(stationctl, "delete_key_tree", lambda path: deleted.append(path) or True)
+    monkeypatch.setattr(
+        stationctl, "_delete_value", lambda path, name: deleted.append(f"{path} [{name}]")
+    )
+    monkeypatch.setattr(stationctl, "restore_logonui", lambda only_if_sid: [])
+    stationctl.registry_residue(sid)
+    assert sorted(deleted) == sorted(
+        [
+            search + "\\{" + sid + "}",
+            edge + r"\{56EB18F8}\LastWasDefault [" + sid + "]",
+            arp + " [64]",
+        ]
+    )
+
+
 def test_a_lock_is_removed_only_while_no_process_holds_it(tmp_path: Path) -> None:
     """apport's lock, absent before the Run: removed at its end unless an apport holds it,
     and never through a link."""

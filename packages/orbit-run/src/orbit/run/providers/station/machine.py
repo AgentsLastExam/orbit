@@ -5,7 +5,7 @@ Everything that differs between operating systems is a ``Backend`` method: how t
 is installed before Python exists there, how guestd is reached in a Lane (over its SSH
 session's standard streams, or a forwarded loopback port with a token), how the Gateway
 reaches a Lane, and how its desktop is opened. ``stationctl.py`` holds the machine's own
-half, run there as root.
+half, run there as root, or on Windows as the elevated administrator.
 """
 
 from __future__ import annotations
@@ -16,8 +16,8 @@ import json
 import shlex
 import shutil
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -37,19 +37,20 @@ _NO_ANSWER = object()
 
 #: Every SSH session is one of its own, which asks nothing and forwards nothing, so that one
 #: dropped connection takes one operation with it.
-_SSH_OPTIONS = (
-    "-T",
-    "-o", "BatchMode=yes",
-    "-o", "ControlPath=none",
-    "-o", "ClearAllForwardings=yes",
-    "-o", "ForwardAgent=no",
-    "-o", "ForwardX11=no",
-    "-o", "StrictHostKeyChecking=accept-new",
-    "-o", "ServerAliveInterval=15",
-    "-o", "ServerAliveCountMax=4",
-    "-o", "ConnectTimeout=30",
-    "-o", "LogLevel=ERROR",
-)  # fmt: skip
+_SSH_SETTINGS = (
+    "BatchMode=yes",
+    "ControlPath=none",
+    "ForwardAgent=no",
+    "StrictHostKeyChecking=accept-new",
+    "ServerAliveInterval=15",
+    "ServerAliveCountMax=4",
+    "ConnectTimeout=30",
+    "LogLevel=ERROR",
+)
+
+
+def _options(*settings: str) -> list[str]:
+    return [argument for setting in (*_SSH_SETTINGS, *settings) for argument in ("-o", setting)]
 
 
 @dataclass(frozen=True)
@@ -80,18 +81,24 @@ class Machine:
 
     def argv(self, remote: str) -> list[str]:
         """The command that runs ``remote`` there in a session of its own."""
-        key = ["-i", self.identity_file, "-o", "IdentitiesOnly=yes"] if self.identity_file else []
-        return [
-            "ssh",
-            *_SSH_OPTIONS,
-            *key,
-            "-p",
-            str(self.port),
-            "-l",
-            self.user,
-            self.host,
-            remote,
+        options = _options("ClearAllForwardings=yes", "ForwardX11=no")
+        return ["ssh", "-T", *options, *self._key(), "-p", str(self.port), "-l", self.user,
+                self.host, remote]  # fmt: skip
+
+    def forward_argv(self, forwards: list[tuple[int, str, int]]) -> list[str]:
+        """A session that runs nothing and forwards each Host loopback port of ``forwards`` to
+        an address and port there, failing at once when it cannot."""
+        listen = [
+            argument
+            for port, address, target in forwards
+            for argument in ("-L", f"127.0.0.1:{port}:{address}:{target}")
         ]
+        options = _options("ExitOnForwardFailure=yes", "ForwardX11=no")
+        return ["ssh", "-T", "-N", *options, *self._key(), *listen, "-p", str(self.port),
+                "-l", self.user, self.host]  # fmt: skip
+
+    def _key(self) -> list[str]:
+        return ["-i", self.identity_file, "-o", "IdentitiesOnly=yes"] if self.identity_file else []
 
     def as_root(self, command: str) -> str:
         """``command``, a shell command, as root: as it is for root, with ``sudo`` otherwise,
@@ -202,9 +209,13 @@ class Facts:
     directories of its versions."""
     details: str = ""
     """What the machine says it runs, which the RunLock's observed image includes."""
+    lanes: int | None = None
+    """The most Lanes its system allows at once, where it limits them."""
     desktop_mb: int | None = None
     """What a Lane's desktop takes on this machine, as the most measured there; None until a
     Lane was measured."""
+    name: str = ""
+    """The name the machine gives itself, which its accounts are qualified by, on Windows."""
 
 
 @dataclass(frozen=True)
@@ -220,6 +231,10 @@ class Lane:
     address: str
     """Its own loopback address, where its Gateway is."""
     kept: bool
+    sid: str = ""
+    """Its account's SID, on Windows."""
+    port: int = 0
+    """Where its guestd listens at ``address``, on Windows."""
 
     @classmethod
     def read(cls, record: dict[str, Any]) -> Lane:
@@ -233,6 +248,8 @@ class Lane:
                 slice=str(record["slice"]),
                 address=str(record["address"]),
                 kept=bool(record.get("kept")),
+                sid=str(record.get("sid") or ""),
+                port=int(record.get("port") or 0),
             )
         except (KeyError, TypeError, ValueError) as error:
             raise ProviderStartError(f"stationctl recorded a Lane without {error}") from error
@@ -249,6 +266,13 @@ class Opened:
     watcher: GuestEvents | None
     desktop: DesktopResolution | None
     free_mb: int
+    home: str = ""
+    """The agent's home, where the Lane's record could not know it yet."""
+    variables: dict[str, str] = field(default_factory=dict)
+    """What every command in the Lane gets beside guestd's own environment: the Lane's own
+    facts where its guestd does not hold them."""
+    sessions: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
+    """What else the Host holds open for the Lane, as its desktop's client, closed last."""
 
     async def close(self) -> None:
         for client in (self.client, self.file_client):
@@ -260,6 +284,9 @@ class Opened:
         if self.watcher is not None:
             with contextlib.suppress(Exception):
                 await self.watcher.close()
+        for close in reversed(self.sessions):
+            with contextlib.suppress(Exception):
+                await close()
 
 
 class Backend(ABC):
@@ -287,10 +314,15 @@ class Backend(ABC):
         """The directory of this engine's framework version below ``root``, which
         ``stationctl`` and guestd run from."""
 
+    @property
+    def git_bash(self) -> str | None:
+        """The Git Bash its Lanes' CLIs launch through, where the framework brings its own."""
+        return None
+
     def capacity(self, facts: Facts) -> int | None:
         """The most Lanes the machine's system allows at once, None where it sets no limit:
         the Lanes a Run opens at once are the fewer of this and ``sandbox.station.lanes``."""
-        return None
+        return facts.lanes
 
     def desktop_cost(self, facts: Facts) -> int:
         """What a Lane's desktop takes on the machine: as measured there, or the system's
@@ -341,7 +373,8 @@ class Backend(ABC):
         removed."""
 
     def stationctl(self, *args: str) -> str:
-        """The command that runs ``stationctl`` there with ``args``, to run as root."""
+        """The command that runs ``stationctl`` there with ``args``, to run as root, or as the
+        administrator where the system has no ``sudo``."""
         python = f"{self.home}/python/bin/python3"
         return shlex.join([python, "-I", f"{self.home}/stationctl.py", *args])
 
@@ -360,9 +393,13 @@ class Backend(ABC):
             )
         return code, parsed
 
-    @abstractmethod
-    def hold_argv(self, machine: Machine, token: str) -> list[str]:
+    async def hold(self, machine: Machine, token: str) -> asyncio.subprocess.Process:
         """The session that holds the Run's token on the machine for as long as it runs."""
+        return await machine.session(self.stationctl("hold", "--run", token), root=self.sudo)
+
+    async def uninstalled(self, machine: Machine) -> None:  # noqa: B027 - most have none
+        """What is left of the framework once ``stationctl`` uninstalled it and ended, which a
+        system that cannot remove a running program's own files leaves to the Host."""
 
     @abstractmethod
     async def open(

@@ -29,6 +29,7 @@ from orbit.core.errors import ProviderCapabilityError
 from orbit.core.taskspec import ImageKind, NetworkMode, NetworkPolicy, OperatingSystem, Resources
 
 __all__ = [
+    "GIT_BASH",
     "SANDBOX_GATEWAY_PORT",
     "SANDBOX_PIDS_LIMIT",
     "STAGE_ROOTS",
@@ -73,6 +74,10 @@ STAGE_ROOTS: Mapping[OperatingSystem, str] = {
     OperatingSystem.MACOS: "/opt/orbit",
     OperatingSystem.WINDOWS: "C:\\ProgramData\\Orbit",
 }
+
+#: Where Git for Windows puts its Bash, which a Windows image provides for CLIs to launch
+#: through (:attr:`Sandbox.git_bash`).
+GIT_BASH = "C:/Program Files/Git/bin/bash.exe"
 
 
 class ImageRef(BaseModel):
@@ -582,6 +587,13 @@ class Sandbox(ABC):
         (:data:`STAGE_ROOTS`), unless it shares a machine with other Sandboxes that cannot each
         have that path, which give it one of its own."""
         return STAGE_ROOTS[self.request.os]
+
+    @property
+    def git_bash(self) -> str:
+        """The Git Bash a CLI launches through on Windows: Git for Windows' own, which a
+        Windows image provides (:data:`GIT_BASH`), unless the Provider brings one where the
+        machine need not have it."""
+        return GIT_BASH
 
     def verification_slot(self) -> contextlib.AbstractAsyncContextManager[None]:
         """What the episode holds while anything writes or reads the verifier directory,

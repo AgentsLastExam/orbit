@@ -1,6 +1,7 @@
 """The station Provider on the Host: configuration, what it serves and refuses, SSH access as
-the administrator, admission, handles, and the Linux backend's commands. A real machine runs
-the conformance suite (``tests/conformance/test_provider_station.py``)."""
+the administrator, admission, handles, and the Linux and Windows backends' commands. A real
+machine runs the conformance suite: ``tests/conformance/test_provider_station.py`` on Linux,
+``test_provider_station_windows.py`` on Windows."""
 
 from __future__ import annotations
 
@@ -32,12 +33,14 @@ from orbit.core.taskspec import (
     OperatingSystem,
     Resources,
 )
+from orbit.run.guestd import gui
 from orbit.run.providers import ProviderRegistry, provider_named
 from orbit.run.providers.memory import GuestEvents
 from orbit.run.providers.station import StationProvider, stationctl
 from orbit.run.providers.station.linux import ROOT, LinuxBackend, _Memory, _Session
 from orbit.run.providers.station.machine import Facts, Lane, Machine
 from orbit.run.providers.station.provider import StationSandbox
+from orbit.run.providers.station.windows import WindowsBackend
 from orbit.run.providers.tunnel import GatewayTunnel
 
 pytestmark = pytest.mark.unit
@@ -392,3 +395,128 @@ async def test_a_lane_without_paths_of_its_own_has_its_own_stage_root_and_takes_
     async with LinuxBackend().verification_slot(session, LANE):
         pass  # each Linux Lane has its own verifier directory: no slot
     assert log.read_text() == "taken secret\ngiven\n"
+
+
+WINDOWS_LANE = Lane(
+    id="0a1b2c3d",
+    user="orbit_0a1b2c3d",
+    uid=-1,
+    home=r"C:\Users\orbit_0a1b2c3d",
+    display=0,
+    slice="",
+    address="127.79.0.1",
+    kept=False,
+    sid="S-1-5-21-1-2-3-1001",
+    port=50123,
+)
+
+
+def test_a_windows_lane_has_its_own_stage_root_and_takes_turns_verifying() -> None:
+    backend = WindowsBackend()
+    backend.version = "0123456789abcdef"
+    assert not backend.own_paths and not backend.sudo
+    assert backend.stage_root(WINDOWS_LANE) == r"C:\ProgramData\Orbit\lanes\0a1b2c3d\stage"
+    # cmd.exe, the SSH server's shell, reads none of a stationctl command line.
+    command = backend.stationctl("create", "--id", "0a1b2c3d")
+    assert command == (
+        r"C:\ProgramData\Orbit\0123456789abcdef\python\python.exe -I "
+        r"C:\ProgramData\Orbit\0123456789abcdef\stationctl.py create --id 0a1b2c3d"
+    )
+    with pytest.raises(ProviderStartError, match=r"cmd\.exe"):
+        backend.stationctl("create", "--id", "a&b")
+    # CLIs launch through the version's own Git Bash, whatever Git the machine has.
+    assert backend.git_bash == "C:/ProgramData/Orbit/0123456789abcdef/git/bin/bash.exe"
+
+
+async def test_a_windows_machine_is_probed_by_a_script_file_and_names_what_it_lacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The probe is a PowerShell file, never an encoded command; Windows Server without the
+    Remote Desktop Session Host role runs two Lanes at once, and Docker runs each Lane's
+    Remote Desktop client on the Host."""
+    backend = WindowsBackend()
+    scripts: list[str] = []
+
+    async def powershell(
+        machine: Machine, script: str, *args: str, **_: Any
+    ) -> tuple[int, str, str]:
+        scripts.append(script)
+        said = (
+            "arch=AMD64\ncpus=8\nmemory_kb=33554432\nfree_kb=62914560\n"
+            "details=Microsoft Windows Server 2022 Datacenter 10.0.20348\nname=STATION\n"
+            "session_host=False\nproduct_type=3\nconsole=\nmissing=\n"
+            "framework=0123456789abcdef fedcba9876543210\ndesktop_mb=700\n"
+        )
+        return 0, said, ""
+
+    monkeypatch.setattr(backend, "powershell", powershell)
+    monkeypatch.setattr("orbit.run.providers.station.windows.shutil.which", lambda name: None)
+    facts = await backend.probe(Machine(host="203.0.113.7", user="admin"))
+    assert "Remove-Item -LiteralPath $PSCommandPath" in scripts[0]
+    assert facts.os is OperatingSystem.WINDOWS and facts.arch is Arch.X86_64
+    assert (facts.cpus, facts.memory_mb, facts.name) == (8, 32768, "STATION")
+    assert facts.lanes == backend.capacity(facts) == 2
+    # Remote Desktop is the framework's to turn on, and Git its to bring.
+    assert len(facts.missing) == 1 and "Docker" in facts.missing[0]
+    # The machine's measured desktop, and another engine's version to run from until this
+    # engine's is installed.
+    assert backend.desktop_cost(facts) == 700
+    assert backend.version == "0123456789abcdef"
+    # A client edition lets one account sign in at a time.
+    assert backend._sessions({"product_type": "1", "session_host": "False"}) == 1
+    assert backend._sessions({"product_type": "3", "session_host": "True"}) is None
+
+
+async def test_a_client_edition_runs_one_lane_and_says_whom_it_disconnects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows 10 and 11 sign one account in at a time: one Lane, and the preflight's log names
+    who is signed in at the console, whom each Lane's sign-in disconnects."""
+    backend = WindowsBackend()
+
+    async def powershell(machine: Machine, script: str, *args: str, **_: Any) -> Any:
+        if "-Archive" in args:
+            return 0, json.dumps({"done": ["installed"]}), ""
+        said = (
+            "arch=AMD64\ncpus=6\nmemory_kb=12577664\nfree_kb=62914560\nname=DESKTOP\n"
+            "details=Microsoft Windows 10 Pro 10.0.19045\nsession_host=False\n"
+            "product_type=1\nconsole=DESKTOP\\user\nmissing=\nframework=\n"
+        )
+        return 0, said, ""
+
+    monkeypatch.setattr(backend, "powershell", powershell)
+    monkeypatch.setattr("orbit.run.providers.station.windows.shutil.which", lambda name: "docker")
+    monkeypatch.setattr(backend, "framework", lambda facts: ("sha256:" + "ab" * 32, Path("/a")))
+    machine = Machine(host="203.0.113.7", user="admin")
+    facts = await backend.probe(machine)
+    assert facts.lanes == backend.capacity(facts) == 1 and not facts.missing
+    done = await backend.install(machine, facts, "a" * 32)
+    assert done[0] == "installed" and "DESKTOP\\user is signed in at its console" in done[1]
+    assert backend.version == "abababababababab"
+
+
+async def test_lanes_are_capped_where_the_system_allows_fewer_sessions() -> None:
+    provider = _provider(lanes=5)
+    assert provider.lanes == 5
+    provider._facts = replace(FACTS, lanes=2)
+    assert provider.lanes == 2
+
+
+def test_a_windows_lanes_ssh_session_forwards_its_desktop_and_guestd_and_nothing_else() -> None:
+    argv = Machine(host="203.0.113.7", user="admin", identity_file="/k").forward_argv(
+        [(40001, "127.0.0.1", 3389), (40002, "127.79.0.1", 50123)]
+    )
+    assert argv[:3] == ["ssh", "-T", "-N"] and "ClearAllForwardings=yes" not in argv
+    assert "ExitOnForwardFailure=yes" in argv and "ForwardAgent=no" in argv
+    forwards = [argv[index + 1] for index, part in enumerate(argv) if part == "-L"]
+    assert forwards == ["127.0.0.1:40001:127.0.0.1:3389", "127.0.0.1:40002:127.79.0.1:50123"]
+
+
+def test_stationctl_gives_windows_lanes_addresses_and_passwords_of_their_own() -> None:
+    assert stationctl.gateway_address_windows(1) == "127.79.0.2"
+    assert stationctl.gateway_address_windows(254) == "127.79.1.1"
+    secret = stationctl.password()
+    assert len(secret) == 28 and not set(secret) & set(' "&|<>^%')
+    assert any(c.islower() for c in secret) and any(c.isupper() for c in secret)
+    assert any(c.isdigit() for c in secret) and any(c in "-_.~+" for c in secret)
+    assert stationctl.ACCOUNT_PIPE == gui.ACCOUNT_PIPE

@@ -121,7 +121,7 @@ class HermesHarness(CliHarness):
             # The Anthropic SDK is an optional extra of the pinned lockfile.
             script += f"; {launcher} pm install --extra anthropic"
         result = await sandbox.exec(
-            bash_command(home, script, login=False),
+            bash_command(sandbox, home, script, login=False),
             env={**await agent_env(sandbox, home), "NO_COLOR": "1"},
             timeout_sec=2400,
             identity=Identity.AGENT,
@@ -132,7 +132,7 @@ class HermesHarness(CliHarness):
                 f"{(result.stderr or result.stdout)[-800:]}"
             )
         probe = await sandbox.exec(
-            bash_command(home, f"{launcher} --version", login=False),
+            bash_command(sandbox, home, f"{launcher} --version", login=False),
             env={"HERMES_HOME": state},
             timeout_sec=120,
             identity=Identity.AGENT,

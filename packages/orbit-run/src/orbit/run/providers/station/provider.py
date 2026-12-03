@@ -36,6 +36,7 @@ import logging
 import re
 import uuid
 from collections.abc import Sequence
+from types import MappingProxyType
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -63,13 +64,17 @@ from orbit.core.taskspec import NetworkMode, OperatingSystem
 from orbit.run.process import end
 from orbit.run.providers.station.linux import LinuxBackend
 from orbit.run.providers.station.machine import Backend, Facts, Lane, Machine, Opened, answer_of
+from orbit.run.providers.station.windows import WindowsBackend
 from orbit.run.providers.tunnel import TunneledSandbox, tunnel_plan
 
 __all__ = ["HANDLE_PREFIX", "StationProvider", "StationSandbox"]
 
 HANDLE_PREFIX = "station:"
 #: Each operating system's backend.
-BACKENDS: dict[OperatingSystem, type[Backend]] = {OperatingSystem.LINUX: LinuxBackend}
+BACKENDS: dict[OperatingSystem, type[Backend]] = {
+    OperatingSystem.LINUX: LinuxBackend,
+    OperatingSystem.WINDOWS: WindowsBackend,
+}
 _HANDLE = re.compile(
     r"station:(?P<user>[^@/]+)@(?P<host>[^/]+):(?P<port>\d+)/(?P<lane>[0-9a-f]{8})"
 )
@@ -96,7 +101,7 @@ class StationSandbox(TunneledSandbox):
             resolved_image=resolved_image,
             allocation=allocation,
             agent_user=lane.user,
-            agent_home=lane.home,
+            agent_home=opened.home or lane.home,
         )
         self.lane = lane
         self._provider = provider
@@ -106,6 +111,7 @@ class StationSandbox(TunneledSandbox):
         self._local_gateway = local_gateway
         self._sealed = False
         self._relay = None
+        self._variables = MappingProxyType(dict(opened.variables))
         self.state = SandboxState.READY
 
     @property
@@ -119,6 +125,11 @@ class StationSandbox(TunneledSandbox):
 
     def verification_slot(self) -> contextlib.AbstractAsyncContextManager[None]:
         return self._provider.backend.verification_slot(self._provider.machine, self.lane)
+
+    @property
+    def git_bash(self) -> str:
+        """The framework's own, where the backend brings one."""
+        return self._provider.backend.git_bash or super().git_bash
 
     async def open_egress(self) -> None:
         """A Lane's network is the machine's, open throughout."""
@@ -262,24 +273,20 @@ class StationProvider(Provider):
     async def _hold(self) -> None:
         """The session that holds the Run's token while the Run runs: a Run whose session
         ended, as its process's did, is one whose Lanes a later Run may remove."""
-        argv = self.backend.hold_argv(self.machine, self._token)
-        self._holder = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        assert self._holder.stdout is not None and self._holder.stdin is not None
-        if password := self.machine.password_line():
-            self._holder.stdin.write(password)
+        self._holder = await self.backend.hold(self.machine, self._token)
+        assert self._holder.stdout is not None
         try:
             line = await asyncio.wait_for(self._holder.stdout.readline(), 120)
         except TimeoutError:
             line = b""
         if line.strip() != b"held":
+            said = line
+            if not line and self._holder.stderr is not None:
+                with contextlib.suppress(TimeoutError):
+                    said = await asyncio.wait_for(self._holder.stderr.read(), 10)
             raise ProviderStartError(
                 f"could not hold this Run's place on {self.machine.destination}: "
-                f"{line.decode(errors='replace').strip()}"
+                f"{said.decode(errors='replace').strip()[-500:]}"
             )
 
     async def close(self) -> None:
@@ -312,6 +319,7 @@ class StationProvider(Provider):
                 f"could not uninstall Orbit from {self.machine.destination}: "
                 f"{answer.get('refused', answer)}"
             )
+        await self.backend.uninstalled(self.machine)
         self._facts = None
         return [str(line) for line in answer.get("done", [])]
 
@@ -401,7 +409,10 @@ class StationProvider(Provider):
             raise
         # Its desktop is up and its agent has not started: what the Lane takes now is what
         # a desktop costs on this machine.
-        code, measured = await self.backend.control(self.machine, "measure", "--id", lane.id)
+        try:
+            code, measured = await self.backend.control(self.machine, "measure", "--id", lane.id)
+        except ProviderStartError as error:
+            code, measured = 1, {"error": str(error)}
         if code:
             _log.warning("could not measure Lane %s: %s", lane.id, measured)
         elif measured.get("desktop_mb") is not None:
@@ -431,16 +442,8 @@ class StationProvider(Provider):
             "--lanes", str(self.lanes),
             "--tasks-max", str(SANDBOX_PIDS_LIMIT),
         )  # fmt: skip
-        process = await asyncio.create_subprocess_exec(
-            *self.machine.argv(self.machine.as_root(command)),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        assert process.stdin is not None
+        process = await self.machine.session(command, root=self.backend.sudo)
         assert process.stdout is not None and process.stderr is not None
-        if password := self.machine.password_line():
-            process.stdin.write(password)
         said = asyncio.ensure_future(process.stderr.read())
         answer: dict[str, object] | None = None
         try:

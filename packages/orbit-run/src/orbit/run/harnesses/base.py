@@ -402,7 +402,7 @@ class CliHarness(AutonomousHarness):
                 for path in (stdout_path, stderr_path, invocations_path)
             )
         prepared = await sandbox.exec(
-            bash_command(session.home, prepare, login=False), identity=Identity.AGENT
+            bash_command(sandbox, session.home, prepare, login=False), identity=Identity.AGENT
         )
         if not prepared.ok:
             raise AgentError(f"could not prepare {self.name} logs: {prepared.stderr.strip()}")
@@ -431,6 +431,7 @@ class CliHarness(AutonomousHarness):
         try:
             result = await sandbox.exec(
                 bash_command(
+                    sandbox,
                     session.home,
                     f"{{ {command.script}; }} >> {shlex.quote(stdout_path)} "
                     f"2>> {shlex.quote(stderr_path)}",
@@ -508,7 +509,7 @@ async def install_skills(
             replaced = (shlex.quote(str(skills_root / skill.name)) for skill in resources.skills)
             copy += f" && rm -rf -- {' '.join(replaced)}"
         copied = await sandbox.exec(
-            bash_command(session.home, copy, login=False), identity=Identity.AGENT
+            bash_command(sandbox, session.home, copy, login=False), identity=Identity.AGENT
         )
         if not copied.ok:
             raise TaskError(

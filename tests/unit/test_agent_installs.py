@@ -23,7 +23,7 @@ import pytest
 
 from orbit.core.config import AgentJudgeConfig, VerificationConfig
 from orbit.core.errors import AgentError, AgentUnsupportedError, VerificationInfrastructureError
-from orbit.core.sandbox import STAGE_ROOTS, ExecResult, Identity
+from orbit.core.sandbox import GIT_BASH, STAGE_ROOTS, ExecResult, Identity
 from orbit.core.task import Stage
 from orbit.core.taskspec import OperatingSystem
 from orbit.run import guestd
@@ -411,6 +411,8 @@ def test_node_is_pinned_for_every_platform_a_sandbox_or_host_runs() -> None:
 
 class Sandbox:
     """Records what an install does; a program runs once something was unpacked."""
+
+    git_bash = GIT_BASH
 
     def __init__(
         self,

@@ -34,7 +34,7 @@ from orbit.core.harness import (
     ResolvedSkill,
     TrajectoryParseContext,
 )
-from orbit.core.sandbox import ExecResult, SandboxFile
+from orbit.core.sandbox import GIT_BASH, ExecResult, SandboxFile
 from orbit.core.taskspec import (
     OperatingSystem,
     SseMcpServer,
@@ -97,6 +97,8 @@ def test_shipped_harnesses_declare_linux_and_windows(harness) -> None:
 
 
 class FakeSandbox:
+    git_bash = GIT_BASH
+
     def __init__(self, exit_code: int = 0, *, stdout: str = "", stderr: str = "") -> None:
         self.files: dict[str, bytes] = {}
         self.uploads: list[tuple[str, str]] = []

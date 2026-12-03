@@ -302,9 +302,6 @@ class LinuxBackend(Backend):
         self.version = version
         return [str(line) for line in answer.get("done", [])]
 
-    def hold_argv(self, machine: Machine, token: str) -> list[str]:
-        return machine.argv(machine.as_root(self.stationctl("hold", "--run", token)))
-
     # --- a Lane ----------------------------------------------------------------------------
 
     def environment(
