@@ -20,6 +20,7 @@ from orbit.core.sandbox import (
     Provider,
     SandboxRequest,
     SandboxRole,
+    ShownDirectory,
 )
 from orbit.core.taskspec import (
     ContainerFeature,
@@ -34,6 +35,7 @@ from orbit.run.providers.memory import GuestEvents
 from orbit.run.providers.station import StationProvider, stationctl
 from orbit.run.providers.station.linux import ROOT, LinuxBackend, _Memory, _Session
 from orbit.run.providers.station.machine import BUSY, Facts, Lane, Machine
+from orbit.run.providers.station.provider import StationSandbox
 from orbit.run.providers.tunnel import GatewayTunnel
 
 pytestmark = pytest.mark.unit
@@ -280,3 +282,59 @@ async def test_a_prepared_image_of_the_station_is_its_machine() -> None:
     assert isinstance(image, PreparedTaskImage)
     assert image.kind is ImageKind.VM and image.source == "external-ref"
     assert image.runtime_ref == "station:203.0.113.7"
+
+
+class _SharedPaths(LinuxBackend):
+    """A system whose Lanes share the engine's paths, as Windows and macOS Lanes do."""
+
+    own_paths = False
+
+    def stage_root(self, lane: Lane) -> str:
+        return f"{ROOT}/lanes/{lane.id}/stage"
+
+
+async def test_a_lane_without_paths_of_its_own_has_its_own_stage_root_and_takes_turns(
+    tmp_path: Path,
+) -> None:
+    """Where Lanes cannot each have the system's paths, a Lane stages in a root of its own,
+    verifies while it holds the machine's one slot, and a Task that shows its agent the stage
+    that validates, at the system's one path, is refused."""
+    shown = ShownDirectory(source=str(tmp_path), target="/opt/validation")
+    linux = _provider()
+    request = await _request(linux, shown=shown)
+    assert not await linux.unserved(request.needs, user="user", role=SandboxRole.SOLVER)
+    shared = _provider()
+    shared._backend = _SharedPaths()
+    reasons = await shared.unserved(request.needs, user="user", role=SandboxRole.SOLVER)
+    assert any("stage that validates" in reason for reason in reasons), reasons
+
+    sandbox = StationSandbox.__new__(StationSandbox)
+    sandbox._provider, sandbox.lane, sandbox.request = shared, LANE, request
+    assert sandbox.stage_root == f"{ROOT}/lanes/{LANE.id}/stage"
+    sandbox._provider = linux
+    assert sandbox.stage_root == "/opt/orbit"
+
+    # The slot is an SSH session of its own, held while it runs.
+    log = tmp_path / "slot"
+
+    password = tmp_path / "sudo"
+    password.write_text("secret\n")
+
+    class Session(Machine):
+        def argv(self, remote: str) -> list[str]:
+            assert remote.startswith("sudo -S -p '' -- sh -c ")
+            assert shlex.split(shlex.split(remote)[-1])[-1] == "slot"
+            # sudo reads its password first, as the session wrote it.
+            script = (
+                f"read -r said; echo taken $said >> {log}; echo held; cat >/dev/null; "
+                f"echo given >> {log}"
+            )
+            return ["sh", "-c", script]
+
+    session = Session(host="203.0.113.7", user="admin", sudo_password_file=str(password))
+    async with _SharedPaths().verification_slot(session, LANE):
+        assert log.read_text() == "taken secret\n"
+    assert log.read_text() == "taken secret\ngiven\n"
+    async with LinuxBackend().verification_slot(session, LANE):
+        pass  # each Linux Lane has its own verifier directory: no slot
+    assert log.read_text() == "taken secret\ngiven\n"

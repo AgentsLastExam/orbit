@@ -65,7 +65,9 @@ and pre-creates no artifact.
 ### Setup
 
 If `environment/setup/` exists, Orbit uploads it to the root-only staging directory, opens
-egress, and runs its entry once with that directory as cwd. Where
+egress, and runs its entry once with that directory as cwd. The staging directory is the
+Sandbox's: its system's own, or one its Provider gives it where Sandboxes share a machine,
+since one Sandbox's stages must never be another's. Where
 `[verifier.validation].visibility` is true, the stage that validates is in place read-only
 for the agent by the time setup ends ([Task authoring](task-authoring.md#validation)).
 
@@ -174,6 +176,9 @@ agent's, which is why such a solver is created able to apply both
 `orbit_verify`, the instruction, the optional solver trajectory and the Run's Judge
 configuration, empties the verifier directory, and runs the OS entry; the entry, its Python
 and its [result](verification.md#result) are in [Task authoring](task-authoring.md#tests).
+The verifier directory is the path Tasks write to, so Sandboxes that share a machine's take
+turns: from emptying it until its result, or a failed stage's logs, are read, a verification
+holds its Sandbox's slot, which the Provider of such Sandboxes gives one at a time.
 
 A Run with nothing to check, such as one that collects trajectories or a continuation's
 intermediate turns, sets `verification.skip` (`orbit run --skip-verification`). Its agent

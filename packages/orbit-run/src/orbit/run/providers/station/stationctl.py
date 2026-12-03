@@ -235,6 +235,17 @@ def hold(token: str) -> None:
         pass
 
 
+def slot() -> None:
+    """Hold the machine's verification slot until the caller's session ends, which its
+    standard input says: where Lanes share the verifier directory, which Tasks name by a
+    fixed path, their verifications take turns."""
+    descriptor = os.open(STATE / "verification", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
+    print("held", flush=True)
+    while os.read(0, 4096):
+        pass
+
+
 # --- install and uninstall -----------------------------------------------------------------
 
 
@@ -1150,6 +1161,7 @@ def main(argv: list[str] | None = None) -> int:
         if name == "install":
             command.add_argument("--made-parent")
     commands.add_parser("hold").add_argument("--run", required=True)
+    commands.add_parser("slot")
     commands.add_parser("leave").add_argument("--run", required=True)
     commands.add_parser("status")
     for name in ("lane", "keep", "teardown", "discard"):
@@ -1174,6 +1186,9 @@ def main(argv: list[str] | None = None) -> int:
                 result = join(args.identity, args.run)
         elif args.command == "hold":
             hold(args.run)
+            return 0
+        elif args.command == "slot":
+            slot()
             return 0
         elif args.command == "leave":
             result = leave(args.run)

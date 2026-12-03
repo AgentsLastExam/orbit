@@ -21,12 +21,14 @@ with the default retention leaves the machine as it was before the Run:
 * **Refused.** A network other than ``open`` (Lanes share the machine's network), snapshots,
   GPUs, container features, elevation, a verifier of its own, more CPUs or memory than the
   machine has, and more storage than it has free: Lanes share its disk, which nothing holds a
-  Lane to.
+  Lane to. Where Lanes cannot each have the paths the engine names on every Sandbox, a Task
+  that shows its agent the stage that validates is refused too: every Lane would share it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import uuid
@@ -112,6 +114,14 @@ class StationSandbox(TunneledSandbox):
     @property
     def handle(self) -> str:
         return self._provider.handle(self.lane.id)
+
+    @property
+    def stage_root(self) -> str:
+        """The Lane's own where its system's is every Lane's (``Backend.own_paths``)."""
+        return self._provider.backend.stage_root(self.lane) or super().stage_root
+
+    def verification_slot(self) -> contextlib.AbstractAsyncContextManager[None]:
+        return self._provider.backend.verification_slot(self._provider.machine, self.lane)
 
     async def open_egress(self) -> None:
         """A Lane's network is the machine's, open throughout."""
@@ -309,6 +319,11 @@ class StationProvider(Provider):
             )
         if needs.resources.sudo:
             problems.append("a Lane's agent never elevates, and the Task asks for [agent].sudo")
+        if needs.shown and self._backend is not None and not self._backend.own_paths:
+            problems.append(
+                "the Task shows its agent the stage that validates at the system's one path, "
+                "which every Lane of this Station would share"
+            )
         if self._facts is not None and needs.resources.storage_mb > self._facts.free_mb:
             problems.append(
                 f"storage_mb={needs.resources.storage_mb} is more than the {self._facts.free_mb} "

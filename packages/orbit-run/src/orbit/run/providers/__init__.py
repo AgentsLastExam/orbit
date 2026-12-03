@@ -261,6 +261,7 @@ def _sandboxes(
                 saves=saves,
                 verifier=verifier,
                 duration_sec=longest,
+                shown=spec.validation_visible,
             ),
             "solver",
         )

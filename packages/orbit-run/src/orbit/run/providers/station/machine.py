@@ -16,9 +16,10 @@ import json
 import shlex
 import shutil
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from orbit.core.capability import Arch
 from orbit.core.config import StationProviderConfig
@@ -109,6 +110,23 @@ class Machine:
         if not self.sudo_password_file:
             return b""
         return Path(self.sudo_password_file).read_bytes().splitlines()[0] + b"\n"
+
+    async def session(self, remote: str, *, root: bool = False) -> asyncio.subprocess.Process:
+        """A session running ``remote`` there, as root with ``root``, whose input stays open
+        for as long as the caller holds it: sudo's password, where the Run gives one, is the
+        first thing written to it."""
+        process = await asyncio.create_subprocess_exec(
+            *self.argv(self.as_root(remote) if root else remote),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        if root and (password := self.password_line()):
+            assert process.stdin is not None
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                process.stdin.write(password)
+                await process.stdin.drain()
+        return process
 
     async def run(
         self,
@@ -251,6 +269,43 @@ class Backend(ABC):
     overhead_mb: int
     """What a Lane's desktop session takes beside its Task's memory, as measured idle, which
     admission adds to each Lane's."""
+    sudo: ClassVar[bool] = True
+    """Whether its administrator runs root's commands through ``sudo``; an administrator of
+    a system without it runs them as it is."""
+    own_paths: ClassVar[bool] = False
+    """Whether each Lane has the paths the engine names on every Sandbox of the system as its
+    own, as a mount namespace gives them. Without, a Lane has a stage root of its own
+    (``stage_root``), its verifications take turns in the machine's verifier directory
+    (``verification_slot``), and a Task that shows its agent the stage that validates, at
+    the system's one path, is refused."""
+
+    def stage_root(self, lane: Lane) -> str | None:
+        """The Lane's own stage root, which only the framework may enter; None where the
+        system's own is the Lane's (``own_paths``)."""
+        return None
+
+    @contextlib.asynccontextmanager
+    async def verification_slot(self, machine: Machine, lane: Lane) -> AsyncIterator[None]:
+        """The machine's one verification slot, held by an SSH session of its own while a
+        verification of ``lane`` reads or writes the verifier directory, which the Lanes of a
+        system without ``own_paths`` share; nothing where each has its own."""
+        if self.own_paths:
+            yield
+            return
+        process = await machine.session(self.stationctl("slot"), root=self.sudo)
+        try:
+            assert process.stdout is not None and process.stderr is not None
+            # As long as the Lanes before it verify: the verification's own limit bounds it.
+            line = await process.stdout.readline()
+            if line.strip() != b"held":
+                said = (await process.stderr.read()).decode(errors="replace").strip()
+                raise ProviderStartError(
+                    f"could not take the verification slot of {machine.destination} for Lane "
+                    f"{lane.id}: {(line.decode(errors='replace') + said).strip()[-500:]}"
+                )
+            yield
+        finally:
+            await asyncio.shield(end(process))
 
     @abstractmethod
     async def probe(self, machine: Machine) -> Facts:
@@ -275,7 +330,7 @@ class Backend(ABC):
     ) -> tuple[int, dict[str, Any]]:
         """``stationctl`` there as root: its exit status and its answer."""
         code, stdout, stderr = await machine.run(
-            self.stationctl(*args), root=True, timeout_sec=timeout_sec
+            self.stationctl(*args), root=self.sudo, timeout_sec=timeout_sec
         )
         lines = stdout.strip().splitlines()
         try:

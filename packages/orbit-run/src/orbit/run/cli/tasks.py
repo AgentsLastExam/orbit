@@ -1135,7 +1135,7 @@ async def save_kept_solver(episode_dir: Path, settings: SandboxConfig | None = N
         sandbox = await provider.attach_retained(
             kept.handle, request, lock.resources.effective, _recorded_image(lock)
         )
-        holder = await agent_episode(sandbox, lock.task.os)
+        holder = await agent_episode(sandbox)
         if holder != result.episode_id:
             await sandbox.retain(roles=kept.roles, reason=kept.reason or "kept")
             raise ProviderCapabilityError(

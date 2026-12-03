@@ -166,6 +166,8 @@ class LinuxBackend(Backend):
     os = OperatingSystem.LINUX
     root = ROOT
     overhead_mb = OVERHEAD_MB
+    #: Each Lane's mount namespace (``stationctl.namespace_script``).
+    own_paths = True
 
     async def probe(self, machine: Machine) -> Facts:
         code, stdout, stderr = await machine.run(
