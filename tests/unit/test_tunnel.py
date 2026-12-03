@@ -460,3 +460,20 @@ async def test_a_tunnel_for_ports_an_older_one_holds_replaces_it() -> None:
         old_writer.close()
         await asyncio.wait_for(running, 10)
     server.close()
+
+
+async def test_the_sandbox_end_listens_on_the_loopback_address_it_is_given() -> None:
+    """Sandboxes that share a machine's network each take the Gateway's port on an address
+    of their own."""
+    from orbit.run.guestd.tunnel import open_listeners
+
+    left, right = socket.socketpair()
+    reader, writer = await asyncio.open_connection(sock=left)
+    servers = await open_listeners(Mux(reader, writer), [(0, 0)], "127.0.0.3")
+    try:
+        assert servers[0].sockets[0].getsockname()[0] == "127.0.0.3"
+    finally:
+        for server in servers:
+            server.close()
+        writer.close()
+        right.close()

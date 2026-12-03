@@ -14,8 +14,15 @@ import time
 from typing import Any
 
 COORDINATE_SPACE = 1000
-#: Where guestd's Cua Driver server listens on Linux.
+#: Where guestd's Cua Driver server listens on Linux, and writes what it prints, unless its
+#: environment names a socket (``ORBIT_CUA_DRIVER_SOCKET``) and a log
+#: (``ORBIT_CUA_DRIVER_LOG``) of the machine's own.
 _LINUX_SOCKET = "/tmp/orbit-cua-driver.sock"
+_LINUX_LOG = "/tmp/orbit-cua-driver.log"
+#: Where a Linux account whose desktop is one of several on a machine has its own Driver
+#: listen, below its home: an agent's ``cua-desktop`` tools find it there, since its CLI
+#: may hand them only ``HOME`` and ``PATH`` of the variables that name the account's.
+ACCOUNT_SOCKET = ".orbit/run/cua-driver.sock"
 #: The pipe the Windows boot service (``service.py``) has Cua Driver serve on.
 _WINDOWS_PIPE = r"\\.\pipe\orbit-cua-driver"
 #: Where the framework installs Cua Driver on Windows; a Linux image has it on PATH.
@@ -243,7 +250,24 @@ def _replies(output: str) -> list[dict[str, Any]]:
 
 def _socket() -> str | None:
     configured = os.environ.get("ORBIT_CUA_DRIVER_SOCKET")
-    return configured or (_WINDOWS_PIPE if os.name == "nt" else _LINUX_SOCKET)
+    if configured:
+        return configured
+    if os.name == "nt":
+        return _WINDOWS_PIPE
+    return _account_socket() or _LINUX_SOCKET
+
+
+def _account_socket() -> str | None:
+    """The Driver socket of the account this runs as, where it has one of its own on Linux:
+    a socket in its own home that it owns, never one another account could have left."""
+    if sys.platform == "darwin" or os.geteuid() == 0:
+        return None
+    path = os.path.join(os.path.expanduser("~"), ACCOUNT_SOCKET)
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return path if stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid() else None
 
 
 def _start_server() -> bool:
@@ -251,42 +275,55 @@ def _start_server() -> bool:
 
     The image only has to run a desktop: the engine installed Cua Driver, and guestd
     starts it as the agent account with the environment of that account's session, so
-    capture and input reach the screen the agent sees. Windows starts it with the session,
-    and on macOS the Orchard Provider starts it as each sandbox boots.
+    capture and input reach the screen the agent sees, at the socket and log its
+    environment names or at Orbit's own. Windows starts it with the session, and on macOS
+    the Orchard Provider starts it as each sandbox boots.
     """
     global _server
-    if os.name == "nt" or sys.platform == "darwin" or os.environ.get("ORBIT_CUA_DRIVER_SOCKET"):
+    if os.name == "nt" or sys.platform == "darwin":
         return False
     if _server is not None and _server.poll() is None:
         return False
     account, env = session()
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(_LINUX_SOCKET)
+    socket = os.environ.get("ORBIT_CUA_DRIVER_SOCKET") or _LINUX_SOCKET
+    log = os.environ.get("ORBIT_CUA_DRIVER_LOG") or _LINUX_LOG
+    demote = _demote(account)
+
+    def start() -> None:
+        # As the account: a stale socket and the log are below a directory it may own, so
+        # neither is unlinked or opened by root, which would follow a link it put there.
+        demote()
+        with contextlib.suppress(OSError):
+            os.unlink(socket)
+        with contextlib.suppress(OSError):
+            output = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            os.dup2(output, 1)
+            os.dup2(output, 2)
+            os.close(output)
+
     try:
-        log = open("/tmp/orbit-cua-driver.log", "ab")  # noqa: SIM115 - handed to the child
         _server = subprocess.Popen(
             [
                 _binary(),
                 "serve",
                 "--socket",
-                _LINUX_SOCKET,
+                socket,
                 "--permission-mode",
                 "unrestricted",
                 "--dangerously-bypass-approvals",
             ],
             env=env | DRIVER_ENVIRONMENT,
             stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=log,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             start_new_session=True,
-            preexec_fn=_demote(account),
+            preexec_fn=start,
         )
-        log.close()
     except (OSError, subprocess.SubprocessError) as exc:
         raise GuiUnavailable(f"cua-driver could not be started: {exc}") from exc
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline and _server.poll() is None:
-        if os.path.exists(_LINUX_SOCKET):
+        if os.path.exists(socket):
             return True
         time.sleep(0.2)
     raise GuiUnavailable("cua-driver did not start in the desktop session")
@@ -371,12 +408,16 @@ def session() -> tuple[Any, dict[str, str]]:
         PATH=found.get("PATH") or "/usr/local/bin:/usr/bin:/bin",
     )
     if "DBUS_SESSION_BUS_ADDRESS" not in env:
-        try:
-            with open("/tmp/dbus-session-bus-address") as handle:
-                if address := handle.read().strip():
-                    env["DBUS_SESSION_BUS_ADDRESS"] = address
-        except OSError:
-            pass
+        if given := os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+            # Named by the machine's own environment: a file in /tmp is anyone's to write.
+            env["DBUS_SESSION_BUS_ADDRESS"] = given
+        else:
+            try:
+                with open("/tmp/dbus-session-bus-address") as handle:
+                    if address := handle.read().strip():
+                        env["DBUS_SESSION_BUS_ADDRESS"] = address
+            except OSError:
+                pass
     return account, env
 
 
