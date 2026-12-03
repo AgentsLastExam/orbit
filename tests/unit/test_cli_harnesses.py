@@ -495,9 +495,7 @@ async def test_every_cli_writes_a_remote_server_s_headers_natively(harness_type,
     harness = harness_type()
     harness.validate_resources(resources)
     sandbox = FakeSandbox()
-    # A model every CLI accepts: Antigravity checks its catalog.
-    current = session(model="gemini-3.8-flash")
-    await harness.install_resources(sandbox, current, resources)  # type: ignore[arg-type]
+    await harness.install_resources(sandbox, session(), resources)  # type: ignore[arg-type]
     rendered = [data.decode() for data in sandbox.files.values() if b"sk-native-value" in data]
     assert len(rendered) == 1
     assert key in rendered[0]
@@ -567,7 +565,7 @@ async def test_every_cli_configures_an_sse_server_as_harbor_does(
         return
     harness.validate_resources(resources)
     sandbox = FakeSandbox()
-    await harness.install_resources(sandbox, session(model="gemini-3.8-flash"), resources)  # type: ignore[arg-type]
+    await harness.install_resources(sandbox, session(), resources)  # type: ignore[arg-type]
     rendered = [d.decode() for d in sandbox.files.values() if b"mcp.example.org/sse" in d]
     assert len(rendered) == 1
     assert spelling in rendered[0]

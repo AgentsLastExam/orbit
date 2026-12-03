@@ -245,7 +245,7 @@ async def test_every_cli_tells_the_desktop_server_where_the_macos_driver_is(
         episode_id="episode",
         gateway_url="http://gateway",
         token="episode-token",
-        model="gemini-3.8-flash" if adapter.name == "antigravity-cli" else "test",
+        model="test",
         sandbox_id="sandbox",
         resources_digest="sha256:" + "a" * 64,
         home="/Users/agent",

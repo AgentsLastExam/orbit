@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import sqlite3
 import struct
@@ -13,7 +14,7 @@ import pytest
 from tests.unit.test_cli_harnesses import FakeSandbox, resources, session
 
 from orbit.core.config import load_run_config
-from orbit.core.errors import AgentError, AgentUnsupportedError, ConfigError
+from orbit.core.errors import AgentError, ConfigError
 from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, TrajectoryParseContext
 from orbit.core.taskspec import OperatingSystem, StreamableHttpMcpServer
 from orbit.core.testkit import AutonomousHarnessConformance
@@ -24,6 +25,7 @@ from orbit.run.framework import MACOS_PYTHON
 from orbit.run.harnesses._install import release_identity
 from orbit.run.harnesses.antigravity_cli import AntigravityCliHarness
 from orbit.run.harnesses.antigravity_cli import adapter as agy
+from orbit.run.provenance import agent_provenance
 from orbit.run.recording import BlobStore
 
 pytestmark = pytest.mark.unit
@@ -44,19 +46,19 @@ def test_preset_is_complete_and_selects_the_gemini_provider() -> None:
     assert (config.gateway.base_url, config.gateway.api_key_env) == ("", "")
     assert config.agent.version == harness.default_version
     assert set(config.agent.settings) == set(harness.settings_type.model_fields)
-    assert config.agent.model in agy._MODELS
+    assert config.agent.model in agy.CATALOG
 
 
-@pytest.mark.parametrize("settings", [{"efort": "high"}, {"effort": "max"}, {"effort": 1}])
+@pytest.mark.parametrize("settings", [{"efort": "high"}, {"effort": 1}, {"model": "x"}])
 def test_settings_are_strict(settings: dict[str, object]) -> None:
     with pytest.raises(ConfigError):
         AntigravityCliHarness(settings=settings)
 
 
 def test_only_the_pinned_build_is_accepted() -> None:
-    assert AntigravityCliHarness(cli_version="1.4.7").version() == "1.4.7"
-    with pytest.raises(ConfigError, match=r"1\.4\.7 only"):
-        AntigravityCliHarness(cli_version="1.4.6")
+    assert AntigravityCliHarness(cli_version="1.5.22").version() == "1.5.22"
+    with pytest.raises(ConfigError, match=r"1\.5\.22 only"):
+        AntigravityCliHarness(cli_version="1.4.7")
 
 
 def test_release_table_pins_every_official_build() -> None:
@@ -185,19 +187,48 @@ async def test_http_mcp_servers_use_the_native_url_form() -> None:
 
 
 @pytest.mark.parametrize(
-    ("model", "effort"),
-    [("test-model", "high"), ("gemini-3.1-pro", "high"), ("gemini-3.1-pro-preview", "medium")],
+    ("model", "named"),
+    [
+        # The run's model's own catalog entry, under the name agy's catalog gives it.
+        (MODEL, MODEL),
+        ("gemini-3.1-pro-preview", "gemini-3.1-pro"),
+        # Outside the catalog, agy's custom model of the run's model's name.
+        ("gemini-5-pro", "gemini-api://gemini-5-pro"),
+    ],
 )
-async def test_models_and_efforts_outside_the_native_catalog_fail_before_launch(
-    model: str, effort: str
-) -> None:
+async def test_agy_is_told_a_name_it_runs_and_the_lock_records_it(model: str, named: str) -> None:
+    harness = AntigravityCliHarness()
+    command = await harness.prepare_command(
+        "/home/agent/.orbit-harness/prompt.md",
+        FakeSandbox(),  # type: ignore[arg-type]
+        session(model=model),
+        native_session_id=None,
+    )
+
+    argv = shlex.split(command.script.split(" && ")[1].split(" < ")[0])
+    assert argv[argv.index("--model") + 1] == named
+    agent = agent_provenance(harness, model)
+    assert (agent.model, agent.native_model) == (model, None if named == model else named)
+    assert ("native_model" in agent.model_dump()) is (named != model)
+
+
+@pytest.mark.parametrize("effort", ["low", "xhigh", "max", "unknown"])
+async def test_any_model_and_effort_reach_agy_unchecked(effort: str) -> None:
+    """agy refuses an effort the model's entry lacks, and the API a model it does not serve;
+    Orbit refuses neither."""
     harness = AntigravityCliHarness(settings={"effort": effort})
-    with pytest.raises(AgentUnsupportedError):
-        await harness.install_resources(
-            FakeSandbox(),  # type: ignore[arg-type]
-            session(model=model),
-            EffectiveAgentResources(),
-        )
+    await harness.install_resources(
+        FakeSandbox(),  # type: ignore[arg-type]
+        session(model="test-model"),
+        EffectiveAgentResources(),
+    )
+    command = await harness.prepare_command(
+        "/home/agent/.orbit-harness/prompt.md",
+        FakeSandbox(),  # type: ignore[arg-type]
+        session(model="test-model"),
+        native_session_id=None,
+    )
+    assert f"--model gemini-api://test-model --effort {effort}" in command.script
 
 
 @pytest.mark.parametrize("native_session_id", [None, ROOT])
@@ -369,7 +400,7 @@ def _logs(
         instruction="unused: the invocation record names the prompt",
         logs_dir=logs,
         model=MODEL,
-        agent_version="1.4.7",
+        agent_version="1.5.22",
         blobs=BlobStore(tmp_path / "blobs"),
     )
 

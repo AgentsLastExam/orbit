@@ -246,6 +246,12 @@ class Harness(ABC):
         """What pins that build: an image digest, package hash, or commit."""
         return "unpinned"
 
+    def native_model(self, model: str) -> str | None:
+        """The model the program is told to run as for the run's ``model``, where that is
+        another name, such as one from the program's own catalog; recorded in provenance.
+        The Gateway sends ``model`` upstream either way."""
+        return None
+
     def validate_resources(self, resources: EffectiveAgentResources) -> None:
         """Reject optional resources unless a concrete harness implements them."""
         if resources.skills_dir or resources.skills or resources.mcp_servers:
