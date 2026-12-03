@@ -327,6 +327,9 @@ def test_lint_refuses_written_credentials_and_explains_embedded_references(
 class _Sandbox:
     """Records each command's environment and answers with the given output."""
 
+    request = SimpleNamespace(os=OperatingSystem.LINUX)
+    stage_root = "/opt/orbit"
+
     def __init__(self, stdout: str = "", *, agent_home: str = "/home/user") -> None:
         self.stdout = stdout
         self.agent_home = agent_home

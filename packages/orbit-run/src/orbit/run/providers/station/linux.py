@@ -212,6 +212,8 @@ class LinuxBackend(Backend):
     os = OperatingSystem.LINUX
     root = ROOT
     desktop_mb = DESKTOP_MB
+    #: Each Lane's mount namespace (``stationctl.namespace_script``).
+    own_paths = True
 
     def __init__(self) -> None:
         #: The framework version ``stationctl`` and guestd run from: this engine's once it is

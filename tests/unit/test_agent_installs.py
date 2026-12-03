@@ -23,7 +23,7 @@ import pytest
 
 from orbit.core.config import AgentJudgeConfig, VerificationConfig
 from orbit.core.errors import AgentError, AgentUnsupportedError, VerificationInfrastructureError
-from orbit.core.sandbox import ExecResult, Identity
+from orbit.core.sandbox import STAGE_ROOTS, ExecResult, Identity
 from orbit.core.task import Stage
 from orbit.core.taskspec import OperatingSystem
 from orbit.run import guestd
@@ -423,6 +423,7 @@ class Sandbox:
         fetches: bool = False,
     ) -> None:
         self.request = SimpleNamespace(os=system)
+        self.stage_root = STAGE_ROOTS[system]
         self.fetches_files = fetches
         self.machine, self.cpuinfo, self.version = machine, cpuinfo, version
         self.installed = installed

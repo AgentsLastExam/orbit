@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,11 @@ pytestmark = pytest.mark.unit
 
 class StageSandbox:
     agent_home = "/home/user"
+    request = SimpleNamespace(os=OperatingSystem.LINUX)
+    stage_root = "/opt/orbit"
+
+    def verification_slot(self) -> contextlib.AbstractAsyncContextManager[None]:
+        return contextlib.nullcontext()
 
     def __init__(
         self,
