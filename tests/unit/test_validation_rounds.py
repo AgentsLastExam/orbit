@@ -25,7 +25,7 @@ from tests.support import (
 from tests.unit.test_runtime_contracts import DIGEST, make_lock
 
 from orbit.core.capability import GpuHold
-from orbit.core.config import RunConfig, RunTimeouts, SandboxRetentionConfig
+from orbit.core.config import RunConfig, SandboxRetentionConfig
 from orbit.core.errors import (
     AgentError,
     AgentUnsupportedError,
@@ -252,79 +252,52 @@ async def test_the_prompts_state_the_terms_and_show_validation_never_tests(
 _FINAL = "it is scored as you leave it, and you cannot change it afterwards."
 _CHECKED = "checked, and you are then resumed with its score and any feedback, to improve your work"
 _CUT = (
-    "you are stopped at once and your latest submission is scored{}, without anything you "
-    "changed after it; if you have not submitted yet, your work is scored as it is at that "
+    "you are stopped at once and your latest submission is scored instead, without anything "
+    "you changed after it; if you have not submitted yet, your work is scored as it is at that "
     "moment."
 )
 
 
 @pytest.mark.parametrize(
-    ("rounds", "seconds", "terms"),
+    ("rounds", "terms"),
     [
         (
             0,
-            600,
             f"Your time limit is 10 minutes. Ending your turn submits your work as final: {_FINAL} "
             "If your time runs out first, you are stopped at once and your work is scored as it "
             "is at that moment.",
         ),
         (
             1,
-            600,
             "Your time limit is 10 minutes for all your turns together. Ending your turn submits "
             f"your work. Your first submission is a validation round: it is {_CHECKED}; the "
             f"checks do not use your time. Your submission after it is final: {_FINAL} If your "
-            f"time runs out first, {_CUT.format(' instead')}",
+            f"time runs out first, {_CUT}",
         ),
-        (
-            "unlimited",
-            600,
-            "Your time limit is 10 minutes for all your turns together. Ending your turn submits "
-            f"your work, and each submission is a validation round: it is {_CHECKED}; the checks "
-            f"do not use your time. When your time runs out, {_CUT.format('')}",
-        ),
-        (0, None, f"Ending your turn submits your work as final: {_FINAL}"),
         (
             2,
-            None,
-            "Ending your turn submits your work. Your first 2 submissions are validation rounds: "
-            f"each is {_CHECKED}. Your submission after them is final: {_FINAL}",
-        ),
-        (
-            "unlimited",
-            None,
-            "Ending your turn submits your work, and each submission is a validation round: it "
-            f"is {_CHECKED}.",
+            "Your time limit is 10 minutes for all your turns together. Ending your turn submits "
+            f"your work. Your first 2 submissions are validation rounds: each is {_CHECKED}; the "
+            f"checks do not use your time. Your submission after them is final: {_FINAL} If your "
+            f"time runs out first, {_CUT}",
         ),
     ],
-    ids=["no-rounds", "one-round", "unlimited-rounds", "no-time", "rounds-no-time", "neither"],
+    ids=["no-rounds", "one-round", "two-rounds"],
 )
 def test_the_terms_below_the_instruction_follow_its_rounds_and_time(
-    rounds: int | str, seconds: float | None, terms: str
+    rounds: int, terms: str
 ) -> None:
-    """What ending a turn does, what the rounds give the agent, and its time where limited,
-    with what is scored if it runs out: the latest submission once there is one."""
-    assert episode_protocol._terms(rounds, seconds) == terms + "\n"  # type: ignore[arg-type]
+    """What ending a turn does, what the rounds give the agent, and its time, with what is
+    scored if it runs out: the latest submission once there is one."""
+    assert episode_protocol._terms(rounds, 600) == terms + "\n"
 
 
-@pytest.mark.parametrize(
-    ("seconds", "terms"),
-    [
-        (
-            600,
-            "Your time limit is 10 minutes. If your time runs out first, you are stopped at "
-            "once.\n",
-        ),
-        (None, ""),
-    ],
-    ids=["time", "no-time"],
-)
-def test_terms_of_a_run_that_skips_verification_promise_no_score(
-    seconds: float | None, terms: str
-) -> None:
+def test_terms_of_a_run_that_skips_verification_promise_no_score() -> None:
     """Nothing is submitted or scored when the Run skips verification, so the terms give the
-    agent's time alone, and nothing where it is unlimited."""
-    assert episode_protocol._terms(0, seconds, scored=False) == terms
+    agent's time alone."""
+    assert episode_protocol._terms(0, 600, scored=False) == (
+        "Your time limit is 10 minutes. If your time runs out first, you are stopped at once.\n"
+    )
 
 
 LIMITS = (
@@ -456,132 +429,21 @@ async def test_each_turn_has_what_is_left_of_the_agents_time(
     ]
 
 
-@pytest.mark.asyncio
-async def test_an_agent_whose_time_is_unlimited_runs_without_a_limit_and_is_told_none(
-    tmp_path: Path, verifiers: Verifiers
-) -> None:
-    harness = TurnsHarness()
-    task = _task(tmp_path, rounds=1)
-    lock = make_lock()
-    result = await run_episode(
-        task,
-        EpisodeProtocol(harness, validation_rounds=1, timeouts=RunTimeouts(agent="unlimited")),
-        provider_registry(RoundsProvider()),
-        run_dir=tmp_path / "runs",
-        provenance=ProvenanceInputs(
-            source=lock.task.source,
-            agent=lock.agent,
-            gateway=lock.gateway,
-            config_hash=lock.config_hash,
-            framework=lock.framework,
-            validation_rounds=1,
-        ),
-    )
-    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    assert harness.timeouts == [None, None]
-    first, second = harness.prompts
-    assert "time limit" not in first.lower() and "time left" not in second.lower()
-    assert second.splitlines() == [
-        "Validation round 1 of 1: score 0.33.",
-        "",
-        "Feedback:",
-        "<feedback>",
-        "1 lines; write more",
-        "</feedback>",
-        "",
-        _LAST,
-    ]
-    # Its progress names no limit.
-    assert "agent_sec" not in json.loads((result.run_dir / "progress.json").read_text())
-
-
-class _Chaining(RoundsProvider):
-    """Saves ``cap`` snapshots in a row: each solver booted from the one before can save one
-    fewer, as Firecracker's microVMs stack their layers."""
-
-    def __init__(self, cap: int) -> None:
-        super().__init__()
-        self.cap = cap
-        self.solvers = 0
-
-    async def create(self, request: SandboxRequest) -> MemorySandbox:
-        sandbox = await super().create(request)
-        if request.role is not SandboxRole.VERIFIER:
-            sandbox.saves_left = self.cap - self.solvers
-            self.solvers += 1
-        return sandbox
-
-
-async def _unlimited(tmp_path: Path, provider: RoundsProvider, harness: TurnsHarness) -> Any:
-    task = _task(tmp_path, rounds=0)
-    lock = make_lock()
-    return await run_episode(
-        task,
-        EpisodeProtocol(harness, validation_rounds="unlimited"),
-        provider_registry(provider),
-        run_dir=tmp_path / "runs",
-        provenance=ProvenanceInputs(
-            source=lock.task.source,
-            agent=lock.agent,
-            gateway=lock.gateway,
-            config_hash=lock.config_hash,
-            framework=lock.framework,
-            validation_rounds="unlimited",
-        ),
-    )
-
-
-@pytest.mark.asyncio
-async def test_unlimited_rounds_end_where_the_solvers_provider_saves_no_more(
-    tmp_path: Path, verifiers: Verifiers
-) -> None:
-    """Rounds go on while the agent has time and Gateway limits left and its solver's
-    Provider can take the next save: one that caps its chain ends them there, and the turn
-    after the last round it can save for is the last, verified as any final state is."""
-    harness = TurnsHarness()
-    result = await _unlimited(tmp_path, _Chaining(3), harness)
-    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    assert [item.index for item in result.record.validation_rounds] == [1, 2, 3]
-    assert len(harness.prompts) == 4
-    assert [prompt.splitlines()[0] for prompt in harness.prompts[1:]] == [
-        "Validation round 1: score 0.33.",
-        "Validation round 2: score 0.67.",
-        "Validation round 3: score 1.00.",
-    ]
-    assert [prompt.splitlines()[-1].partition(" Time")[0] for prompt in harness.prompts[1:]] == [
-        "Validation rounds left: 2.",
-        "Validation rounds left: 1.",
-        _LAST,
-    ]
-    assert result.lock is not None and result.lock.validation_rounds == "unlimited"
-
-
-@pytest.mark.asyncio
-async def test_unlimited_rounds_go_on_until_the_agents_time_runs_out(
-    tmp_path: Path, verifiers: Verifiers
-) -> None:
-    """Where the Provider saves any number, nothing counts the rounds: the agent learns of
-    none left, and the turn that runs out of time is the last."""
-    harness = TurnsHarness(stops={4: PhaseTimeoutError("agent", 600)})
-    result = await _unlimited(tmp_path, RoundsProvider(), harness)
-    assert result.verdict.status is Status.TIMEOUT, result.verdict.failure
-    assert [item.index for item in result.record.validation_rounds] == [1, 2, 3]
-    assert harness.prompts[1].splitlines()[0] == "Validation round 1: score 0.33."
-    assert all("rounds left" not in prompt for prompt in harness.prompts)
-    assert all(prompt.splitlines()[-1] == _TIME_LEFT for prompt in harness.prompts[1:])
-
-
-def test_a_run_whose_agent_nothing_limits_is_refused() -> None:
-    """Unlimited time, rounds and Gateway limits could run for ever: one of them holds."""
-    with pytest.raises(ValueError, match="could run for ever"):
-        RunConfig(validation_rounds="unlimited", timeouts={"agent": "unlimited"})  # type: ignore[arg-type]
-    for limited in (
-        {"timeouts": {"agent": 3600}},
-        {"validation_rounds": 5},
-        {"gateway": {"limits": {"max_total_tokens": 10**8}}},
-    ):
-        config = {"validation_rounds": "unlimited", "timeouts": {"agent": "unlimited"}}
-        RunConfig.model_validate(config | limited)
+@pytest.mark.parametrize(
+    "unbounded",
+    [
+        {"validation_rounds": "unlimited"},
+        {"timeouts": {"agent": "unlimited"}},
+        {"timeouts": {"verify": "unlimited"}},
+    ],
+    ids=["rounds", "agent-time", "verifier-time"],
+)
+def test_a_runs_time_and_rounds_are_always_numbers(unbounded: dict[str, Any]) -> None:
+    """Neither is ever unlimited, so every agent and verifier ends; a large number stands for
+    no practical limit."""
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate(unbounded)
+    RunConfig(validation_rounds=10**6, timeouts={"agent": 10**7, "verify": 10**7})
 
 
 @pytest.mark.asyncio

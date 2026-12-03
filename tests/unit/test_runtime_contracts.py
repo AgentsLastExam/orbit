@@ -390,19 +390,19 @@ class TestConfigLayering:
         assert one.config_hash == RunConfig().config_hash
 
     def test_run_phase_timeouts_are_validated_and_part_of_provenance(self) -> None:
-        config = RunConfig(timeouts={"agent": 18000, "verify": "unlimited"})
+        config = RunConfig(timeouts={"agent": 18000, "verify": 900})
         assert config.config_hash != RunConfig().config_hash
         lock = make_lock(timeouts=config.timeouts)
-        assert lock.timeouts.agent == 18000
-        assert lock.timeouts.verify == "unlimited"
-        for invalid in (0, -1, float("inf"), "never"):
-            with pytest.raises(ValueError):
-                RunConfig(timeouts={"agent": invalid})
-        # The agent's time may be unlimited too, from the command line as from a file.
-        unlimited = load_run_config(overrides=["timeouts.agent=unlimited"])
-        assert unlimited.timeouts.agent == "unlimited"
-        assert make_lock(timeouts=unlimited.timeouts).timeouts.agent == "unlimited"
-        assert unlimited.config_hash != RunConfig().config_hash
+        assert (lock.timeouts.agent, lock.timeouts.verify) == (18000, 900)
+        for invalid in (0, -1, float("inf"), "never", "unlimited"):
+            for phase in ("agent", "verify"):
+                with pytest.raises(ValueError):
+                    RunConfig(timeouts={phase: invalid})
+        # From the command line as from a file.
+        overridden = load_run_config(overrides=["timeouts.agent=36000"])
+        assert overridden.timeouts.agent == 36000
+        with pytest.raises(ConfigError):
+            load_run_config(overrides=["timeouts.agent=unlimited"])
 
     def test_the_desktop_resolution_is_one_validated_run_setting(self) -> None:
         assert RunConfig().desktop_resolution == DesktopResolution(width=1024, height=768)

@@ -580,8 +580,3 @@ def test_selection_asks_every_leaf_to_hold_a_verifier_for_its_limit(
         assert planned[1][2].duration_sec == limit
     shorter = list(_sandboxes(task, snapshot=False, solver=True, timeouts=RunTimeouts(verify=60)))
     assert shorter[0][2].duration_sec == 60
-    unlimited = RunTimeouts(verify="unlimited")
-    assert (
-        next(_sandboxes(task, snapshot=False, solver=True, timeouts=unlimited))[2].duration_sec
-        is None
-    )

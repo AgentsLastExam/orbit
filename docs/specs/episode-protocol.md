@@ -37,9 +37,9 @@ reaches its deadline [moves](#moves), `save, boot`, and goes on.
 Every phase is timed and attributed on its own. Agent and verify default to the Task's
 `[agent].timeout_sec` and `[verifier].timeout_sec`; setup has a fixed framework bound of
 1800 s, a guard against a hung setup rather than a scored budget. Run policy may override
-`timeouts.agent` and `timeouts.verify` with positive seconds or `"unlimited"`, and
-`validation_rounds` with a count or `"unlimited"`; a Run that leaves nothing to end its
-agent (time, rounds and every Gateway limit unlimited) is refused. Overrides enter the
+`timeouts.agent` and `timeouts.verify` with positive seconds, and `validation_rounds` with a
+count. Neither time nor rounds is ever unlimited, so every agent and verifier ends and frees
+its Sandbox; a Run that needs no practical limit sets a large number. Overrides enter the
 RunLock and the configuration hash without changing the Task identity.
 
 An autonomous agent's deadline starts at Harness launch, after installation, resource
@@ -87,13 +87,12 @@ verifier's `instruction.md` never carry the prefix or suffix.
 
 Below that text, the first prompt of an autonomous Harness states the terms of the work:
 that ending its turn submits it, what each [validation round](#validation-rounds) gives it,
-where its time is limited the limit and what is scored if it runs out, and the machine its
-Sandbox was actually given (CPUs, memory, GPUs, and each node of a
-[multi-node](task-authoring.md#nodes) Sandbox), since tools in a container may report the
-Host's. It says nothing of what the work is checked against: the agent could game what it is
-told, so what it needs to know of that is the instruction's. In a Run that
-[skips verification](#verify) nothing is submitted or scored, so the terms state only the
-time limit, where there is one.
+its time limit and what is scored if it runs out, and the machine its Sandbox was actually
+given (CPUs, memory, GPUs, and each node of a [multi-node](task-authoring.md#nodes)
+Sandbox), since tools in a container may report the Host's. It says nothing of what the
+work is checked against: the agent could game what it is told, so what it needs to know of
+that is the instruction's. In a Run that [skips verification](#verify) nothing is submitted
+or scored, so the terms state only the time limit.
 
 Only the oracle's calibration case is uploaded, and only for an oracle episode. `tests/`
 and `validation/` are absent in every turn but for the read-only copy that `visibility`
@@ -221,9 +220,7 @@ handle, its cleanup command and any reason.
 [`validation/`](task-authoring.md#validation), or of `tests/` for a Task without it, the
 agent receives. With `N > 0` the agent works in up to `N + 1` turns, a round follows each
 turn but the last, its result is the agent's next prompt, and `tests/` scores the final
-state once. With `"unlimited"`, which only a Run sets, a round follows every turn that ends
-normally while the agent's time and Gateway limits last and its solver's leaf can still
-save it. Only the evaluated agent receives rounds.
+state once. Only the evaluated agent receives rounds.
 
 A turn ends when the Harness's program exits zero with no limit, timeout or failure, so the
 agent submits by ending its turn and any Harness that resumes its session can take part. A
@@ -255,11 +252,10 @@ a save or boot that fails ends the episode without a score.
 The prompts are framework-owned and minimal: the first states the terms
 ([Agent or oracle](#agent-or-oracle)), and each round's gives which round it was, its score
 or why it has none, the stage's [feedback](verification.md#feedback) verbatim, the rounds
-left where they are counted, and the time left where it is limited. Neither says what the
-work is checked against. Rounds need a Harness with native resume and a leaf that saves as
-many snapshots in a row as the solver plans
-([Provider selection](sandbox-image.md#provider-selection)); a Run that lacks either is
-refused before provisioning.
+left and the time left. Neither says what the work is checked against. Rounds need a
+Harness with native resume and a leaf that saves as many snapshots in a row as the solver
+plans ([Provider selection](sandbox-image.md#provider-selection)); a Run that lacks either
+is refused before provisioning.
 
 ### Moves
 

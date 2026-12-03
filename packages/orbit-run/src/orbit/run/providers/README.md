@@ -138,8 +138,7 @@ of snapshots saves any number in a row, except on Firecracker: Docker flattens a
 its layer store's 125 layers, and a cluster one past 200, to one layer with its
 configuration, while Firecracker saves eight in a row (`max_saves`) and refuses a Sandbox
 whose snapshot's layers and [planned
-saves](../../../../../../docs/specs/sandbox-image.md#provider-selection) would exceed eight;
-each microVM reports how many more it can save (`saves_left`).
+saves](../../../../../../docs/specs/sandbox-image.md#provider-selection) would exceed eight.
 
 ## Volumes
 

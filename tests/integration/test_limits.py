@@ -168,7 +168,7 @@ async def test_runtime_agent_budget_excludes_install_and_verification(
 
     result = await run_episode(
         load_tasks(task_root)[0],
-        EpisodeProtocol(SlowInstallOracle(), timeouts=RunTimeouts(agent=2, verify="unlimited")),
+        EpisodeProtocol(SlowInstallOracle(), timeouts=RunTimeouts(agent=2, verify=600)),
         provider_registry(DockerProvider()),
         run_dir=tmp_path / "runs",
     )
@@ -191,7 +191,7 @@ async def test_runtime_agent_timeout_destroys_descendants_and_does_not_retry(
         calls += 1
         return await run_episode(
             load_tasks(task_root)[0],
-            EpisodeProtocol(OracleHarness(), timeouts=RunTimeouts(agent=2, verify="unlimited")),
+            EpisodeProtocol(OracleHarness(), timeouts=RunTimeouts(agent=2, verify=600)),
             provider_registry(DockerProvider()),
             run_dir=tmp_path / "runs",
             sandbox_retention=SandboxRetentionConfig(solver="keep"),

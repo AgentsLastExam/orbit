@@ -368,13 +368,13 @@ Provider does not serve it.
 
 Each [validation round](episode-protocol.md#validation-rounds) saves the solver and boots
 the next turn's solver from the snapshot on the same leaf, so a solver plans its saves in a
-row: one for each round still to come (the next one where rounds are unlimited, or
-calibration's validation check), and one at its end when it is kept as a snapshot or saved
-for a snapshot verifier. Selection chooses only a leaf whose profile saves that many in a
-row (`max_saves`). A Sandbox of a leaf that caps its chain says how many saves are left
-(`saves_left`), where unlimited rounds end. Under shared verification a solver with rounds
-also carries the needs of its rounds' verifiers. Volumes ask nothing of selection: a
-verifier views the solver's volumes where its leaf serves that, and copies them otherwise.
+row: one for each round still to come, or calibration's validation check, and one at its
+end when it is kept as a snapshot or saved for a snapshot verifier. Selection chooses only
+a leaf whose profile saves that many in a row (`max_saves`). Under shared verification a
+solver with rounds also carries the needs of its rounds' verifiers. Volumes ask nothing of
+selection: a verifier views the solver's volumes where its leaf serves that, and copies
+them otherwise.
+
 
 Before any episode starts, the Run has each selected leaf run its preflight with the needs
 of its Sandboxes, and for each set of container features they ask for, starts one throwaway

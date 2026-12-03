@@ -201,16 +201,15 @@ MOVED_PROMPT = (
     "them, but every process you were running, and any command in progress, was stopped. "
     "Continue the task."
 )
-#: After a move's prompt and last in a validation round's, where the agent's time is
-#: limited: what is left of it.
+#: After a move's prompt and last in a validation round's: what is left of the agent's time.
 TIME_LEFT = "Time left: {minutes} minutes."
 
 #: Below the instruction, first, the terms of the agent's work, from these sentences
 #: (:func:`_terms`): that ending its turn submits its work, what each validation round gives
-#: it where it has rounds, and its time, which all its turns share, where it is limited, and
-#: what is scored if that time runs out; in a Run that skips verification, nothing is
-#: submitted or scored, so only its time. Framework-owned and minimal: what the agent's work
-#: is checked against, and how, is the Task's to say, if anything.
+#: it where it has rounds, and its time, which all its turns share, and what is scored if
+#: that time runs out; in a Run that skips verification, nothing is submitted or scored, so
+#: only its time. Framework-owned and minimal: what the agent's work is checked against,
+#: and how, is the Task's to say, if anything.
 TIME_LIMIT = "Your time limit is {minutes} minutes."
 TIME_SHARED = "Your time limit is {minutes} minutes for all your turns together."
 SUBMITTED_FINAL = (
@@ -224,25 +223,20 @@ COUNTED_ROUNDS = (
     "score and any feedback, to improve your work{free}. Your submission after {them} is "
     "final: it is scored as you leave it, and you cannot change it afterwards."
 )
-UNLIMITED_ROUNDS = (
-    "Ending your turn submits your work, and each submission is a validation round: it is "
-    "checked, and you are then resumed with its score and any feedback, to improve your "
-    "work{free}."
-)
-#: Within a round's sentence, where the agent's time is limited.
+#: Within a round's sentence.
 ROUNDS_FREE = "; the checks do not use your time"
-#: Last, where the agent's time is limited: what is scored if it runs out.
+#: Last: what is scored if the agent's time runs out.
 TIME_OUT = (
     "If your time runs out first, you are stopped at once and your work is scored as it is "
     "at that moment."
 )
-#: Last, in a Run that skips verification, where the agent's time is limited.
+#: Last, in a Run that skips verification.
 TIME_OUT_UNSCORED = "If your time runs out first, you are stopped at once."
 #: Where its turns may end in rounds: its last submission, as a cut turn's work is not one.
 TIME_OUT_SUBMITTED = (
-    "{when}, you are stopped at once and your latest submission is scored{instead}, without "
-    "anything you changed after it; if you have not submitted yet, your work is scored as it "
-    "is at that moment."
+    "If your time runs out first, you are stopped at once and your latest submission is "
+    "scored instead, without anything you changed after it; if you have not submitted yet, "
+    "your work is scored as it is at that moment."
 )
 #: In the prompt of the round after which no other follows.
 LAST_ROUND = "No validation rounds are left: your next submission is final."
@@ -504,17 +498,17 @@ class _Solver:
 
 @dataclass
 class _AgentTime:
-    """The agent's time: ``total`` across all its turns, ``None`` where unlimited, of which
-    ``used`` is spent, and the run going on since ``running`` (monotonic), if one is."""
+    """The agent's time: ``total`` across all its turns, of which ``used`` is spent, and the
+    run going on since ``running`` (monotonic), if one is."""
 
-    total: float | None
+    total: float
     used: float = 0.0
     running: float | None = None
 
     @property
     def remaining(self) -> float:
-        """What is left, ``inf`` where the agent's time is unlimited."""
-        return math.inf if self.total is None else self.total - self.used
+        """What is left."""
+        return self.total - self.used
 
     @property
     def spent(self) -> float:
@@ -612,12 +606,8 @@ def _cut(left: float | None, budget: _AgentTime) -> bool:
 
 
 def _moved_prompt(budget: _AgentTime) -> str:
-    """The prompt that resumes a turn a move cut, with the agent's time left where it is
-    limited."""
-    time_left = (
-        "" if budget.total is None else " " + TIME_LEFT.format(minutes=_minutes(budget.remaining))
-    )
-    return MOVED_PROMPT + time_left + "\n"
+    """The prompt that resumes a turn a move cut, with the agent's time left."""
+    return f"{MOVED_PROMPT} {TIME_LEFT.format(minutes=_minutes(budget.remaining))}\n"
 
 
 def _moved_turn(turn: _Turn, cut: _Cut, budget: _AgentTime, *, segment: int) -> _Turn:
@@ -640,14 +630,14 @@ def _unresumable(harness: Harness, budget: _AgentTime) -> ProviderCapabilityErro
     """What ends an episode whose Sandbox's deadline cut a run that cannot go on elsewhere."""
     return ProviderCapabilityError(
         f"the Sandbox's deadline cut {harness.name}'s run before the agent's time was up"
-        + ("" if budget.total is None else f" ({budget.remaining:.0f} s of it)")
+        + f" ({budget.remaining:.0f} s of it)"
         + ", and it left no native session to resume"
     )
 
 
-def _lasts(sandbox: Sandbox, seconds: float | None) -> bool:
-    """Whether ``sandbox`` is held for ``seconds`` more, where they bound what runs there."""
-    if sandbox.deadline is None or seconds is None:
+def _lasts(sandbox: Sandbox, seconds: float) -> bool:
+    """Whether ``sandbox`` is held for ``seconds`` more."""
+    if sandbox.deadline is None:
         return True
     return (sandbox.deadline - datetime.now(UTC)).total_seconds() >= seconds
 
@@ -736,7 +726,7 @@ class EpisodeProtocol:
         agent_enabled: bool = True,
         timeouts: RunTimeouts | None = None,
         resume: Resume | None = None,
-        validation_rounds: int | Literal["unlimited"] = 0,
+        validation_rounds: int = 0,
         check_validation: bool = False,
         instruction_prefix: str = "",
         instruction_suffix: str = "",
@@ -749,9 +739,7 @@ class EpisodeProtocol:
         self.timeouts = timeouts or RunTimeouts()
         self.resume = resume
         self.validation_rounds = validation_rounds
-        """How many validation results the agent receives, each between two turns, or
-        ``"unlimited"``: as many as its time and Gateway limits, and its solver's Provider,
-        allow."""
+        """How many validation results the agent receives, each between two turns."""
         self.check_validation = check_validation
         """Validate once on the final state, before ``tests/`` scores it, with no turn after
         it, as calibration checks the stage that validates."""
@@ -765,29 +753,9 @@ class EpisodeProtocol:
     @property
     def validations(self) -> int:
         """How many times its episodes plan to validate before ``tests/`` scores the final
-        state: once for each of the agent's validation rounds, the next one where they are
-        unlimited, or once for calibration's validation check; each saves the solver as a
-        snapshot."""
-        if self.validation_rounds == "unlimited":
-            return 1
+        state: once for each of the agent's validation rounds, or once for calibration's
+        validation check; each saves the solver as a snapshot."""
         return self.validation_rounds or int(self.check_validation)
-
-    def _round_may_follow(self, ctx: EpisodeContext, sandbox: Sandbox) -> bool:
-        """Whether a validation round may follow the turn that runs in ``sandbox``: one still
-        to come, or, where they are unlimited, one whose save its Provider can still take, a
-        turn's after it included."""
-        if self.validation_rounds != "unlimited":
-            return len(ctx.validation_rounds) < self.validations
-        return _rounds_left(sandbox) != 0
-
-    def _planned_after(self, sandbox: Sandbox, done: int) -> int:
-        """How many validations the solver booted from ``sandbox``'s next save plans, ``done``
-        of them done: those still to come, or, where they are unlimited, the next, if its
-        Provider can still take its save."""
-        if self.validation_rounds != "unlimited":
-            return max(self.validations - done, 0)
-        left = _rounds_left(sandbox)
-        return 1 if left is None or left > 1 else 0
 
     @property
     def validates(self) -> bool:
@@ -1432,7 +1400,7 @@ class EpisodeProtocol:
                 await self._with_deadline(
                     ctx,
                     Phase.AGENT,
-                    _bound(budget.remaining if left is None else min(left, budget.remaining)),
+                    budget.remaining if left is None else min(left, budget.remaining),
                     self._rollout(harness, ctx, sandbox),
                 )
             except _AGENT_STOPS as error:
@@ -1499,7 +1467,7 @@ class EpisodeProtocol:
         if _too_brief(sandbox, budget, kept):
             return asked
         left = _left(sandbox, kept)
-        timeout = _bound(budget.remaining if left is None else min(left, budget.remaining))
+        timeout = budget.remaining if left is None else min(left, budget.remaining)
 
         variables = ctx.variables
 
@@ -1558,14 +1526,13 @@ class EpisodeProtocol:
 
         polling = asyncio.create_task(self._poll_logs(ctx, logs, budget, solver))
         try:
-            backstop = None if timeout is None else timeout + AGENT_STOP_GRACE_SEC
-            await self._with_deadline(ctx, Phase.AGENT, backstop, launch())
+            await self._with_deadline(ctx, Phase.AGENT, timeout + AGENT_STOP_GRACE_SEC, launch())
         except _Moved as moved:
             solver.continuation = moved.continuation
             with self._traced(ctx, Phase.AGENT):
                 logging.getLogger("orbit.execution").info(
                     "the solver's Sandbox reached its deadline; the agent's run was cut",
-                    extra={"orbit_data": {"left_sec": _rounded(budget.remaining)}},
+                    extra={"orbit_data": {"left_sec": round(budget.remaining)}},
                 )
             return _Cut(None, moved.continuation, ran=True)
         except _AGENT_STOPS as error:
@@ -1591,7 +1558,7 @@ class EpisodeProtocol:
             or ctx.spec.verify.environment_mode is not VerificationMode.SHARED
         ):
             return 0.0
-        return self._verify_timeout(ctx) or 0.0
+        return self._verify_timeout(ctx)
 
     async def _poll_logs(
         self, ctx: EpisodeContext, logs: LogMirror | None, budget: _AgentTime, solver: _Solver
@@ -1789,7 +1756,8 @@ class EpisodeProtocol:
             earlier, solver.rounds = solver.rounds, [handle]
             # The agent's last submission stays, which tests/ scores where a turn is cut.
             await self._release_rounds(ctx, [h for h in earlier if h != solver.submitted])
-        validations = self._planned_after(solver.sandbox, len(ctx.validation_rounds))
+        # What the solver booted from this save plans: the validations still to come.
+        validations = max(self.validations - len(ctx.validation_rounds), 0)
 
         async def boot() -> Sandbox:
             try:
@@ -1818,7 +1786,7 @@ class EpisodeProtocol:
         *,
         logs: LogMirror | None,
         budget: _AgentTime,
-        limit: float | None,
+        limit: float,
         cursor: TurnCursor,
     ) -> None:
         """Move the solver first where its Sandbox would not last a verifier's ``limit``, so
@@ -1993,7 +1961,7 @@ class EpisodeProtocol:
         logger = logging.getLogger("orbit.execution")
         # From the round after the last, where the episode goes on from an earlier process.
         for index in itertools.count(len(ctx.validation_rounds) + 1):
-            if self.validation_rounds != "unlimited" and index > self.validations:
+            if index > self.validations:
                 return
             if ctx.agent_stop is not None:
                 return
@@ -2015,14 +1983,6 @@ class EpisodeProtocol:
                     return
                 if budget.remaining <= 0:
                     return
-                if not self._round_may_follow(ctx, solver.sandbox):
-                    with self._traced(ctx, Phase.AGENT):
-                        logger.info(
-                            "the solver's Provider saves no more snapshots in a row; the "
-                            "turn is the last",
-                            extra={"orbit_data": {"rounds": index - 1}},
-                        )
-                    return
             await self._verify_where_it_lasts(
                 ctx,
                 solver,
@@ -2032,12 +1992,8 @@ class EpisodeProtocol:
                 cursor=TurnCursor(began="validating", round=index),
             )
             # What the solver booted from this round's save plans, and the rounds left then.
-            planned = self._planned_after(solver.sandbox, index)
-            left = (
-                self.validation_rounds - index
-                if self.validation_rounds != "unlimited"
-                else _after(_rounds_left(solver.sandbox))
-            )
+            planned = max(self.validations - index, 0)
+            left = self.validation_rounds - index
             directory = ctx.run_dir / "validation" / str(index)
             artifacts: ArtifactSink | None = None
             viewed: tuple[str, ...] = ()
@@ -2106,10 +2062,10 @@ class EpisodeProtocol:
                 assert ctx.agent_run is not None and ctx.agent_run.continuation is not None
                 prompt = _round_prompt(
                     ctx.validation_rounds[-1],
-                    None if self.validation_rounds == "unlimited" else self.validation_rounds,
+                    self.validation_rounds,
                     left,
                     feedback,
-                    None if budget.total is None else budget.remaining,
+                    budget.remaining,
                 )
                 turn = _Turn(prompt, ctx.agent_run.continuation, index)
             try:
@@ -3437,7 +3393,7 @@ class EpisodeProtocol:
         root = solution_dir(ctx.home, ctx.spec.os)
         await sandbox.upload_dir(str(source), str(root), identity=Identity.AGENT)
 
-    def _verify_timeout(self, ctx: EpisodeContext, *, validation: bool = False) -> float | None:
+    def _verify_timeout(self, ctx: EpisodeContext, *, validation: bool = False) -> float:
         """The limit of ``tests/``'s verifier, or of a validation round's: the Run's verify
         limit, which holds for both, or else the Task's own."""
         return self.timeouts.verification(ctx.spec, validation=validation)
@@ -3755,13 +3711,13 @@ async def _require_snapshot_episode(
 def validation_rounds(
     task: Task,
     harness: Harness,
-    override: int | Literal["unlimited"] | None,
+    override: int | None,
     *,
     skip_verification: bool = False,
-) -> int | Literal["unlimited"]:
+) -> int:
     """How many validation rounds an agent of ``harness`` receives in an episode of ``task``:
-    the Run's ``override``, which may be ``"unlimited"``, else the Task's; none for the oracle
-    and nop, which never loop, nor in a Run that skips verification, since a round verifies.
+    the Run's ``override``, else the Task's; none for the oracle and nop, which never loop,
+    nor in a Run that skips verification, since a round verifies.
 
     A count that cannot hold is refused, before anything is prepared.
     """
@@ -3802,15 +3758,6 @@ def _round_status(error: Exception) -> Status:
     if isinstance(error, (TaskError, ResourceExhaustedError)):
         return Status.TASK_ERROR
     return Status.ENV_ERROR
-
-
-def _bound(seconds: float) -> float | None:
-    """A limit of ``seconds``, ``None`` where they are unlimited."""
-    return None if math.isinf(seconds) else seconds
-
-
-def _rounded(seconds: float) -> int | None:
-    return None if math.isinf(seconds) else round(seconds)
 
 
 def _minutes(seconds: float) -> str:
@@ -3867,89 +3814,46 @@ def _apart(above: str, below: str) -> str:
     return above + "\n" * max(0, 2 - ending) + below
 
 
-def _terms(
-    rounds: int | Literal["unlimited"], seconds: float | None, *, scored: bool = True
-) -> str:
+def _terms(rounds: int, seconds: float, *, scored: bool = True) -> str:
     """The terms of the agent's work below its instruction: that ending its turn submits
-    it, what ``rounds`` validation rounds give it, and its time, ``seconds`` where limited,
-    and what is scored if that time runs out. Where nothing is ``scored``, its time alone,
-    and nothing where that is unlimited."""
-    if not scored:
-        if seconds is None:
-            return ""
-        return f"{TIME_LIMIT.format(minutes=_minutes(seconds))} {TIME_OUT_UNSCORED}\n"
-    free = ROUNDS_FREE if seconds is not None else ""
-    if not rounds:
-        sentences = [SUBMITTED_FINAL]
-    elif rounds == "unlimited":
-        sentences = [UNLIMITED_ROUNDS.format(free=free)]
-    else:
-        many = rounds > 1
-        sentences = [
-            SUBMITTED,
-            COUNTED_ROUNDS.format(
-                first=f"Your first {rounds} submissions" if many else "Your first submission",
-                are="are" if many else "is",
-                rounds="validation rounds" if many else "a validation round",
-                each="each is" if many else "it is",
-                free=free,
-                them="them" if many else "it",
-            ),
-        ]
-    if seconds is None:
-        return " ".join(sentences) + "\n"
+    it, what ``rounds`` validation rounds give it, and its time, ``seconds``, and what is
+    scored if that time runs out. Where nothing is ``scored``, its time alone."""
     minutes = _minutes(seconds)
+    if not scored:
+        return f"{TIME_LIMIT.format(minutes=minutes)} {TIME_OUT_UNSCORED}\n"
     if not rounds:
-        return " ".join([TIME_LIMIT.format(minutes=minutes), *sentences, TIME_OUT]) + "\n"
-    unlimited = rounds == "unlimited"
-    out = TIME_OUT_SUBMITTED.format(
-        when="When your time runs out" if unlimited else "If your time runs out first",
-        instead="" if unlimited else " instead",
+        return " ".join([TIME_LIMIT.format(minutes=minutes), SUBMITTED_FINAL, TIME_OUT]) + "\n"
+    many = rounds > 1
+    counted = COUNTED_ROUNDS.format(
+        first=f"Your first {rounds} submissions" if many else "Your first submission",
+        are="are" if many else "is",
+        rounds="validation rounds" if many else "a validation round",
+        each="each is" if many else "it is",
+        free=ROUNDS_FREE,
+        them="them" if many else "it",
     )
-    return " ".join([TIME_SHARED.format(minutes=minutes), *sentences, out]) + "\n"
+    sentences = [TIME_SHARED.format(minutes=minutes), SUBMITTED, counted, TIME_OUT_SUBMITTED]
+    return " ".join(sentences) + "\n"
 
 
 def _round_prompt(
-    record: ValidationRound,
-    rounds: int | None,
-    left: int | None,
-    feedback: str | None,
-    seconds_left: float | None,
+    record: ValidationRound, rounds: int, left: int, feedback: str | None, seconds_left: float
 ) -> str:
     """The prompt that gives the agent one validation round's result: framework-owned and
-    minimal, which round it was, of how many where they are counted, and its score, or that
-    it has none and why, the feedback of the stage that validates verbatim, if it wrote any,
-    and the rounds left, where they are counted, or that the next submission is final, and
-    the time the agent has left, where it is limited."""
+    minimal, which round it was of how many, and its score, or that it has none and why, the
+    feedback of the stage that validates verbatim, if it wrote any, the rounds left, or that
+    the next submission is final, and the time the agent has left."""
     result = (
         f"score {record.reward:.2f}"
         if record.reward is not None
         else f"no score ({record.status.value})"
     )
-    counted = f" of {rounds}" if rounds is not None else ""
-    lines = [f"Validation round {record.index}{counted}: {result}."]
+    lines = [f"Validation round {record.index} of {rounds}: {result}."]
     if feedback is not None:
         lines += ["", "Feedback:", "<feedback>", feedback.rstrip("\n"), "</feedback>"]
-    last = [] if left is None else [f"Validation rounds left: {left}." if left else LAST_ROUND]
-    if seconds_left is not None:
-        last.append(TIME_LEFT.format(minutes=_minutes(seconds_left)))
-    if last:
-        lines += ["", " ".join(last)]
+    last = f"Validation rounds left: {left}." if left else LAST_ROUND
+    lines += ["", f"{last} {TIME_LEFT.format(minutes=_minutes(seconds_left))}"]
     return "\n".join(lines)
-
-
-def _rounds_left(sandbox: Sandbox) -> int | None:
-    """How many validation rounds the solver ``sandbox``'s Provider can still save it for, a
-    save its end may need kept aside; None where it saves any number."""
-    if sandbox.saves_left is None:
-        return None
-    final = sandbox.request.saves - sandbox.request.planned_saves
-    return max(sandbox.saves_left - final, 0)
-
-
-def _after(left: int | None) -> int | None:
-    """The rounds left once one more is done."""
-    return None if left is None else max(left - 1, 0)
 
 
 def _with_marked_prompts(
