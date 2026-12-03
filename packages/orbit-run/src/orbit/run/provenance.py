@@ -268,6 +268,7 @@ def build_lock(
             name=spec.name,
             spec_hash=spec.spec_hash,
             content_digest=task_digest,
+            os=spec.os,
             non_verifier_digest=non_verifier_digest,
             source=inputs.source,
             variables=variables,

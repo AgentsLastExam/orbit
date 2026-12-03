@@ -36,6 +36,7 @@ from orbit.run.cli.tasks import (
     _reverify,
     _run_one,
     episode_job,
+    save_kept_solver,
 )
 from orbit.run.lint import lint_repository
 from orbit.run.providers import RETAINING_PROVIDERS, provider_named
@@ -503,6 +504,21 @@ def sandbox_destroy(
         typer.echo(str(error), err=True)
         raise typer.Exit(EXIT_PROVIDER) from error
     typer.echo(f"destroyed {handle}")
+
+
+@sandbox_app.command("save")
+def sandbox_save(
+    episode: Annotated[Path, typer.Argument(help="Episode directory whose kept solver to save")],
+    config: Annotated[Path | None, _RETAINED_CONFIG] = None,
+) -> None:
+    """Save an episode's kept solver as a snapshot and destroy it; --continue-from the episode
+    then boots from the snapshot, in the same native session."""
+    try:
+        handle = run_async(save_kept_solver(episode, _sandbox_settings(config)))
+    except OrbitError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(EXIT_PROVIDER) from error
+    typer.echo(f"saved {handle}")
 
 
 async def _list_retained_sandboxes(

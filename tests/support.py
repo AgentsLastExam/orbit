@@ -272,6 +272,7 @@ def provider_registry(*providers: Provider, only: bool = False) -> ProviderRegis
         return ProviderRegistry(RunConfig())
     from orbit.run.providers.cluster import ClusterProvider
     from orbit.run.providers.gce import GceProvider
+    from orbit.run.providers.podman import PodmanProvider
 
     only = only or any(isinstance(provider, ClusterProvider) for provider in providers)
     ids = [provider.id for provider in providers]
@@ -284,6 +285,9 @@ def provider_registry(*providers: Provider, only: bool = False) -> ProviderRegis
         elif isinstance(provider, GceProvider):
             # A Run that names GCE names its project and zones.
             sandbox["gce"] = provider.config.model_dump(mode="json")
+        elif isinstance(provider, PodmanProvider):
+            # A Run that names Podman names its store.
+            sandbox["podman"] = provider.config.model_dump(mode="json")
     registry = ProviderRegistry(RunConfig.model_validate({"sandbox": sandbox}))
     for provider in providers:
         registry._instances[provider.id] = provider

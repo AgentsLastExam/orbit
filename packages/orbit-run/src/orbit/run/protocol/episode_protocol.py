@@ -158,6 +158,7 @@ __all__ = [
     "Resume",
     "ReverificationProtocol",
     "SolverSnapshot",
+    "agent_episode",
     "validation_rounds",
 ]
 
@@ -3706,7 +3707,8 @@ async def _write_agent_episode(
     await sandbox.write_file(_agent_episode_path(operating_system), episode_id.encode())
 
 
-async def _agent_episode(sandbox: Sandbox, operating_system: OperatingSystem) -> str | None:
+async def agent_episode(sandbox: Sandbox, operating_system: OperatingSystem) -> str | None:
+    """The episode whose agent last ran in a solver Sandbox, as it records it."""
     try:
         return (await sandbox.read_file(_agent_episode_path(operating_system))).decode()
     except Exception:
@@ -3721,7 +3723,7 @@ async def _require_agent_episode(
     Once a later episode continued it, the earlier episode's handle no longer describes it.
     A refused Sandbox is left retained as it was, only disconnected.
     """
-    holder = await _agent_episode(sandbox, operating_system)
+    holder = await agent_episode(sandbox, operating_system)
     if holder == episode_id:
         return
     await sandbox.retain(roles=("solver",), reason="refused: it holds another episode's state")
@@ -3737,7 +3739,7 @@ async def _require_snapshot_episode(
 ) -> None:
     """A Sandbox booted from a snapshot serves only the episode whose agent state the
     snapshot holds; the lease destroys a refused one."""
-    holder = await _agent_episode(sandbox, operating_system)
+    holder = await agent_episode(sandbox, operating_system)
     if holder != episode_id:
         raise ProviderCapabilityError(
             f"snapshot {handle} holds "

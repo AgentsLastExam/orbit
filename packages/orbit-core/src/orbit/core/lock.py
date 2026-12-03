@@ -28,6 +28,7 @@ from orbit.core.taskspec import (
     ImageSpec,
     NetworkMode,
     NetworkPolicy,
+    OperatingSystem,
     Resources,
     VerificationMode,
 )
@@ -114,6 +115,10 @@ class TaskProvenance(BaseModel):
     name: TaskId
     spec_hash: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     content_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    os: OperatingSystem = Field(
+        default=OperatingSystem.LINUX, exclude_if=lambda value: value is OperatingSystem.LINUX
+    )
+    """The Task's operating system, by which a later command reaches its kept solver."""
     source: TaskSource
     non_verifier_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
     variables: tuple[TaskVariableProvenance, ...] = ()

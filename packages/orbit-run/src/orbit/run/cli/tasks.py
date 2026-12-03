@@ -32,6 +32,7 @@ from orbit.core.capability import round_verifier_resources
 from orbit.core.config import (
     RunConfig,
     RunTimeouts,
+    SandboxConfig,
     SandboxRetentionConfig,
     load_run_config,
     select_agent_name,
@@ -61,7 +62,7 @@ from orbit.core.sandbox import (
     SandboxRole,
 )
 from orbit.core.task import Stage, TaskAssetObservation
-from orbit.core.taskspec import CalibrationCase, Expectation, VerificationMode
+from orbit.core.taskspec import CalibrationCase, Expectation, NetworkPolicy, VerificationMode
 from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import FailureInfo as VerdictFailure
 from orbit.core.verdict import Status, Verdict
@@ -93,6 +94,7 @@ from orbit.run.harnesses.openhands_cli import OpenHandsCliHarness
 from orbit.run.harnesses.pi_cli import PiCliHarness
 from orbit.run.harnesses.qwen_code import QwenCodeHarness
 from orbit.run.harnesses.zcode import ZCodeHarness
+from orbit.run.images import acquire_lock
 from orbit.run.ledger import Ledger, episode_identity
 from orbit.run.lint import lint_repository
 from orbit.run.protocol.episode_protocol import (
@@ -101,6 +103,7 @@ from orbit.run.protocol.episode_protocol import (
     Resume,
     ReverificationProtocol,
     SolverSnapshot,
+    agent_episode,
     validation_rounds,
 )
 from orbit.run.provenance import (
@@ -109,7 +112,7 @@ from orbit.run.provenance import (
     framework_provenance,
     gateway_provenance,
 )
-from orbit.run.providers import ProviderRegistry, episode_needs
+from orbit.run.providers import ProviderRegistry, episode_needs, provider_named
 from orbit.run.providers.cluster import ClusterProvider
 from orbit.run.providers.cluster.engine import engine
 from orbit.run.providers.cluster.episodes import (
@@ -1118,6 +1121,105 @@ def _recorded_image(lock: RunLock) -> ResolvedImage:
         observed_identity=lock.image.observed_identity,
         observed_ref=lock.image.observed_ref,
     )
+
+
+async def save_kept_solver(episode_dir: Path, settings: SandboxConfig | None = None) -> str:
+    """Save the solver an episode kept running as a snapshot, destroy it, and record the
+    snapshot as the episode's solver, so that ``--continue-from`` the episode boots from it
+    in the same native session; the snapshot's handle. An episode already saved so names
+    its snapshot again; a kept solver that a later episode continued, and so holds that
+    episode's agent state, is refused, as continuing from it would be."""
+    episode_dir = episode_dir.expanduser().resolve()
+    path = episode_dir / "result.json"
+    try:
+        held = path.open()
+    except OSError as exc:
+        raise TaskDefinitionError(f"{episode_dir} holds no complete episode: {exc}") from exc
+    with held:
+        # One save of the episode at a time, by a lock on the result it rewrites: one that
+        # waited reads what the first recorded.
+        await acquire_lock(held)
+        try:
+            result = ResultRecord.model_validate_json(path.read_text())
+            lock = RunLock.model_validate_json((episode_dir / "lock.json").read_text())
+        except (OSError, ValueError) as exc:
+            raise TaskDefinitionError(f"{episode_dir} holds no complete episode: {exc}") from exc
+        index, kept = next(
+            (
+                (number, sandbox)
+                for number, sandbox in enumerate(result.sandboxes)
+                if "solver" in sandbox.roles
+                and sandbox.outcome in {"retained", "snapshotted"}
+                and sandbox.handle is not None
+            ),
+            (None, None),
+        )
+        if index is None or kept is None or kept.handle is None or lock.resources is None:
+            raise TaskDefinitionError(f"episode {result.episode_id} kept no solver")
+        if kept.outcome == "snapshotted":
+            return kept.handle
+        if kept.unsanitized:
+            raise TaskDefinitionError(
+                f"episode {result.episode_id} kept its solver as a failed verifier stage left "
+                "it, for debugging; it is not saved for a continuation"
+            )
+        image = lock.image
+        request = SandboxRequest(
+            episode_id=result.episode_id,
+            os=lock.task.os,
+            role=SandboxRole.SHARED if "verifier" in kept.roles else SandboxRole.SOLVER,
+            retention="keep",
+            prepared_image=PreparedTaskImage(
+                kind=image.declaration.kind,
+                source="solver-local" if image.source == "local" else "external-ref",
+                input_identity=image.input_identity,
+                image_source_identity=image.image_source_identity,
+                runtime_ref=image.runtime_ref,
+                prepared_identity=image.prepared_identity,
+                base_materials=image.base_materials,
+                resolved_reference=image.resolved_reference,
+                builder_identity=image.builder_identity,
+            ),
+            resources=lock.resources.requested,
+            # As it was created: its Provider confines it by what it recorded then.
+            network=(
+                lock.sandbox.network
+                if lock.sandbox is not None
+                else NetworkPolicy(mode=lock.resources.effective.network_mode)
+            ),
+            sudo=lock.resources.effective.sudo,
+            user=lock.sandbox.user if lock.sandbox is not None else image.declaration.user,
+        )
+        provider = provider_named(kept.provider, settings)
+        sandbox = await provider.attach_retained(
+            kept.handle, request, lock.resources.effective, _recorded_image(lock)
+        )
+        holder = await agent_episode(sandbox, lock.task.os)
+        if holder != result.episode_id:
+            await sandbox.retain(roles=kept.roles, reason=kept.reason or "kept")
+            raise ProviderCapabilityError(
+                f"{kept.handle} holds "
+                + (f"episode {holder}'s" if holder else "no recorded episode's")
+                + f" agent state, not {result.episode_id}'s: save the episode that continued it"
+            )
+        saved = await sandbox.snapshot(
+            roles=kept.roles, reason="saved after the episode by orbit sandbox save"
+        )
+        sandboxes = list(result.sandboxes)
+        sandboxes[index] = kept.model_copy(
+            update={
+                "outcome": "snapshotted",
+                "handle": saved.handle,
+                "reason": saved.reason,
+                "cleanup_command": saved.cleanup_command,
+                "gpu_devices": saved.gpu_devices,
+            }
+        )
+        atomic_write_json(path, result.model_copy(update={"sandboxes": tuple(sandboxes)}))
+        # The snapshot is recorded first: one whose Sandbox outlives a failed removal still
+        # names what the episode continues from.
+        await sandbox.destroy()
+        return saved.handle
 
 
 def _same_assets(recorded: AssetProvenance | None, current: TaskAssetObservation | None) -> bool:
