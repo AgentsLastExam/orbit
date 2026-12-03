@@ -84,6 +84,7 @@ from orbit.run.providers.qemu.provider import (
     RUNNER_IMAGE,
     QemuProvider,
 )
+from orbit.run.providers.station import StationProvider
 from orbit.run.sources import cache_root
 from orbit.run.tasksets.manifest import BUILD_SCRIPTS, SETUP_DIR, describe
 
@@ -232,6 +233,8 @@ async def prepare_task_image_result(task: Task, provider: Provider) -> ImagePrep
         return await _from_recipe(task, "solver", provider)
     if isinstance(provider, GceProvider):
         return await _on_gce(task, "solver", provider)
+    if isinstance(provider, StationProvider):
+        return _on_station(task, "solver", provider)
     if spec.base_ref is not None:
         base = await _stage(
             "base-resolution",
@@ -391,12 +394,13 @@ async def prepare_verifier_image_result(
             # The solver's image, for the Provider the verifier's own needs selected: the
             # very image the solver ran, checked by that Provider, unless either is the
             # Fleet, which prepares an image on its Nodes from what the Task declares, or
-            # GCE, whose images are its own.
+            # GCE, whose images are its own, or the solver ran on a Station, which runs none.
             if isinstance(provider, GceProvider):
                 return await _on_gce(_pinned(task, image), role, provider, solvers=True)
             if isinstance(provider, FleetProvider) or task.provider in (
                 FleetProvider.name,
                 GceProvider.name,
+                StationProvider.name,
             ):
                 result = await prepare_task_image_result(_pinned(task, image), provider)
                 return dataclasses.replace(result, role=role)
@@ -515,15 +519,30 @@ def _pinned(task: Task, solver: PreparedTaskImage) -> Task:
     """``task`` with its named solver image pinned to the digest it resolved to here, so
     that another Provider prepares the very image the solver ran rather than what its tag
     names now. A solver on the Fleet resolves its tag on its Node, after this Run prepared
-    its images, so its image is left as declared."""
+    its images, and one on a Station runs no image, so their image is left as declared."""
     declared = task.spec.image
-    if declared.ref is None or task.provider == FleetProvider.name:
+    if declared.ref is None or task.provider in (FleetProvider.name, StationProvider.name):
         return task
     assert solver.resolved_reference is not None, "a named image is resolved as it is prepared"
     pinned = copy.copy(task)
     image = declared.model_copy(update={"ref": solver.resolved_reference})
     pinned.spec = task.spec.model_copy(update={"image": image})
     return pinned
+
+
+def _on_station(task: Task, role: ImageRole, provider: StationProvider) -> ImagePreparationResult:
+    """The solver's image on a Station: the machine as it is, which the Task's image is not
+    used on, so nothing is built or pulled."""
+    declared = task.spec.image
+    image = provider.station_image(
+        _kind(declared), declared.ref or declared.base_ref or str(task.image_source_digest)
+    )
+    return _result(
+        task,
+        role,
+        image,
+        ImagePreparationStep("station", "executed", image.prepared_identity, image.runtime_ref),
+    )
 
 
 def _on_fleet(task: Task, role: ImageRole, provider: FleetProvider) -> ImagePreparationResult:

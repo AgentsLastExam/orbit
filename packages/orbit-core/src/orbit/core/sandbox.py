@@ -803,3 +803,8 @@ class Provider(ABC):
         """Destroy a Sandbox this Provider created on this machine by its handle, when no
         process drives it any more; nothing happens if it is already gone."""
         raise ProviderCapabilityError(f"{self.name} cannot discard a Sandbox by its handle")
+
+    async def close(self) -> None:
+        """Give back what it set up for the Run once the Run's last Sandbox is gone, such as
+        a framework it installed on a machine; nothing for a Provider that sets up none."""
+        return None

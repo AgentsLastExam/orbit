@@ -882,6 +882,8 @@ async def test_retained_sandbox_commands_route_by_the_provider_named_in_the_hand
         "qemu:z",
         "slurm:a",
         "slurm:z",
+        "station:a",
+        "station:z",
     ]
     await _destroy_retained_sandbox("docker:orbit-docker")
     await _destroy_retained_sandbox("firecracker:orbit-fc")
@@ -892,6 +894,7 @@ async def test_retained_sandbox_commands_route_by_the_provider_named_in_the_hand
     await _destroy_retained_sandbox("orchard:snapshot:abc")
     await _destroy_retained_sandbox("slurm:login/orbit-0/1")
     await _destroy_retained_sandbox("gce:us-central1-a/orbit-e1-abc123")
+    await _destroy_retained_sandbox("station:admin@203.0.113.7:22/0a1b2c3d")
     assert destroyed == [
         ("docker", "docker:orbit-docker"),
         ("firecracker", "firecracker:orbit-fc"),
@@ -902,6 +905,7 @@ async def test_retained_sandbox_commands_route_by_the_provider_named_in_the_hand
         ("orchard", "orchard:snapshot:abc"),
         ("slurm", "slurm:login/orbit-0/1"),
         ("gce", "gce:us-central1-a/orbit-e1-abc123"),
+        ("station", "station:admin@203.0.113.7:22/0a1b2c3d"),
     ]
     with pytest.raises(ProviderCapabilityError, match="must start"):
         await _destroy_retained_sandbox("orbit-ambiguous")
@@ -1103,3 +1107,31 @@ async def test_a_kubernetes_cluster_runs_single_node_episodes_and_needs_its_sett
         _settings("kubernetes")
     with pytest.raises(ConfigError, match="its own cluster configuration"):
         leaf("kubernetes")
+
+
+def _png(rows: list[bytes], width: int, filters: tuple[int, ...] = ()) -> bytes:
+    """An RGB PNG of ``rows``, each filtered by its entry of ``filters`` (none by default)."""
+    import struct
+    import zlib
+
+    def chunk(name: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+        )
+
+    raw = b"".join(bytes([filters[i] if filters else 0]) + row for i, row in enumerate(rows))
+    header = struct.pack(">IIBBBBB", width, len(rows), 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw))
+
+
+def test_a_desktop_counts_as_drawn_only_once_it_shows_more_than_one_colour() -> None:
+    from orbit.run.providers.desktop import drawn
+
+    black = b"\x00\x00\x00" * 4
+    assert not drawn(_png([black] * 3, 4))
+    assert drawn(_png([black, black[:-3] + b"\x10\x20\x30", black], 4))
+    # Filtered rows decode to their pixels: Sub over one colour leaves zeros after the first.
+    grey = b"\x80\x80\x80" + b"\x00" * 9
+    assert not drawn(_png([grey, grey], 4, filters=(1, 1)))
+    assert drawn(_png([grey, b"\x80\x80\x80" + b"\x00" * 6 + b"\x01\x00\x00"], 4, filters=(1, 1)))
+    assert not drawn(b"not a png")

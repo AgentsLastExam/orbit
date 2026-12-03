@@ -1,0 +1,310 @@
+"""The station Provider's view of one machine: SSH access as its administrator, what a probe
+found on it, a Lane's record, and the seams each operating system fills (``Backend``).
+
+Everything that differs between operating systems is a ``Backend`` method: how the framework
+is installed before Python exists there, how guestd is reached in a Lane (over its SSH
+session's standard streams, or a forwarded loopback port with a token), how the Gateway
+reaches a Lane, and how its desktop is opened. ``stationctl.py`` holds the machine's own
+half, run there as root.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import shlex
+import shutil
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from orbit.core.capability import Arch
+from orbit.core.config import StationProviderConfig
+from orbit.core.errors import ProviderStartError
+from orbit.core.sandbox import DesktopResolution, SandboxRequest
+from orbit.core.taskspec import OperatingSystem
+from orbit.run.process import end
+from orbit.run.providers.memory import GuestEvents
+from orbit.run.providers.tunnel import GatewayTunnel
+from orbit.run.transport import GuestClient
+
+__all__ = ["BUSY", "Backend", "Facts", "Lane", "Machine", "Opened"]
+
+_NO_ANSWER = object()
+
+#: What ``stationctl create`` exits with while the machine has no room for one more Lane.
+BUSY = 75
+#: Every SSH session is one of its own, which asks nothing and forwards nothing, so that one
+#: dropped connection takes one operation with it.
+_SSH_OPTIONS = (
+    "-T",
+    "-o", "BatchMode=yes",
+    "-o", "ControlPath=none",
+    "-o", "ClearAllForwardings=yes",
+    "-o", "ForwardAgent=no",
+    "-o", "ForwardX11=no",
+    "-o", "StrictHostKeyChecking=accept-new",
+    "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=4",
+    "-o", "ConnectTimeout=30",
+    "-o", "LogLevel=ERROR",
+)  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Machine:
+    """SSH access to a Station as its administrator, with the user's own SSH configuration,
+    known hosts and agent, and the key file the Run names."""
+
+    host: str
+    user: str
+    port: int = 22
+    identity_file: str | None = None
+    sudo_password_file: str | None = None
+
+    @classmethod
+    def of(cls, config: StationProviderConfig) -> Machine:
+        return cls(
+            host=config.host,
+            user=config.user,
+            port=config.port,
+            identity_file=config.identity_file,
+            sudo_password_file=config.sudo_password_file,
+        )
+
+    @property
+    def destination(self) -> str:
+        """How handles name it: ``user@host:port``."""
+        return f"{self.user}@{self.host}:{self.port}"
+
+    def argv(self, remote: str) -> list[str]:
+        """The command that runs ``remote`` there in a session of its own."""
+        key = ["-i", self.identity_file, "-o", "IdentitiesOnly=yes"] if self.identity_file else []
+        return [
+            "ssh",
+            *_SSH_OPTIONS,
+            *key,
+            "-p",
+            str(self.port),
+            "-l",
+            self.user,
+            self.host,
+            remote,
+        ]
+
+    def as_root(self, command: str) -> str:
+        """``command``, a shell command, as root: as it is for root, with ``sudo`` otherwise,
+        which must not ask for a password unless the Run gives one."""
+        if self.user == "root":
+            return command
+        prompt = "-S -p ''" if self.sudo_password_file else "-n"
+        return f"sudo {prompt} -- sh -c {shlex.quote(command)}"
+
+    def password_line(self) -> bytes:
+        """What a session that runs as root reads first: the line ``sudo -S`` takes as the
+        password, where the Run gives one; nothing where ``sudo`` asks none. sudo reads it a
+        byte at a time, so the session's own input follows it untouched."""
+        if not self.sudo_password_file:
+            return b""
+        return Path(self.sudo_password_file).read_bytes().splitlines()[0] + b"\n"
+
+    async def run(
+        self,
+        remote: str,
+        *,
+        root: bool = False,
+        stdin: bytes | Path | None = None,
+        timeout_sec: float = 300,
+    ) -> tuple[int, str, str]:
+        """Run ``remote`` there, as root with ``root``, with ``stdin`` (bytes or a file) as its
+        input; its exit status and output."""
+        if shutil.which("ssh") is None:
+            raise ProviderStartError(
+                "ssh is not installed; the station Provider reaches its machine with it"
+            )
+        command = self.as_root(remote) if root else remote
+        password = self.password_line() if root else b""
+        process = await asyncio.create_subprocess_exec(
+            *self.argv(command),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert process.stdin is not None
+
+        async def feed() -> None:
+            assert process.stdin is not None
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                process.stdin.write(password)
+                if isinstance(stdin, Path):
+                    with stdin.open("rb") as source:
+                        while block := source.read(1 << 20):
+                            process.stdin.write(block)
+                            await process.stdin.drain()
+                elif stdin:
+                    process.stdin.write(stdin)
+                await process.stdin.drain()
+                process.stdin.close()
+
+        assert process.stdout is not None and process.stderr is not None
+        # Read while it is fed: communicate() would close its input at once.
+        reading = asyncio.gather(process.stdout.read(), process.stderr.read(), feed())
+        try:
+            stdout, stderr, _ = await asyncio.wait_for(reading, timeout_sec)
+            await process.wait()
+        except TimeoutError:
+            raise ProviderStartError(
+                f"{self.destination} did not finish {remote.split()[0]!r} within {timeout_sec:g}s"
+            ) from None
+        finally:
+            if process.returncode is None:
+                # Reaped even when cancelled, so no process outlives its event loop.
+                await asyncio.shield(end(process))
+        return (
+            process.returncode if process.returncode is not None else -1,
+            stdout.decode("utf-8", "replace"),
+            stderr.decode("utf-8", "replace"),
+        )
+
+
+@dataclass(frozen=True)
+class Facts:
+    """What a probe found on the machine."""
+
+    os: OperatingSystem
+    arch: Arch
+    cpus: int
+    memory_mb: int
+    free_mb: int
+    """Free space where the Lanes' homes are."""
+    missing: tuple[str, ...]
+    """What the machine lacks that its Lanes need."""
+    framework: str
+    """The identity of the framework installed there, empty when none is."""
+    details: str = ""
+    """What the machine says it runs, which the RunLock's observed image includes."""
+
+
+@dataclass(frozen=True)
+class Lane:
+    """One Lane as ``stationctl`` recorded it."""
+
+    id: str
+    user: str
+    uid: int
+    home: str
+    display: int
+    slice: str
+    address: str
+    """Its own loopback address, where its Gateway is."""
+    kept: bool
+
+    @classmethod
+    def read(cls, record: dict[str, Any]) -> Lane:
+        try:
+            return cls(
+                id=str(record["id"]),
+                user=str(record["user"]),
+                uid=int(record["uid"]),
+                home=str(record["home"]),
+                display=int(record["display"]),
+                slice=str(record["slice"]),
+                address=str(record["address"]),
+                kept=bool(record.get("kept")),
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise ProviderStartError(f"stationctl recorded a Lane without {error}") from error
+
+
+@dataclass
+class Opened:
+    """What the Host holds of an open Lane: guestd's connections, the Gateway's tunnel and
+    whatever watches the Lane, each closed with it."""
+
+    client: GuestClient
+    file_client: GuestClient
+    tunnel: GatewayTunnel | None
+    watcher: GuestEvents | None
+    desktop: DesktopResolution | None
+    free_mb: int
+
+    async def close(self) -> None:
+        for client in (self.client, self.file_client):
+            with contextlib.suppress(Exception):
+                await client.close()
+        if self.tunnel is not None:
+            with contextlib.suppress(Exception):
+                await self.tunnel.close()
+        if self.watcher is not None:
+            with contextlib.suppress(Exception):
+                await self.watcher.close()
+
+
+class Backend(ABC):
+    """What a Station of one operating system does its own way."""
+
+    os: OperatingSystem
+    root: str
+    """The framework's directory on the machine."""
+    overhead_mb: int
+    """What a Lane's desktop session takes beside its Task's memory, as measured idle, which
+    admission adds to each Lane's."""
+
+    @abstractmethod
+    async def probe(self, machine: Machine) -> Facts:
+        """What the machine has, and lacks, for Lanes, as its administrator finds it."""
+
+    @abstractmethod
+    def framework(self, facts: Facts) -> tuple[str, Path]:
+        """The framework's identity and the archive that installs it."""
+
+    @abstractmethod
+    async def install(self, machine: Machine, facts: Facts, token: str) -> None:
+        """Unpack the framework and record the machine, under its lock, then register the
+        Run ``token``; or join the framework another Run installed meanwhile."""
+
+    def stationctl(self, *args: str) -> str:
+        """The command that runs ``stationctl`` there with ``args``, to run as root."""
+        python = f"{self.root}/python/bin/python3"
+        return shlex.join([python, "-I", f"{self.root}/stationctl.py", *args])
+
+    async def control(
+        self, machine: Machine, *args: str, timeout_sec: float = 600
+    ) -> tuple[int, dict[str, Any]]:
+        """``stationctl`` there as root: its exit status and its answer."""
+        code, stdout, stderr = await machine.run(
+            self.stationctl(*args), root=True, timeout_sec=timeout_sec
+        )
+        lines = stdout.strip().splitlines()
+        try:
+            parsed = json.loads(lines[-1]) if lines else _NO_ANSWER
+        except ValueError:
+            parsed = _NO_ANSWER
+        if parsed is _NO_ANSWER:
+            raise ProviderStartError(
+                f"stationctl {args[0]} on {machine.destination} did not answer "
+                f"(exit {code}): {(stderr or stdout).strip()[-1000:]}"
+            )
+        answer = parsed if isinstance(parsed, dict) else {"value": parsed}
+        return code, answer
+
+    @abstractmethod
+    def hold_argv(self, machine: Machine, token: str) -> list[str]:
+        """The session that holds the Run's token on the machine for as long as it runs."""
+
+    @abstractmethod
+    async def open(
+        self,
+        machine: Machine,
+        lane: Lane,
+        request: SandboxRequest,
+        *,
+        local_gateway: str | None,
+        targets: list[tuple[str, int]],
+        start_desktop: bool,
+    ) -> Opened:
+        """Connect to a Lane: guestd as its framework, the Gateway at the Lane's own address,
+        and, with ``start_desktop``, the Lane's desktop opened at the request's resolution
+        and drawn; without it, the desktop it already shows."""

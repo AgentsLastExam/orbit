@@ -86,6 +86,7 @@ RETAINING_PROVIDERS = (
     "lsf",
     "kubernetes",
     "fleet",
+    "station",
 )
 
 #: The provider ids of the batch clusters, each of whose episodes runs in a job of its own,
@@ -343,8 +344,13 @@ class ProviderRegistry:
         return self._fleet
 
     async def close(self) -> None:
-        if self._fleet is not None:
-            await self._fleet.close()
+        """End the Run's use of its Providers: each gives back what it set up for the Run."""
+        try:
+            for provider in self._instances.values():
+                await provider.close()
+        finally:
+            if self._fleet is not None:
+                await self._fleet.close()
 
     def get(self, provider_id: str) -> Provider:
         """The Provider ``provider_id`` names, whether or not ``sandbox.providers`` does: a
@@ -366,6 +372,12 @@ class ProviderRegistry:
             from orbit.run.providers.daytona import DaytonaProvider
 
             return DaytonaProvider(settings.daytona)
+        if provider_id == "station":
+            from orbit.run.providers.station import StationProvider
+
+            if settings.station is None:
+                raise ConfigError("the station Provider needs sandbox.station, its machine")
+            return StationProvider(settings.station)
         if provider_id in CLUSTERS:
             return leaf(provider_id, cluster=getattr(settings, provider_id))
         return leaf(provider_id, docker=settings.docker, podman=settings.podman, gce=settings.gce)
@@ -635,6 +647,11 @@ def provider_named(name: str, settings: SandboxConfig | None = None) -> Provider
         from orbit.run.providers.daytona import DaytonaProvider
 
         return DaytonaProvider()
+    if name == "station":
+        from orbit.run.providers.station import StationProvider
+
+        # Its handles name their machine; the configuration, if any, its key file.
+        return StationProvider((settings or SandboxConfig()).station)
     if name == "fleet":
         from orbit.run.providers.fleet.provider import FleetProvider, fleet_client
 

@@ -12,6 +12,8 @@ Normative. Every term below has exactly one meaning.
 | **Node agent** | The process on a Node that registers it, drives its leaves and holds its Sandboxes' leases. | never a scheduler: it creates only what the control plane granted |
 | **FleetProvider** | The scheduler through which a Run's Sandboxes run on the Fleet (`fleet`). | not a Node's leaf |
 | **Leaf** | A Provider that starts and drives the final Sandbox itself, locally or in an allocation it requests. | never places the request with another Orbit Provider |
+| **Station** | A machine the Host reaches over SSH as its administrator, such as the user's own computer, on which the station Provider runs Sandboxes in Lanes and which it leaves as it was. | not a Fleet Node: Orbit's framework is there only while a Run or a kept Lane uses it |
+| **Lane** | One Sandbox on a Station: an account made for it, with its own desktop session and a share of the machine's resources, removed with it unless kept. | never reused by another Sandbox |
 | **Scheduler** | A Provider that places Sandboxes on machines it manages, where leaves start them, such as `fleet` or `daytona`. | never one of its own leaves, and never told by a Run which leaves to use |
 | **Provider id** | The name by which a Run's `sandbox.providers`, a Node and a capability profile know a Provider, such as `docker:gvisor`. | not the prefix of its handles, which is `docker` for every Docker runtime |
 | **Capability profile** | One real combination of capabilities a leaf can start under its provider id, which one rule compares with a Sandbox's needs wherever a Provider or Node is chosen; [Provider selection](sandbox-image.md#provider-selection). | not independent lists of systems and architectures |

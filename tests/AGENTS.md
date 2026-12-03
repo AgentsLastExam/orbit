@@ -5,6 +5,8 @@ Read [`README.md`](README.md) before adding tests.
 - Unit tests are in-process and carry `pytest.mark.unit` through their package setup.
 - Conformance tests exercise a public implementation contract.
 - Integration tests provision real infrastructure and use the matching `needs_*` marker.
+  `needs_station` tests create Lanes on the machine `ORBIT_TEST_STATION_HOST` names and
+  compare the whole machine before and after: point them only at a disposable one.
 - Acceptance tests qualify live provider/model/hardware behavior; never make them part of
   the unmarked fast suite.
 - Prefer an existing fixture in `tests/conftest.py`, `tests/integration/conftest.py` or
