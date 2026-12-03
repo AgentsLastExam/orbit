@@ -107,9 +107,6 @@ ENGINE_OVERHEAD_MB = 2048
 ENGINE_CPUS = 1
 #: What a Sandbox's own step holds beside its container: the step's process and conmon.
 STEP_OVERHEAD_MB = 32
-#: Measured: a chain of 200 commits, each booted from the one before, over a one-layer image.
-#: A snapshot whose image stacks more is flattened to one.
-MAX_LAYERS = 200
 #: How long a Sandbox's step may take to start once the job's worker runs.
 START_TIMEOUT_SEC = 900
 #: How long copying a snapshot's shared directory for a Sandbox booted from it may take.
@@ -162,29 +159,6 @@ def _profiles(
         )
         for feature in (ContainerFeature.RAW_SOCKETS, ContainerFeature.NESTED_CONTAINERS)
     )
-
-
-def _runtime(features: Sequence[ContainerFeature]) -> tuple[str, list[str]]:
-    if ContainerFeature.NESTED_CONTAINERS in features:
-        runtime = gvisor.NESTED
-        caps = (*gvisor.ENGINE_CAPABILITIES, "MKNOD", "AUDIT_WRITE", "NET_RAW")
-    elif ContainerFeature.RAW_SOCKETS in features:
-        runtime = gvisor.NET_RAW
-        caps = ("NET_RAW",)
-    else:
-        runtime = gvisor.RUNTIME
-        caps = ()
-    # Each node's root is gVisor's own overlay of its size, which the worker gives it, rather
-    # than the registered --overlay2=none.
-    args = [
-        "--runtime-flag=" + flag.removeprefix("--")
-        for flag in gvisor.ARGUMENTS[runtime]
-        if not flag.startswith("--overlay2=")
-    ]
-    args.extend("--cap-add=" + cap for cap in caps)
-    if ContainerFeature.MOUNT in features and "SYS_ADMIN" not in caps:
-        args.append("--cap-add=SYS_ADMIN")
-    return runtime, args
 
 
 def _engines(resources: Resources) -> tuple[str, ...]:
@@ -559,7 +533,7 @@ class ClusterSandbox(TunneledSandbox):
         written = []
         for client, carried, laid in zip(self._clients, self.carried, self.laid, strict=True):
             await client.release_reserve()
-            written.append(carried + max(0, await _settled(client) - laid))
+            written.append(carried + max(0, await storage.settled(client) - laid))
         # The relay and the guest's sessions end before the container stops.
         for client in self._clients:
             await relay.stop(client, self.request)
@@ -1133,7 +1107,7 @@ class ClusterProvider(Provider):
         env[CONTAINER_VARIABLE] = str(request.desktop_resolution)
         if gateway:
             env["ORBIT_GATEWAY_URL"] = gateway
-        runtime, args = _runtime(resources.container_features)
+        runtime, args = gvisor.podman_runtime(resources.container_features)
         sealed = request.network.mode is not NetworkMode.OPEN
         nodes = [SandboxSteps(chain.job, index, node) for node in chain.nodes[:count]]
         # What the worker sizes each node's disk by and lays on it (worker.lay_disk).
@@ -1164,7 +1138,7 @@ class ClusterProvider(Provider):
             shm_mb=memory.shm_mb(resources.memory_mb),
             env=env,
             sealed=sealed,
-            max_layers=MAX_LAYERS,
+            max_layers=worker.MAX_LAYERS,
             # What ends its processes as it is saved, as a Docker leaf's do.
             python=guestd.PYTHON["linux"],
             end_processes=gvisor.END_PROCESSES,
@@ -1415,21 +1389,6 @@ class ClusterProvider(Provider):
         finally:
             for snapshot in lost:
                 await self.release_shared(snapshot.shared)
-
-
-async def _settled(client: GuestClient) -> int:
-    """What a node's disk holds, in bytes, once gVisor has given it back what was just removed,
-    which it does within seconds (measured: 385 of 1025 MiB still held right after, none 10 s
-    later): at the first of readings a second apart that holds no less than the one before, at
-    most 30."""
-    _, used, _ = await client.disk_usage("/")
-    for _ in range(30):
-        await asyncio.sleep(1)
-        _, now, _ = await client.disk_usage("/")
-        if now >= used:
-            return now
-        used = now
-    return used
 
 
 async def _keys(client: GuestClient) -> dict[str, list[str]]:

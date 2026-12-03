@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import os
 import shutil
 import subprocess
 import tempfile
+import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from orbit.core.errors import RegistryError
+from orbit.core.errors import ProviderStartError, RegistryError
 from orbit.core.lock import TaskSource
 
-__all__ = ["ResolvedSource", "cache_root", "cached", "resolve"]
+__all__ = ["ResolvedSource", "cache_root", "cached", "fetched", "resolve"]
 
 
 def cache_root() -> Path:
@@ -47,6 +49,29 @@ def cached(root: Path, fill: Callable[[Path], None]) -> Path:
             raise
         partial.rename(root)
     return root
+
+
+def fetched(
+    root: Path,
+    url: str,
+    sha256: str,
+    unpack: Callable[[bytes, Path], None],
+    *,
+    what: str,
+) -> Path:
+    """``root``, holding a release asset unpacked once after checking its pinned SHA-256."""
+
+    def fill(into: Path) -> None:
+        try:
+            with urllib.request.urlopen(url, timeout=300) as response:
+                payload = response.read()
+        except OSError as exc:
+            raise ProviderStartError(f"could not download {what}: {exc}") from exc
+        if hashlib.sha256(payload).hexdigest() != sha256:
+            raise ProviderStartError(f"downloaded {what} does not match its pinned checksum")
+        unpack(payload, into)
+
+    return cached(root, fill)
 
 
 @dataclass(frozen=True)

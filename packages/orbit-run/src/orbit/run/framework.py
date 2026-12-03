@@ -64,7 +64,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PureWindowsPath
@@ -87,7 +87,7 @@ from orbit.run.images import (
     valid_qcow2,
 )
 from orbit.run.process import run
-from orbit.run.sources import cache_root, cached
+from orbit.run.sources import cache_root, fetched
 
 __all__ = [
     "CUA_DRIVER_VERSION",
@@ -747,7 +747,7 @@ def _cua_driver(platform: str) -> Path:
             raise ProviderStartError(f"Cua Driver archive has no {binary.name}")
         binary.chmod(0o755)
 
-    return _fetched(
+    return fetched(
         cache_root() / "cua-driver" / CUA_DRIVER_VERSION / platform,
         "https://github.com/trycua/cua/releases/download/"
         f"cua-driver-rs-v{CUA_DRIVER_VERSION}/{asset}",
@@ -768,7 +768,7 @@ def _python(platform: str) -> Path:
             raise ProviderStartError(f"{asset} has no python directory")
 
     return (
-        _fetched(
+        fetched(
             cache_root() / "python" / PYTHON_RELEASE / platform,
             "https://github.com/astral-sh/python-build-standalone/releases/download/"
             f"{PYTHON_RELEASE}/{urllib.parse.quote(asset)}",
@@ -780,29 +780,6 @@ def _python(platform: str) -> Path:
     )
 
 
-def _fetched(
-    root: Path,
-    url: str,
-    sha256: str,
-    unpack: Callable[[bytes, Path], None],
-    *,
-    what: str,
-) -> Path:
-    """``root``, holding a release asset unpacked once after checking its pinned SHA-256."""
-
-    def fill(into: Path) -> None:
-        try:
-            with urllib.request.urlopen(url, timeout=300) as response:
-                payload = response.read()
-        except OSError as exc:
-            raise ProviderStartError(f"could not download {what}: {exc}") from exc
-        if hashlib.sha256(payload).hexdigest() != sha256:
-            raise ProviderStartError(f"downloaded {what} does not match its pinned checksum")
-        unpack(payload, into)
-
-    return cached(root, fill)
-
-
 def macos_driver_archive() -> bytes:
     """The macOS release as published: its signed app bundle must stay whole."""
     asset, sha256 = _CUA_DRIVER["macos"]
@@ -810,7 +787,7 @@ def macos_driver_archive() -> bytes:
     def keep(payload: bytes, into: Path) -> None:
         (into / asset).write_bytes(payload)
 
-    files = _fetched(
+    files = fetched(
         cache_root() / "cua-driver" / CUA_DRIVER_VERSION / "macos",
         "https://github.com/trycua/cua/releases/download/"
         f"cua-driver-rs-v{CUA_DRIVER_VERSION}/{asset}",
