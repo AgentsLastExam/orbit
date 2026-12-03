@@ -48,6 +48,7 @@ from orbit.run.cli.tasks import (
     _continued,
     _prepare_images,
     _retained_source_episodes,
+    save_kept_solver,
 )
 from orbit.run.episode import _Lease
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
@@ -995,6 +996,111 @@ def test_a_message_is_told_only_to_a_continued_agent(
     continued = CliRunner().invoke(cli.app, ["run", "task", *options])
     assert continued.exit_code == 0, continued.output
     assert given == [(tmp_path, "Now add tests.")]
+
+
+# --- saving a kept solver later ---
+
+
+class _Saved:
+    """A kept solver as its Provider reattaches it: what it holds, and what became of it."""
+
+    def __init__(self, holder: str | None) -> None:
+        self.holder = holder
+        self.calls: list[str] = []
+
+    async def read_file(self, path: str) -> bytes:
+        if self.holder is None:
+            raise FileNotFoundError(path)
+        return self.holder.encode()
+
+    async def snapshot(self, *, roles: tuple[str, ...], reason: str) -> RetainedSandbox:
+        self.calls.append("snapshot")
+        return RetainedSandbox(
+            provider="docker",
+            handle="docker:snapshot:kept",
+            episode_id="earlier",
+            roles=roles,  # type: ignore[arg-type]
+            reason=reason,
+            cleanup_command="orbit sandbox destroy docker:snapshot:kept",
+        )
+
+    async def retain(self, *, roles: tuple[str, ...], reason: str) -> None:
+        self.calls.append("retain")
+
+    async def destroy(self) -> None:
+        self.calls.append("destroy")
+
+
+def _saving(monkeypatch: pytest.MonkeyPatch, kept: _Saved) -> list[tuple[str, SandboxRequest]]:
+    tasks_module = import_module("orbit.run.cli.tasks")
+    attached: list[tuple[str, SandboxRequest]] = []
+
+    class Keeper:
+        async def attach_retained(self, handle: str, request: SandboxRequest, *_: Any) -> Any:
+            attached.append((handle, request))
+            return kept
+
+    monkeypatch.setattr(tasks_module, "provider_named", lambda name, settings=None: Keeper())
+    return attached
+
+
+def test_a_kept_solver_saved_later_is_continued_from_its_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    episode, task = _source(tmp_path)
+    kept = _Saved("earlier")
+    attached = _saving(monkeypatch, kept)
+    assert asyncio.run(save_kept_solver(episode)) == "docker:snapshot:kept"
+    ((handle, request),) = attached
+    assert handle == "docker:kept" and request.episode_id == "earlier"
+    assert request.role is SandboxRole.SHARED
+    assert kept.calls == ["snapshot", "destroy"]
+    (solver,) = ResultRecord.model_validate_json((episode / "result.json").read_text()).sandboxes
+    assert (solver.requested, solver.outcome, solver.handle) == (
+        "keep",
+        "snapshotted",
+        "docker:snapshot:kept",
+    )
+    # Continued from now, the episode boots from the snapshot in the same session.
+    harness = SimpleNamespace(name="claude-code", version=lambda: "2.1.170")
+    resume = continuation(episode, [task], RunConfig(), harness)
+    assert resume.source.retention == "snapshot" and resume.attach is None
+    assert resume.source.handle == "docker:snapshot:kept"
+    # Saved once: a second save names the same snapshot and touches nothing.
+    assert asyncio.run(save_kept_solver(episode)) == "docker:snapshot:kept"
+    assert len(attached) == 1
+
+
+def test_a_kept_solver_a_later_episode_continued_is_not_saved_for_the_earlier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    episode, _ = _source(tmp_path)
+    kept = _Saved("later")
+    _saving(monkeypatch, kept)
+    with pytest.raises(ProviderCapabilityError, match="holds episode later's agent state"):
+        asyncio.run(save_kept_solver(episode))
+    assert kept.calls == ["retain"]
+    (solver,) = ResultRecord.model_validate_json((episode / "result.json").read_text()).sandboxes
+    assert (solver.outcome, solver.handle) == ("retained", "docker:kept")
+
+
+def test_a_failed_stage_or_an_episode_without_a_kept_solver_is_not_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _saving(monkeypatch, _Saved("earlier"))
+    unsanitized = SandboxOutcome(
+        roles=("solver",), requested="keep", outcome="retained", provider="docker",
+        handle="docker:kept", unsanitized=True,
+    )  # fmt: skip
+    episode, _ = _source(tmp_path / "a", record={"sandboxes": (unsanitized,)})
+    with pytest.raises(TaskDefinitionError, match="failed verifier stage"):
+        asyncio.run(save_kept_solver(episode))
+    destroyed = SandboxOutcome(
+        roles=("solver",), requested="destroy", outcome="destroyed", provider="docker"
+    )
+    episode, _ = _source(tmp_path / "b", record={"sandboxes": (destroyed,)})
+    with pytest.raises(TaskDefinitionError, match="kept no solver"):
+        asyncio.run(save_kept_solver(episode))
 
 
 def test_a_message_file_is_read_verbatim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

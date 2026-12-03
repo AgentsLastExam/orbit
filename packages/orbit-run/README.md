@@ -34,6 +34,7 @@ uv run orbit calibrate TASK
 uv run orbit lint TASK
 uv run orbit prepare TASK
 uv run orbit sandbox list
+uv run orbit sandbox save runs/RUN/EPISODE
 uv run orbit sandbox destroy HANDLE
 ```
 

@@ -200,6 +200,12 @@ snapshot kept. With validation rounds no solver is kept running, since each afte
 runs on a round's snapshot; `snapshot` keeps the last one's disk. A moved solver that `keep`
 asks for is kept as a snapshot.
 
+`orbit sandbox save EPISODE_DIR` later saves an episode's kept solver as a snapshot and
+destroys it, so a solver kept for follow-up turns need not hold its machine between them.
+The episode's result then records the snapshot in place of the kept Sandbox, which a
+continuation boots from; a kept solver that a later episode continued holds that episode's
+agent state, and is saved only for it.
+
 A run of `tests/` or `validation/` that ends in an error, not its time limit, keeps the
 Sandbox it ran in as it left it, whatever the retention, recorded `unsanitized` so no Run
 continues from or reverifies it, and copies the end of each file it left in the verifier

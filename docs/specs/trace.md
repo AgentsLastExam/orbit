@@ -8,7 +8,7 @@ only stable identifiers, references or small run-level projections.
 | `trajectory.json` | agent-visible messages, reasoning actually exposed, tool calls and results, images, audio, subagents | setup and verify commands, rewards |
 | `trace.transport.jsonl` | Gateway calls in every authentication mode (Judge calls marked `purpose: judge`), retries, refusals, token usage, call-to-step links | conversation messages |
 | `trace.execution.jsonl` | framework phases, Task and framework commands, their output, policy, cleanup failures | agent-owned tool calls, rewards |
-| `result.json` | terminal status, every named reward, failure, phase timings, the agent's native continuation, its validation rounds, the solver Sandboxes it worked in | conversation, provenance |
+| `result.json` | terminal status, every named reward, failure, phase timings, the agent's native continuation, its validation rounds, the solver Sandboxes it worked in, a kept one replaced by its snapshot once `orbit sandbox save` saves it | conversation, provenance |
 | `verification.json` | the complete Task-authored result | terminal status, solver trajectory |
 | `lock.json` | immutable provenance and enforced termination limits | live run state |
 

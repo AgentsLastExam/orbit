@@ -29,7 +29,7 @@ from orbit.core.sandbox import Provider, SandboxRequest, SandboxRole
 from orbit.core.taskspec import OperatingSystem
 from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import Status
-from orbit.run.cli.tasks import _attach_retained, _continuation, _continued
+from orbit.run.cli.tasks import _attach_retained, _continuation, _continued, save_kept_solver
 from orbit.run.episode import EpisodeResult, run_episode
 from orbit.run.gateway.server import Gateway
 from orbit.run.harnesses.pi_cli import PiCliHarness
@@ -234,7 +234,8 @@ async def _chain(
         yield chain
     finally:
         listed = {item["handle"] for item in await provider.list_retained()}
-        for handle in dict.fromkeys(chain.retained):
+        # The latest first: a snapshot goes once no Sandbox booted from it is left.
+        for handle in reversed(dict.fromkeys(chain.retained)):
             if handle in listed:
                 await provider.destroy_retained(handle)
         await model.stop()
@@ -387,3 +388,37 @@ async def test_a_snapshot_is_continued_by_concurrent_forks(
     segments = [_trajectory(result) for result in (first, left, right, third)]
     assert len({segment.session_id for segment in segments}) == 1
     assert "parse_issues" not in json.dumps([segment.extra for segment in segments[1:]])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "backend"), KINDS)
+async def test_a_kept_solver_saved_later_is_continued_from_its_snapshot(
+    tmp_path: Path,
+    kind: str,
+    backend: str | None,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``orbit sandbox save`` turns a kept solver into a snapshot after its episode, from a
+    process that never drove it, and the episode is then continued from the snapshot in the
+    same native session."""
+    async with _chain(kind, backend, tmp_path, request, monkeypatch) as chain:
+        first = await chain.episode("first", resume=None, retention="keep")
+        assert first.verdict.status is Status.COMPLETED, first.verdict.failure
+        (kept,) = [item.handle for item in first.record.sandboxes if item.handle]
+        settings = chain.registry.settings.sandbox
+        handle = await save_kept_solver(first.run_dir, settings)
+        chain.retained.append(handle)
+        listed = {item["handle"] for item in await chain.provider.list_retained()}
+        assert handle in listed and kept not in listed
+        # Saved once: a second save names the same snapshot.
+        assert await save_kept_solver(first.run_dir, settings) == handle
+
+        second = await chain.episode("second", resume=chain.continuing(first), retention="keep")
+        assert second.verdict.status is Status.COMPLETED, second.verdict.failure
+        assert second.verdict.rewards == {"reward": 0.5}
+        lock = RunLock.model_validate_json((second.run_dir / "lock.json").read_text())
+        assert lock.resumed_from is not None
+        assert (lock.resumed_from.retention, lock.resumed_from.handle) == ("snapshot", handle)
+    segments = [_trajectory(result) for result in (first, second)]
+    assert len({segment.session_id for segment in segments}) == 1
