@@ -1,0 +1,101 @@
+# Podman Provider: problems and decisions
+
+How this Provider works is in the Providers README: [Podman](../README.md#podman). This file
+records its problems and what we decided. Measurements were made in December 2026 on a
+Debian 13 workstation (Linux 6.12) and on an Ubuntu 24.04 Slurm compute node (Linux 6.8)
+whose AppArmor forbids an unprivileged user namespace, with podman-static 6.2.1.
+
+## A cluster node's Sandbox, run by Orbit
+
+**Problem.** Machines where Docker is absent or banned and no one has root, such as a
+cluster's nodes, still need Sandboxes that a later `orbit` process can continue.
+
+**Decision.** A Sandbox is the one a cluster's node runs (`cluster/worker.py`): the same
+container under Orbit's runsc, disk of ptq's, seal and save, through new modes of the worker
+that take the store they act on. It is not `ClusterProvider` in a job of this machine: a
+job's store and worker end with its episode, so nothing could stay running for another
+process. Nothing of Orbit's holds a Sandbox here, and a record in the store, rewritten as it
+changes, keeps what a container's labels, fixed at its creation, cannot.
+
+## Podman's configuration is Orbit's own
+
+**Problem.** On a cluster's compute node the site's `/etc/containers/storage.conf` put
+Podman's runtime directory in `/run/user/<uid>`, which a job could not write, and a static
+Podman finds none of its helpers by Podman's defaults, whose paths for crun name the
+machine's own first: on a node with crun 1.14, podman-static 6.2.1's builds failed there
+(`unknown version specified`).
+
+**Decision.** Every Podman command gets `CONTAINERS_CONF`, `CONTAINERS_STORAGE_CONF`,
+`CONTAINERS_REGISTRIES_CONF`, `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` of
+the store's, and its configuration names the static build's `conmon`, `catatonit`, `crun`,
+`runc` and helper directories, the `cgroupfs` manager and a file events log, as no systemd
+manager of the account need exist. A command's environment is built, never inherited, so no
+credential of Orbit's reaches Podman.
+
+## A store's locks are its own files
+
+**Problem.** Rootless Podman keeps its locks in one shared-memory segment per account on a
+machine (`/dev/shm/libpod_rootless_lock_<uid>`), whatever the store, so every Podman of the
+account takes the same mutex. On a cluster's compute node, where the account's jobs ran
+Podman 4.9.3, that mutex named a thread that no longer existed, and `podman info` of a new
+store, which the preflight runs, waited on it without end; with file locks it answered at
+once.
+
+**Decision.** Orbit's configuration sets `lock_type = "file"`: the store's locks are files
+below it, which the kernel releases when their holder dies, and no other Podman of the
+account shares them.
+
+## Orbit brings Podman
+
+**Decision.** Where no Podman is configured or on `PATH`, Orbit downloads podman-static's
+release, pinned with its SHA-256, as it pins its other downloads: no machine then needs an
+administrator for Podman itself, only for the setuid ID mappers and the account's
+subordinate IDs, which no download can give.
+
+## The ID mappers and subordinate IDs are required
+
+**Problem.** Without setuid `newuidmap` and a range in `/etc/subuid`, Podman maps the
+account alone, and an image's unpack failed (`lchown /etc/shadow: invalid argument`); under
+Ubuntu 24.04's `kernel.apparmor_restrict_unprivileged_userns=1` it could not map itself at
+all (`failed to reexec: Permission denied`).
+
+**Decision.** The preflight refuses a machine without them, saying what an administrator
+installs or adds.
+
+## The first command of Orbit's Podman fails under AppArmor
+
+**Problem.** With the mappers and a range, under that restriction, the static build's first
+command of a fresh store failed (`failed to reexec: Permission denied`) and the next one
+ran, in 3 of 3 fresh stores; a Podman that the distribution installs has an AppArmor profile
+that lets it make the namespace at once.
+
+**Decision.** Every process that uses the store first makes its user namespace with `podman
+unshare true`, run again once on that error; every later command joins it.
+
+## The store is on the machine's own disk
+
+**Problem.** Podman's overlay store on an NFS home failed (`lsetxattr ... operation not
+supported`), and ptq needs a block map.
+
+**Decision.** The store's directory is configurable and the preflight refuses one on a
+network filesystem or without FIEMAP.
+
+## CPUs are pinned, memory is shared
+
+**Problem.** The account may create no cgroup without a delegated hierarchy or a systemd
+manager of its own, and cluster nodes give neither, so neither a CPU quota nor a memory
+limit can be set for a Sandbox.
+
+**Decision.** A Sandbox runs on as many of Orbit's CPUs as it asks for, chosen where the
+fewest Sandboxes of the store run, so it uses and counts no more; pinning, which Docker
+avoids for its slowness on a busy Host, is the one limit an ordinary account can set. Memory
+is the machine's, or that of a cgroup around Orbit, which runsc's `--enclosing-cgroup` keeps
+every Sandbox below; the allocation records `memory_limited = false` rather than claim a
+limit, and the conformance suite skips what tests one.
+
+## pasta, without the gateway's loopback
+
+**Decision.** The static build carries pasta, not slirp4netns. pasta runs with
+`--no-map-gw`, so the gateway's address is not the machine's loopback: an open Sandbox
+reached no service that listens on `127.0.0.1` alone, as slirp4netns's
+`allow_host_loopback=false` keeps a cluster node's.

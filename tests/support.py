@@ -253,6 +253,16 @@ def sibling_checkout(name: str) -> Path:
     )
 
 
+def podman_provider() -> Provider:
+    """The rootless Podman leaf, its store in ``$ORBIT_TEST_PODMAN_STORE_DIR`` where set, as on
+    a machine whose home, Orbit's cache, is a network filesystem."""
+    from orbit.core.config import PodmanProviderConfig
+    from orbit.run.providers.podman import PodmanProvider
+
+    store_dir = os.environ.get("ORBIT_TEST_PODMAN_STORE_DIR", "")
+    return PodmanProvider(PodmanProviderConfig(store_dir=store_dir))
+
+
 def provider_registry(*providers: Provider, only: bool = False) -> ProviderRegistry:
     """A Run's registry, with ``providers`` standing for the Providers their ids name, first
     in ``sandbox.providers`` and in that order, then the default list's others unless

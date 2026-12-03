@@ -29,6 +29,7 @@ from orbit.core.config import (
     ClusterProviderConfig,
     DockerProviderConfig,
     GceProviderConfig,
+    PodmanProviderConfig,
     RunConfig,
     RunTimeouts,
     SandboxConfig,
@@ -74,6 +75,7 @@ __all__ = [
 #: configuration that made it, so listing and destroying consult all of them.
 RETAINING_PROVIDERS = (
     "docker",
+    "podman",
     "firecracker",
     "qemu",
     "gce",
@@ -110,14 +112,16 @@ def leaf(
     provider_id: str,
     *,
     docker: DockerProviderConfig = DockerProviderConfig(),
+    podman: PodmanProviderConfig = PodmanProviderConfig(),
     cluster: ClusterProviderConfig | None = None,
     gce: GceProviderConfig | None = None,
 ) -> Provider:
     """The leaf a provider id names: ``docker:<runtime>`` for each runtime Docker's table
-    holds, ``qemu``, ``firecracker``, ``orchard``, ``gce``, or a cluster's workload manager,
-    ``slurm``, ``pbs``, ``lsf`` or ``kubernetes``. ``docker`` holds a Docker leaf's settings:
-    the Host GPUs it may lease and the margin it admits a shared one with; ``cluster``, the
-    cluster's; ``gce``, the Google Cloud project, zones and network GCE's Sandboxes live in."""
+    holds, ``podman:gvisor``, ``qemu``, ``firecracker``, ``orchard``, ``gce``, or a cluster's
+    workload manager, ``slurm``, ``pbs``, ``lsf`` or ``kubernetes``. ``docker`` holds a
+    Docker leaf's settings: the Host GPUs it may lease and the margin it admits a shared one
+    with; ``podman``, where rootless Podman keeps its store; ``cluster``, the cluster's;
+    ``gce``, the Google Cloud project, zones and network GCE's Sandboxes live in."""
     if provider_id in CLUSTERS:
         from orbit.run.providers.cluster import ClusterProvider
 
@@ -135,6 +139,10 @@ def leaf(
                 gpu_memory_margin_mb=docker.gpu_memory_margin_mb,
                 runtime=runtime,
             )
+    elif provider_id == "podman:gvisor":
+        from orbit.run.providers.podman import PodmanProvider
+
+        return PodmanProvider(podman)
     elif provider_id == "qemu":
         from orbit.run.providers.qemu import QemuProvider
 
@@ -360,7 +368,7 @@ class ProviderRegistry:
             return DaytonaProvider(settings.daytona)
         if provider_id in CLUSTERS:
             return leaf(provider_id, cluster=getattr(settings, provider_id))
-        return leaf(provider_id, docker=settings.docker, gce=settings.gce)
+        return leaf(provider_id, docker=settings.docker, podman=settings.podman, gce=settings.gce)
 
     async def select(
         self, tasks: Sequence[Task], *, solvers: bool = True, snapshots: bool = False
@@ -611,6 +619,9 @@ def provider_named(name: str, settings: SandboxConfig | None = None) -> Provider
     """
     if name == "docker":
         return leaf("docker:runc")
+    if name == "podman":
+        # Its Sandboxes and snapshots are those of the store the configuration names.
+        return leaf("podman:gvisor", podman=(settings or SandboxConfig()).podman)
     if name in {"firecracker", "qemu", "orchard"}:
         return leaf(name)
     if name == "gce":

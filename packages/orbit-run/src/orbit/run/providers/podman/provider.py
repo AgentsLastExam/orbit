@@ -1,0 +1,1019 @@
+"""Rootless Podman Sandboxes under Orbit's gVisor on this machine, with neither root nor a
+Docker daemon: a workstation's, a VM's or a cluster node's, for an ordinary account.
+
+A Sandbox here is what a cluster's node runs for one (``cluster/worker.py``), started by
+Orbit's own process rather than by a job's worker: a container under Orbit's runsc on pasta's
+network, sealed outside gVisor, with a disk of ptq's for its root and volumes, in a store of
+Orbit's own on this machine's disk ([`store`](store.py)). Nothing of Orbit's holds a running
+Sandbox, so one kept outlives the process that made it: its handle names its container,
+whose record in the store lets another process on the machine drive it again or destroy it.
+A snapshot is an image of the store, its volumes layers there, which records keep too.
+
+No cgroup is the account's to make without a delegated hierarchy or a systemd manager of
+its own, which cluster nodes lack: each Sandbox runs on as many of Orbit's CPUs as it asks
+for, which gVisor counts, and shares the machine's memory, which its allocation records;
+where Orbit itself runs in a cgroup that limits its memory, as a job step does, gVisor keeps
+every Sandbox below it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import fcntl
+import json
+import math
+import os
+import secrets
+import shutil
+import socket
+from collections.abc import Sequence
+from contextlib import AsyncExitStack
+from pathlib import Path
+from typing import Literal
+
+from orbit.core.capability import Arch, CapabilityProfile
+from orbit.core.config import PodmanProviderConfig
+from orbit.core.errors import (
+    GuestUnreachableError,
+    MemoryExhaustedError,
+    ProviderCapabilityError,
+    ProviderStartError,
+    TaskDefinitionError,
+)
+from orbit.core.sandbox import (
+    SANDBOX_PIDS_LIMIT,
+    ImageKind,
+    ImageRef,
+    PreparedTaskImage,
+    Provider,
+    ResolvedImage,
+    ResourceAllocation,
+    RetainedSandbox,
+    SandboxCheck,
+    SandboxNeeds,
+    SandboxRequest,
+    SandboxRole,
+    SandboxState,
+)
+from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem
+from orbit.run import guestd
+from orbit.run.framework import container_framework, stage_container_framework
+from orbit.run.guestd.protocol import RESERVE_MB
+from orbit.run.images import acquire_lock
+from orbit.run.providers import machine_arch, memory, relay, storage
+from orbit.run.providers.cluster import images, worker
+from orbit.run.providers.cluster.images import Recipe
+from orbit.run.providers.desktop import CONTAINER_VARIABLE, require_resolution
+from orbit.run.providers.docker import gvisor
+from orbit.run.providers.podman.store import Store, check_machine, store, store_path
+from orbit.run.providers.privileges import set_and_prove_elevation
+from orbit.run.providers.tunnel import PROXY_PORT, GatewayTunnel, TunneledSandbox, tunnel_plan
+from orbit.run.transport import GuestClient, StdioTransport
+
+__all__ = ["PodmanProvider", "PodmanSandbox"]
+
+HANDLE_PREFIX = "podman:"
+SNAPSHOT_PREFIX = "podman:snapshot:"
+#: Each Sandbox's container, by its id.
+NAME_PREFIX = "orbit-"
+#: Below the store: a record of each Sandbox and of each snapshot, by id, which another
+#: process reattaches, lists and destroys them by; the images prepared there, by key; and
+#: where a preparation works.
+SANDBOXES, SNAPSHOTS, IMAGES, PREPARING = ("sandboxes", "snapshots", "images", "preparing")
+#: The account an image named by its reference alone is prepared for.
+USER = "user"
+#: How long a Sandbox may take to start, its disk laid and its volumes filled.
+START_TIMEOUT_SEC = 900
+
+
+def _handle(name: str) -> str:
+    return HANDLE_PREFIX + name
+
+
+def _named(handle: str) -> str:
+    """The container a Sandbox's handle names."""
+    name = handle.removeprefix(HANDLE_PREFIX)
+    if handle.startswith(SNAPSHOT_PREFIX) or not handle.startswith(HANDLE_PREFIX):
+        raise ProviderCapabilityError(f"{handle!r} is not a Podman sandbox handle")
+    if not name.startswith(NAME_PREFIX) or not name.removeprefix(NAME_PREFIX).isalnum():
+        raise ProviderCapabilityError(f"{handle!r} names no Sandbox of Orbit's")
+    return name
+
+
+def _snapshot_id(handle: str) -> str:
+    identity = handle.removeprefix(SNAPSHOT_PREFIX)
+    if not handle.startswith(SNAPSHOT_PREFIX) or not identity.isalnum():
+        raise ProviderCapabilityError(f"{handle!r} is not a Podman snapshot handle")
+    return identity
+
+
+def _read(path: Path) -> dict[str, object] | None:
+    try:
+        return dict(json.loads(path.read_text()))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _write(path: Path, value: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f".{path.name}.{os.getpid()}")
+    partial.write_text(json.dumps(value))
+    partial.replace(path)
+
+
+def _enclosing() -> Path | None:
+    """The nearest cgroup above Orbit's process that limits its memory and lets it swap
+    none, as a job step's does, which gVisor then keeps every Sandbox below; None where none
+    does, as on a workstation's session."""
+    try:
+        own = next(
+            line[3:]
+            for line in Path("/proc/self/cgroup").read_text().splitlines()
+            if line.startswith("0::")
+        )
+    except (OSError, StopIteration):
+        return None
+    path = Path("/sys/fs/cgroup") / own.lstrip("/")
+    for parent in (path, *path.parents):
+        try:
+            limit = (parent / "memory.max").read_text().strip()
+        except OSError:
+            continue
+        if limit != "max":
+            swap = parent / "memory.swap.max"
+            swaps = swap.is_file() and swap.read_text().strip() != "0" and _swaps()
+            return None if swaps else parent
+    return None
+
+
+def _swaps() -> bool:
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("SwapTotal:"):
+            return int(line.split()[1]) > 0
+    return False
+
+
+def _machine_memory_mb() -> int:
+    """The memory Sandboxes here share: the enclosing cgroup's limit, else the machine's."""
+    limit = _enclosing()
+    if limit is not None:
+        return int((limit / "memory.max").read_text()) >> 20
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemTotal:"):
+            return int(line.split()[1]) >> 10
+    raise ProviderStartError("/proc/meminfo names no MemTotal")
+
+
+class _Session(StdioTransport):
+    """A guest session, which explains its loss by the Sentry's OOM kills."""
+
+    def __init__(self, argv: list[str], watcher: memory.GuestEvents | None) -> None:
+        super().__init__(argv)
+        self.watcher = watcher
+
+    async def explain(self, error: GuestUnreachableError) -> GuestUnreachableError:
+        if self.watcher is not None:
+            await self.watcher.settled(2)
+            if counted := self.watcher.oom_killed():
+                return MemoryExhaustedError(f"{counted} ({error})")
+        return error
+
+
+class _Exec:
+    """A command channel into a container, as Podman runs one: what carries the Gateway
+    tunnel."""
+
+    def __init__(self, store: Store, name: str, runtime_flags: Sequence[str]) -> None:
+        self._command = store.command(*runtime_flags, "exec", "-i", "--user", "0", name)
+
+    async def argv(self, remote_command: str) -> list[str]:
+        return [*self._command, "sh", "-c", remote_command]
+
+
+class PodmanSandbox(TunneledSandbox):
+    """A container of this machine's store; its record there names what it is."""
+
+    def __init__(
+        self,
+        provider: PodmanProvider,
+        record: dict[str, object],
+        client: GuestClient,
+        file_client: GuestClient,
+        connections: AsyncExitStack,
+        *,
+        request: SandboxRequest,
+        resolved_image: ResolvedImage,
+        allocation: ResourceAllocation,
+        home: str,
+        gateway: str | None,
+        sealed: bool,
+    ) -> None:
+        super().__init__(
+            sandbox_id=str(record["id"]),
+            request=request,
+            resolved_image=resolved_image,
+            allocation=allocation,
+            agent_user=request.user,
+            agent_home=home,
+        )
+        self.provider = provider
+        self.record = record
+        self.name = str(record["name"])
+        self._client, self._file_client = client, file_client
+        self.connections = connections
+        self._local_gateway = gateway
+        self._relay: str | None = None
+        self._sealed = sealed
+        self.volumes = tuple(str(path) for path in record.get("volumes") or ())  # type: ignore[attr-defined]
+
+    @property
+    def handle(self) -> str:
+        return _handle(self.name)
+
+    async def _network(self, mode: str) -> None:
+        await self.provider.store.worker("network", self.name, mode)
+
+    async def open_egress(self) -> None:
+        if self._sealed:
+            await relay.stop(self._client, self.request)
+            await self._network("open")
+            self._relay = None
+            self._sealed = False
+
+    async def close_egress(self) -> None:
+        if self.request.network.mode is NetworkMode.OPEN:
+            return
+        if not self._sealed:
+            await self._network("block")
+        self._sealed = True
+        await self._start_relay()
+
+    async def _start_relay(self) -> None:
+        self._relay = await relay.start(
+            self._client,
+            self.request,
+            self.allocation,
+            proxy=f"http://127.0.0.1:{PROXY_PORT}",
+            host="127.0.0.1",
+        )
+
+    async def retain(
+        self, *, roles: tuple[Literal["solver", "verifier"], ...], reason: str
+    ) -> RetainedSandbox:
+        """Leave the container running for another process to drive by its handle; this
+        process's sessions end, the egress relay in it stays. Its record keeps the episode
+        that made it, as a Docker container's labels do."""
+        await self.connections.aclose()
+        self.record["retained"] = True
+        self.record.setdefault("roles", list(roles))
+        self.record.setdefault("reason", reason)
+        self.provider.keep_record(self.record)
+        return RetainedSandbox(
+            provider=self.provider.name,
+            handle=self.handle,
+            episode_id=self.request.episode_id,
+            roles=roles,
+            reason=reason,
+            cleanup_command=f"orbit sandbox destroy {self.handle}",
+        )
+
+    async def snapshot(
+        self, *, roles: tuple[Literal["solver", "verifier"], ...], reason: str
+    ) -> RetainedSandbox:
+        """Save the Sandbox as a cluster's node saves one (``worker.save``): its processes
+        end as a machine's do, gVisor writes out what it wrote over its image, which becomes
+        an image of the store, and each volume's upper layer a layer there. It stops; its
+        record and its disk stay until it is destroyed."""
+        # What it holds over the Task's image: what its disk shows used since it was ready,
+        # once Orbit's reserve, which no layer keeps, is gone, over what it booted from.
+        await self._client.release_reserve()
+        laid, carried = int(self.record["laid"]), int(self.record["carried"])  # type: ignore[call-overload]
+        written = carried + max(0, await storage.settled(self._client) - laid)
+        await relay.stop(self._client, self.request)
+        self._relay = None
+        await self.connections.aclose()
+        store = self.provider.store
+        saved = json.loads(
+            await store.worker(
+                "save",
+                json.dumps(
+                    dict(
+                        runsc=self.record["runsc"],
+                        name=self.name,
+                        environment=self.record["environment"],
+                        image=self.record["image"],
+                        tag=f"{worker.SNAPSHOT_REPOSITORY}:{self.sandbox_id}",
+                        max_layers=worker.MAX_LAYERS,
+                        python=guestd.PYTHON["linux"],
+                        end_processes=gvisor.END_PROCESSES,
+                        runtime_flags=self.record["runtime_flags"],
+                        disk=self.sandbox_id,
+                        mounts=self.record["mounts"],
+                    )
+                ),
+                timeout=gvisor.EXPORT_SEC,
+            )
+        )
+        handle = SNAPSHOT_PREFIX + self.sandbox_id
+        _write(
+            store.path / SNAPSHOTS / f"{self.sandbox_id}.json",
+            dict(
+                image="sha256:" + str(saved["image"]),
+                volumes=saved["volumes"],
+                written=written,
+                prepared_identity=self.request.prepared_image.prepared_identity,
+                episode=self.request.episode_id,
+                roles=list(roles),
+                reason=reason,
+            ),
+        )
+        return RetainedSandbox(
+            provider=self.provider.name,
+            handle=handle,
+            episode_id=self.request.episode_id,
+            roles=roles,
+            reason=reason,
+            cleanup_command=f"orbit sandbox destroy {handle}",
+        )
+
+    async def destroy(self) -> None:
+        if self.state is SandboxState.DESTROYED:
+            return
+        self.state = SandboxState.DESTROYED
+        try:
+            await self.connections.aclose()
+        finally:
+            await self.provider.remove(self.record)
+
+
+class PodmanProvider(Provider):
+    """Rootless Podman under Orbit's gVisor on this machine."""
+
+    name = "podman"
+
+    def __init__(self, config: PodmanProviderConfig = PodmanProviderConfig()) -> None:
+        self.config = config
+        self._store: Store | None = None
+        self._runtime: Path | None = None
+        self._ready = asyncio.Lock()
+
+    @property
+    def id(self) -> str:
+        return "podman:gvisor"
+
+    @property
+    def architecture(self) -> Arch:
+        """This machine's, which its Sandboxes run natively."""
+        return machine_arch()
+
+    @property
+    def store(self) -> Store:
+        if self._store is None:
+            self._store = store(self.config, self.architecture)
+        return self._store
+
+    async def profiles(self) -> tuple[CapabilityProfile, ...]:
+        common = {ContainerFeature.FUSE, ContainerFeature.USER_NAMESPACES, ContainerFeature.MOUNT}
+        return tuple(
+            CapabilityProfile(
+                provider=self.id,
+                kind=ImageKind.CONTAINER,
+                os=OperatingSystem.LINUX,
+                arch=self.architecture,
+                gui=True,
+                network_modes=frozenset(NetworkMode),
+                snapshot=True,
+                max_cpus=len(os.sched_getaffinity(0)),
+                max_memory_mb=_machine_memory_mb(),
+                container_features=frozenset(common | {feature}),
+                volumes=True,
+            )
+            for feature in (ContainerFeature.RAW_SOCKETS, ContainerFeature.NESTED_CONTAINERS)
+        )
+
+    async def preflight(self, needs: Sequence[SandboxNeeds] = ()) -> SandboxCheck | None:
+        await self._prepared()
+        return None
+
+    async def _configured(self) -> Store:
+        """The store, its program found or fetched, its configuration written and its user
+        namespace held."""
+        found = await asyncio.to_thread(lambda: self.store)
+        await asyncio.to_thread(found.configure)
+        await found.hold()
+        return found
+
+    async def _prepared(self) -> Path:
+        """The store, on a machine checked once, and Orbit's runsc in it."""
+        async with self._ready:
+            if self._runtime is None:
+                await asyncio.to_thread(check_machine, store_path(self.config))
+                found = await self._configured()
+                mapped = await found.run("unshare", "cat", "/proc/self/uid_map")
+                if len(mapped.splitlines()) < 2:
+                    raise ProviderCapabilityError(
+                        "rootless Podman maps only the account itself, not its subordinate "
+                        f"IDs: {mapped}"
+                    )
+                info = json.loads(await found.run("info", "--format", "json"))
+                if not ((info.get("host") or {}).get("pasta") or {}).get("executable"):
+                    raise ProviderCapabilityError(
+                        f"podman:gvisor gives every Sandbox pasta's network, and {found.program} "
+                        "finds no pasta: an administrator installs the passt package (`sudo "
+                        "apt-get install passt` on Debian and Ubuntu), or [sandbox.podman].podman "
+                        "names a Podman that has it"
+                    )
+                self._runtime = await found.runtime()
+            return self._runtime
+
+    async def prepare_image(self, image: ImageRef | PreparedTaskImage) -> PreparedTaskImage:
+        """An image prepared in the store: one a Task names is pulled and framed there from
+        its recipe (:meth:`prepare_recipe`)."""
+        if isinstance(image, ImageRef):
+            if image.kind is not ImageKind.CONTAINER:
+                raise ProviderCapabilityError(f"{self.id} requires a Linux container image")
+            pinned = await images.pin(image.reference)
+            prepared, _ = await self.prepare_recipe(
+                Recipe(
+                    key=images.key(
+                        "external-ref",
+                        reference=pinned,
+                        context=None,
+                        user=USER,
+                        keep_alive=False,
+                        multinode=False,
+                        arch=self.architecture,
+                    ),
+                    source="external-ref",
+                    reference=pinned,
+                    user=USER,
+                )
+            )
+            return prepared
+        self._recorded(image)
+        return image
+
+    def _recorded(self, image: PreparedTaskImage, user: str | None = None) -> dict[str, object]:
+        key = image.input_identity.removeprefix("sha256:")
+        record = _read(store_path(self.config) / IMAGES / f"{key}.json")
+        if record is None or record.get("image") != image.prepared_identity:
+            raise ProviderCapabilityError(
+                f"the Podman store holds no image {image.prepared_identity} prepared for it"
+            )
+        if user is not None and record.get("user") != user:
+            raise ProviderCapabilityError(
+                f"{image.prepared_identity} was prepared for the account {record.get('user')!r}, "
+                f"not {user!r}"
+            )
+        return record
+
+    async def prepare_recipe(self, recipe: Recipe) -> tuple[PreparedTaskImage, bool]:
+        """The image ``recipe`` describes, prepared once per key in the store, as a cluster's
+        preparation job prepares it (``worker.framed``), and whether an earlier preparation
+        had prepared it."""
+        await self._prepared()
+        key = recipe.key.removeprefix("sha256:")
+        root = self.store.path / IMAGES
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / f"{key}.lock").open("a") as lock:
+            await acquire_lock(lock)
+            prepared = _read(root / f"{key}.json")
+            reused = prepared is not None and await self._holds(str(prepared["image"]))
+            if not reused:
+                prepared = await self._frame(recipe) | {"user": recipe.user}
+                _write(root / f"{key}.json", prepared)
+        assert prepared is not None
+        image = str(prepared["image"])
+        return (
+            PreparedTaskImage(
+                kind=ImageKind.CONTAINER,
+                source=recipe.source,
+                arch=self.architecture,
+                input_identity=recipe.key,
+                image_source_identity=recipe.source_identity,
+                runtime_ref=f"{worker.LOADED_REPOSITORY}:{image.removeprefix('sha256:')[:12]}",
+                prepared_identity=image,
+                resolved_reference=recipe.reference,
+            ),
+            reused,
+        )
+
+    async def _holds(self, image: str) -> bool:
+        try:
+            await self.store.run("image", "exists", image, timeout=60)
+        except ProviderStartError:
+            return False
+        return True
+
+    async def _frame(self, recipe: Recipe) -> dict[str, object]:
+        """Pull or build ``recipe``'s image and frame it, in a directory of its own below the
+        store; what was prepared."""
+        body, tail = container_framework(
+            user=recipe.user,
+            keep_alive=recipe.keep_alive,
+            multinode=recipe.multinode,
+            arch=self.architecture,
+        )
+        work = self.store.path / PREPARING / secrets.token_hex(6)
+        work.mkdir(parents=True)
+        try:
+            context = work / "framework"
+            python = await asyncio.to_thread(stage_container_framework, context, self.architecture)
+            _write(
+                work / "recipe.json",
+                dict(
+                    key=recipe.key.removeprefix("sha256:"),
+                    reference=recipe.reference,
+                    architecture=self.architecture.value,
+                    framework=dict(context=str(context), python=str(python), body=body, tail=tail),
+                ),
+            )
+            if recipe.context is not None:
+                excluded = set(recipe.exclude)
+                await asyncio.to_thread(
+                    shutil.copytree,
+                    recipe.context,
+                    work / "context",
+                    symlinks=True,
+                    ignore=lambda directory, names: (
+                        [name for name in names if name in excluded]
+                        if Path(directory) == recipe.context
+                        else []
+                    ),
+                )
+            try:
+                # Its build's own limit, and time for its base's pull and the framework.
+                margin = images.BUILD_MARGIN_MINUTES * 60
+                await self.store.worker("frame", cwd=work, timeout=recipe.timeout_sec + margin)
+            except ProviderStartError as error:
+                # The Task's own build failing is the Task's; any other step's, the machine's.
+                failed = work / "failed"
+                build = failed.is_file() and json.loads(failed.read_text()) == "build"
+                what = recipe.reference or "the Task's image"
+                failure = TaskDefinitionError if build else ProviderStartError
+                raise failure(f"podman could not prepare {what}: {error}") from None
+            return dict(json.loads((work / "prepared").read_text()))
+        finally:
+            await asyncio.to_thread(shutil.rmtree, work, True)
+
+    async def create(self, request: SandboxRequest) -> PodmanSandbox:
+        await self.accepts(request)
+        runtime = await self._prepared()
+        store = self.store
+        resources = request.resources
+        written = 0
+        stacks: dict[str, object] | None = None
+        fill: str | None = None
+        reads: set[str] = set()
+        if request.snapshot is not None:
+            snapshot = self._snapshot(request.snapshot)
+            if snapshot["prepared_identity"] != request.prepared_image.prepared_identity:
+                raise ProviderCapabilityError(
+                    f"{request.snapshot!r} was not taken from the Task's prepared solver image"
+                )
+            image = str(snapshot["image"])
+            resolved = ResolvedImage(
+                kind=ImageKind.CONTAINER,
+                prepared_identity=request.prepared_image.prepared_identity,
+                observed_identity=image,
+                observed_ref=f"{worker.SNAPSHOT_REPOSITORY}:{_snapshot_id(request.snapshot)}",
+            )
+            stacks = dict(snapshot["volumes"])  # type: ignore[call-overload]
+            written = int(snapshot["written"])  # type: ignore[call-overload]
+        else:
+            self._recorded(request.prepared_image, request.user)
+            image = request.prepared_image.prepared_identity
+            resolved = ResolvedImage(
+                kind=ImageKind.CONTAINER,
+                prepared_identity=image,
+                observed_identity=image,
+                observed_ref=request.prepared_image.runtime_ref,
+            )
+            if request.volumes_from is not None:
+                # A view of a snapshot's volume candidates, over what its image holds there.
+                viewed = self._snapshot(request.volumes_from)
+                stacks = {
+                    path: stack
+                    for path, stack in dict(viewed["volumes"]).items()  # type: ignore[call-overload]
+                    if stack["kind"] == "candidate"
+                }
+                fill = str(viewed["image"])
+        for stack in (stacks or {}).values():
+            reads.update(str(layer) for layer in stack["layers"])  # type: ignore[index]
+        room = max(0, resources.storage_mb - math.ceil(written / (1 << 20)))
+        gateway, listeners, targets = tunnel_plan(request)
+        env = dict(request.env)
+        env[CONTAINER_VARIABLE] = str(request.desktop_resolution)
+        if gateway:
+            env["ORBIT_GATEWAY_URL"] = gateway
+        runtime_name, runtime_args = gvisor.podman_runtime(resources.container_features)
+        engines = (
+            gvisor.ENGINE_STORAGE
+            if ContainerFeature.NESTED_CONTAINERS in resources.container_features
+            else ()
+        )
+        # What its commands get, which its snapshot keeps: no proxy of the machine's.
+        environment = [
+            "--http-proxy=false",
+            *(f"--env={name}={value}" for name, value in env.items()),
+        ]
+        identity = secrets.token_hex(6)
+        name = NAME_PREFIX + identity
+        record: dict[str, object] = dict(
+            id=identity,
+            name=name,
+            image=image,
+            runsc=str(runtime / "runsc"),
+            role=request.role.value,
+            network=request.network.mode.value,
+            episode=request.episode_id,
+            environment=environment,
+            reads=sorted(reads),
+            carried=written,
+            runtime=runtime_name,
+        )
+        record["cpus"] = self._place(record, resources.cpus)
+        limit = _enclosing()
+        spec = dict(
+            name=name,
+            disk_id=identity,
+            image=image.removeprefix("sha256:"),
+            runsc=str(runtime / "runsc"),
+            ptq=str(runtime / "ptq"),
+            environment=environment,
+            shm_mb=memory.shm_mb(resources.memory_mb),
+            runtime_args=runtime_args,
+            limit=str(limit) if limit is not None else None,
+            cpus=record["cpus"],
+            sealed=request.network.mode is not NetworkMode.OPEN,
+            disk=dict(
+                share=storage.METADATA_SHARE,
+                reserve_mb=storage.HOST_RESERVE_MB,
+                full=str(storage.host_full("{path}", "{free_mb}")),
+                volumes=list(request.volumes),
+                engines=list(engines),
+                disk_mb=storage.disk_mb(0, room),
+                stacks=stacks,
+                fill=fill.removeprefix("sha256:") if fill else None,
+            ),
+        )
+        connections = AsyncExitStack()
+        try:
+            ready = json.loads(
+                await store.worker("boot", json.dumps(spec), timeout=START_TIMEOUT_SEC)
+            )
+            record.update(
+                mounts=ready["mounts"],
+                runtime_flags=ready["runtime_flags"],
+                volumes=[each["path"] for each in ready["mounts"] if each["kind"] == "candidate"],
+            )
+            self.keep_record(record)
+            client, file_client, home = await self._connect(record, request.user, connections)
+            await gvisor.hold_tasks(client, SANDBOX_PIDS_LIMIT)
+            await set_and_prove_elevation(client, request, request.user)
+            health = await client.health(timeout_sec=90)
+            desktop = None
+            if health.get("gui") and request.role is not SandboxRole.VERIFIER:
+                async with asyncio.timeout(120):
+                    while True:
+                        try:
+                            await client.screenshot()
+                            break
+                        except MemoryExhaustedError:
+                            raise
+                        except (GuestUnreachableError, TimeoutError):
+                            await asyncio.sleep(1)
+                desktop = await require_resolution(
+                    client, request.desktop_resolution, container=True
+                )
+            # Ready, its disk has at least what it may write free, beside what it laid there,
+            # which its snapshot does not count as written; Orbit's reserve holds the rest.
+            _, used, available = await client.disk_usage("/")
+            if available >> 20 < room + RESERVE_MB:
+                raise ProviderStartError(
+                    f"the Sandbox's disk has {available >> 20} MiB free, short of "
+                    f"{room + RESERVE_MB} MiB"
+                )
+            record["laid"] = used
+            free = await client.reserve(room)
+            if listeners:
+                tunnel = GatewayTunnel(
+                    _Exec(store, name, ready["runtime_flags"]),
+                    listeners=listeners,
+                    targets=targets,
+                )
+                connections.push_async_callback(tunnel.close)
+                await tunnel.start()
+            self.keep_record(record)
+            sandbox = PodmanSandbox(
+                self,
+                record,
+                client,
+                file_client,
+                connections,
+                request=request,
+                resolved_image=resolved,
+                allocation=ResourceAllocation(
+                    cpus=resources.cpus,
+                    memory_mb=resources.memory_mb,
+                    memory_limited=False,
+                    storage_mb=free,
+                    sudo=request.sudo,
+                    network_mode=request.network.mode,
+                    provider=self.id,
+                    leaf=self.id,
+                    runtime=runtime_name,
+                    node=socket.gethostname(),
+                    desktop_resolution=desktop,
+                ),
+                home=home,
+                gateway=gateway,
+                sealed=request.network.mode is not NetworkMode.OPEN,
+            )
+            sandbox.state = SandboxState.READY
+            if sandbox._sealed:
+                # Sealed as it started: its relay starts now, as a seal's does.
+                await sandbox._start_relay()
+            return sandbox
+        except BaseException:
+            await asyncio.shield(connections.aclose())
+            # A removal that fails keeps the record, by which it is destroyed later; the
+            # failure to start is what this reports.
+            with contextlib.suppress(ProviderStartError):
+                await asyncio.shield(self.remove(record))
+            raise
+
+    def _place(self, record: dict[str, object], cpus: int) -> list[int]:
+        """The CPUs a new Sandbox runs on, of Orbit's own: those the fewest Sandboxes of the
+        store run on. Its record keeps them, written as they are chosen."""
+        own = sorted(os.sched_getaffinity(0))
+        if cpus > len(own):
+            raise ProviderCapabilityError(f"{self.id} runs on {len(own)} CPUs, fewer than {cpus}")
+        folder = self.store.path / SANDBOXES
+        folder.mkdir(parents=True, exist_ok=True)
+        with (folder / ".place.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            load = dict.fromkeys(own, 0)
+            for each in folder.glob("*.json"):
+                for cpu in (_read(each) or {}).get("cpus") or ():  # type: ignore[attr-defined]
+                    if cpu in load:
+                        load[cpu] += 1
+            chosen = sorted(sorted(own, key=lambda cpu: load[cpu])[:cpus])
+            record["cpus"] = chosen
+            self.keep_record(record)
+        return chosen
+
+    def keep_record(self, record: dict[str, object]) -> None:
+        _write(self.store.path / SANDBOXES / f"{record['id']}.json", record)
+
+    def _snapshot(self, handle: str) -> dict[str, object]:
+        identity = _snapshot_id(handle)
+        record = _read(self.store.path / SNAPSHOTS / f"{identity}.json")
+        if record is None:
+            raise ProviderCapabilityError(f"{self.id} holds no snapshot {handle}")
+        return record
+
+    async def _connect(
+        self, record: dict[str, object], user: str, connections: AsyncExitStack
+    ) -> tuple[GuestClient, GuestClient, str]:
+        """This process's sessions with the Sandbox: the Sentry's memory watcher, guestd's
+        command and file sessions; and the agent's home, as guestd reports it."""
+        store, name = self.store, str(record["name"])
+        flags = [str(flag) for flag in record["runtime_flags"]]  # type: ignore[attr-defined]
+        execute = store.command(*flags, "exec", "-i", "--user", "0", "--workdir", "/", name)
+        watcher = await memory.GuestEvents.start(
+            [*execute, guestd.PYTHON["linux"], "-I", "-c", memory.WATCHER, gvisor.OOM_KILLS],
+            counter="the Sentry",
+        )
+        connections.push_async_callback(watcher.close)
+        clients = []
+        for _ in range(2):
+            transport = _Session(
+                [
+                    *execute,
+                    "env",
+                    f"ORBIT_AGENT_USER={user}",
+                    guestd.PYTHON["linux"],
+                    "-I",
+                    "/opt/orbit/guestd/main.py",
+                    "--stdio",
+                ],
+                watcher,
+            )
+            client = GuestClient(transport)
+            connections.push_async_callback(client.close)
+            await transport.start()
+            clients.append(client)
+        health = await clients[0].health(timeout_sec=90)
+        home = str(health.get("agent_home") or "")
+        if not home:
+            raise ProviderStartError("podman's guestd did not report an agent home")
+        return clients[0], clients[1], home
+
+    async def remove(self, record: dict[str, object]) -> None:
+        """Remove a Sandbox's container and its disk, but what a snapshot of it took, then its
+        record, and the volume layers nothing keeps any more. A removal that fails keeps the
+        record, by which ``orbit sandbox destroy`` tries again."""
+        await self.store.worker("remove", str(record["name"]), str(record["id"]))
+        (self.store.path / SANDBOXES / f"{record['id']}.json").unlink(missing_ok=True)
+        await self._collect()
+
+    async def _collect(self) -> None:
+        """Drop the volume layers no snapshot keeps and no Sandbox reads or is saving."""
+        layers = self.store.path / worker.LAYERS
+        if not layers.is_dir():
+            return
+        kept: set[str] = set()
+        live: set[str] = set()
+        for each in (self.store.path / SANDBOXES).glob("*.json"):
+            record = _read(each) or {}
+            kept.update(record.get("reads") or ())  # type: ignore[arg-type]
+            live.add(str(record.get("id")))
+        for each in (self.store.path / SNAPSHOTS).glob("*.json"):
+            for stack in dict((_read(each) or {}).get("volumes") or {}).values():  # type: ignore[call-overload]
+                kept.update(stack["layers"])
+        dropped = []
+        for layer in layers.iterdir():
+            name = layer.name.removesuffix(".top")
+            parts = name.rsplit(".", 2)
+            if name in kept or (len(parts) == 3 and parts[1] in live):
+                continue
+            dropped.append(str(layer))
+        if dropped:
+            await self.store.run(
+                "unshare", "rm", "-rf", "--one-file-system", "--", *dropped, timeout=3600
+            )
+
+    async def list_retained(self) -> list[dict[str, object]]:
+        """Every Sandbox the store holds, kept or left by a process that ended without
+        destroying it, and every snapshot."""
+        found = store_path(self.config)
+        if not any(any((found / folder).glob("*.json")) for folder in (SANDBOXES, SNAPSHOTS)):
+            return []  # a machine whose store holds none
+        await self._configured()
+        listed: list[dict[str, object]] = []
+        for each in sorted((found / SANDBOXES).glob("*.json")):
+            record = _read(each)
+            if record is None:
+                continue  # destroyed by another process as this one listed it
+            handle = _handle(str(record["name"]))
+            running = False
+            with contextlib.suppress(ProviderStartError):
+                running = (
+                    await self.store.run(
+                        "inspect", "-f", "{{.State.Running}}", str(record["name"]), timeout=30
+                    )
+                    == "true"
+                )
+            listed.append(
+                _listing(handle, record, ",".join(record.get("roles") or ()), running)  # type: ignore[arg-type]
+            )
+        for each in sorted((found / SNAPSHOTS).glob("*.json")):
+            record = _read(each) or {}
+            handle = SNAPSHOT_PREFIX + each.stem
+            listed.append(_listing(handle, record, ",".join(record.get("roles") or ()), False))  # type: ignore[arg-type]
+        return listed
+
+    async def destroy_retained(self, handle: str) -> None:
+        if handle.startswith(SNAPSHOT_PREFIX):
+            identity = _snapshot_id(handle)
+            self._snapshot(handle)
+            # Not forced: a Sandbox booted from the snapshot still runs on its image.
+            await self._configured()
+            try:
+                await self.store.run("rmi", f"{worker.SNAPSHOT_REPOSITORY}:{identity}")
+            except ProviderStartError as error:
+                if "in use by a container" in str(error):
+                    raise ProviderStartError(
+                        f"could not destroy {handle}: a Sandbox booted from it still runs, "
+                        "which is destroyed first"
+                    ) from None
+                if "image not known" not in str(error):
+                    raise ProviderStartError(f"could not destroy {handle}: {error}") from None
+            (self.store.path / SNAPSHOTS / f"{identity}.json").unlink(missing_ok=True)
+            await self._collect()
+            return
+        await self._destroy(handle, retained=True)
+
+    async def discard(self, handle: str) -> None:
+        await self._destroy(handle, retained=False)
+
+    async def _destroy(self, handle: str, *, retained: bool) -> None:
+        """Remove a Sandbox by its handle, kept or left behind. ``retained`` requires one the
+        store holds; otherwise one that is already gone needs nothing."""
+        name = _named(handle)
+        found = store_path(self.config) / SANDBOXES / f"{name.removeprefix(NAME_PREFIX)}.json"
+        record = _read(found)
+        if record is None:
+            if retained:
+                raise ProviderStartError(f"sandbox {handle!r} does not exist in {self.id}'s store")
+            return
+        await self._configured()
+        await self.remove(record)
+
+    async def attach_retained(
+        self,
+        handle: str,
+        request: SandboxRequest,
+        allocation: ResourceAllocation,
+        image: ResolvedImage,
+    ) -> PodmanSandbox:
+        return await self._attach(handle, request, allocation, image, retained=True)
+
+    async def reattach(
+        self,
+        handle: str,
+        request: SandboxRequest,
+        allocation: ResourceAllocation,
+        image: ResolvedImage,
+    ) -> PodmanSandbox:
+        return await self._attach(handle, request, allocation, image, retained=False)
+
+    async def _attach(
+        self,
+        handle: str,
+        request: SandboxRequest,
+        allocation: ResourceAllocation,
+        image: ResolvedImage,
+        *,
+        retained: bool,
+    ) -> PodmanSandbox:
+        """A running Sandbox of the store as a Sandbox of this process, with its sessions
+        and its Gateway tunnel to this process's Gateway; ``retained`` requires a kept
+        solver. Its record, not this run's request, says how its network was confined."""
+        name = _named(handle)
+        await self._configured()
+        record = _read(self.store.path / SANDBOXES / f"{name.removeprefix(NAME_PREFIX)}.json")
+        if record is None:
+            raise ProviderStartError(f"sandbox {handle!r} does not exist")
+        role = str(record.get("role"))
+        if retained and (
+            not record.get("retained")
+            or role not in {SandboxRole.SOLVER.value, SandboxRole.SHARED.value}
+        ):
+            raise ProviderCapabilityError(f"{handle!r} is not a retained Orbit solver sandbox")
+        try:
+            running = await self.store.run("inspect", "-f", "{{.State.Running}}", name, timeout=30)
+        except ProviderStartError as error:
+            raise ProviderStartError(f"sandbox {handle!r} does not exist: {error}") from None
+        if running != "true":
+            raise ProviderStartError(f"sandbox {handle!r} is not running")
+        if record.get("image") != image.observed_identity:
+            raise ProviderCapabilityError(f"{handle!r} does not use the expected image")
+        mode = NetworkMode(str(record["network"]))
+        request = request.model_copy(
+            update={
+                "network": request.network.model_copy(update={"mode": mode}),
+                "role": SandboxRole(role),
+            }
+        )
+        sealed = mode is not NetworkMode.OPEN and json.loads(
+            await self.store.worker("network", name, "state")
+        )
+        gateway, listeners, targets = tunnel_plan(request)
+        connections = AsyncExitStack()
+        try:
+            client, file_client, home = await self._connect(record, request.user, connections)
+            if listeners:
+                tunnel = GatewayTunnel(
+                    _Exec(self.store, name, record["runtime_flags"]),  # type: ignore[arg-type]
+                    listeners=listeners,
+                    targets=targets,
+                )
+                connections.push_async_callback(tunnel.close)
+                await tunnel.start()
+            sandbox = PodmanSandbox(
+                self,
+                record,
+                client,
+                file_client,
+                connections,
+                request=request,
+                resolved_image=image,
+                allocation=allocation,
+                home=home,
+                gateway=gateway,
+                sealed=sealed,
+            )
+            sandbox.state = SandboxState.READY
+            if sealed:
+                # This run's proxy and token, through a guestd session of this run's own.
+                await sandbox._start_relay()
+        except BaseException:
+            await connections.aclose()
+            raise
+        return sandbox
+
+
+def _listing(handle: str, record: dict[str, object], role: str, running: bool) -> dict[str, object]:
+    return {
+        "provider": "podman",
+        "handle": handle,
+        "episode": record.get("episode", ""),
+        "role": role,
+        "image": record.get("image", ""),
+        "gpus": (),
+        "running": running,
+        "cleanup_command": f"orbit sandbox destroy {handle}",
+    }

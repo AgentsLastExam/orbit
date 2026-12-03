@@ -465,8 +465,8 @@ def gce_setup(
 #: names.
 _RETAINED_CONFIG = typer.Option(
     "--config",
-    help="Run configuration TOML, for the cluster cache holding the snapshots and the GCE "
-    "project holding the kept VMs",
+    help="Run configuration TOML, for the cluster cache holding the snapshots, the GCE "
+    "project holding the kept VMs and the Podman store",
 )
 
 

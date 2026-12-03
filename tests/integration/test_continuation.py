@@ -43,6 +43,7 @@ from tests.integration.scripted_model import ScriptedModel
 from tests.support import (
     VM_PROVIDERS,
     edit_task_config,
+    podman_provider,
     provider_registry,
     vm_provider,
     write_task,
@@ -215,7 +216,10 @@ async def _chain(
     registry = ProviderRegistry(RunConfig())
     provider: Provider = DockerProvider()
     image = ""
-    if backend is not None:
+    if backend == "podman":
+        provider = podman_provider()
+        registry = provider_registry(provider)
+    elif backend is not None:
         provider, image = vm_provider(backend, tmp_path, windows=kind == "windows")
         registry = provider_registry(provider)
     if kind == "windows":
@@ -258,6 +262,7 @@ def _told(body: dict[str, Any]) -> str:
 
 KINDS = [
     pytest.param("container", None, id="container"),
+    pytest.param("container", "podman", marks=pytest.mark.needs_podman, id="container-podman"),
     *(
         pytest.param(kind, backend.values[0], marks=backend.marks, id=f"{kind}-{backend.values[0]}")
         for kind in ("vm", "windows")

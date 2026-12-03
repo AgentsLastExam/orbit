@@ -53,6 +53,7 @@ __all__ = [
     "ModelProvider",
     "PBSProviderConfig",
     "PBSQueue",
+    "PodmanProviderConfig",
     "ProviderId",
     "RunConfig",
     "RunTimeouts",
@@ -310,6 +311,7 @@ CLUSTER_PROVIDERS = ("slurm", "pbs", "lsf", "kubernetes")
 ProviderId = Literal[
     "docker:runc",
     "docker:gvisor",
+    "podman:gvisor",
     "slurm",
     "pbs",
     "lsf",
@@ -346,6 +348,21 @@ class DockerProviderConfig(BaseModel):
         if len(set(values)) != len(values):
             raise ValueError("Docker GPU indices must be unique")
         return values
+
+
+class PodmanProviderConfig(BaseModel):
+    """Settings for the rootless Podman leaf, which starts Sandboxes on this machine under
+    Orbit's gVisor without root or a Docker daemon."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    store_dir: str = ""
+    """The directory, on this machine's own disk, that holds Podman's store, the Sandboxes'
+    disks and their snapshots; ``~`` and variables are expanded. Empty: ``podman`` in
+    Orbit's cache."""
+    podman: str = ""
+    """The Podman program; empty: the first on ``PATH``, else Orbit's pinned static build,
+    which it downloads into its cache."""
 
 
 _NAME = r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
@@ -591,6 +608,7 @@ class SandboxConfig(BaseModel):
     choice is by capability alone, never by load, so one configuration always chooses the
     same way; a scheduler's own leaves are its deployment's to configure."""
     docker: DockerProviderConfig = DockerProviderConfig()
+    podman: PodmanProviderConfig = PodmanProviderConfig()
     slurm: SlurmProviderConfig = SlurmProviderConfig()
     pbs: PBSProviderConfig = PBSProviderConfig()
     lsf: LSFProviderConfig = LSFProviderConfig()

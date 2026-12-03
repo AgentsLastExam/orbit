@@ -29,6 +29,10 @@ directory, a directory of the shared file system at ``/shared``.
 
 A preparation job pulls a Task's image, or builds it from its context, adds the framework
 layer and saves the result to the shared cache, from which every job loads it.
+
+The same operations serve a machine's own store outside any job, the rootless Podman
+Provider's (``providers/podman``): Orbit runs its modes there itself, and nothing of this
+file's holds a Sandbox it starts.
 """
 
 from __future__ import annotations
@@ -211,8 +215,10 @@ def podman(directory: str) -> list[str]:
     xdg.mkdir(mode=0o700, exist_ok=True)
     os.environ["XDG_RUNTIME_DIR"] = str(xdg)
     os.environ["TMPDIR"] = directory
+    # A machine's own store names its Podman program, which a node's job finds on its PATH.
+    program = os.environ.get("ORBIT_PODMAN", "podman")
     return [
-        *(delegated.podman_argv(directory) if delegated is not None else ["podman"]),
+        *(delegated.podman_argv(directory) if delegated is not None else [program]),
         *store_options(directory),
     ]
 
@@ -802,9 +808,9 @@ def keep(
 
 def network(command: list[str], name: str, *, sealed: bool) -> None:
     """Seal or open the network namespace of the container ``name``, which holds a Sandbox
-    or, for one of several nodes, its pod's: drop or pass every packet of its slirp4netns
-    tap, outside gVisor. The group's interface, whose router passes only the group's
-    traffic, stays as it is."""
+    or, for one of several nodes, its pod's: drop or pass every packet of its interface,
+    slirp4netns's or pasta's, outside gVisor. The group's interface, whose router passes only
+    the group's traffic, stays as it is."""
     namespace = output(*command, "inspect", "-f", "{{.NetworkSettings.SandboxKey}}", name)
     net = [*command, "unshare", "nsenter", "--net=" + namespace]
     # Its network, slirp4netns's or pasta's, gives this container one interface. gVisor has
@@ -1931,6 +1937,85 @@ def layer_archive(image_archive: str, layer: str) -> str:
     return f"{image_archive.removesuffix('.tar')}.{layer}.tar"
 
 
+def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
+    """Start a Sandbox of a machine's own store ``directory``, outside any job: its container
+    ``name`` under Orbit's runsc, over its disk and volumes, on its own network namespace of
+    pasta's, sealed where ``spec`` asks, its processes on ``spec``'s CPUs where it names them.
+    Nothing of this process's holds it: it runs until it is removed. Its volumes, the
+    runtime flags every later command of Podman's gives it, and its disk's server's pid."""
+    command = podman(directory)
+    name, disk = str(spec["name"]), str(spec["disk_id"])
+    stored = dict(directory=directory, runsc=str(spec["runsc"]), ptq=str(spec["ptq"]))
+    limit = spec.get("limit")
+    flags = creating(
+        command,
+        stored,
+        name,
+        disk,
+        environment=list(spec["environment"]),  # type: ignore[call-overload]
+        shm_mb=int(spec["shm_mb"]),  # type: ignore[call-overload]
+        runtime_args=list(spec["runtime_args"]),  # type: ignore[call-overload]
+        limit=Path(str(limit)) if limit else None,
+    )
+    # pasta's network, on which the gateway's address is not the machine's loopback: a
+    # Sandbox never reaches a service that listens there alone.
+    flags.append("--network=pasta:--no-map-gw")
+    if spec.get("cpus"):
+        # conmon, runsc and the Sentry inherit it, and gVisor counts its CPUs by it.
+        os.sched_setaffinity(0, [int(cpu) for cpu in spec["cpus"]])  # type: ignore[attr-defined]
+    try:
+        mounts, runtime_flags, server = run_container(command, flags, stored, name, disk, spec)
+        if spec["sealed"]:
+            network(command, name, sealed=True)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            remove(command, directory, name, disk)
+        raise
+    return dict(mounts=mounts, runtime_flags=runtime_flags, server=server)
+
+
+def remove(command: list[str], directory: str, name: str, disk: str) -> None:
+    """Remove a Sandbox's container ``name`` and its ``disk``, but what its snapshot took;
+    either may be gone already. A container that is still there keeps its disk, and the
+    failure its record, by which a later removal tries again."""
+    removed = subprocess.run([*command, "rm", "-f", "-t", "1", name], stdout=subprocess.DEVNULL)
+    if (
+        removed.returncode
+        and not subprocess.run(
+            [*command, "container", "exists", name], stdout=subprocess.DEVNULL
+        ).returncode
+    ):
+        raise RuntimeError(f"podman could not remove the container {name}")
+    in_namespace(command, "unlay", directory, disk)
+
+
+def sealed(command: list[str], name: str) -> bool:
+    """Whether :func:`network` sealed the network namespace of the container ``name``: its
+    interface's egress drops every packet."""
+    namespace = output(*command, "inspect", "-f", "{{.NetworkSettings.SandboxKey}}", name)
+    net = [*command, "unshare", "nsenter", "--net=" + namespace]
+    for link in json.loads(output(*net, "ip", "-j", "link")):
+        if link["ifname"] not in ("lo", GROUP_INTERFACE):
+            shown = output(*net, "tc", "filter", "show", "dev", link["ifname"], "egress")
+            return "matchall" in shown and "action drop" in shown
+    return False
+
+
+def frame(directory: str) -> None:
+    """Prepare the image ``recipe.json`` describes in a machine's own store ``directory``, as
+    a preparation job does in its own (:func:`framed`), and keep it there, tagged, as Podman
+    removes an untagged image with the last image committed over it; record it in
+    ``prepared``."""
+    command = podman(directory)
+    prepared = framed(command, json.loads(Path("recipe.json").read_text()))
+    image = str(prepared["image"])
+    subprocess.run(
+        [*command, "tag", image, f"{LOADED_REPOSITORY}:{image.removeprefix('sha256:')[:12]}"],
+        check=True,
+    )
+    write("prepared", prepared)
+
+
 #: Where the system keeps its administration tools, tc, ip and nsenter among them, which a
 #: job's PATH can lack: a PBS job starts from none of its submitter's environment.
 SYSTEM_PATH = ("/usr/local/sbin", "/usr/sbin", "/sbin")
@@ -2000,6 +2085,34 @@ def main() -> None:
         except Exception as exc:
             write(SANDBOXES / args[0] / "error", str(exc))
             raise
+        return
+    # A machine's own store, outside any job, which each of these names first: a Podman
+    # Provider's, run by Orbit itself.
+    if mode == "boot":
+        print(json.dumps(boot(args[0], json.loads(args[1]))))
+        return
+    if mode == "remove":
+        remove(podman(args[0]), *args)
+        return
+    if mode == "network":
+        command = podman(args[0])
+        if args[2] == "state":
+            print(json.dumps(sealed(command, args[1])))
+        else:
+            network(command, args[1], sealed=args[2] == "block")
+        return
+    if mode == "save":
+        given = json.loads(args[1])
+        command = podman(args[0])
+        stored = dict(directory=args[0], runsc=given.pop("runsc"))
+        print(json.dumps(save(command, stored, given.pop("name"), **given)))
+        return
+    if mode == "runtime":
+        found = runtime(podman(args[0]), Path(args[0]), args[1], args[2])
+        print(found)
+        return
+    if mode == "frame":
+        frame(args[0])
         return
     stored = node_store()
     command = podman(stored["directory"])

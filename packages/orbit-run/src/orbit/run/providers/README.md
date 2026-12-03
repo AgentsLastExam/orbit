@@ -5,6 +5,7 @@ Providers turn prepared Task images into Sandboxes. Orbit ships these backends:
 | Package | Backend | Prepared input |
 |---|---|---|
 | `docker/` | local Docker container, or a container on gVisor ([gVisor](#docker-on-gvisor)) | immutable OCI image identity |
+| `podman/` | a Linux gVisor container of rootless Podman on this machine, for an account without root or Docker ([Podman](#podman)) | immutable OCI image identity |
 | `cluster/` | a Linux gVisor container on each node a Sandbox spans, in the batch job its episode runs in, on Slurm, PBS Professional, Spectrum LSF or Kubernetes ([Clusters](#clusters)) | immutable OCI image identity |
 | `qemu/` | QEMU/KVM guest runner | qcow2 disk, or a chain of [layers](#disk-layers) on one |
 | `firecracker/` | Linux microVM on Firecracker/KVM | immutable OCI image identity, converted once to an ext4 disk |
@@ -40,6 +41,7 @@ Each Provider states its capability profiles in `profiles()`, compared by
 |---|---|---|---|---|---|
 | `docker:runc` | Linux containers, on the machine's architecture, under a rootful daemon ([Docker writable storage](#docker-writable-storage)) | the Host's NVIDIA GPUs that `sandbox.docker.gpus` allows, by the models and memory nvidia-smi reports, shared by `gpu_memory_mb` and watched ([GPU memory](#gpu-memory)); none without a working nvidia-smi | yes | `raw_sockets` | — |
 | `docker:gvisor` | Linux containers, on the machine's architecture | as `docker:runc`'s, shared under a limit | yes | `user_namespaces`, `fuse` and `mount`, with `raw_sockets` in one profile and `nested_containers` in another | — |
+| `podman:gvisor` | Linux containers, on the machine's architecture, on as many of Orbit's CPUs as asked, sharing its memory ([Podman](#podman)) | none | yes | as `docker:gvisor`'s | — |
 | `slurm`, `pbs`, `lsf` | Linux containers on the cluster's `architecture`, x86-64 by default; a Slurm Sandbox on up to a partition's `max_nodes` nodes ([Slurm nodes](#slurm-nodes)) | whole GPUs of the partition's model, on each node | yes | as `docker:gvisor`'s | an episode whose job no configured partition holds, with the verifier booted from the solver's snapshot |
 | `firecracker` | Linux containers on x86-64, up to 32 CPUs | none | eight in a row | `perf`, `bpf`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | — |
 | `qemu` | Linux and Windows VMs on x86-64 | none: no Run or Node setting gives it its VFIO pool | yes | none: a VM takes none | — |
@@ -76,6 +78,7 @@ Host serves it on; where a tunnel carries it, the egress proxy of an `allowlist`
 | Docker | `orbit-gateway.internal` names the Host's address on the container's bridge. The helper that holds `NET_ADMIN` in the container's network namespace keeps an `ORBIT_GATEWAY` nat chain sending that address's port 7412 to the Gateway's port; a reattaching run flushes and refills it. `open` Tasks run the helper for this rule alone. Under gVisor the same chain is in the sandbox's own network stack, written by a privileged `docker exec` ([gVisor](#docker-on-gvisor)). Under rootless Docker, whose bridges are in a network namespace of rootlesskit's, the Provider listens at the Gateway's port there and relays each connection to the Host ([Docker runtimes](#docker-runtimes)) |
 | QEMU, Firecracker | `172.30.0.1:7412`, the runner's guest bridge, which the runner's `ORBIT_GATEWAY` nat chain sends to the Gateway's port on the Host |
 | Daytona, GCE | `127.0.0.1:7412`, where `guestd/tunnel.py` listens on the guest's loopback; its pipe is an SSH session on Daytona and a guestd connection the Host opens on GCE ([`tunnel.py`](tunnel.py)) |
+| Podman | the same listener in the container, carried by `podman exec` to Orbit's process |
 | Slurm, PBS, LSF | the same listener in the container, carried by `podman exec`, or from another node by a step of the job, to Orbit's process in the job |
 | Orchard | `127.0.0.1:7412`, a relay the Provider starts as root at boot, which connects to the Gateway's port at the Mac |
 | Fleet | the Node's leaf's own route, to the node agent, which carries each connection over the Run's tunnel to its Gateway |
@@ -121,6 +124,7 @@ check, which goes over plain HTTP the proxy does not carry, unless it runs with
 | GCE | The guest shuts down and its boot disk is kept, labelled `orbit-run-retention=snapshot`; `gce/snapshots/<zone>/<disk>.json` in the Orbit cache records it, and its handle is `gce:snapshot:<zone>/<disk>`. A VM boots from a clone of the disk in its zone, GCE making one clone of a disk every 30 s, or elsewhere from a standard snapshot of it made on first need |
 | Firecracker | The guest's init stops every process and remounts the writable disk read-only, which then becomes one more read-only layer in `firecracker-snapshots/<sandbox id>/` in the Orbit cache; a microVM stacks eight at most |
 | Daytona | None: snapshots count against an organization quota shared with other tools |
+| Podman | The container committed as a cluster node's is, to `localhost/orbit-snapshot:<sandbox id>` in the store, its volumes as layers there; a record in the store keeps what it holds. Destroying it fails while a Sandbox booted from it runs |
 | Slurm, PBS, LSF | Each node's container committed to `localhost/orbit-snapshot:<index>` in the job's store on its node, its volumes as layers there; written out with `podman save` to `snapshots` in the cache for the episode's next job or a Run that keeps it ([Clusters](#clusters)) |
 | Orchard | The guest shuts down and `tart clone` keeps its disk as the local image `orbit-snapshot-<id>`, which copies no data on APFS |
 | Fleet | Saved by the Node's leaf, and the Sandboxes that boot from it are placed on that leaf ([Placement](../../../../../../docs/specs/fleet.md#placement)); its handle is `fleet:snapshot:<sandbox>`, destroyed at the Node's next heartbeat |
@@ -149,7 +153,7 @@ as of any other.
 | Provider | A volume | A separate verifier's view |
 |---|---|---|
 | Docker | a named volume of its own, filled from the image; under rootless gVisor, gVisor's overlay of the image's directory | an overlay of the snapshot's stack of layers under a layer of its own ([below](#docker-volumes)) |
-| Slurm, PBS, LSF | gVisor's overlay of what the image holds at its path | the stack, read-only, under a new gVisor overlay |
+| Podman, Slurm, PBS, LSF | gVisor's overlay of what the image holds at its path | the stack, read-only, under a new gVisor overlay |
 | Firecracker | an overlay of the image's directory and each layer's, under a layer on the writable disk | the snapshot's disks attached read-only, and the same overlay under a layer of its own |
 | QEMU, GCE: Linux | an overlay of the disk's own directory under `/opt/orbit/volumes/<hash>` | the snapshot's disk, on GCE a copy of it, attached once the guest is up, and an overlay of each volume under a layer of its own ([Volumes in a VM](#volumes-in-a-vm)) |
 | QEMU, GCE: Windows | the directory on the disk | a junction to it on a copy-on-write overlay of the snapshot's disk, on GCE a copy of it |
@@ -189,6 +193,7 @@ same machine, such as a restarted Fleet node agent, drives it again or destroys 
 |---|---|
 | Docker | `docker:<container>`: `docker inspect` finds the container, whose labels must name it Orbit's, and it must be running the recorded image. Reattaching confines it by the network mode its `orbit.network` label records, which it was started with, whatever the reattaching run asks, re-applies the [Gateway route](#gateway-address) as a reattaching run does and reads the seal back from the container: a runc one is sealed when it is off the default bridge, a gVisor one when the seal's drop filter is on `eth0`'s egress, whose netstack chains are then written again to match. `discard` removes the container and its network; one that is already gone needs nothing |
 | QEMU | `qemu:<runner>`: the same for the runner container, whose overlay must sit on the recorded disk. Reattaching refills the runner's `ORBIT_GATEWAY` chain and reads the seal back from its `FORWARD` drop rule. `discard` removes the runner and its overlay |
+| Podman | `podman:<container>`: the container by its record in the store, which names its image, network mode and disk; it must be running the recorded image. Reattaching reads the seal back from its interface and opens new sessions and a Gateway tunnel; a sealed one gets a relay of the run's own. `discard` removes the container, its disk and its record |
 | Orchard | `orchard:<name>:<uid>`: the VM by its name, which must still have that UID and run the image recorded on this Mac. Reattaching opens new guest sessions; the Gateway relay started at boot outlives the old ones. `discard` deletes the VM unless Orchard replaced it |
 | Daytona, Firecracker, GCE, Fleet, clusters | None: their Sandboxes have no handle, and `reattach` refuses |
 
@@ -294,6 +299,7 @@ out.
 | `docker:runc` | its cgroup on the Host | killed alone | many processes: the OOM killer reaches supervisord; `/dev/shm`, half its memory, is too small to | Docker's `OOMKilled`, which it sets at any OOM kill in the container and keeps after it stops ([Docker](docker/AGENTS.md#a-sandbox-that-runs-out-of-its-memory)) |
 | `docker:gvisor` | its cgroup on the Host, the Sentry's memory included, which the Sentry keeps 16 MiB below | killed alone, by the Sentry | a mounted tmpfs written full: the Sentry ends every process it may choose, guestd among them | the Sentry's `oom_kill`, which a watcher in the sandbox reports, and Docker's `OOMKilled` for the Host's OOM killer ([gVisor](../../../../../../images/runtimes/gvisor/README.md#out-of-memory)) |
 | `slurm`, `pbs`, `lsf` | the Sandbox's step on Slurm, its cgroup in the job on PBS and LSF, the Sentry's memory included | killed alone, by the Sentry | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports |
+| `podman:gvisor` | none of its own: a cgroup around Orbit that limits memory, for every Sandbox together, else none | killed alone by the Sentry at that limit | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports |
 | `firecracker`, `qemu`, Linux | the VM's memory | killed alone | a tmpfs written full; many processes are killed one by one, guestd at times among them | the kernel's OOM-killer lines on the guest's serial console since it booted ([QEMU](qemu/AGENTS.md#a-vm-that-runs-out-of-its-memory)) |
 | `gce`, Linux | the VM's memory, which may be more than `memory_mb` ([GCE machines](#gce-machines)) | as under `qemu` | as under `qemu` | the same lines, read through GCE's API (`getSerialPortOutput`) |
 | `qemu`, `gce`, Windows | the VM's memory and its page file | its allocation fails | nothing measured | none: Windows has no OOM killer, and a lost guestd is an environment error |
@@ -310,7 +316,7 @@ with it full, a write fails as on a full disk.
 |---|---|
 | `docker:runc` | `--shm-size`, a tmpfs charged to the container's cgroup |
 | `docker:gvisor` | `--shm-size` with `--ipc=shareable`, a tmpfs on the Host that runsc reaches through its gofer, charged to the container's cgroup ([Docker](docker/AGENTS.md#the-size-of-devshm)) |
-| `slurm`, `pbs`, `lsf` | Podman's `--shm-size`, a tmpfs on the node that runsc reaches through its gofer, charged to the Sandbox's step or cgroup |
+| `slurm`, `pbs`, `lsf`, `podman:gvisor` | Podman's `--shm-size`, a tmpfs on the node that runsc reaches through its gofer, charged to the Sandbox's step or cgroup |
 | `firecracker`, `qemu`, `gce`, Linux | half the guest's memory, its kernel's default |
 | `daytona` | a tmpfs that root mounts over Daytona's 64 MiB one at start, charged to the sandbox's cgroup ([Daytona](daytona/AGENTS.md#devshm-is-64-mib)) |
 | `qemu`, `gce`, Windows; `orchard` | none: Windows and macOS have no `/dev/shm` |
@@ -341,7 +347,7 @@ process limit.
 |---|---|
 | `docker:runc` | `--pids-limit 16384`, the container's cgroup on the Host |
 | `docker:gvisor` | the Sentry's own `pids.max`, which the Provider sets through guestd before setup, and `--pids-limit 50176` on the Host for the Sentry, the gofer and the stubs ([Docker](docker/AGENTS.md#a-gvisor-sandbox-at-its-pids-limit-exited-whole)); gVisor also kills a process past 4,095 threads |
-| `slurm`, `pbs`, `lsf` | the Sentry's own, as on `docker:gvisor` |
+| `slurm`, `pbs`, `lsf`, `podman:gvisor` | the Sentry's own, as on `docker:gvisor` |
 | `daytona` | Daytona's: its sandbox's cgroup has a `pids.max` of 16,384, which Orbit cannot change |
 | `firecracker`, `qemu`, `gce`, `orchard` | none: a guest's tasks are its kernel's, which only its memory bounds |
 | `fleet` | as on its Node's leaf |
@@ -357,7 +363,7 @@ authoring](../../../../../../docs/specs/task-authoring.md#resources-and-network)
 | Provider | The disk |
 |---|---|
 | `docker:runc`, `docker:gvisor` on a rootful daemon | a sparse ext4 image of its own, laid over its writable layer, its volumes on it and filled from the image ([Docker writable storage](#docker-writable-storage)) |
-| `docker:gvisor` on a rootless daemon, `slurm`, `pbs`, `lsf`, `kubernetes` | a directory that ptq, Orbit's quota FUSE server, serves as a disk of its own, on which gVisor's overlays of its root and its volumes keep their files ([Docker writable storage](#docker-writable-storage), [Slurm writable storage](#slurm-writable-storage)) |
+| `docker:gvisor` on a rootless daemon, `podman:gvisor`, `slurm`, `pbs`, `lsf`, `kubernetes` | a directory that ptq, Orbit's quota FUSE server, serves as a disk of its own, on which gVisor's overlays of its root and its volumes keep their files ([Docker writable storage](#docker-writable-storage), [Slurm writable storage](#slurm-writable-storage)) |
 | `docker:runc` on a rootless daemon | none, so the leaf refuses every Sandbox ([Docker writable storage](#docker-writable-storage)) |
 | `qemu`, `gce` | the VM's disk, made to hold what its image's root holds, the Sandbox's room and the reserve, and never smaller than the image's disk; the guest extends its root over it when the root is short of that room. A VM image's build has 64 GiB free (`BUILD_VM_STORAGE_MB`) whatever the Task's `storage_mb` |
 | `firecracker` | a sparse ext4 the root overlays, keeping no blocks for root ([Firecracker](#firecracker)) |
@@ -393,7 +399,7 @@ scheduler's only by its conformance suite.
 | Provider | Gives | How | Lacks, as probed |
 |---|---|---|---|
 | `docker:runc` | `raw_sockets` | Docker's default capabilities hold `NET_RAW`, so every container has it and none gets a flag | `perf`, `bpf`, `io_uring`, `user_namespaces` and `mount` (`EPERM`, Docker's seccomp filter and capabilities); `fuse` (no `/dev/fuse`) |
-| `docker:gvisor` | `user_namespaces`, `fuse`, `mount`, `raw_sockets`, `nested_containers` | The Sentry implements user namespaces and its own `/dev/fuse`; `mount` adds `--cap-add SYS_ADMIN`; `raw_sockets` runs the container under `runsc-net-raw` and `nested_containers` under `runsc-nested`, so a Sandbox has one of the two ([gVisor](#docker-on-gvisor)) | `perf` (`ENODEV`), `bpf` (`EPERM`) and `io_uring` (`ENOSYS`), whatever is granted |
+| `docker:gvisor`, `podman:gvisor` | `user_namespaces`, `fuse`, `mount`, `raw_sockets`, `nested_containers` | The Sentry implements user namespaces and its own `/dev/fuse`; `mount` adds `--cap-add SYS_ADMIN`; `raw_sockets` runs the container under `runsc-net-raw` and `nested_containers` under `runsc-nested`, so a Sandbox has one of the two ([gVisor](#docker-on-gvisor)) | `perf` (`ENODEV`), `bpf` (`EPERM`) and `io_uring` (`ENOSYS`), whatever is granted |
 | `firecracker` | `perf`, `bpf`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | The guest's root holds every capability of its own kernel (6.1) | `fuse` (no `/dev/fuse`) |
 | `daytona` | `nested_containers`, `fuse`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | A sandbox runs in a user namespace whose root holds every capability, with `/dev/fuse`; Daytona grants nothing per sandbox | `perf` (`EACCES`) and `bpf` (`EPERM`), from the runner's kernel; its GPU runners were not probed |
 
@@ -657,6 +663,58 @@ why):
 
 Creating a Sandbox of the container base's desktop takes about 15 s against runc's 9, and
 opening or sealing its egress 1 to 2 s.
+
+## Podman
+
+`podman:gvisor` starts each Sandbox on this machine as a container of rootless Podman under
+Orbit's gVisor, for an ordinary account of a workstation, a VM or a cluster's node where
+there is no Docker and no root ([`podman/`](podman/provider.py)). A Sandbox is what a
+cluster's node runs for one ([Clusters](#clusters)), by the worker's own operations
+([`cluster/worker.py`](cluster/worker.py)), run by Orbit rather than by a job.
+
+- **Podman** is `[sandbox.podman].podman`, else the first on `PATH`, else podman-static's
+  release (`STATIC_VERSION` in [`podman/store.py`](podman/store.py)), which Orbit downloads
+  into its cache and checks against its published SHA-256. Every Podman command gets
+  Orbit's own `containers.conf`, `storage.conf`, `registries.conf`, `policy.json` and
+  runtime directory, in the store, and none of the machine's or the account's, so a site's
+  configuration does not reach it; its locks are files in the store, not the shared-memory
+  segment every Podman of the account shares ([AGENTS.md](podman/AGENTS.md)). runsc is
+  copied from `orbit-gvisor` as a cluster's node copies it.
+- **The store**, `[sandbox.podman].store_dir`, `podman` in Orbit's cache by default, holds
+  the images prepared for it, each Sandbox's disk and every snapshot. It must be on the
+  machine's own disk: one on a network filesystem or without a block map, as tmpfs, is
+  refused.
+- **The machine** needs `newuidmap` and `newgidmap` setuid root and a range of 65,536
+  subordinate uids and gids for the account, which an administrator adds as for a [Slurm
+  compute node](#slurm-compute-nodes); `tc`, `ip`, `nsenter` and `/dev/fuse`. The preflight
+  names what is missing.
+- **Network.** Each Sandbox has a network namespace of pasta's, whose gateway is not the
+  machine's loopback. A seal drops every packet of its interface, outside gVisor; the
+  Gateway, and under `allowlist` and `blocklist` the egress proxy, reach the Sandbox's
+  loopback through `podman exec`.
+- **CPUs and memory.** A Sandbox runs on as many of Orbit's CPUs as it asks for, those the
+  fewest Sandboxes of the store run on, and gVisor counts those. It shares the machine's
+  memory, which its allocation records as `memory_limited = false`; where Orbit runs in a
+  cgroup that limits memory and swap, as a job step does, gVisor keeps every Sandbox below
+  that limit. GPUs: none.
+- **Retention.** Nothing of Orbit's holds a running Sandbox, so a kept one outlives the
+  process that made it; its record in the store, by its handle `podman:orbit-<id>`, lets
+  another `orbit` on the machine continue it, list it or destroy it. Its processes stay in
+  the cgroup of the process that made it, so a Slurm job step or a systemd service that
+  ends takes it with it. A snapshot, `podman:snapshot:<id>`, is an image of the store and
+  its volumes' layers there.
+
+```toml
+[sandbox]
+providers = ["podman:gvisor"]
+
+[sandbox.podman]
+store_dir = "/local/me/orbit"  # on this machine's own disk; Orbit's cache by default
+podman = "/usr/bin/podman"     # by default the first on PATH, else Orbit's static build
+```
+
+Its suites run with `uv run pytest -m needs_podman tests`, with the store in
+`ORBIT_TEST_PODMAN_STORE_DIR` where Orbit's cache is on a network filesystem.
 
 ## Clusters
 
