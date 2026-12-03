@@ -2816,6 +2816,8 @@ class DockerProvider(Provider):
             await confinement.wire(container, request, reattached=True)
             sealed = isolated and await confinement.sealed(container, attached)
             sandbox_disk = await self._disk(container.removeprefix("orbit-"))
+            # Found as its creator found it, so that a snapshot of it measures what it holds.
+            await sandbox_disk.found()
             session = await self._connect(container, agent_user, memory_mb, watcher)
             agent_home, _ = await self._guest_contract(session.client)
             file_session = await self._connect(container, agent_user, memory_mb, watcher)
