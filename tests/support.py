@@ -137,10 +137,99 @@ def slurm_config() -> SlurmProviderConfig:
     return SlurmProviderConfig.model_validate(settings)
 
 
+class SlurmStandIn:
+    """A Slurm cluster for a Run driven from its login node, in this process: each job it is
+    given runs Orbit's ``episode-job`` as it is submitted, unless it is the first job of a
+    calibration case in ``lose``, whose node fails first. ``sandbox`` configures a Run of it."""
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from orbit.run.cli import tasks as task_cli
+        from orbit.run.providers.cluster import episodes
+        from orbit.run.providers.cluster.job import CurrentAllocation
+
+        self.jobs: list[_StandInJob] = []
+        self.lose: set[str] = set()
+        cache = root / "cache"
+
+        def create_job(_config: object, _partition: object) -> _StandInJob:
+            self.jobs.append(_StandInJob(self, cache / f"job-{len(self.jobs)}"))
+            return self.jobs[-1]
+
+        async def engine(_site: object) -> Path:
+            return Path("/engine/python3")
+
+        def allocation(_site: object, **size: Any) -> CurrentAllocation:
+            held = {name: size[name] for name in ("cpus", "memory_mb", "gpus")}
+            return CurrentAllocation(
+                self.jobs[-1].id, ("node0",), **held, deadline=None, partition="cpu"
+            )
+
+        self.run_job = task_cli.episode_job
+        monkeypatch.setattr(episodes, "create_job", create_job)
+        monkeypatch.setattr(episodes, "SETTLE_SEC", 0)
+        monkeypatch.setattr(episodes, "POLL_SEC", 0)
+        monkeypatch.setattr(task_cli, "engine", engine)
+        monkeypatch.setattr(task_cli, "current_allocation", allocation)
+        # The job loads the Host's credentials into its environment, which this test's own is.
+        (root / "host.env").write_text("")
+        monkeypatch.setenv("ORBIT_ENV_FILE", str(root / "host.env"))
+        self.sandbox = {
+            "providers": ["slurm"],
+            "slurm": {
+                "shared_fs_dir": str(cache),
+                "partitions": [{"name": "cpu", "max_cpus": 16, "max_memory_mb": 32768}],
+            },
+        }
+
+
+class _StandInJob:
+    def __init__(self, cluster: SlurmStandIn, directory: Path) -> None:
+        self.cluster, self.directory = cluster, directory
+        self.id = str(100 + len(cluster.jobs))
+        self.job_label = f"slurm job {self.id}"
+        self.submitted: dict[str, Any] = {}
+        self.cancelled: bool | None = None
+
+    def stage(self, _spec: object, *, name: str) -> None:
+        self.directory.mkdir(mode=0o700, parents=True)
+
+    async def submit(self, **kwargs: Any) -> None:
+        from orbit.run.providers.cluster import episodes
+
+        self.submitted = kwargs
+        self.spec = episodes.read_spec(self.directory)
+        if self.spec.case in self.cluster.lose:
+            self.cluster.lose.discard(self.spec.case)
+            return
+        await self.cluster.run_job(self.directory)
+
+    async def state(self) -> str:
+        return ""
+
+    async def ended(self) -> str:
+        return "NODE_FAIL"
+
+    async def pending_reason(self) -> str:
+        return ""
+
+    async def stop(self, *, cancel: bool = False) -> None:
+        self.cancelled = cancel
+
+
 def oracle_config(**fields: Any) -> RunConfig:
     """A Run configuration of ``fields`` whose agent is the oracle, as ``orbit calibrate``
     composes its own."""
-    agent = {**fields.pop("agent", {}), "name": "oracle", "authentication": "auto"}
+    return _agentless("oracle", fields)
+
+
+def nop_config(**fields: Any) -> RunConfig:
+    """A Run configuration of ``fields`` whose agent is nop, as ``orbit reverify`` composes
+    its own."""
+    return _agentless("nop", fields)
+
+
+def _agentless(name: str, fields: dict[str, Any]) -> RunConfig:
+    agent = {**fields.pop("agent", {}), "name": name, "authentication": "auto"}
     return RunConfig.model_validate({**fields, "agent": agent})
 
 

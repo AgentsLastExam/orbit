@@ -728,16 +728,17 @@ four below; [PBS Professional and Spectrum LSF](#pbs-professional-and-spectrum-l
 [Kubernetes](#kubernetes) say what differs.
 
 - **Dispatch** ([`cluster/episodes.py`](cluster/episodes.py)). For each attempt of an
-  episode, a Run's or a calibration case's, Orbit writes a directory below the cache,
-  readable by the account alone, with the episode and the Run's `.env`, submits the job and
-  waits for its `outcome.json`: a result, a continuation, which a job submitted at once
-  takes up, or an error. The job's Orbit runs the Gateway with the `.env`'s credentials;
-  nothing else Orbit starts on the cluster gets them. An attempt fails as `env_error`,
-  which `episode_retries` retries, when its job ends without an outcome or its first job
-  waits in the queue past `queue_timeout_sec`; a later job waits as long as the queue
-  takes. The Run's directory (`--runs-dir`) and its Tasks belong on the shared file system.
-  `--concurrency` is how many episodes have a job at once; interrupting Orbit cancels them,
-  and `orbit run --run-id` restarts the episodes the ledger does not record complete.
+  episode, a Run's, a calibration case's or a reverification's, Orbit writes a directory
+  below the cache, readable by the account alone, with the episode and the Run's `.env`,
+  submits the job and waits for its `outcome.json`: a result, a continuation, which a job
+  submitted at once takes up, or an error. The job's Orbit runs the Gateway with the
+  `.env`'s credentials; nothing else Orbit starts on the cluster gets them. An attempt
+  fails as `env_error`, which `episode_retries` retries, when its job ends without an
+  outcome or its first job waits in the queue past `queue_timeout_sec`; a later job waits
+  as long as the queue takes. The Run's directory (`--runs-dir`) and its Tasks belong on
+  the shared file system. `--concurrency` is how many episodes have a job at once;
+  interrupting Orbit cancels them, and `orbit run --run-id` restarts the episodes the
+  ledger does not record complete.
 - **The job.** Orbit's process on the job's first node runs the episode whole, its
   protocol, Harness and a Gateway on `127.0.0.1`, and holds the job as the allocation of
   every Sandbox of the episode. The login node sizes the job for its episode

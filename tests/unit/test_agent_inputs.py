@@ -18,6 +18,7 @@ from tests.support import (
     TurnsHarness,
     Verifiers,
     edit_task_config,
+    nop_config,
     oracle_config,
     provider_registry,
     rounds_task,
@@ -693,13 +694,14 @@ async def test_calibrate_never_resolves_agent_env_and_reverify_does_to_redact(
     monkeypatch.setattr(task_cli, "resolve_task_variables", resolve)
     # A source episode that kept its solver; resolution stops the command before it is read.
     monkeypatch.setattr(task_cli, "_retained_source_episodes", lambda _source: ((None,) * 4,))
-    settings = RunConfig.model_validate({"agent": {"env": {"WANDB_MODE": "online"}}})
     task, runs = str(scaffold_task(tmp_path / "task")), tmp_path / "runs"
     if command == "calibrate":
         code = await task_cli._calibrate(
             task, oracle_config(agent={"env": {"WANDB_MODE": "online"}}), runs
         )
     else:
-        code = await task_cli._reverify(task, tmp_path / "source", settings, runs)
+        code = await task_cli._reverify(
+            task, tmp_path / "source", nop_config(agent={"env": {"WANDB_MODE": "online"}}), runs
+        )
     assert code != 0
     assert agents == [({"WANDB_MODE": "online"}, {}) if resolved else (None, None)]

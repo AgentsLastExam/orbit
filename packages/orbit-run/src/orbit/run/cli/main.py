@@ -281,7 +281,8 @@ def reverify(
     ] = None,
 ) -> None:
     """Re-run current verification against retained solvers without their agent."""
-    flags = [*(overrides or [])]
+    # A Run of no agent, which calls no model: no agent's authentication applies to it.
+    flags = [*(overrides or []), "agent.authentication=auto"]
     if episode_retries is not None:
         flags.append(f"episode_retries={episode_retries}")
     settings = _config(config, flags, agent="nop", model="")

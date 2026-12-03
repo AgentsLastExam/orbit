@@ -310,7 +310,10 @@ without building or resolving it again, prepares only a separate verifier image 
 needed, removes previously staged verifier files, and runs the current `tests/` as the
 episode would.
 The Harness, setup and agent phases do not run again. The new episode copies the source
-trajectory and records its own verification, result, execution trace and RunLock.
+trajectory and records its own verification, result, execution trace and RunLock, with the
+source's seed. Each such episode takes the path every Run's episode takes, on a cluster a
+batch job of its own, as a [calibration](#calibration) case's does: only the agent step
+differs.
 
 `--episode-retries N` retries incomplete separate or snapshot reverification with a new
 verifier each time. Shared reverification is a single attempt, since verification may

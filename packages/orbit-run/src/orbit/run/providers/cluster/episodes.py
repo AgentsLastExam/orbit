@@ -66,6 +66,9 @@ class EpisodeJobSpec(BaseModel):
     case: str | None = None
     """The calibration case the oracle runs in place of the Run's agent, in an episode that
     calibrates the Task."""
+    reverifies: str | None = None
+    """The earlier episode's directory whose kept solver an episode of ``orbit reverify``
+    verifies in place of the Run's agent."""
     cpus: int
     memory_mb: int
     gpus: int

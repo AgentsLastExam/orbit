@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 
 import pytest
-from tests.support import edit_task_config
+from tests.support import SlurmStandIn, edit_task_config, nop_config
 
 from orbit.core.result import SandboxOutcome
 from orbit.run.scaffold import scaffold_task
@@ -113,7 +113,6 @@ async def test_reverify_refuses_changed_or_unrecorded_inputs_before_attaching(
 
     from tests.unit.test_runtime_contracts import make_lock
 
-    from orbit.core.config import RunConfig
     from orbit.run.cli import tasks as task_cli
 
     root = scaffold_task(tmp_path / "task")
@@ -168,12 +167,14 @@ async def test_reverify_refuses_changed_or_unrecorded_inputs_before_attaching(
         task_cli,
         "_retained_source_episodes",
         lambda _: (
-            (tmp_path / "source", SimpleNamespace(episode_id="old"), lock, _kept("docker:old")),
+            task_cli._Retained(
+                tmp_path / "source", SimpleNamespace(episode_id="old"), lock, _kept("docker:old")
+            ),
         ),
     )
     attach = AsyncMock(side_effect=AssertionError("must reject before attachment"))
     monkeypatch.setattr(task_cli, "_attach_retained", attach)
-    code = await task_cli._reverify(str(root), tmp_path / "source", RunConfig(), tmp_path / "runs")
+    code = await task_cli._reverify(str(root), tmp_path / "source", nop_config(), tmp_path / "runs")
     assert code == 2
     attach.assert_not_called()
     refusal = {
@@ -200,7 +201,6 @@ async def test_reverify_takes_the_solver_kind_from_its_run_and_reads_only_the_ve
 
     from tests.unit.test_runtime_contracts import DIGEST, make_lock
 
-    from orbit.core.config import RunConfig
     from orbit.core.errors import ProviderStartError
     from orbit.core.taskspec import ImageKind
     from orbit.run.cli import tasks as task_cli
@@ -237,7 +237,9 @@ async def test_reverify_takes_the_solver_kind_from_its_run_and_reads_only_the_ve
         task_cli,
         "_retained_source_episodes",
         lambda _: (
-            (tmp_path / "source", SimpleNamespace(episode_id="old"), lock, _kept("qemu:old")),
+            task_cli._Retained(
+                tmp_path / "source", SimpleNamespace(episode_id="old"), lock, _kept("qemu:old")
+            ),
         ),
     )
     monkeypatch.setattr(task_cli, "observe_task_assets", lambda task: None)
@@ -255,7 +257,7 @@ async def test_reverify_takes_the_solver_kind_from_its_run_and_reads_only_the_ve
 
     monkeypatch.setattr("orbit.run.task_images.classify_image", classify)
     monkeypatch.setattr(task_cli, "prepare_verifier_image_result", prepare_verifier)
-    code = await task_cli._reverify(str(root), tmp_path / "source", RunConfig(), tmp_path / "runs")
+    code = await task_cli._reverify(str(root), tmp_path / "source", nop_config(), tmp_path / "runs")
     assert code == 2
     assert read == ["ghcr.io/acme/verifier:1"]
     assert prepared == [(recorded, ImageKind.CONTAINER, ImageKind.VM)]
@@ -271,7 +273,6 @@ async def test_reverify_fails_only_the_task_whose_image_no_registry_answers_for(
 
     from tests.unit.test_runtime_contracts import make_lock
 
-    from orbit.core.config import RunConfig
     from orbit.core.errors import ProviderStartError
     from orbit.run.cli import tasks as task_cli
 
@@ -295,7 +296,9 @@ async def test_reverify_fails_only_the_task_whose_image_no_registry_answers_for(
         task_cli,
         "_retained_source_episodes",
         lambda _: (
-            (tmp_path / "source", SimpleNamespace(episode_id="old"), lock, _kept("docker:old")),
+            task_cli._Retained(
+                tmp_path / "source", SimpleNamespace(episode_id="old"), lock, _kept("docker:old")
+            ),
         ),
     )
 
@@ -305,7 +308,7 @@ async def test_reverify_fails_only_the_task_whose_image_no_registry_answers_for(
     monkeypatch.setattr("orbit.run.task_images.classify_image", unreachable)
     prepare = AsyncMock(side_effect=AssertionError("its verifier was prepared"))
     monkeypatch.setattr(task_cli, "prepare_verifier_image_result", prepare)
-    code = await task_cli._reverify(str(root), tmp_path / "source", RunConfig(), tmp_path / "runs")
+    code = await task_cli._reverify(str(root), tmp_path / "source", nop_config(), tmp_path / "runs")
     assert code == task_cli.EXIT_SOME_FAILED
     prepare.assert_not_called()
     (refusal,) = capsys.readouterr().err.splitlines()
@@ -336,7 +339,6 @@ async def test_reverify_refuses_a_source_its_verification_cannot_use(
     from tests.support import edit_task_config
     from tests.unit.test_runtime_contracts import make_lock
 
-    from orbit.core.config import RunConfig
     from orbit.run.cli import tasks as task_cli
 
     root = scaffold_task(tmp_path / "task")
@@ -364,14 +366,18 @@ async def test_reverify_refuses_a_source_its_verification_cannot_use(
     monkeypatch.setattr(
         task_cli,
         "_retained_source_episodes",
-        lambda _: ((tmp_path / "source", SimpleNamespace(episode_id="old"), lock, outcome),),
+        lambda _: (
+            task_cli._Retained(
+                tmp_path / "source", SimpleNamespace(episode_id="old"), lock, outcome
+            ),
+        ),
     )
     monkeypatch.setattr(task_cli, "observe_task_assets", lambda task: None)
     attach = AsyncMock(side_effect=AssertionError("must reject before attachment"))
     monkeypatch.setattr(task_cli, "_attach_retained", attach)
     episode = AsyncMock(side_effect=AssertionError("must reject before any episode"))
     monkeypatch.setattr(task_cli, "run_episode", episode)
-    code = await task_cli._reverify(str(root), tmp_path / "source", RunConfig(), tmp_path / "runs")
+    code = await task_cli._reverify(str(root), tmp_path / "source", nop_config(), tmp_path / "runs")
     assert code == task_cli.EXIT_SOME_FAILED
     attach.assert_not_called()
     episode.assert_not_called()
@@ -407,3 +413,89 @@ async def test_a_fleet_solver_is_reverified_with_the_image_its_nodes_keep(tmp_pa
     task.prepared_image = image
     reused = await prepare_verifier_image_result(task, fleet)
     assert reused is not None and await fleet.prepare_image(reused.image) is image
+
+
+@pytest.mark.asyncio
+async def test_on_a_cluster_each_reverification_runs_in_a_job_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reverification is an episode of a Run, and takes the path one takes: on a cluster,
+    each kept solver it verifies is verified in a job of its own, which boots the verifier
+    from the snapshot its source episode wrote out, with that episode's seed, and leaves the
+    snapshot as it was."""
+    from unittest.mock import AsyncMock
+
+    from test_episode_retries import write_result
+    from test_runtime_contracts import make_lock
+
+    from orbit.core.result import ResultRecord
+    from orbit.core.verdict import Status
+    from orbit.run.cli import tasks as task_cli
+    from orbit.run.protocol.episode_protocol import ReverificationProtocol, SolverSnapshot
+    from orbit.run.providers import ProviderRegistry
+    from orbit.run.recording import atomic_write_json
+
+    cluster = SlurmStandIn(tmp_path, monkeypatch)
+    root = scaffold_task(tmp_path / "task")
+    config = root / "task.toml"
+    config.write_text(config.read_text() + 'environment_mode = "snapshot"\n')
+    task = load_tasks(root)[0]
+    for seed, name in enumerate(("first", "second"), start=11):
+        source = write_result(tmp_path / "source" / name, Status.COMPLETED, 1)
+        kept = SandboxOutcome(
+            roles=("solver",),
+            requested="snapshot",
+            outcome="snapshotted",
+            provider="slurm",
+            handle=f"slurm:{name}/0",
+        )
+        record: ResultRecord = source.record.model_copy(update={"sandboxes": (kept,)})
+        atomic_write_json(source.run_dir / "result.json", record)
+        lock = make_lock(seed=seed)
+        allocation = lock.resources.effective.model_copy(update={"provider": "slurm"})
+        lock = lock.model_copy(
+            update={
+                "task": lock.task.model_copy(
+                    update={"name": task.spec.name, "non_verifier_digest": task.non_verifier_digest}
+                ),
+                "resources": lock.resources.model_copy(update={"effective": allocation}),
+            }
+        )
+        atomic_write_json(source.run_dir / "lock.json", lock)
+    ran: list[tuple[str, str, int, object]] = []
+
+    async def execute(_task, protocol, _providers, **kwargs):  # type: ignore[no-untyped-def]
+        assert isinstance(protocol, ReverificationProtocol)
+        assert isinstance(protocol.solver, SolverSnapshot)
+        ran.append(
+            (
+                protocol.solver.handle,
+                protocol.source_run_dir.name,
+                kwargs["seed"],
+                kwargs["sandbox_retention"],
+            )
+        )
+        return write_result(kwargs["run_dir"] / kwargs["episode_id"], Status.COMPLETED, 1)
+
+    monkeypatch.setattr(ProviderRegistry, "preflight", AsyncMock())
+    monkeypatch.setattr(task_cli, "prepare_verifier_image_result", AsyncMock(return_value=None))
+    monkeypatch.setattr(task_cli, "run_episode", execute)
+    settings = nop_config(sandbox=cluster.sandbox)
+    code = await task_cli._reverify(str(root), tmp_path / "source", settings, tmp_path / "runs")
+    assert code == 0
+    # One job for each source, each running Orbit's episode-job and told only the source.
+    assert [Path(job.spec.reverifies).name for job in cluster.jobs] == ["first", "second"]
+    assert all(job.submitted["argv"][-2:] == ["episode-job", "."] for job in cluster.jobs)
+    assert all(job.spec.case is None for job in cluster.jobs)
+    kept_as_it_was = task_cli._REVERIFIED
+    assert ran == [
+        ("slurm:first/0", "first", 11, kept_as_it_was),
+        ("slurm:second/0", "second", 12, kept_as_it_was),
+    ]
+    (run,) = (tmp_path / "runs").glob("reverify-*")
+    assert sorted(
+        path.parent.name.rpartition("-reverify-")[0] for path in run.glob("*/result.json")
+    ) == [
+        "first",
+        "second",
+    ]
