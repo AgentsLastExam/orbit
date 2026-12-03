@@ -162,6 +162,15 @@ def run(
             help="What the continued agent is told in place of the Task's instruction",
         ),
     ] = None,
+    message_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--message-file",
+            exists=True,
+            dir_okay=False,
+            help="A UTF-8 file whose text is the message, kept off the command line",
+        ),
+    ] = None,
     skip_verification: Annotated[
         bool,
         typer.Option(
@@ -176,9 +185,18 @@ def run(
     episodes are matched by what they are, not by when they ran. ``--continue-from``
     instead gives the Task's instruction, or ``--message`` in its place, to the agent of an
     earlier episode whose solver was kept, in that Sandbox and native session.
+    ``--message-file`` reads the message from a file, which keeps it off the command line.
     """
+    if message is not None and message_file is not None:
+        raise typer.BadParameter("not with --message-file", param_hint="'--message'")
+    if message_file is not None:
+        try:
+            message = message_file.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise typer.BadParameter(str(exc), param_hint="'--message-file'") from exc
     if message is not None and continue_from is None:
-        raise typer.BadParameter("needs --continue-from", param_hint="'--message'")
+        hint = "'--message'" if message_file is None else "'--message-file'"
+        raise typer.BadParameter("needs --continue-from", param_hint=hint)
     flags = [*(overrides or []), f"episodes={episodes}", f"concurrency={concurrency}"]
     if episode_retries is not None:
         flags.append(f"episode_retries={episode_retries}")
