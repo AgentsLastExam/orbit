@@ -1229,9 +1229,12 @@ def _drop_to(name: str | None, env: dict[str, str]) -> dict[str, Any]:
     env["USER"] = env["LOGNAME"] = account.pw_name
     if sys.platform == "darwin":
         # Framework PATH excludes agent-writable tools. Add them only to the child
-        # whose uid and supplementary groups are changed below.
-        env["PATH"] = f"{account.pw_dir}/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + env.get(
-            "PATH", "/usr/bin:/bin:/usr/sbin:/sbin"
+        # whose uid and supplementary groups are changed below, and leave out the
+        # directories the framework's own commands alone are given (ORBIT_FRAMEWORK_PATH).
+        framework_only = set(filter(None, os.environ.get("ORBIT_FRAMEWORK_PATH", "").split(":")))
+        searched = env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").split(":")
+        env["PATH"] = f"{account.pw_dir}/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + ":".join(
+            entry for entry in searched if entry not in framework_only
         )
     else:
         env.setdefault("XDG_RUNTIME_DIR", f"/tmp/runtime-{account.pw_name}")

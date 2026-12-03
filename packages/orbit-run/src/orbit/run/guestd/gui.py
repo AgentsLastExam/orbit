@@ -1,4 +1,6 @@
-"""Cross-platform desktop capture and input through Cua Driver."""
+"""Cross-platform desktop capture and input through Cua Driver, or, for a Mac account whose
+login session is one of several on the Mac, through that account's screen relay
+(``screen.py``), which reaches its session alone over Screen Sharing."""
 
 from __future__ import annotations
 
@@ -7,7 +9,9 @@ import contextlib
 import json
 import os
 import shutil
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -23,6 +27,11 @@ _LINUX_LOG = "/tmp/orbit-cua-driver.log"
 #: listen, below its home: an agent's ``cua-desktop`` tools find it there, since its CLI
 #: may hand them only ``HOME`` and ``PATH`` of the variables that name the account's.
 ACCOUNT_SOCKET = ".orbit/run/cua-driver.sock"
+#: Where a Mac account whose login session is one of several on the Mac reaches the screen
+#: relay that serves that session (``screen.py``), below its home: a link there to the
+#: relay's socket, which its ``cua-desktop`` tools find, while guestd, root, is told it by
+#: ``ORBIT_SCREEN_SOCKET``.
+SCREEN_SOCKET = ".orbit/run/screen.sock"
 #: The pipe the Windows boot service (``service.py``) has Cua Driver serve on.
 _WINDOWS_PIPE = r"\\.\pipe\orbit-cua-driver"
 #: Where a Windows account whose desktop is one of several on a machine names its own
@@ -54,11 +63,13 @@ _server: subprocess.Popen[bytes] | None = None
 
 
 class GuiUnavailable(RuntimeError):
-    """The image has no reachable Cua Driver desktop service."""
+    """The desktop cannot be reached: no Cua Driver service answers, or no screen relay where
+    one serves the account."""
 
 
 class ActionFailed(GuiUnavailable):
-    """Cua Driver ran the tool and reported that it failed."""
+    """Cua Driver, or the account's screen relay, ran the action and reported that it
+    failed."""
 
 
 class DesktopIdentityError(GuiUnavailable):
@@ -122,11 +133,14 @@ def has_desktop() -> bool:
     drive once the framework has installed Cua Driver, as in every Task image; the bare
     base, booted only to build a Task image, has none to wait for. On macOS the Provider
     declares one by naming the Driver's socket (``ORBIT_CUA_DRIVER_SOCKET``) in every
-    sandbox the agent works in; a verifier or ``build.sh`` VM has none.
+    sandbox the agent works in, or the account's screen relay (``ORBIT_SCREEN_SOCKET``); a
+    verifier or ``build.sh`` VM has none.
     """
     if os.name == "nt":
         return os.path.isfile(_WINDOWS_DRIVER)
     if sys.platform == "darwin":
+        if os.environ.get("ORBIT_SCREEN_SOCKET"):
+            return True
         # The Provider starts the framework's Driver in the agent's login session, which the
         # image signs in at boot. Declaring it does not attest capture; readiness probes it.
         if not os.environ.get("ORBIT_CUA_DRIVER_SOCKET"):
@@ -507,6 +521,9 @@ def available() -> bool:
 
 
 def screen_size() -> tuple[int, int]:
+    if _screen_socket():
+        size = _screen({"op": "size"})
+        return int(size["width"]), int(size["height"])
     payload = _call("get_screen_size")
     try:
         return int(payload["width"]), int(payload["height"])
@@ -532,6 +549,13 @@ def _to_pixels(coordinate: list[int] | tuple[int, int]) -> tuple[int, int]:
 
 
 def cursor_position() -> tuple[int, int]:
+    if _screen_socket():
+        width, height = screen_size()
+        at = _screen({"op": "cursor"})
+        return (
+            round(int(at["x"]) * COORDINATE_SPACE / width),
+            round(int(at["y"]) * COORDINATE_SPACE / height),
+        )
     payload = _call("get_cursor_position")
     width, height = screen_size()
     try:
@@ -550,6 +574,12 @@ def capture_screen(max_dimension: int | None = None) -> bytes:
     but only within the MCP connection that took it; each call here opens its own, so input
     keeps the screen's own coordinates.
     """
+    if _screen_socket():
+        captured = _screen({"op": "capture", "max_dimension": max_dimension})
+        try:
+            return base64.b64decode(str(captured["png"]), validate=True)
+        except (KeyError, ValueError) as exc:
+            raise GuiUnavailable("the screen relay returned an invalid screenshot") from exc
     arguments = {"max_image_dimension": max_dimension} if max_dimension else None
     for part in _result("get_desktop_state", arguments).get("content") or []:
         if isinstance(part, dict) and part.get("type") == "image":
@@ -582,6 +612,8 @@ def _pointer(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def dispatch_actions(actions: list[dict[str, Any]]) -> int:
+    if _screen_socket():
+        return _dispatch_to_screen(actions)
     applied = 0
     for action in actions:
         kind = action.get("type")
@@ -648,3 +680,84 @@ def dispatch_actions(actions: list[dict[str, Any]]) -> int:
             continue
         applied += 1
     return applied
+
+
+# --- a Mac account's own session, through its screen relay ------------------------------
+
+
+def _screen_socket() -> str | None:
+    """The screen relay of the account whose desktop this is, on a Mac where that account's
+    login session is one of several: the one guestd's environment names, or the one in the
+    account's own home. Its desktop is then never Cua Driver's, whose input posted from such
+    a session reaches the console's."""
+    if sys.platform != "darwin":
+        return None
+    configured = os.environ.get("ORBIT_SCREEN_SOCKET")
+    if configured:
+        return configured
+    if os.geteuid() == 0:
+        return None
+    # The link to the relay's socket that the Station makes in the account's home.
+    path = os.path.join(os.path.expanduser("~"), SCREEN_SOCKET)
+    return path if os.path.islink(path) and os.path.exists(path) else None
+
+
+def peer_uid(connection: socket.socket) -> int:
+    """The uid of the process at the other end of a Unix socket on macOS
+    (``LOCAL_PEERCRED``, a ``struct xucred``)."""
+    raw = connection.getsockopt(0, 0x001, 76)
+    return struct.unpack_from("=I", raw, 4)[0]
+
+
+def _screen(payload: dict[str, Any]) -> dict[str, Any]:
+    """One request to the account's screen relay, which runs as root and serves that
+    account's session alone; its reply."""
+    path = _screen_socket()
+    assert path is not None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(120)
+            client.connect(path)
+            if peer_uid(client) != 0:
+                raise GuiUnavailable(f"{path} is not served by the account's screen relay")
+            stream = client.makefile("rwb")
+            stream.write(json.dumps(payload).encode() + b"\n")
+            stream.flush()
+            reply = json.loads(stream.readline() or b"null")
+    except (OSError, ValueError) as exc:
+        raise GuiUnavailable(f"the screen relay did not answer: {exc}") from exc
+    if not isinstance(reply, dict):
+        raise GuiUnavailable("the screen relay did not answer")
+    if not reply.get("ok"):
+        raise ActionFailed(f"the screen relay refused: {reply.get('error')}")
+    return reply
+
+
+def _dispatch_to_screen(actions: list[dict[str, Any]]) -> int:
+    """The actions, their points in the screen's pixels, through the screen relay, which
+    holds pressed keys and buttons between calls as a keyboard and a mouse do."""
+    width, height = screen_size()
+
+    def pixels(coordinate: Any, key: str) -> tuple[int, int]:
+        if not isinstance(coordinate, (list, tuple)) or len(coordinate) != 2:
+            raise GuiUnavailable(f"desktop action requires a two-value {key}")
+        x, y = coordinate
+        return round(x * width / COORDINATE_SPACE), round(y * height / COORDINATE_SPACE)
+
+    forwarded = []
+    for action in actions:
+        kind = action.get("type")
+        item = {key: value for key, value in action.items() if key not in {"coordinate", "to"}}
+        if kind == "drag":
+            item["to_x"], item["to_y"] = pixels(action.get("to"), "to")
+        elif kind not in {
+            "click", "double_click", "right_click", "move", "scroll", "mouse_down",
+            "mouse_up", "type", "key", "key_down", "key_up", "wait",
+        }:  # fmt: skip
+            continue
+        if action.get("coordinate") is not None:
+            item["x"], item["y"] = pixels(action["coordinate"], "coordinate")
+        forwarded.append(item)
+    if forwarded:
+        _screen({"op": "input", "actions": forwarded})
+    return len(forwarded)
