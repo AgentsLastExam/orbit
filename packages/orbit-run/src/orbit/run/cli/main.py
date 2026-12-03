@@ -238,7 +238,8 @@ def calibrate(
     fresh episodes, up to ``--concurrency`` at once. Verification uses the same run-level
     judge configuration as an ordinary episode.
     """
-    flags = [*(overrides or []), f"concurrency={concurrency}"]
+    # A Run of the oracle, which calls no model: no agent's authentication applies to it.
+    flags = [*(overrides or []), f"concurrency={concurrency}", "agent.authentication=auto"]
     settings = _config(config, flags, agent="oracle", model="")
     exit_code = run_async(_calibrate(reference, settings, runs_dir))
     raise typer.Exit(exit_code)

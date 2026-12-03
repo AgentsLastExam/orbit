@@ -12,6 +12,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -19,12 +20,12 @@ import jsonschema
 import pytest
 from pydantic import ValidationError
 from test_runtime_contracts import make_lock
-from tests.support import edit_task_config
+from tests.support import edit_task_config, oracle_config
 from typer.testing import CliRunner
 
 from orbit.core.config import RunConfig
 from orbit.core.errors import TaskDefinitionError
-from orbit.core.harness import HarnessSession
+from orbit.core.harness import EffectiveAgentResources, HarnessSession
 from orbit.core.result import FailureInfo, ResultRecord
 from orbit.core.sandbox import ExecResult, PreparedTaskImage
 from orbit.core.taskspec import CalibrationCase, ImageKind, OperatingSystem, TaskConfig
@@ -36,6 +37,7 @@ from orbit.run.gateway.session import GatewaySession
 from orbit.run.harnesses.builtin import OracleHarness
 from orbit.run.lint import lint_repository
 from orbit.run.providers import ProviderRegistry
+from orbit.run.providers.cluster.job import CurrentAllocation
 from orbit.run.recording import atomic_write_json
 from orbit.run.scaffold import scaffold_task
 from orbit.run.tasksets.manifest import load_tasks
@@ -502,7 +504,7 @@ async def _calibrate(
     monkeypatch.setattr(task_cli, "run_episode", execute)
     code = await task_cli._calibrate(
         str(tmp_path / "tasks"),
-        RunConfig(episode_retries=retries, concurrency=concurrency),
+        oracle_config(episode_retries=retries, concurrency=concurrency),
         tmp_path / "runs",
     )
     (path,) = (tmp_path / "runs").glob("calibrate-*/calibration.json")
@@ -678,7 +680,7 @@ async def test_a_stopped_calibration_starts_no_case_that_was_waiting(
     monkeypatch.setattr(task_cli, "_prepare_images", prepare)
     monkeypatch.setattr(task_cli, "run_episode", execute)
     calibration = asyncio.create_task(
-        task_cli._calibrate(str(task), RunConfig(concurrency=concurrency), tmp_path / "runs")
+        task_cli._calibrate(str(task), oracle_config(concurrency=concurrency), tmp_path / "runs")
     )
     if stop == "cancel":
         while len(ran) < concurrency:
@@ -861,6 +863,31 @@ def test_calibrate_accepts_run_level_judge_config(
     assert observed["runs_dir"] == tmp_path / "runs"
 
 
+def test_calibrate_runs_the_oracle_whatever_agent_the_configuration_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A configuration for an agent that signs in to its subscription calibrates all the
+    same: its cases' episodes, here and in a cluster's jobs, resolve the oracle's
+    authentication."""
+    from orbit.run.subscription import resolve_authentication
+
+    cli = import_module("orbit.run.cli.main")
+    config = tmp_path / "run.toml"
+    config.write_text('[agent]\nname = "claude-code"\nauthentication = "subscription"\n')
+    seen: list[RunConfig] = []
+
+    async def fake_calibrate(_reference, settings, _runs_dir):  # type: ignore[no-untyped-def]
+        seen.append(settings)
+        return 0
+
+    monkeypatch.setattr(cli, "_calibrate", fake_calibrate)
+    result = CliRunner().invoke(app, ["calibrate", "task", "--config", str(config)])
+    assert result.exit_code == 0, result.output
+    ((settings,),) = (seen,)
+    assert settings.agent.name == "oracle"
+    assert resolve_authentication(settings.agent).mode == "api-key"
+
+
 def test_calibrate_runs_one_case_at_a_time_unless_its_flag_says_otherwise(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -917,7 +944,7 @@ async def test_calibration_passes_artifact_policy_to_episodes(
 
     monkeypatch.setattr(task_cli, "_prepare_images", fake_prepare)
     monkeypatch.setattr(task_cli, "run_episode", fake_episode)
-    settings = RunConfig.model_validate({"seed": 42, "artifacts": {"collect": policy}})
+    settings = oracle_config(seed=42, artifacts={"collect": policy})
     with pytest.RaisesGroup(EpisodeReached):
         await task_cli._calibrate(str(repository), settings, tmp_path / "runs")
 
@@ -990,7 +1017,7 @@ async def test_an_oracle_run_gives_a_listed_task_its_egress_proxy(
     monkeypatch.setattr(task_cli, "run_episode", fake_episode)
     if command == "calibrate":
         with pytest.RaisesGroup(EpisodeReached):
-            await task_cli._calibrate(str(repository), RunConfig(), tmp_path / "runs")
+            await task_cli._calibrate(str(repository), oracle_config(), tmp_path / "runs")
     else:
         oracle = RunConfig.model_validate({"agent": {"name": "oracle"}})
         await task_cli._run_one(str(repository), oracle, tmp_path / "runs")
@@ -1001,3 +1028,247 @@ async def test_an_oracle_run_gives_a_listed_task_its_egress_proxy(
     assert host_checks.await_count == 1
     # The proxy knows the episode's session, and holds it to the Task's list.
     assert str(seen["status"]).split()[1] == "403", seen["status"]
+
+
+# --- a case runs as a Run's episode does ---
+
+
+async def _prepared(tasks, _providers, _continued=None):  # type: ignore[no-untyped-def]
+    for task in tasks:
+        task.prepared_image = PreparedTaskImage(
+            kind=ImageKind.CONTAINER,
+            source="solver-local",
+            input_identity=DIGEST,
+            image_source_identity=DIGEST,
+            runtime_ref="orbit-task:fixture",
+            prepared_identity=DIGEST,
+        )
+    return ()
+
+
+def _scored(protocol: Any, kwargs: dict[str, Any], reward: float = 1.0) -> EpisodeResult:
+    """A completed episode's records, as ``run_episode`` leaves them, scoring ``reward``, the
+    validation check its protocol asks for included."""
+    from orbit.core.result import ValidationRound
+
+    episode_id = kwargs["episode_id"]
+    directory = kwargs["run_dir"] / episode_id
+    directory.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(UTC)
+    checked = ValidationRound(
+        index=1, status=Status.COMPLETED, reward=reward, started_at=now, finished_at=now
+    )
+    record = ResultRecord(
+        episode_id=episode_id,
+        status=Status.COMPLETED,
+        rewards={"reward": reward},
+        started_at=now,
+        finished_at=now,
+        validation_rounds=(checked,) if protocol.check_validation else (),
+    )
+    lock = make_lock()
+    atomic_write_json(directory / "result.json", record)
+    atomic_write_json(directory / "lock.json", lock)
+    return EpisodeResult(
+        episode_id, Verdict.completed({"reward": reward}), directory, 0, record, lock
+    )
+
+
+def _two_cases(path: Path) -> Path:
+    task = scaffold_task(path)
+    edit_task_config(task, {"calibration": [{"name": "partial", "expect": {"reward": 0.5}}]})
+    _with_case(task, "partial")
+    return task
+
+
+@pytest.mark.asyncio
+async def test_a_case_runs_here_as_an_oracle_runs_episode_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reference solution's episode is an episode of `orbit run --agent oracle`: the same
+    protocol, Providers and episode settings reach it, and the Fleet hears of both alike."""
+    task_cli = import_module("orbit.run.cli.tasks")
+    task = _two_cases(tmp_path / "demo")
+    seen: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    planned: dict[str, list[tuple[str, int]]] = {}
+    reported: dict[str, list[str]] = {}
+    command = ""
+
+    class Fleet:
+        async def report_episode(self, episode_id: str, task: str, status: str) -> None:
+            reported[command].append(status)
+
+    async def plan(tasks, _providers, _settings, *, label):  # type: ignore[no-untyped-def]
+        planned[command] = [(str(task.spec.name), count) for task, count in tasks]
+        return Fleet()
+
+    async def execute(_task, protocol, providers, **kwargs):  # type: ignore[no-untyped-def]
+        harness = protocol.harness
+        state = {**vars(protocol), "harness": (type(harness), harness.case)}
+        # Each episode has its own id and records; an agent's resources are the agent's, and
+        # a case's oracle, which stands in for it, gets none.
+        own = {"episode_id", "run_dir", "provenance", "phase_callback", "agent_resources"}
+        settings = {key: value for key, value in kwargs.items() if key not in own}
+        seen[command].append((state, {**settings, "providers": type(providers)}))
+        reward = 0.5 if harness.case == "partial" else 1.0
+        return _scored(protocol, kwargs, reward)
+
+    monkeypatch.setattr(task_cli, "_prepare_images", _prepared)
+    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr(task_cli, "_plan_on_fleet", plan)
+    settings = oracle_config(seed=7, episode_retries=1)
+    for command in ("run", "calibrate"):
+        seen[command], reported[command] = [], []
+        if command == "run":
+            code = await task_cli._run_one(str(task), settings, tmp_path / "runs")
+        else:
+            code = await task_cli._calibrate(str(task), settings, tmp_path / "runs")
+        assert code == 0
+    ((solution,), (calibrated_solution, partial)) = seen["run"], seen["calibrate"]
+    assert calibrated_solution == solution
+    assert partial[0]["harness"] == (OracleHarness, "partial")
+    assert planned == {
+        "run": [("agentslastexam/demo", 1)],
+        "calibrate": [("agentslastexam/demo", 2)],
+    }
+    assert reported == {
+        "run": ["running", "completed"],
+        "calibrate": ["running", "completed", "running", "completed"],
+    }
+
+
+@pytest.fixture
+def cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """A Slurm cluster stand-in whose every job runs Orbit's `episode-job` in this process as
+    it is submitted, with its episode faked, unless it is the first job of a case in ``lose``,
+    whose node fails first. Holds the jobs; what each job's episode ran: the oracle's case,
+    whether it validates once, how many times its Sandboxes plan to, and whether it got no
+    agent's resources; and an oracle Run's configuration of the cluster."""
+    task_cli = import_module("orbit.run.cli.tasks")
+    episodes = import_module("orbit.run.providers.cluster.episodes")
+    jobs: list[Any] = []
+    ran: list[tuple[str, bool, int, bool]] = []
+    lose: set[str] = set()
+
+    class Job:
+        def __init__(self, directory: Path) -> None:
+            self.directory, self.id = directory, str(100 + len(jobs))
+            self.job_label = f"slurm job {self.id}"
+            self.submitted: dict[str, Any] = {}
+            self.cancelled: bool | None = None
+
+        def stage(self, _spec: object, *, name: str) -> None:
+            self.directory.mkdir(mode=0o700, parents=True)
+
+        async def submit(self, **kwargs: Any) -> None:
+            self.submitted = kwargs
+            self.spec = episodes.read_spec(self.directory)
+            if self.spec.case in lose:
+                lose.discard(self.spec.case)
+                return
+            await task_cli.episode_job(self.directory)
+
+        async def state(self) -> str:
+            return ""
+
+        async def ended(self) -> str:
+            return "NODE_FAIL"
+
+        async def pending_reason(self) -> str:
+            return ""
+
+        async def stop(self, *, cancel: bool = False) -> None:
+            self.cancelled = cancel
+
+    def create_job(_config: object, _partition: object) -> Job:
+        jobs.append(Job(tmp_path / "cache" / f"job-{len(jobs)}"))
+        return jobs[-1]
+
+    async def engine(_site: object) -> Path:
+        return Path("/engine/python3")
+
+    def allocation(_site: object, **size: Any) -> CurrentAllocation:
+        held = {name: size[name] for name in ("cpus", "memory_mb", "gpus")}
+        return CurrentAllocation(jobs[-1].id, ("node0",), **held, deadline=None, partition="cpu")
+
+    async def execute(task, protocol, _providers, **kwargs):  # type: ignore[no-untyped-def]
+        bare = kwargs["agent_resources"] == EffectiveAgentResources()
+        ran.append((protocol.harness.case, protocol.check_validation, task.validations, bare))
+        return _scored(protocol, kwargs, 0.5 if protocol.harness.case == "partial" else 1.0)
+
+    monkeypatch.setattr(episodes, "create_job", create_job)
+    monkeypatch.setattr(episodes, "SETTLE_SEC", 0)
+    monkeypatch.setattr(episodes, "POLL_SEC", 0)
+    monkeypatch.setattr(task_cli, "engine", engine)
+    monkeypatch.setattr(task_cli, "current_allocation", allocation)
+    monkeypatch.setattr(task_cli, "_prepare_images", _prepared)
+    monkeypatch.setattr(task_cli, "run_episode", execute)
+    # The job loads the Host's credentials into its environment, which this test's own is.
+    (tmp_path / "host.env").write_text("")
+    monkeypatch.setenv("ORBIT_ENV_FILE", str(tmp_path / "host.env"))
+    slurm = {
+        "shared_fs_dir": str(tmp_path / "cache"),
+        "partitions": [{"name": "cpu", "max_cpus": 16, "max_memory_mb": 32768}],
+    }
+    settings = oracle_config(episode_retries=1, sandbox={"providers": ["slurm"], "slurm": slurm})
+    return SimpleNamespace(jobs=jobs, ran=ran, lose=lose, settings=settings)
+
+
+def _calibration(runs: Path) -> dict[str, Any]:
+    (path,) = runs.glob("calibrate-*/calibration.json")
+    (observed,) = json.loads(path.read_text())["tasks"]
+    return observed
+
+
+@pytest.mark.asyncio
+async def test_on_a_cluster_each_case_runs_in_its_own_job_as_a_runs_episode_does(
+    tmp_path: Path, cluster: SimpleNamespace
+) -> None:
+    task_cli = import_module("orbit.run.cli.tasks")
+    task, runs = _two_cases(tmp_path / "demo"), tmp_path / "runs"
+    assert await task_cli._run_one(str(task), cluster.settings, runs) == 0
+    cluster.lose.add("partial")
+    assert await task_cli._calibrate(str(task), cluster.settings, runs) == 0
+    episode, solution, lost, partial = cluster.jobs
+    # Each attempt of each case is one job, submitted as the oracle Run's episode was, and
+    # told the same but for its case.
+    assert [job.spec.case for job in cluster.jobs] == [None, "solution", "partial", "partial"]
+    for job in (solution, lost, partial):
+        assert job.submitted == episode.submitted
+        own = {"run_dir", "episode_id", "provenance", "case"}
+        assert job.spec.model_dump(exclude=own) == episode.spec.model_dump(exclude=own)
+    assert episode.submitted["argv"][-2:] == ["episode-job", "."]
+    # In its job, each case's oracle ran in the agent's place, with none of an agent's
+    # resources; the attempt whose node failed was cancelled and retried in a job of its own,
+    # and each job that ran removed the Host's credentials as it read them.
+    assert cluster.ran == [
+        ("solution", False, 0, False),
+        ("solution", False, 0, True),
+        ("partial", False, 0, True),
+    ]
+    assert [job.cancelled for job in cluster.jobs] == [False, False, True, False]
+    assert [(job.directory / "credentials.env").exists() for job in cluster.jobs] == [
+        False,
+        False,
+        True,
+        False,
+    ]
+    observed = _calibration(runs)
+    assert observed["passed"] is True
+    cases = _by_name(observed)
+    assert [case["observed"] for case in cases.values()] == [{"reward": 1.0}, {"reward": 0.5}]
+    assert [case["attempt"]["status"] for case in cases.values()] == ["completed", "completed"]
+
+
+@pytest.mark.asyncio
+async def test_on_a_cluster_a_cases_job_validates_its_final_state_once(
+    tmp_path: Path, cluster: SimpleNamespace
+) -> None:
+    task_cli = import_module("orbit.run.cli.tasks")
+    task, runs = _two_cases(tmp_path / "demo"), tmp_path / "runs"
+    edit_task_config(task, {"agent": {"validation_rounds": 1}})
+    assert await task_cli._calibrate(str(task), cluster.settings, runs) == 0
+    assert [job.spec.validations for job in cluster.jobs] == [1, 1]
+    assert cluster.ran == [("solution", True, 1, True), ("partial", True, 1, True)]
+    cases = _by_name(_calibration(runs))
+    assert [case["validation"]["passed"] for case in cases.values()] == [True, True]

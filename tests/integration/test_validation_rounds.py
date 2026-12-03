@@ -27,6 +27,7 @@ from tests.support import (
     VM_RESOURCES,
     ScriptedCliHarness,
     edit_task_config,
+    oracle_config,
     provider_registry,
     vm_provider,
     write_task,
@@ -455,7 +456,6 @@ async def test_calibration_checks_validation_on_each_cases_final_state_in_docker
 ) -> None:
     """Each case's final state is saved, scored by validation/, and then by tests/ in a
     solver booted from it, against each expectation."""
-    from orbit.core.config import RunConfig
     from orbit.run.cli.tasks import _calibrate
 
     root = _task(tmp_path / "rounds-calibration", "shared", rounds=0)
@@ -477,7 +477,7 @@ async def test_calibration_checks_validation_on_each_cases_final_state_in_docker
         (root / case / "solve.sh").write_text(
             f'#!/usr/bin/env bash\nprintf "{lines}" > "${{ORBIT_HOME:-$HOME}}/work.txt"\n'
         )
-    settings = RunConfig.model_validate({"sandbox": {"providers": ["docker:runc"]}})
+    settings = oracle_config(sandbox={"providers": ["docker:runc"]})
     code = await _calibrate(str(root), settings, tmp_path / "runs")
     (path,) = (tmp_path / "runs").glob("calibrate-*/calibration.json")
     observation = json.loads(path.read_text())

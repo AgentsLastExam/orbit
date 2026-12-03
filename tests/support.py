@@ -137,6 +137,13 @@ def slurm_config() -> SlurmProviderConfig:
     return SlurmProviderConfig.model_validate(settings)
 
 
+def oracle_config(**fields: Any) -> RunConfig:
+    """A Run configuration of ``fields`` whose agent is the oracle, as ``orbit calibrate``
+    composes its own."""
+    agent = {**fields.pop("agent", {}), "name": "oracle", "authentication": "auto"}
+    return RunConfig.model_validate({**fields, "agent": agent})
+
+
 def gce_config() -> GceProviderConfig:
     """The Google Cloud project ``$ORBIT_TEST_GCE_CONFIG`` names: a Run TOML with
     ``sandbox.gce`` settings, of a project ``orbit gce setup`` has prepared."""
