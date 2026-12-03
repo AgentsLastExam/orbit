@@ -18,6 +18,7 @@ from tests.support import (
     TurnsHarness,
     Verifiers,
     edit_task_config,
+    oracle_config,
     provider_registry,
     rounds_task,
     write_task,
@@ -695,7 +696,9 @@ async def test_calibrate_never_resolves_agent_env_and_reverify_does_to_redact(
     settings = RunConfig.model_validate({"agent": {"env": {"WANDB_MODE": "online"}}})
     task, runs = str(scaffold_task(tmp_path / "task")), tmp_path / "runs"
     if command == "calibrate":
-        code = await task_cli._calibrate(task, settings, runs)
+        code = await task_cli._calibrate(
+            task, oracle_config(agent={"env": {"WANDB_MODE": "online"}}), runs
+        )
     else:
         code = await task_cli._reverify(task, tmp_path / "source", settings, runs)
     assert code != 0

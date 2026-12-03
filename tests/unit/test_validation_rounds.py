@@ -18,6 +18,7 @@ from tests.support import (
     TurnsHarness,
     Verifiers,
     edit_task_config,
+    oracle_config,
     provider_registry,
     rounds_task,
 )
@@ -1511,7 +1512,7 @@ async def test_calibrate_checks_the_stage_that_validates_where_there_is_one(
     monkeypatch.setattr(ProviderRegistry, "preflight", AsyncMock())
     monkeypatch.setattr(task_cli, "_prepare_images", prepare)
     monkeypatch.setattr(task_cli, "run_episode", execute)
-    code = await task_cli._calibrate(str(root), RunConfig(), tmp_path / "runs")
+    code = await task_cli._calibrate(str(root), oracle_config(), tmp_path / "runs")
     assert checked == [int(stage is not None)]
     output = capsys.readouterr().out
     if stage is None:
@@ -1659,7 +1660,7 @@ async def test_calibrate_checks_validation_of_every_case_against_its_expectation
     monkeypatch.setattr(ProviderRegistry, "preflight", AsyncMock())
     monkeypatch.setattr(task_cli, "_prepare_images", prepare)
     monkeypatch.setattr(task_cli, "run_episode", execute)
-    code = await task_cli._calibrate(str(root), RunConfig(), tmp_path / "runs")
+    code = await task_cli._calibrate(str(root), oracle_config(), tmp_path / "runs")
     assert code == 2
     assert all(checked)
     (path,) = (tmp_path / "runs").glob("calibrate-*/calibration.json")

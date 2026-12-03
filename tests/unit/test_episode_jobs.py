@@ -64,6 +64,7 @@ def _spec(tmp_path: Path, **update) -> episodes.EpisodeJobSpec:
         provenance={},
         prepared={},
         validation_rounds=0,
+        validations=0,
         cpus=2,
         memory_mb=4096,
         gpus=0,

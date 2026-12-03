@@ -350,11 +350,14 @@ kept solver is not retried, since its attempt already changed the solver.
 
 `orbit calibrate` runs every [calibration case](task-authoring.md#calibration) of a Task
 through this same protocol as the oracle, each a complete episode in fresh Sandboxes,
-`solution` first and then the others in `task.toml`'s order. Only `--concurrency`, never a
-run configuration's `concurrency`, runs several at once, since a VM guest takes gigabytes.
-When the Task has `validation/`, or `[agent].validation_rounds` above 0, each case also
-runs a validation check: the stage that validates, once on the case's final state, in a
-verifier placed as a round's is, before `tests/` scores the same saved state.
+`solution` first and then the others in `task.toml`'s order. Each case is an episode of a
+Run of the oracle and takes the path every Run's episode takes, on a cluster a batch job of
+its own; only the agent step differs, so a case scores what an agent's episode that ends in
+the same state would. Only `--concurrency`, never a run configuration's `concurrency`, runs
+several at once, since a VM guest takes gigabytes. When the Task has `validation/`, or
+`[agent].validation_rounds` above 0, each case also runs a validation check: the stage that
+validates, once on the case's final state, in a verifier placed as a round's is, before
+`tests/` scores the same saved state.
 
 A case passes when its episode completes and meets its
 [expectation](task-authoring.md#calibration), and its validation check, where it has one,

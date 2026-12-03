@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -371,33 +371,12 @@ async def _run_one(
 
     run_id = run_id or uuid.uuid4().hex[:8]
     run_dir = runs_dir / run_id
-    site = settings.sandbox.cluster
-    dispatcher: Dispatcher | None = None
-    services = _Services()
     try:
-        if site is None:
-            services = await _services(settings, authentication, subscription, tasks)
-        else:
-            # Each episode's job runs its own Gateway; the credentials go to it, checked here.
-            if settings.agent.name not in {"oracle", "nop"}:
-                provider_credentials(
-                    settings.gateway.provider,
-                    dialect=settings.gateway.dialect,
-                    base_url=settings.gateway.base_url,
-                    key_var=settings.gateway.api_key_env,
-                )
-            dispatcher = Dispatcher(site, await engine(site))
+        services = await _episode_services(settings, authentication, subscription, tasks)
     except OrbitError as error:
         typer.echo(f"{error}", err=True)
         await providers.close()
         return EXIT_BAD_REFERENCE
-    gateway, gateway_url, limits = services.gateway, services.gateway_url, services.limits
-    proxy, sessions = services.proxy, services.sessions
-    secrets = (
-        credentials(find_env_file(), host_credentials(_protected(settings)))
-        if dispatcher is not None
-        else ""
-    )
 
     profile = authentication.profile_slot_id or "none"
     typer.echo(
@@ -410,7 +389,21 @@ async def _run_one(
     ledger.open_run(run_id, settings.config_hash)
     failures = 0
     total = len(tasks) * settings.episodes
-    fleet = await _plan_on_fleet(tasks, providers, settings, label=run_id)
+    episodes = _Episodes(
+        settings,
+        providers,
+        harness,
+        authentication,
+        services,
+        run_dir,
+        ledger,
+        await _plan_on_fleet(
+            [(task, settings.episodes) for task in tasks], providers, settings, label=run_id
+        ),
+        resume=resume,
+        continue_from=continue_from,
+        message=message,
+    )
 
     # Episodes of one task are independent by construction — separate sandbox, separate
     # gateway session, separate run directory — so the only thing bounding them is what
@@ -424,69 +417,8 @@ async def _run_one(
         inputs: ProvenanceInputs,
         agent_resources: EffectiveAgentResources,
     ) -> Status | None:
-        async def execute() -> EpisodeResult:
-            if dispatcher is not None:
-                assert site is not None
-                return await _dispatched(
-                    dispatcher,
-                    providers.get(site.workload_manager),
-                    task,
-                    settings,
-                    run_dir=run_dir,
-                    episode_id=episode_id,
-                    inputs=inputs,
-                    secrets=secrets,
-                    continue_from=continue_from,
-                    message=message,
-                )
-            result = await run_episode(
-                task,
-                _protocol(harness, settings, inputs.validation_rounds, resume),
-                providers,
-                run_dir=run_dir,
-                gateway_url=gateway_url,
-                model=settings.agent.model,
-                gateway=gateway,
-                session_registry=sessions,
-                limits=limits,
-                seed=settings.seed,
-                collect_artifacts=settings.artifacts.collect == "host",
-                provenance=inputs,
-                proxy_url=proxy.url if proxy is not None else "",
-                agent_resources=agent_resources,
-                episode_id=episode_id,
-                phase_callback=lambda phase: ledger.update_phase(episode_id, phase.value),
-                logging_policy=settings.logging,
-                verification_config=settings.verification,
-                sandbox_retention=settings.sandbox_retention,
-                desktop_resolution=settings.desktop_resolution,
-                destroy_failed_sandboxes=settings.episode_retries > 0,
-                authentication=authentication.mode,
-                profile_slot_id=authentication.profile_slot_id,
-            )
-            assert isinstance(result, EpisodeResult), "no Provider of a local Run hands off"
-            return result
-
         async with gate:
-            ledger.mark_running(episode_id)
-            if fleet is not None:
-                await fleet.report_episode(episode_id, task.spec.name, "running")
-            result = await run_episode_with_retries(
-                execute,
-                # A continuation changes the kept solver it adopts; another attempt would
-                # start from a different state. A snapshot stays as it was.
-                retries=(
-                    0
-                    if resume is not None and resume.attach is not None
-                    else settings.episode_retries
-                ),
-                on_retry=_report_retry,
-            )
-        ledger.finish_episode(result.episode_id, result.record)
-        if fleet is not None:
-            await fleet.report_episode(
-                episode_id, task.spec.name, _fleet_outcome(result.verdict.status)
-            )
+            result = await episodes.run(task, episode_id, inputs, agent_resources)
 
         _report(result)
         reportable = _check_reportable(result)
@@ -1258,11 +1190,18 @@ def _check_reportable(result: EpisodeResult) -> bool:
 
 
 async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int:
-    """Run every calibration case of every selected Task, and record what each scored."""
+    """Run every calibration case of every selected Task, and record what each scored.
+
+    ``settings`` configure a Run of the oracle, as ``orbit calibrate`` composes them: each case
+    is an episode of that Run, which takes the path any Run's episode takes, with the oracle
+    making the case's final state in place of an agent.
+    """
     providers = ProviderRegistry(settings)
     try:
         if settings.verification.skip:
             raise ConfigError("calibration verifies every case: verification.skip cannot apply")
+        authentication = resolve_authentication(settings.agent)
+        harness = _harness(settings)
         resolved = resolve(reference)
         tasks = _load(resolved.task_dir)
         for task in tasks:
@@ -1275,19 +1214,32 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
         await preflight_judges(_verify_dirs(tasks), settings.verification)
         await _prepare_images(tasks, providers)
         await providers.preflight(tasks)
+        services = await _episode_services(settings, authentication, None, tasks)
     except OrbitError as error:
         typer.echo(f"{error}", err=True)
+        await providers.close()
         return EXIT_BAD_REFERENCE
 
-    gateway = await _judge_gateway(settings)
-    gateway_url = gateway.base_url if gateway is not None else ""
-    proxy = None
     try:
-        proxy, sessions = await _egress_proxy(tasks, gateway)
         run_id = f"calibrate-{uuid.uuid4().hex[:8]}"
         run_dir = runs_dir / run_id
         ledger = Ledger(run_dir)
         ledger.open_run(run_id, settings.config_hash)
+        episodes = _Episodes(
+            settings,
+            providers,
+            harness,
+            authentication,
+            services,
+            run_dir,
+            ledger,
+            await _plan_on_fleet(
+                [(task, len(task.spec.calibration)) for task in tasks],
+                providers,
+                settings,
+                label=run_id,
+            ),
+        )
         resources = EffectiveAgentResources()
         failures = 0
         observations: list[TaskCalibrationObservation] = []
@@ -1297,47 +1249,12 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
         gate = asyncio.Semaphore(settings.concurrency)
 
         async def calibrate_case(
-            task: ManifestTask,
-            case: CalibrationCase,
-            harness: OracleHarness,
-            episode_id: str,
-            inputs: ProvenanceInputs,
+            task: ManifestTask, case: CalibrationCase, episode_id: str, inputs: ProvenanceInputs
         ) -> CaseCalibrationObservation:
-            async def execute() -> EpisodeResult:
-                return await run_episode(
-                    task,
-                    EpisodeProtocol(
-                        harness,
-                        max_steps=settings.agent.max_steps,
-                        timeouts=settings.timeouts,
-                        check_validation=task.validates,
-                    ),
-                    providers,
-                    run_dir=run_dir,
-                    episode_id=episode_id,
-                    seed=settings.seed,
-                    collect_artifacts=settings.artifacts.collect == "host",
-                    proxy_url=proxy.url if proxy is not None else "",
-                    session_registry=sessions,
-                    provenance=inputs,
-                    phase_callback=lambda phase: ledger.update_phase(episode_id, phase.value),
-                    logging_policy=settings.logging,
-                    gateway=gateway,
-                    gateway_url=gateway_url,
-                    verification_config=settings.verification,
-                    sandbox_retention=settings.sandbox_retention,
-                    desktop_resolution=settings.desktop_resolution,
-                    destroy_failed_sandboxes=settings.episode_retries > 0,
-                )
-
             # Only a case that ends normally gives its slot back: one that raises keeps it, so
             # no waiting case starts before the group cancels them all.
             await gate.acquire()
-            ledger.mark_running(episode_id)
-            result = await run_episode_with_retries(
-                execute, retries=settings.episode_retries, on_retry=_report_retry
-            )
-            ledger.finish_episode(episode_id, result.record)
+            result = await episodes.run(task, episode_id, inputs, resources, case=case.name)
             observed, case_failures = _calibration_check(case, result.verdict, result.run_dir)
             validation = (
                 _validation_check(case, result.record, result.run_dir, task.validation_stage)
@@ -1365,16 +1282,11 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
                 for case in spec.calibration:
                     # Every case is an oracle run of its directory: the same protocol, limits
                     # and [solution].env as the Task's reference solution.
-                    harness = OracleHarness(case.name)
+                    oracle = OracleHarness(case.name)
                     episode_id = f"{task_component(spec.name)}-{case.name}-{uuid.uuid4().hex[:8]}"
                     inputs = ProvenanceInputs(
                         source=resolved.source,
-                        agent=agent_provenance(
-                            harness,
-                            "",
-                            settings,
-                            resources,
-                        ),
+                        agent=agent_provenance(oracle, "", settings, resources),
                         gateway=gateway_provenance(settings),
                         config_hash=settings.config_hash,
                         timeouts=settings.timeouts,
@@ -1383,7 +1295,7 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
                         spec,
                         task_digest=task.task_digest,
                         image_digest=task.prepared_image.prepared_identity,
-                        agent=f"calibration-{case.name}@{harness.version()}",
+                        agent=f"calibration-{case.name}@{oracle.version()}",
                         seed=settings.seed,
                         reuse_hash=settings.reuse_hash,
                         assets=task.asset_observation,
@@ -1394,7 +1306,7 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
                         identity=identity,
                         spec=spec,
                     )
-                    cases.append((case, harness, episode_id, inputs))
+                    cases.append((case, episode_id, inputs))
                 queued.append((task, cases))
 
             # A case that fails is recorded as such; an error no case can record cancels the
@@ -1438,10 +1350,7 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
         return 0 if failures == 0 else EXIT_SOME_FAILED
     finally:
         await providers.close()
-        if proxy is not None:
-            await proxy.stop()
-        if gateway is not None:
-            await gateway.stop()
+        await services.stop()
 
 
 async def _prepare_only(reference: str, settings: RunConfig) -> int:
@@ -1485,19 +1394,48 @@ async def _prepare_only(reference: str, settings: RunConfig) -> int:
 
 @dataclass
 class _Services:
-    """What a Run's episodes reach on the Host: the Gateway and the egress proxy."""
+    """What a Run's episodes reach from the process that runs them: on this Host, the Gateway
+    and the egress proxy; where the Run uses a cluster, the dispatcher of their jobs, each of
+    which starts its own, and the Host's credentials it gives them."""
 
     gateway: Gateway | None = None
     gateway_url: str = ""
     limits: Limits | None = None
     proxy: EgressProxy | None = None
     sessions: SessionRegistry | None = None
+    dispatcher: Dispatcher | None = None
+    secrets: str = ""
 
     async def stop(self) -> None:
         if self.proxy is not None:
             await self.proxy.stop()
         if self.gateway is not None:
             await self.gateway.stop()
+
+
+async def _episode_services(
+    settings: RunConfig,
+    authentication: ResolvedAuthentication,
+    subscription: SubscriptionCredential | None,
+    tasks: list[ManifestTask],
+) -> _Services:
+    """What the Run's episodes reach: :func:`_services` on this Host, or, where the Run uses a
+    cluster, the dispatcher of the jobs that run them there."""
+    site = settings.sandbox.cluster
+    if site is None:
+        return await _services(settings, authentication, subscription, tasks)
+    # Each episode's job runs its own Gateway; the credentials go to it, checked here.
+    if settings.agent.name not in {"oracle", "nop"}:
+        provider_credentials(
+            settings.gateway.provider,
+            dialect=settings.gateway.dialect,
+            base_url=settings.gateway.base_url,
+            key_var=settings.gateway.api_key_env,
+        )
+    return _Services(
+        dispatcher=Dispatcher(site, await engine(site)),
+        secrets=credentials(find_env_file(), host_credentials(_protected(settings))),
+    )
 
 
 async def _services(
@@ -1547,20 +1485,127 @@ def _protected(settings: RunConfig) -> tuple[str | None, ...]:
 def _protocol(
     harness: Harness,
     settings: RunConfig,
+    task: ManifestTask,
     rounds: int | Literal["unlimited"],
     resume: Resume | None,
+    case: str | None = None,
 ) -> EpisodeProtocol:
-    """The protocol of an episode of ``settings``' Run, where it runs or in its cluster's job."""
+    """The protocol of an episode of ``settings``' Run, where it runs or in its cluster's job:
+    of ``harness``, the Run's agent, or, in an episode that calibrates ``task``, of the oracle
+    that runs the calibration ``case`` in its place and validates once on its final state
+    where ``task`` validates."""
     return EpisodeProtocol(
-        harness,
+        harness if case is None else OracleHarness(case),
         max_steps=settings.agent.max_steps,
         timeouts=settings.timeouts,
         resume=resume,
         validation_rounds=rounds,
+        check_validation=case is not None and task.validates,
         instruction_prefix=settings.agent.instruction_prefix,
         instruction_suffix=settings.agent.instruction_suffix,
         skip_verification=settings.verification.skip,
     )
+
+
+@dataclass
+class _Episodes:
+    """How the episodes of a Run run, ``orbit run``'s or ``orbit calibrate``'s alike: here, on
+    the Providers the Run selected, or, where it uses a cluster, each attempt in jobs of its
+    own there, which run it whole."""
+
+    settings: RunConfig
+    providers: ProviderRegistry
+    harness: Harness
+    """The Run's agent."""
+    authentication: ResolvedAuthentication
+    services: _Services
+    run_dir: Path
+    ledger: Ledger
+    fleet: FleetClient | None
+    resume: Resume | None = None
+    continue_from: Path | None = None
+    """The earlier episode's directory whose kept solver and session ``resume`` continues."""
+    message: str | None = None
+
+    async def run(
+        self,
+        task: ManifestTask,
+        episode_id: str,
+        inputs: ProvenanceInputs,
+        agent_resources: EffectiveAgentResources,
+        *,
+        case: str | None = None,
+    ) -> EpisodeResult:
+        """Run ``task``'s episode ``episode_id``, queued in the ledger, retried as the Run
+        allows, and record how it ended there and on the Fleet. In an episode that calibrates
+        ``task``, the oracle runs the calibration ``case`` in place of the Run's agent."""
+        settings, services = self.settings, self.services
+
+        async def execute() -> EpisodeResult:
+            if services.dispatcher is not None:
+                return await _dispatched(
+                    services.dispatcher,
+                    self.providers.get(services.dispatcher.config.workload_manager),
+                    task,
+                    settings,
+                    run_dir=self.run_dir,
+                    episode_id=episode_id,
+                    inputs=inputs,
+                    secrets=services.secrets,
+                    continue_from=self.continue_from,
+                    message=self.message,
+                    case=case,
+                )
+            result = await run_episode(
+                task,
+                _protocol(
+                    self.harness, settings, task, inputs.validation_rounds, self.resume, case
+                ),
+                self.providers,
+                run_dir=self.run_dir,
+                gateway_url=services.gateway_url,
+                model=settings.agent.model,
+                gateway=services.gateway,
+                session_registry=services.sessions,
+                limits=services.limits,
+                seed=settings.seed,
+                collect_artifacts=settings.artifacts.collect == "host",
+                provenance=inputs,
+                proxy_url=services.proxy.url if services.proxy is not None else "",
+                agent_resources=agent_resources,
+                episode_id=episode_id,
+                phase_callback=lambda phase: self.ledger.update_phase(episode_id, phase.value),
+                logging_policy=settings.logging,
+                verification_config=settings.verification,
+                sandbox_retention=settings.sandbox_retention,
+                desktop_resolution=settings.desktop_resolution,
+                destroy_failed_sandboxes=settings.episode_retries > 0,
+                authentication=self.authentication.mode,
+                profile_slot_id=self.authentication.profile_slot_id,
+            )
+            assert isinstance(result, EpisodeResult), "no Provider of a local Run hands off"
+            return result
+
+        self.ledger.mark_running(episode_id)
+        if self.fleet is not None:
+            await self.fleet.report_episode(episode_id, task.spec.name, "running")
+        result = await run_episode_with_retries(
+            execute,
+            # A continuation changes the kept solver it adopts; another attempt would start
+            # from a different state. A snapshot stays as it was.
+            retries=(
+                0
+                if self.resume is not None and self.resume.attach is not None
+                else settings.episode_retries
+            ),
+            on_retry=_report_retry,
+        )
+        self.ledger.finish_episode(result.episode_id, result.record)
+        if self.fleet is not None:
+            await self.fleet.report_episode(
+                episode_id, task.spec.name, _fleet_outcome(result.verdict.status)
+            )
+        return result
 
 
 async def _dispatched(
@@ -1575,6 +1620,7 @@ async def _dispatched(
     secrets: str,
     continue_from: Path | None,
     message: str | None,
+    case: str | None,
 ) -> EpisodeResult:
     """Run one attempt of an episode in its cluster's jobs, and read its result."""
     assert isinstance(provider, ClusterProvider)
@@ -1617,6 +1663,8 @@ async def _dispatched(
             if image is not None
         },
         validation_rounds=inputs.validation_rounds,
+        validations=task.validations,
+        case=case,
         cpus=size.cpus,
         memory_mb=size.memory_mb,
         gpus=size.gpus,
@@ -1685,7 +1733,7 @@ async def episode_job(directory: Path) -> int:
         authentication = resolve_authentication(settings.agent)
         harness = _harness(settings)
         (task,) = [each for each in _load(Path(spec.task)) if each.task_digest == spec.task_digest]
-        task.validations = spec.validation_rounds
+        task.validations = spec.validations
         task.provider = task.verifier_provider = site.workload_manager
         images = {
             role: PreparedTaskImage.model_validate(image) for role, image in spec.prepared.items()
@@ -1698,15 +1746,20 @@ async def episode_job(directory: Path) -> int:
         # Everything the file holds is in this process now; it lies on a shared file system.
         env_file.unlink(missing_ok=True)
         source = TaskSource.model_validate(spec.provenance["source"])
-        agent_resources = resolve_agent_resources(
-            task=task.spec.tools,
-            agent_skills=settings.agent.skills,
-            agent_mcp_servers=settings.agent.mcp_servers,
-            task_source=source,
-            network=task.spec.network,
-            operating_system=task.spec.os,
-            task_mcp_headers=task.variables.values.mcp_headers if task.variables else None,
-            agent_mcp_headers=task.variables.agent_mcp_headers if task.variables else None,
+        # A calibration case's oracle is no agent: it gets none of an agent's resources.
+        agent_resources = (
+            EffectiveAgentResources()
+            if spec.case is not None
+            else resolve_agent_resources(
+                task=task.spec.tools,
+                agent_skills=settings.agent.skills,
+                agent_mcp_servers=settings.agent.mcp_servers,
+                task_source=source,
+                network=task.spec.network,
+                operating_system=task.spec.os,
+                task_mcp_headers=task.variables.values.mcp_headers if task.variables else None,
+                agent_mcp_headers=task.variables.agent_mcp_headers if task.variables else None,
+            )
         )
         inputs = ProvenanceInputs(
             source=source,
@@ -1750,7 +1803,7 @@ async def episode_job(directory: Path) -> int:
         )
         outcome = await run_episode(
             task,
-            _protocol(harness, settings, spec.validation_rounds, resume),
+            _protocol(harness, settings, task, spec.validation_rounds, resume, spec.case),
             registry,
             run_dir=Path(spec.run_dir),
             gateway_url=services.gateway_url,
@@ -2132,15 +2185,20 @@ def _episode_outcome(verdict: Verdict) -> str:
 
 
 async def _plan_on_fleet(
-    tasks: list[ManifestTask], providers: ProviderRegistry, settings: RunConfig, *, label: str
+    planned: Sequence[tuple[ManifestTask, int]],
+    providers: ProviderRegistry,
+    settings: RunConfig,
+    *,
+    label: str,
 ) -> FleetClient | None:
-    """Tell the Fleet what this Run will ask for, when any of its Tasks runs there.
+    """Tell the Fleet what this Run will ask for, each of its Tasks and how many episodes of
+    it run, when any of them runs there.
 
     The plan only places images and shows progress, so a Fleet that cannot take it is
     reported and the Run goes on.
     """
     items = []
-    for task in tasks:
+    for task, episodes in planned:
         if task.provider is None or task.prepared_image is None:
             continue
         provider = providers.get(task.provider)
@@ -2153,7 +2211,7 @@ async def _plan_on_fleet(
                 task.spec.os,
                 task.spec.solver_network,
                 task.spec.resources,
-                settings.episodes,
+                episodes,
                 verifier=(
                     task.spec.verify.resources.as_resources()
                     if task.spec.verify.environment_mode is VerificationMode.SNAPSHOT

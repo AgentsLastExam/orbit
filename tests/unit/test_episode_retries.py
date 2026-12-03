@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import ValidationError
 from test_runtime_contracts import make_lock
-from tests.support import edit_task_config
+from tests.support import edit_task_config, oracle_config
 from typer.testing import CliRunner
 
 from orbit.core.config import RunConfig, SandboxRetentionConfig
@@ -529,7 +529,7 @@ async def test_calibration_projects_only_final_episode_attempts(
     assert (
         await task_cli._calibrate(
             str(task_path),
-            RunConfig(episode_retries=1, desktop_resolution="1366x768"),  # type: ignore[arg-type]
+            oracle_config(episode_retries=1, desktop_resolution="1366x768"),
             tmp_path / "runs",
         )
         == 0
