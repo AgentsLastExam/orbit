@@ -176,7 +176,7 @@ async def test_the_solver_is_kept_as_retention_asks_whatever_the_verification_mo
     assert len(provider.snapshots) == (retention == "snapshot")
     # Listed with the kept solvers a later Run continues or reverifies, as its verification
     # allows.
-    assert [episode.name for episode, *_ in _retained_source_episodes(tmp_path / "runs")] == [
+    assert [source.directory.name for source in _retained_source_episodes(tmp_path / "runs")] == [
         result.episode_id
     ]
 

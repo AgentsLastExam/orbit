@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import ValidationError
 from test_runtime_contracts import make_lock
-from tests.support import edit_task_config, oracle_config
+from tests.support import edit_task_config, nop_config, oracle_config
 from typer.testing import CliRunner
 
 from orbit.core.config import RunConfig, SandboxRetentionConfig
@@ -365,8 +365,8 @@ def test_reverification_source_discovery_accepts_three_levels_without_archived_r
     for source in (runs, runs / "run", episode_dir):
         found = _retained_source_episodes(source)
         assert len(found) == 1
-        assert found[0][0] == episode_dir
-        assert found[0][3].handle == "docker:source"
+        assert found[0].directory == episode_dir
+        assert found[0].solver.handle == "docker:source"
 
 
 @pytest.mark.asyncio
@@ -456,13 +456,13 @@ async def test_reverification_retries_only_with_fresh_verifiers(
     monkeypatch.setattr(
         task_cli,
         "_retained_source_episodes",
-        lambda _: ((source.run_dir, source.record, lock, kept),),
+        lambda _: (task_cli._Retained(source.run_dir, source.record, lock, kept),),
     )
     monkeypatch.setattr(task_cli, "run_episode", execute)
     code = await task_cli._reverify(
         str(task_path),
         source.run_dir,
-        RunConfig(episode_retries=1, desktop_resolution="1366x768"),  # type: ignore[arg-type]
+        nop_config(episode_retries=1, desktop_resolution="1366x768"),
         tmp_path / "runs",
     )
     assert calls == (1 if mode == "shared" else 2)

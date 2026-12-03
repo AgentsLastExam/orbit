@@ -33,7 +33,7 @@ from orbit.run.providers.docker import (
 from orbit.run.recording import BlobStore, EpisodeRecording, atomic_write_json
 from orbit.run.scaffold import scaffold_task
 from orbit.run.tasksets.manifest import load_tasks
-from tests.support import edit_task_config, provider_registry
+from tests.support import edit_task_config, nop_config, provider_registry
 
 pytestmark = pytest.mark.integration
 
@@ -251,7 +251,8 @@ async def test_retained_episode_is_reverified_without_rerunning_agent(
 
     monkeypatch.setattr(task_cli, "prepare_task_image_result", no_solver_build)
     try:
-        assert await _reverify(str(task_path), first.run_dir, settings, tmp_path / "second") == 0
+        reverify = nop_config(artifacts={"collect": "host"})
+        assert await _reverify(str(task_path), first.run_dir, reverify, tmp_path / "second") == 0
         result_path = next((tmp_path / "second").rglob("result.json"))
         result = json.loads(result_path.read_text())
         assert result["rewards"] == {"reward": 1.0}

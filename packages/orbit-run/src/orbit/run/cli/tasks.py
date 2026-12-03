@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -37,7 +37,7 @@ from orbit.core.config import (
     load_run_config,
     select_agent_name,
 )
-from orbit.core.episode import EpisodeContinuation
+from orbit.core.episode import EpisodeContinuation, Phase
 from orbit.core.errors import ConfigError, OrbitError, ProviderCapabilityError, TaskDefinitionError
 from orbit.core.fleet import RunPlan
 from orbit.core.harness import EffectiveAgentResources, Harness
@@ -526,11 +526,18 @@ async def _reverify(
     settings: RunConfig,
     runs_dir: Path,
 ) -> int:
-    """Reverify retained solver episodes without launching their Harness again."""
+    """Reverify retained solver episodes without launching their Harness again.
+
+    ``settings`` configure a Run of no agent, as ``orbit reverify`` composes them: each of its
+    episodes takes the path any Run's episode takes, verifying the solver an earlier episode
+    kept in place of an agent.
+    """
+    providers = ProviderRegistry(settings)
     try:
+        authentication = resolve_authentication(settings.agent)
+        harness = _harness(settings)
         resolved = resolve(reference)
         tasks = _load(resolved.task_dir)
-        providers = ProviderRegistry(settings)
         by_name = {str(task.spec.name): task for task in tasks}
         sources = _retained_source_episodes(source_run)
         # A kept solver can hold what its agent received, so the Run's [agent.env] and MCP
@@ -539,12 +546,12 @@ async def _reverify(
         _resolve_variables(tasks, settings, oracle=False, agent=True)
         await preflight_judges(_verify_dirs(tasks), settings.verification)
         matched = []
-        for *_, lock, _ in sources:
-            task = by_name.get(str(lock.task.name))
+        for source in sources:
+            task = by_name.get(str(source.lock.task.name))
             if task is None:
                 continue
             matched.append(task)
-            declared, recorded = task.spec.image, lock.image.declaration
+            declared, recorded = task.spec.image, source.lock.image.declaration
             if declared.kind is None and declared.ref == recorded.ref:
                 # The solver is reused, not prepared: its image is of the kind its run read.
                 declared = declared.model_copy(update={"kind": recorded.kind})
@@ -573,21 +580,27 @@ async def _reverify(
                 solvers=False,
             )
         )
+        services = await _episode_services(settings, authentication, None, unique)
     except (OrbitError, OSError, ValueError) as error:
         typer.echo(str(error), err=True)
+        await providers.close()
         return EXIT_BAD_REFERENCE
 
-    gateway = await _judge_gateway(settings)
-    gateway_url = gateway.base_url if gateway is not None else ""
-    proxy: EgressProxy | None = None
+    ledger: Ledger | None = None
     try:
-        proxy, sessions = await _egress_proxy(unique, gateway)
-        run_dir = runs_dir / f"reverify-{uuid.uuid4().hex[:8]}"
+        run_id = f"reverify-{uuid.uuid4().hex[:8]}"
+        run_dir = runs_dir / run_id
+        ledger = Ledger(run_dir)
+        ledger.open_run(run_id, settings.config_hash)
+        # The Fleet hears of each episode; its plan is of solvers, and a reverification boots
+        # none.
+        episodes = _Episodes(
+            settings, providers, harness, authentication, services, run_dir, ledger, providers.fleet
+        )
         failures = 0
-        planned: list[tuple[ManifestTask, Callable[[], Awaitable[EpisodeResult]]]] = []
-        for source_dir, source_result, source_lock, retained in sources:
-            handle = retained.handle
-            assert handle is not None
+        planned: list[tuple[ManifestTask, _Retained, str, ProvenanceInputs]] = []
+        for source in sources:
+            source_result, source_lock, retained = source.result, source.lock, source.solver
             task = by_name.get(str(source_lock.task.name))
             if task is None:
                 typer.echo(
@@ -700,23 +713,7 @@ async def _reverify(
                 failures += 1
                 continue
 
-            request = SandboxRequest(
-                episode_id=source_result.episode_id,
-                os=task.spec.os,
-                role=(
-                    SandboxRole.SHARED
-                    if task.spec.verify.environment_mode is VerificationMode.SHARED
-                    else SandboxRole.SOLVER
-                ),
-                retention="keep",
-                prepared_image=task.prepared_image,
-                resources=task.spec.resources,
-                network=task.spec.solver_network,
-                gateway_url=gateway_url or None,
-                sudo=task.spec.resources.sudo,
-                user=task.spec.image.user,
-            )
-            provenance = ProvenanceInputs(
+            inputs = ProvenanceInputs(
                 source=resolved.source,
                 agent=source_lock.agent,
                 gateway=source_lock.gateway,
@@ -726,72 +723,30 @@ async def _reverify(
                 validation_rounds=source_lock.validation_rounds,
             )
             episode_id = f"{source_result.episode_id}-reverify-{uuid.uuid4().hex[:6]}"
-
-            async def execute(
-                task: ManifestTask = task,
-                handle: str = handle,
-                request: SandboxRequest = request,
-                source_lock: RunLock = source_lock,
-                source_dir: Path = source_dir,
-                provenance: ProvenanceInputs = provenance,
-                episode_id: str = episode_id,
-                snapshot: bool = snapshot,
-            ) -> EpisodeResult:
-                solver: KeptSolver | SolverSnapshot
-                if snapshot:
-                    assert source_lock.resources is not None
-                    solver = SolverSnapshot(
-                        handle=handle,
-                        episode_id=request.episode_id,
-                        resolved_image=_recorded_image(source_lock),
-                        allocation=source_lock.resources.effective,
-                    )
-                else:
-                    solver = KeptSolver(
-                        request,
-                        partial(_attach_retained, handle, lock=source_lock, providers=providers),
-                    )
-                return await run_episode(
-                    task,
-                    ReverificationProtocol(
-                        solver, source_dir, source_lock.sandbox, timeouts=settings.timeouts
-                    ),
-                    providers,
-                    run_dir=run_dir,
-                    model=source_lock.agent.model,
+            ledger.queue_episode(
+                episode_id=episode_id,
+                run_id=run_id,
+                identity=episode_identity(
+                    task.spec,
+                    task_digest=task.task_digest,
+                    image_digest=task.prepared_image.prepared_identity,
+                    agent=f"reverify-{source_result.episode_id}",
                     seed=source_lock.seed,
-                    collect_artifacts=settings.artifacts.collect == "host",
-                    provenance=provenance,
-                    episode_id=episode_id,
-                    gateway=gateway,
-                    gateway_url=gateway_url,
-                    proxy_url=proxy.url if proxy is not None else "",
-                    session_registry=sessions,
-                    verification_config=settings.verification,
-                    sandbox_retention=SandboxRetentionConfig(solver="keep", verifier="destroy"),
-                    desktop_resolution=settings.desktop_resolution,
-                    destroy_failed_sandboxes=True,
-                    authentication=source_lock.agent.authentication.effective,
-                    profile_slot_id=source_lock.agent.authentication.profile_slot_id,
-                )
-
-            planned.append((task, execute))
+                    reuse_hash=settings.reuse_hash,
+                    assets=observed_assets,
+                ),
+                spec=task.spec,
+            )
+            planned.append((task, source, episode_id, inputs))
         try:
-            await providers.preflight([task for task, _ in planned], solvers=False)
+            await providers.preflight([task for task, *_ in planned], solvers=False)
         except OrbitError as error:
             typer.echo(str(error), err=True)
             return EXIT_BAD_REFERENCE
-        for task, execute in planned:
-            # Shared verification mutates its source; a verifier of its own is a fresh
-            # Sandbox on every attempt.
-            retries = (
-                0
-                if task.spec.verify.environment_mode is VerificationMode.SHARED
-                else settings.episode_retries
-            )
+        for task, source, episode_id, inputs in planned:
             try:
-                result = await run_episode_with_retries(
-                    execute, retries=retries, on_retry=_report_retry
+                result = await episodes.run(
+                    task, episode_id, inputs, EffectiveAgentResources(), reverifies=source
                 )
             except OrbitError as error:
                 typer.echo(f"{task.spec.name}: {error}", err=True)
@@ -803,11 +758,10 @@ async def _reverify(
         typer.echo(f"reverification run: {run_dir}")
         return 0 if failures == 0 else EXIT_SOME_FAILED
     finally:
+        if ledger is not None:
+            ledger.close()
         await providers.close()
-        if proxy is not None:
-            await proxy.stop()
-        if gateway is not None:
-            await gateway.stop()
+        await services.stop()
 
 
 async def _reused_solver_image(
@@ -841,11 +795,69 @@ async def _reused_solver_image(
     )
 
 
-def _retained_source_episodes(
-    source_run: Path,
-) -> tuple[tuple[Path, ResultRecord, RunLock, SandboxOutcome], ...]:
-    """The episodes under ``source_run`` that kept their solver, running or as a snapshot,
-    each with that outcome."""
+#: A reverification keeps the solver it verifies, its source episode's, and only its own
+#: verifiers go.
+_REVERIFIED = SandboxRetentionConfig(solver="keep", verifier="destroy")
+
+
+@dataclass(frozen=True)
+class _Retained:
+    """An earlier episode that kept its solver, running or as a snapshot, as its records hold
+    it: what an episode of ``orbit reverify`` verifies in place of the Run's agent."""
+
+    directory: Path
+    result: ResultRecord
+    lock: RunLock
+    solver: SandboxOutcome
+    """The solver it kept."""
+
+    def protocol(
+        self,
+        task: ManifestTask,
+        settings: RunConfig,
+        providers: ProviderRegistry,
+        gateway_url: str,
+    ) -> ReverificationProtocol:
+        """``task``'s current verification of the kept solver: in a Sandbox booted from its
+        snapshot for a snapshot verifier, else in or beside the solver, reattached through
+        the Provider that kept it."""
+        handle, allocation = self.solver.handle, self.lock.resources
+        assert handle is not None and allocation is not None
+        solver: KeptSolver | SolverSnapshot
+        if task.spec.verify.environment_mode is VerificationMode.SNAPSHOT:
+            solver = SolverSnapshot(
+                handle=handle,
+                episode_id=self.result.episode_id,
+                resolved_image=_recorded_image(self.lock),
+                allocation=allocation.effective,
+            )
+        else:
+            request = SandboxRequest(
+                episode_id=self.result.episode_id,
+                os=task.spec.os,
+                role=(
+                    SandboxRole.SHARED
+                    if task.spec.verify.environment_mode is VerificationMode.SHARED
+                    else SandboxRole.SOLVER
+                ),
+                retention="keep",
+                prepared_image=task.prepared_image,
+                resources=task.spec.resources,
+                network=task.spec.solver_network,
+                gateway_url=gateway_url or None,
+                sudo=task.spec.resources.sudo,
+                user=task.spec.image.user,
+            )
+            solver = KeptSolver(
+                request, partial(_attach_retained, handle, lock=self.lock, providers=providers)
+            )
+        return ReverificationProtocol(
+            solver, self.directory, self.lock.sandbox, timeouts=settings.timeouts
+        )
+
+
+def _retained_source_episodes(source_run: Path) -> tuple[_Retained, ...]:
+    """The episodes under ``source_run`` that kept their solver, running or as a snapshot."""
     source_run = source_run.expanduser().resolve()
     result_paths = (
         (source_run / "result.json",)
@@ -875,7 +887,7 @@ def _retained_source_episodes(
             None,
         )
         if retained is not None:
-            episodes.append((result_path.parent, result, lock, retained))
+            episodes.append(_Retained(result_path.parent, result, lock, retained))
     if not episodes:
         raise ValueError(f"no episode under {source_run} kept its solver or a snapshot of it")
     return tuple(episodes)
@@ -1504,11 +1516,66 @@ def _protocol(
     )
 
 
+async def _episode(
+    task: ManifestTask,
+    settings: RunConfig,
+    providers: ProviderRegistry,
+    services: _Services,
+    *,
+    harness: Harness,
+    authentication: ResolvedAuthentication,
+    run_dir: Path,
+    episode_id: str,
+    inputs: ProvenanceInputs,
+    agent_resources: EffectiveAgentResources,
+    resume: Resume | None,
+    case: str | None,
+    reverifies: _Retained | None,
+    phase_callback: Callable[[Phase], None] | None = None,
+    continuation: EpisodeContinuation | None = None,
+) -> EpisodeResult | EpisodeContinuation:
+    """Run one episode of ``settings``' Run in this process, here or in its cluster's job:
+    of ``harness``, the Run's agent, of the oracle of a calibration ``case`` in its place, or,
+    in its place, the verification of the solver an earlier episode kept, which it
+    ``reverifies``: that episode's seed is its own, and the solver stays as it was kept."""
+    protocol = (
+        _protocol(harness, settings, task, inputs.validation_rounds, resume, case)
+        if reverifies is None
+        else reverifies.protocol(task, settings, providers, services.gateway_url)
+    )
+    return await run_episode(
+        task,
+        protocol,
+        providers,
+        run_dir=run_dir,
+        gateway_url=services.gateway_url,
+        model=settings.agent.model,
+        gateway=services.gateway,
+        session_registry=services.sessions,
+        limits=services.limits,
+        seed=settings.seed if reverifies is None else reverifies.lock.seed,
+        collect_artifacts=settings.artifacts.collect == "host",
+        provenance=inputs,
+        proxy_url=services.proxy.url if services.proxy is not None else "",
+        agent_resources=agent_resources,
+        episode_id=episode_id,
+        phase_callback=phase_callback,
+        logging_policy=settings.logging,
+        verification_config=settings.verification,
+        sandbox_retention=settings.sandbox_retention if reverifies is None else _REVERIFIED,
+        desktop_resolution=settings.desktop_resolution,
+        destroy_failed_sandboxes=settings.episode_retries > 0 or reverifies is not None,
+        authentication=authentication.mode,
+        profile_slot_id=authentication.profile_slot_id,
+        continuation=continuation,
+    )
+
+
 @dataclass
 class _Episodes:
-    """How the episodes of a Run run, ``orbit run``'s or ``orbit calibrate``'s alike: here, on
-    the Providers the Run selected, or, where it uses a cluster, each attempt in jobs of its
-    own there, which run it whole."""
+    """How the episodes of a Run run, ``orbit run``'s, ``orbit calibrate``'s or ``orbit
+    reverify``'s alike: here, on the Providers the Run selected, or, where it uses a cluster,
+    each attempt in jobs of its own there, which run it whole."""
 
     settings: RunConfig
     providers: ProviderRegistry
@@ -1532,10 +1599,12 @@ class _Episodes:
         agent_resources: EffectiveAgentResources,
         *,
         case: str | None = None,
+        reverifies: _Retained | None = None,
     ) -> EpisodeResult:
         """Run ``task``'s episode ``episode_id``, queued in the ledger, retried as the Run
-        allows, and record how it ended there and on the Fleet. In an episode that calibrates
-        ``task``, the oracle runs the calibration ``case`` in place of the Run's agent."""
+        allows, and record how it ended there and on the Fleet. In place of the Run's agent,
+        an episode that calibrates ``task`` runs the oracle of the calibration ``case``, and
+        one that ``reverifies`` an earlier episode verifies the solver it kept."""
         settings, services = self.settings, self.services
 
         async def execute() -> EpisodeResult:
@@ -1552,33 +1621,23 @@ class _Episodes:
                     continue_from=self.continue_from,
                     message=self.message,
                     case=case,
+                    reverifies=reverifies.directory if reverifies is not None else None,
                 )
-            result = await run_episode(
+            result = await _episode(
                 task,
-                _protocol(
-                    self.harness, settings, task, inputs.validation_rounds, self.resume, case
-                ),
+                settings,
                 self.providers,
+                services,
+                harness=self.harness,
+                authentication=self.authentication,
                 run_dir=self.run_dir,
-                gateway_url=services.gateway_url,
-                model=settings.agent.model,
-                gateway=services.gateway,
-                session_registry=services.sessions,
-                limits=services.limits,
-                seed=settings.seed,
-                collect_artifacts=settings.artifacts.collect == "host",
-                provenance=inputs,
-                proxy_url=services.proxy.url if services.proxy is not None else "",
-                agent_resources=agent_resources,
                 episode_id=episode_id,
+                inputs=inputs,
+                agent_resources=agent_resources,
+                resume=self.resume,
+                case=case,
+                reverifies=reverifies,
                 phase_callback=lambda phase: self.ledger.update_phase(episode_id, phase.value),
-                logging_policy=settings.logging,
-                verification_config=settings.verification,
-                sandbox_retention=settings.sandbox_retention,
-                desktop_resolution=settings.desktop_resolution,
-                destroy_failed_sandboxes=settings.episode_retries > 0,
-                authentication=self.authentication.mode,
-                profile_slot_id=self.authentication.profile_slot_id,
             )
             assert isinstance(result, EpisodeResult), "no Provider of a local Run hands off"
             return result
@@ -1588,11 +1647,16 @@ class _Episodes:
             await self.fleet.report_episode(episode_id, task.spec.name, "running")
         result = await run_episode_with_retries(
             execute,
-            # A continuation changes the kept solver it adopts; another attempt would start
-            # from a different state. A snapshot stays as it was.
+            # A continuation changes the kept solver it adopts, and a shared verifier the
+            # source solver it verifies in; another attempt would start from a different
+            # state. A snapshot stays as it was.
             retries=(
                 0
-                if self.resume is not None and self.resume.attach is not None
+                if (self.resume is not None and self.resume.attach is not None)
+                or (
+                    reverifies is not None
+                    and task.spec.verify.environment_mode is VerificationMode.SHARED
+                )
                 else settings.episode_retries
             ),
             on_retry=_report_retry,
@@ -1618,6 +1682,7 @@ async def _dispatched(
     continue_from: Path | None,
     message: str | None,
     case: str | None,
+    reverifies: Path | None,
 ) -> EpisodeResult:
     """Run one attempt of an episode in its cluster's jobs, and read its result."""
     assert isinstance(provider, ClusterProvider)
@@ -1662,6 +1727,7 @@ async def _dispatched(
         validation_rounds=inputs.validation_rounds,
         validations=task.validations,
         case=case,
+        reverifies=str(reverifies) if reverifies is not None else None,
         cpus=size.cpus,
         memory_mb=size.memory_mb,
         gpus=size.gpus,
@@ -1743,10 +1809,11 @@ async def episode_job(directory: Path) -> int:
         # Everything the file holds is in this process now; it lies on a shared file system.
         env_file.unlink(missing_ok=True)
         source = TaskSource.model_validate(spec.provenance["source"])
-        # A calibration case's oracle is no agent: it gets none of an agent's resources.
+        # A calibration case's oracle and a reverification are no agent: neither gets an
+        # agent's resources.
         agent_resources = (
             EffectiveAgentResources()
-            if spec.case is not None
+            if spec.case is not None or spec.reverifies is not None
             else resolve_agent_resources(
                 task=task.spec.tools,
                 agent_skills=settings.agent.skills,
@@ -1798,29 +1865,24 @@ async def episode_job(directory: Path) -> int:
             if spec.continue_from is not None
             else None
         )
-        outcome = await run_episode(
+        outcome = await _episode(
             task,
-            _protocol(harness, settings, task, spec.validation_rounds, resume, spec.case),
+            settings,
             registry,
+            services,
+            harness=harness,
+            authentication=authentication,
             run_dir=Path(spec.run_dir),
-            gateway_url=services.gateway_url,
-            model=settings.agent.model,
-            gateway=services.gateway,
-            session_registry=services.sessions,
-            limits=services.limits,
-            seed=settings.seed,
-            collect_artifacts=settings.artifacts.collect == "host",
-            provenance=inputs,
-            proxy_url=services.proxy.url if services.proxy is not None else "",
-            agent_resources=agent_resources,
             episode_id=spec.episode_id,
-            logging_policy=settings.logging,
-            verification_config=settings.verification,
-            sandbox_retention=settings.sandbox_retention,
-            desktop_resolution=settings.desktop_resolution,
-            destroy_failed_sandboxes=settings.episode_retries > 0,
-            authentication=authentication.mode,
-            profile_slot_id=authentication.profile_slot_id,
+            inputs=inputs,
+            agent_resources=agent_resources,
+            resume=resume,
+            case=spec.case,
+            reverifies=(
+                _retained_source_episodes(Path(spec.reverifies))[0]
+                if spec.reverifies is not None
+                else None
+            ),
             continuation=continuation,
         )
         if isinstance(outcome, EpisodeContinuation):

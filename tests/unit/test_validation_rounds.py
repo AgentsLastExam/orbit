@@ -715,8 +715,8 @@ async def test_a_rounds_snapshot_that_cannot_be_destroyed_is_recorded_and_never_
     assert {"handle": handle} in await provider.list_retained()
     (kept,) = [item for item in result.record.sandboxes if item.outcome == "snapshotted"]
     assert kept.handle in provider.snapshots and kept.handle != handle
-    ((_, _, _, source),) = _retained_source_episodes(result.run_dir)
-    assert source == kept
+    (source,) = _retained_source_episodes(result.run_dir)
+    assert source.solver == kept
 
 
 @pytest.mark.asyncio

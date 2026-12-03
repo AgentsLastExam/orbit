@@ -20,7 +20,7 @@ import jsonschema
 import pytest
 from pydantic import ValidationError
 from test_runtime_contracts import make_lock
-from tests.support import edit_task_config, oracle_config
+from tests.support import SlurmStandIn, edit_task_config, oracle_config
 from typer.testing import CliRunner
 
 from orbit.core.config import RunConfig
@@ -37,7 +37,6 @@ from orbit.run.gateway.session import GatewaySession
 from orbit.run.harnesses.builtin import OracleHarness
 from orbit.run.lint import lint_repository
 from orbit.run.providers import ProviderRegistry
-from orbit.run.providers.cluster.job import CurrentAllocation
 from orbit.run.recording import atomic_write_json
 from orbit.run.scaffold import scaffold_task
 from orbit.run.tasksets.manifest import load_tasks
@@ -1139,79 +1138,23 @@ async def test_a_case_runs_here_as_an_oracle_runs_episode_does(
 
 @pytest.fixture
 def cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """A Slurm cluster stand-in whose every job runs Orbit's `episode-job` in this process as
-    it is submitted, with its episode faked, unless it is the first job of a case in ``lose``,
-    whose node fails first. Holds the jobs; what each job's episode ran: the oracle's case,
-    whether it validates once, how many times its Sandboxes plan to, and whether it got no
-    agent's resources; and an oracle Run's configuration of the cluster."""
+    """A Slurm cluster stand-in (``SlurmStandIn``) whose jobs' episodes are faked. Holds the
+    jobs; what each job's episode ran: the oracle's case, whether it validates once, how many
+    times its Sandboxes plan to, and whether it got no agent's resources; the cases whose
+    first job is lost; and an oracle Run's configuration of the cluster."""
     task_cli = import_module("orbit.run.cli.tasks")
-    episodes = import_module("orbit.run.providers.cluster.episodes")
-    jobs: list[Any] = []
     ran: list[tuple[str, bool, int, bool]] = []
-    lose: set[str] = set()
-
-    class Job:
-        def __init__(self, directory: Path) -> None:
-            self.directory, self.id = directory, str(100 + len(jobs))
-            self.job_label = f"slurm job {self.id}"
-            self.submitted: dict[str, Any] = {}
-            self.cancelled: bool | None = None
-
-        def stage(self, _spec: object, *, name: str) -> None:
-            self.directory.mkdir(mode=0o700, parents=True)
-
-        async def submit(self, **kwargs: Any) -> None:
-            self.submitted = kwargs
-            self.spec = episodes.read_spec(self.directory)
-            if self.spec.case in lose:
-                lose.discard(self.spec.case)
-                return
-            await task_cli.episode_job(self.directory)
-
-        async def state(self) -> str:
-            return ""
-
-        async def ended(self) -> str:
-            return "NODE_FAIL"
-
-        async def pending_reason(self) -> str:
-            return ""
-
-        async def stop(self, *, cancel: bool = False) -> None:
-            self.cancelled = cancel
-
-    def create_job(_config: object, _partition: object) -> Job:
-        jobs.append(Job(tmp_path / "cache" / f"job-{len(jobs)}"))
-        return jobs[-1]
-
-    async def engine(_site: object) -> Path:
-        return Path("/engine/python3")
-
-    def allocation(_site: object, **size: Any) -> CurrentAllocation:
-        held = {name: size[name] for name in ("cpus", "memory_mb", "gpus")}
-        return CurrentAllocation(jobs[-1].id, ("node0",), **held, deadline=None, partition="cpu")
 
     async def execute(task, protocol, _providers, **kwargs):  # type: ignore[no-untyped-def]
         bare = kwargs["agent_resources"] == EffectiveAgentResources()
         ran.append((protocol.harness.case, protocol.check_validation, task.validations, bare))
         return _scored(protocol, kwargs, 0.5 if protocol.harness.case == "partial" else 1.0)
 
-    monkeypatch.setattr(episodes, "create_job", create_job)
-    monkeypatch.setattr(episodes, "SETTLE_SEC", 0)
-    monkeypatch.setattr(episodes, "POLL_SEC", 0)
-    monkeypatch.setattr(task_cli, "engine", engine)
-    monkeypatch.setattr(task_cli, "current_allocation", allocation)
+    stand_in = SlurmStandIn(tmp_path, monkeypatch)
     monkeypatch.setattr(task_cli, "_prepare_images", _prepared)
     monkeypatch.setattr(task_cli, "run_episode", execute)
-    # The job loads the Host's credentials into its environment, which this test's own is.
-    (tmp_path / "host.env").write_text("")
-    monkeypatch.setenv("ORBIT_ENV_FILE", str(tmp_path / "host.env"))
-    slurm = {
-        "shared_fs_dir": str(tmp_path / "cache"),
-        "partitions": [{"name": "cpu", "max_cpus": 16, "max_memory_mb": 32768}],
-    }
-    settings = oracle_config(episode_retries=1, sandbox={"providers": ["slurm"], "slurm": slurm})
-    return SimpleNamespace(jobs=jobs, ran=ran, lose=lose, settings=settings)
+    settings = oracle_config(episode_retries=1, sandbox=stand_in.sandbox)
+    return SimpleNamespace(jobs=stand_in.jobs, ran=ran, lose=stand_in.lose, settings=settings)
 
 
 def _calibration(runs: Path) -> dict[str, Any]:
