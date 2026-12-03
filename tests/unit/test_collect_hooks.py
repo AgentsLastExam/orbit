@@ -22,6 +22,7 @@ from tests.unit.test_runtime_contracts import DIGEST, make_lock
 from orbit.core.config import SandboxRetentionConfig
 from orbit.core.errors import AgentError
 from orbit.core.sandbox import ExecResult, PreparedTaskImage
+from orbit.core.taskspec import Artifact
 from orbit.core.verdict import Status
 from orbit.run import guestd
 from orbit.run.episode import _Artifacts, run_episode
@@ -95,9 +96,9 @@ def _events(monkeypatch: pytest.MonkeyPatch, results: dict[str, ExecResult] | No
         return await snapshot(self, **options)
 
     async def collect(
-        self: _Artifacts, sandbox: MemorySandbox, path: str, *_: Any, **__: Any
+        self: _Artifacts, sandbox: MemorySandbox, artifact: Artifact, *_: Any, **__: Any
     ) -> None:
-        events.append(("copy", sandbox.sandbox_id, path))
+        events.append(("copy", sandbox.sandbox_id, artifact.source))
 
     monkeypatch.setattr(MemorySandbox, "exec", exec)
     monkeypatch.setattr(MemorySandbox, "snapshot", snapshotted)

@@ -14,13 +14,16 @@ import pytest
 
 from orbit.core.errors import TaskError
 from orbit.core.sandbox import ExecResult, Identity
-from orbit.core.taskspec import OperatingSystem, TaskSpec
+from orbit.core.taskspec import Artifact, OperatingSystem, TaskSpec
 from orbit.run import artifact_files, guestd
 from orbit.run.artifact_files import inspect, read
 from orbit.run.episode import _Artifacts
 from orbit.run.framework import MACOS_PYTHON
 
 pytestmark = pytest.mark.unit
+
+#: The start directory of a solver and its verifier where every artifact is declared absolute.
+HOME = "/home/user"
 
 
 class LocalSandbox:
@@ -114,12 +117,12 @@ async def test_copy_restore_skips_missing_and_links_and_preserves_bytes_types_an
     sandbox = LocalSandbox()
     sandbox.request = SimpleNamespace(os=operating_system)
     sink = _Artifacts(tmp_path / "run")
-    await sink.collect(sandbox, str(tmp_path / "missing"), "missing")
-    await sink.collect(sandbox, str(output), "output")
+    await sink.collect(sandbox, Artifact(source=str(tmp_path / "missing")), HOME)
+    await sink.collect(sandbox, Artifact(source=str(output)), HOME)
     shutil.rmtree(output)
     output.mkdir()
     (output / "stale.txt").write_text("stale")
-    await sink.restore(sandbox)
+    await sink.restore(sandbox, HOME)
     assert (output / "file.txt").read_bytes() == b"data\x00\xff"
     assert not (output / "link.txt").exists()
     assert (output / "file.txt").stat().st_mode & 0o777 == 0o640
@@ -146,9 +149,9 @@ async def test_copy_failure_skips_one_file_and_still_restores_other_files(tmp_pa
             return await super().exec(argv, **kwargs)
 
     sink = _Artifacts(tmp_path / "run")
-    await sink.collect(FailingSandbox(), str(output), "output")
+    await sink.collect(FailingSandbox(), Artifact(source=str(output)), HOME)
     shutil.rmtree(output)
-    await sink.restore(LocalSandbox())
+    await sink.restore(LocalSandbox(), HOME)
     assert not (output / "bad").exists()
     assert (output / "good").read_text() == "good"
     assert "injected read failure" in caplog.text
@@ -161,8 +164,8 @@ async def test_collection_none_never_inspects_guest(tmp_path):
             raise AssertionError("disabled collection touched the guest")
 
     sink = _Artifacts(tmp_path, enabled=False)
-    await sink.collect(NoCalls(), "/anything", "anything")
-    await sink.restore(NoCalls())
+    await sink.collect(NoCalls(), Artifact(source="/anything"), HOME)
+    await sink.restore(NoCalls(), HOME)
     assert not sink.root.exists()
 
 
@@ -204,7 +207,9 @@ def test_exclude_matches_as_tar_does_and_never_walks_what_it_leaves_out(tmp_path
 async def test_a_collected_exclude_reaches_the_sandbox_side(tmp_path):
     project = _project(tmp_path)
     sink = _Artifacts(tmp_path / "run")
-    await sink.collect(LocalSandbox(), str(project), "project", (".venv", "*.pyc"))
+    await sink.collect(
+        LocalSandbox(), Artifact(source=str(project), exclude=(".venv", "*.pyc")), HOME
+    )
     stored = {entry["stored_path"].split("/", 1)[1] for entry in sink.entries}
     assert "project/keep.txt" in stored
     assert not any(".venv" in path or path.endswith(".pyc") for path in stored)
@@ -220,10 +225,10 @@ async def test_a_truncated_artifact_is_never_handed_to_a_verifier(tmp_path, monk
     limited.write_text(source)
     monkeypatch.setattr("orbit.run.episode.artifact_files", SimpleNamespace(__file__=str(limited)))
     sink = _Artifacts(tmp_path / "run")
-    await sink.collect(LocalSandbox(), str(project), "project")
+    await sink.collect(LocalSandbox(), Artifact(source=str(project)), HOME)
     assert sink.truncated == [str(project)]
     with pytest.raises(TaskError, match="too large to copy whole"):
-        await sink.restore(LocalSandbox())
+        await sink.restore(LocalSandbox(), HOME)
 
 
 def test_artifacts_accept_file_directory_and_overlapping_glob_paths():
@@ -243,10 +248,10 @@ async def test_overlapping_globs_are_restored_once_even_when_parent_is_declared_
     (output / "game.sgf").write_text("game")
     sandbox = LocalSandbox()
     sink = _Artifacts(tmp_path / "run")
-    await sink.collect(sandbox, str(output / "*.sgf"), "*.sgf")
-    await sink.collect(sandbox, str(output), "output")
+    await sink.collect(sandbox, Artifact(source=str(output / "*.sgf")), HOME)
+    await sink.collect(sandbox, Artifact(source=str(output)), HOME)
     shutil.rmtree(output)
-    await sink.restore(sandbox)
+    await sink.restore(sandbox, HOME)
     assert (output / "game.sgf").read_text() == "game"
     assert len([entry for entry in sink.entries if entry["kind"] == "file"]) == 1
 
@@ -258,7 +263,7 @@ async def test_restore_failure_does_not_prevent_other_outputs(tmp_path, caplog):
     for name in ("bad", "good"):
         (output / name).write_text(name)
     sink = _Artifacts(tmp_path / "run")
-    await sink.collect(LocalSandbox(), str(output), "output")
+    await sink.collect(LocalSandbox(), Artifact(source=str(output)), HOME)
     shutil.rmtree(output)
 
     class FailingWrite(LocalSandbox):
@@ -267,7 +272,7 @@ async def test_restore_failure_does_not_prevent_other_outputs(tmp_path, caplog):
                 raise OSError("injected write failure")
             await super().upload_file(source, target, **kwargs)
 
-    await sink.restore(FailingWrite())
+    await sink.restore(FailingWrite(), HOME)
     assert (output / "good").read_text() == "good"
     assert not (output / "bad").exists()
     assert "injected write failure" in caplog.text
@@ -293,10 +298,13 @@ async def test_a_destination_names_where_the_host_keeps_the_copy_as_in_harbor(tm
     (tmp_path / "notes.txt").write_text("notes")
     sink = _Artifacts(tmp_path / "run")
     sandbox = LocalSandbox()
-    await sink.collect(sandbox, str(tmp_path / "report.json"), "report.json", (), "out/r.json")
-    await sink.collect(sandbox, str(project), "project", (".venv", "*.pyc"), "tree")
-    await sink.collect(sandbox, str(games / "*.sgf"), "*.sgf", (), "games")
-    await sink.collect(sandbox, str(tmp_path / "notes.txt"), "notes.txt")
+    for declared in (
+        Artifact(source=str(tmp_path / "report.json"), destination="out/r.json"),
+        Artifact(source=str(project), exclude=(".venv", "*.pyc"), destination="tree"),
+        Artifact(source=str(games / "*.sgf"), destination="games"),
+        Artifact(source=str(tmp_path / "notes.txt")),
+    ):
+        await sink.collect(sandbox, declared, HOME)
     stored = {entry["stored_path"]: entry["source"] for entry in sink.entries}
     assert stored["out/r.json"] == str(tmp_path / "report.json")
     assert stored["tree/keep.txt"] == str(project / "keep.txt")
@@ -305,3 +313,131 @@ async def test_a_destination_names_where_the_host_keeps_the_copy_as_in_harbor(tm
     # Without a destination, a declaration keeps its numbered directory, here the fourth.
     assert stored["0003/notes.txt"] == str(tmp_path / "notes.txt")
     assert (sink.root / "out/r.json").read_text() == "{}"
+
+
+@pytest.mark.asyncio
+async def test_a_relative_artifact_moves_to_the_verifiers_start_directory(tmp_path):
+    solver, verifier = tmp_path / "solver" / "project", tmp_path / "verifier" / "project"
+    (solver / "output" / "nested").mkdir(parents=True)
+    (solver / "output" / "nested" / "result.txt").write_text("relative")
+    (solver / "scores").mkdir()
+    (solver / "scores" / "a.json").write_text("{}")
+    (solver / "kept.txt").write_text("kept")
+    absolute = tmp_path / "srv" / "report.txt"
+    absolute.parent.mkdir()
+    absolute.write_text("absolute")
+    sandbox = LocalSandbox()
+    sink = _Artifacts(tmp_path / "run")
+    for declared in (
+        Artifact(source="output"),
+        Artifact(source="scores/*.json"),
+        Artifact(source="kept.txt", destination="kept"),
+        Artifact(source=str(absolute)),
+    ):
+        await sink.collect(sandbox, declared, str(solver))
+    recorded = {entry["source"]: entry["below_start"] for entry in sink.entries}
+    assert recorded[str(solver / "output" / "nested" / "result.txt")] == "output/nested/result.txt"
+    assert recorded[str(solver / "scores" / "a.json")] == "scores/a.json"
+    # A destination names only where the Host keeps the copy.
+    assert recorded[str(solver / "kept.txt")] == "kept.txt"
+    assert recorded[str(absolute)] is None
+    shutil.rmtree(tmp_path / "solver")
+    absolute.unlink()
+
+    await sink.restore(sandbox, str(verifier))
+
+    assert (verifier / "output" / "nested" / "result.txt").read_text() == "relative"
+    assert (verifier / "scores" / "a.json").read_text() == "{}"
+    assert (verifier / "kept.txt").read_text() == "kept"
+    assert absolute.read_text() == "absolute"
+    assert not (tmp_path / "solver").exists()
+    # A verifier with the solver's start directory receives each where the solver left it.
+    await sink.restore(sandbox, str(solver))
+    assert sorted(path for path in solver.rglob("*") if path.is_file()) == sorted(
+        Path(str(entry["source"]))
+        for entry in sink.entries
+        if entry["below_start"] is not None and entry["kind"] == "file"
+    )
+
+
+class WindowsGuest:
+    """A Windows Sandbox as the sink drives it: what ``inspect`` finds for each declaration,
+    the bytes each file reads as, and every path the sink prepares and writes."""
+
+    request = SimpleNamespace(os=OperatingSystem.WINDOWS)
+
+    def __init__(self, found: dict[str, list[dict]] | None = None) -> None:
+        self.found = found or {}
+        self.contents = {
+            entry["source"]: entry.pop("bytes")
+            for entries in self.found.values()
+            for entry in entries
+            if "bytes" in entry
+        }
+        self.prepared: list[str] = []
+        self.written: dict[str, bytes] = {}
+
+    async def exec(self, argv, *, identity=Identity.FRAMEWORK, output_sink=None, **kwargs):
+        assert argv[0] == guestd.PYTHON["windows"]
+        if argv[3] == "inspect":
+            listing = {"entries": self.found.get(argv[4], []), "skipped": [], "truncated": False}
+            return ExecResult(exit_code=0, stdout=json.dumps(listing))
+        if argv[3] == "read":
+            await output_sink("stdout", self.contents[argv[4]])
+            return ExecResult(exit_code=0)
+        self.prepared.append(argv[3])
+        return ExecResult(exit_code=0)
+
+    async def upload_file(self, source, target, *, identity=Identity.FRAMEWORK):
+        self.written[target] = Path(source).read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_a_relative_windows_artifact_moves_to_another_accounts_start_directory(tmp_path):
+    output = r"C:\Users\lane-a\Documents\output"
+    solver = WindowsGuest(
+        {
+            output: [
+                {"source": output, "kind": "directory", "mode": 0o777},
+                {
+                    "source": output + r"\model.3dm",
+                    "kind": "file",
+                    "mode": 0o666,
+                    "bytes": b"3dm",
+                },
+            ],
+            r"C:\Exports\summary.txt": [
+                {
+                    "source": r"C:\Exports\summary.txt",
+                    "kind": "file",
+                    "mode": 0o666,
+                    "bytes": b"summary",
+                }
+            ],
+        }
+    )
+    sink = _Artifacts(tmp_path / "run")
+    for declared in ("output", r"C:\Exports\summary.txt"):
+        await sink.collect(solver, Artifact(source=declared), r"C:\Users\lane-a\Documents")
+    assert [entry["below_start"] for entry in sink.entries] == [
+        "output",
+        "output/model.3dm",
+        None,
+    ]
+
+    verifier = WindowsGuest()
+    await sink.restore(verifier, r"C:\Users\lane-b\Documents")
+
+    assert verifier.prepared == [
+        r"C:\Exports\summary.txt",
+        r"C:\Users\lane-b\Documents\output",
+        r"C:\Users\lane-b\Documents\output\model.3dm",
+    ]
+    assert verifier.written == {
+        r"C:\Exports\summary.txt": b"summary",
+        r"C:\Users\lane-b\Documents\output\model.3dm": b"3dm",
+    }
+    # One with the solver's start directory, each path exactly as the solver's.
+    same = WindowsGuest()
+    await sink.restore(same, r"C:\Users\lane-a\Documents")
+    assert sorted(same.prepared) == sorted(str(entry["source"]) for entry in sink.entries)
