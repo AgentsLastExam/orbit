@@ -319,3 +319,79 @@ def test_the_variables_of_the_desktop_session_are_read_by_an_isolated_python(
     gui._session_environment(type("Account", (), {"pw_name": "user"})())
     ((python, isolated, code, *_),) = seen
     assert (python, isolated, code) == (gui.sys.executable, "-I", "-c")
+
+
+def test_an_account_finds_its_own_driver_below_its_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a machine whose desktops are several accounts', each agent's tools reach the Driver
+    of its own desktop, which listens in its home, and never a socket another left in /tmp."""
+    import socket as sockets
+
+    monkeypatch.setattr(gui.sys, "platform", "linux")
+    monkeypatch.setattr(gui.os, "geteuid", lambda: tmp_path.stat().st_uid)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("ORBIT_CUA_DRIVER_SOCKET", raising=False)
+    path = tmp_path / gui.ACCOUNT_SOCKET
+    path.parent.mkdir(parents=True)
+    assert gui._socket() == gui._LINUX_SOCKET
+    path.write_text("")  # not a socket: not the account's Driver
+    assert gui._socket() == gui._LINUX_SOCKET
+    path.unlink()
+    with sockets.socket(sockets.AF_UNIX) as server:
+        server.bind(str(path))
+        assert gui._socket() == str(path)
+        monkeypatch.setattr(gui.os, "geteuid", lambda: 0)  # root is told where by guestd
+        assert gui._socket() == gui._LINUX_SOCKET
+        monkeypatch.setenv("ORBIT_CUA_DRIVER_SOCKET", "/given.sock")
+        assert gui._socket() == "/given.sock"
+
+
+def test_guestd_starts_the_driver_at_the_socket_and_log_its_environment_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The socket and log a machine of several desktops names, both below the account's own
+    home: the account, not root, clears the one and opens the other."""
+    import pwd
+
+    socket = tmp_path / "run" / "cua-driver.sock"
+    socket.parent.mkdir()
+    socket.write_text("stale")
+    monkeypatch.setattr(gui.sys, "platform", "linux")
+    monkeypatch.setattr(gui, "_server", None)
+    monkeypatch.setenv("ORBIT_CUA_DRIVER_SOCKET", str(socket))
+    monkeypatch.setenv("ORBIT_CUA_DRIVER_LOG", str(tmp_path / "driver.log"))
+    monkeypatch.setattr(gui.shutil, "which", lambda name: "/usr/bin/cua-driver")
+    agent = pwd.struct_passwd(("lane", "x", 61184, 61184, "", str(tmp_path), "/bin/sh"))
+    monkeypatch.setattr(gui, "session", lambda: (agent, {"DISPLAY": ":90"}))
+    started: list[dict[str, object]] = []
+
+    class Server:
+        def __init__(self, command: list[str], **kwargs: object) -> None:
+            started.append({"command": command, **kwargs})
+
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr(gui.subprocess, "Popen", Server)
+    assert gui._start_server()
+    [server] = started
+    command = server["command"]
+    assert command[command.index("--socket") + 1] == str(socket)  # type: ignore[union-attr]
+    assert server["stdout"] == server["stderr"] == gui.subprocess.DEVNULL
+    assert callable(server["preexec_fn"])
+    assert socket.read_text() == "stale"  # left for the account's own start to clear
+
+
+def test_the_session_bus_named_in_the_environment_is_used_before_tmp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pwd
+
+    agent = pwd.struct_passwd(("lane", "x", 61184, 61184, "", "/home/lane", "/bin/sh"))
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: agent)
+    monkeypatch.setattr(gui, "_session_environment", lambda account: {"DISPLAY": ":90"})
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/home/lane/.orbit/run/bus")
+    _, env = gui.session()
+    assert env["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/home/lane/.orbit/run/bus"
+    assert env["DISPLAY"] == ":90" and env["HOME"] == "/home/lane"
