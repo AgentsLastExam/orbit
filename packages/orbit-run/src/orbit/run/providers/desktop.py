@@ -1,8 +1,9 @@
 """The desktop resolution a Run sets for every Sandbox, and the check that it holds.
 
-The resolution is not part of any image: each Provider applies the request's as the
-Sandbox starts, then asks the desktop what it got, so a desktop that ignored it fails
-the Sandbox rather than leaving an agent a screen its RunLock does not describe.
+The resolution is not part of any image: each Provider applies the request's as the Sandbox
+starts, or refuses one it cannot give, then asks the desktop what it got, so a desktop that
+ignored it fails the Sandbox rather than leaving an agent a screen its RunLock does not
+describe.
 """
 
 from __future__ import annotations
@@ -51,7 +52,8 @@ def drawn(png: bytes) -> bool:
     An X server answers captures as soon as it starts, with one colour over the whole
     screen, and a desktop session's window manager runs well before it has drawn the panel
     and the background; a capture of one colour is an empty screen. A PNG the check cannot
-    read counts as drawn, since only the Driver's own captures are checked.
+    read counts as drawn, since only Orbit's own captures, Cua Driver's or a Mac Lane's
+    screen relay's, are checked.
     """
     if png[:8] != b"\x89PNG\r\n\x1a\n":
         return False

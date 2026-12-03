@@ -1,29 +1,36 @@
 """A Station's machine state, before and after a Run, for the claim that the default
 retention leaves the machine as it was.
 
-``SNAPSHOT`` runs as root there and prints sections (``### name``) of everything a Run could
-leave: accounts, units, cgroups, processes, files in shared and state directories, IPC,
-mounts, ``/etc`` by content. Values that change on their own are left out or named for what
-they are (login session numbers, the observer's own login and its user manager), so that two
-snapshots differ only where the machine's state differs.
-
+``SNAPSHOT`` (Linux) and ``SNAPSHOT_MACOS`` run as root there and print sections (``### name``)
+of everything a Run could leave: accounts, units, cgroups, processes, files in shared and state
+directories, IPC, mounts, ``/etc`` by content; on a Mac, the directory's accounts and groups,
+launchd's records, loginwindow's, the privacy database, login records. Values that change on
+their own are left out or named for what they are (login session numbers, the observer's own
+login and its user manager, the console user's own processes and files), so that two snapshots
+differ only where the machine's state differs. On a Mac what only a reboot clears is left out
+too: launchd's labels of each login, the skeletons of removed accounts'
+``/private/var/folders``, which SIP keeps, the system's diagnostic reports and the console user
+key, which names the last login.
 
 ``WINDOWS_SNAPSHOT`` does the same on Windows for what a Run or its Lanes could leave there:
 accounts, groups, profiles, services and their start types, scheduled tasks, firewall rules,
 user rights, the files accounts own where every account writes, Remote Desktop's per-session
 devices and keys, LogonUI's last account, and every registry key or value that names one of
 the machine's accounts by SID. What Windows changes on its own, timestamps, event logs and
-app caches, it leaves out."""
+app caches, it leaves out.
+"""
 
 from __future__ import annotations
 
 import difflib
 import shlex
 
+from orbit.core.taskspec import OperatingSystem
 from orbit.run.providers.station.machine import Machine
 
 __all__ = [
     "SNAPSHOT",
+    "SNAPSHOT_MACOS",
     "WINDOWS_SNAPSHOT",
     "WINDOWS_WALKER",
     "differences",
@@ -161,6 +168,84 @@ find /etc -xdev -type f -print0 2>/dev/null | sort -z | xargs -0 sha256sum 2>/de
     | awk '{print substr($1,1,16), $2}'
 sec etc-links; find /etc -xdev -type l -printf '%p -> %l\n' | sort
 """
+
+
+SNAPSHOT_MACOS = r"""
+export LC_ALL=C PATH=/usr/bin:/bin:/usr/sbin:/sbin
+sec() { printf '\n### %s\n' "$1"; }
+# An owner that no account has any more is printed as a number.
+owned() { stat -f '%Su %Sg %Sp %N' "$@" 2>/dev/null; }
+sec users; dscl . -list /Users UniqueID | sort
+for u in $(dscl . -list /Users UniqueID | awk '$2 >= 500 {print $1}'); do
+    echo "$u: $(dscl . -read "/Users/$u" PrimaryGroupID NFSHomeDirectory UserShell GeneratedUID \
+        2>/dev/null | tr '\n' ' ')"
+done
+sec groups; dscl . -list /Groups PrimaryGroupID | sort
+sec group-membership
+for g in $(dscl . -list /Groups); do
+    m=$(dscl . -read "/Groups/$g" GroupMembership GroupMembers NestedGroups 2>/dev/null \
+        | tr '\n' ' ')
+    [ -n "$m" ] && echo "$g: $m"
+done
+sec dslocal; (cd /private/var/db/dslocal/nodes/Default && ls users groups)
+sec homes; owned /Users/*
+sec users-shared
+find /Users/Shared -xdev -maxdepth 3 -exec stat -f '%Su %Sp %N' {} + 2>/dev/null | sort
+sec launchd-disabled-system; launchctl print-disabled system
+sec launchd-db; ls -la /private/var/db/com.apple.xpc.launchd | awk 'NR > 1 {print $1, $3, $NF}'
+sec launchd-overrides
+for f in /private/var/db/com.apple.xpc.launchd/disabled.*.plist \
+         /private/var/db/com.apple.xpc.launchd/loginitems.*.plist; do
+    [ -f "$f" ] && { echo "$f"; plutil -p "$f"; }
+done
+sec launch-agents-daemons
+for d in /Library/LaunchAgents /Library/LaunchDaemons; do
+    (cd "$d" && for f in *; do [ -e "$f" ] && echo "$d/$f $(shasum < "$f" | cut -c1-16)"; done)
+done
+sec launchd-labels
+# Each login leaves a label of loginwindow's and the security agent's, which only a reboot
+# clears, and each SSH login one of sshd's.
+launchctl list | awk 'NR > 1 {print $3}' | grep -v -E \
+    '^com\.(apple\.(loginwindow|security\.(agent\.login|authhost))|openssh\.sshd)\.' | sort -u
+sec login-sessions; ps -axo user=,comm= | awk '$2 ~ /loginwindow$/ {print $1}' | sort
+sec tcc
+sqlite3 -readonly "/Library/Application Support/com.apple.TCC/TCC.db" \
+    "select service, client, client_type, auth_value, auth_reason from access order by 1, 2"
+sec tmp
+find /private/tmp /private/var/tmp -xdev -mindepth 1 -maxdepth 2 -exec stat -f '%Su %Sp %N' {} + \
+    2>/dev/null | awk '$1 == "root" || $1 ~ /^[0-9]+$/' | sort -k3
+sec library-caches
+find /Library/Caches -xdev -mindepth 1 -maxdepth 1 -exec stat -f '%Su %N' {} + | sort -k2
+sec listening
+lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 && ($3 == "root" || $3 ~ /^[0-9]+$/) \
+    {print $1, $3, $9}' | sort -u
+sec loopback; ifconfig lo0 | awk '/inet / {print $2}' | sort
+sec opt-usr-local; ls -la /opt /usr/local /usr/local/libexec 2>&1 | awk '{print $1, $3, $NF}'
+sec sudoers; ls -la /private/etc/sudoers.d | awk '{print $1, $3, $NF}'; shasum /private/etc/sudoers
+sec loginwindow; defaults read /Library/Preferences/com.apple.loginwindow 2>&1
+sec console; stat -f '/dev/console %Su' /dev/console
+sec mini-setup; ls -la /private/tmp/.AppleMiniSetupDidRun 2>&1 | awk '{print $1, $3, $NF}'
+sec cron; ls -la /usr/lib/cron/tabs /usr/lib/cron/jobs 2>&1 | awk '{print $1, $3, $NF}'
+sec background-items; sfltool dumpbtm 2>/dev/null | grep -E '^ *Records for UID' | sort -u
+sec utmpx; who | awk '{print $1, $2}'
+sec processes-of-removed-accounts; ps -axo user= | awk '$1 ~ /^[0-9]+$/' | sort | uniq -c
+sec files-of-removed-accounts
+# The skeletons of removed accounts' /private/var/folders, which SIP keeps, are left out.
+find /System/Volumes/Data -xdev \( -nouser -o -nogroup \) -prune -print 2>/dev/null \
+    | grep -v '^/System/Volumes/Data/private/var/folders/' | sort
+"""
+
+
+async def snapshot(
+    machine: Machine, system: OperatingSystem = OperatingSystem.LINUX
+) -> dict[str, list[str]]:
+    """The machine's state, by section, as its administrator sees it."""
+    script = SNAPSHOT_MACOS if system is OperatingSystem.MACOS else SNAPSHOT
+    code, stdout, stderr = await machine.run(
+        f"bash -c {shlex.quote(script)}", root=True, timeout_sec=900
+    )
+    assert code == 0, stderr[-2000:]
+    return _sections(stdout)
 
 
 #: Walking the registry and the files' owners in PowerShell takes many minutes; C# seconds.
@@ -329,15 +414,6 @@ async def windows_snapshot(machine: Machine) -> dict[str, list[str]]:
         machine, WINDOWS_SNAPSHOT, timeout_sec=1200
     )
     assert code == 0, (stderr or stdout)[-2000:]
-    return _sections(stdout)
-
-
-async def snapshot(machine: Machine) -> dict[str, list[str]]:
-    """The machine's state, by section, as its administrator sees it."""
-    code, stdout, stderr = await machine.run(
-        f"bash -c {shlex.quote(SNAPSHOT)}", root=True, timeout_sec=600
-    )
-    assert code == 0, stderr[-2000:]
     return _sections(stdout)
 
 

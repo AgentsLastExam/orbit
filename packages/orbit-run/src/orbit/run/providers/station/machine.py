@@ -23,17 +23,29 @@ from typing import Any, ClassVar
 
 from orbit.core.capability import Arch
 from orbit.core.config import StationProviderConfig
-from orbit.core.errors import ProviderStartError
+from orbit.core.errors import GuestUnreachableError, MemoryExhaustedError, ProviderStartError
 from orbit.core.sandbox import DesktopResolution, SandboxRequest
 from orbit.core.taskspec import OperatingSystem
 from orbit.run.process import end
 from orbit.run.providers.memory import GuestEvents
 from orbit.run.providers.tunnel import GatewayTunnel
-from orbit.run.transport import GuestClient
+from orbit.run.transport import GuestClient, StdioTransport
 
-__all__ = ["BUSY", "Backend", "Facts", "Lane", "Machine", "Opened"]
+__all__ = [
+    "BUSY",
+    "Backend",
+    "Channel",
+    "Facts",
+    "Lane",
+    "LaneMemory",
+    "LaneSession",
+    "Machine",
+    "Opened",
+]
 
 _NO_ANSWER = object()
+#: How long a lost guestd session waits for the memory watcher's session to end too.
+_SETTLE_SEC = 10.0
 
 #: What ``stationctl create`` exits with while the machine has no room for one more Lane.
 BUSY = 75
@@ -225,7 +237,9 @@ class Lane:
     uid: int
     home: str
     display: int
+    """Its X display, on Linux."""
     slice: str
+    """Its cgroup slice, on Linux."""
     address: str
     """Its own loopback address, where its Gateway is."""
     kept: bool
@@ -242,8 +256,8 @@ class Lane:
                 user=str(record["user"]),
                 uid=int(record["uid"]),
                 home=str(record["home"]),
-                display=int(record["display"]),
-                slice=str(record["slice"]),
+                display=int(record.get("display", 0)),
+                slice=str(record.get("slice", "")),
                 address=str(record["address"]),
                 kept=bool(record.get("kept")),
                 sid=str(record.get("sid") or ""),
@@ -299,6 +313,8 @@ class Backend(ABC):
     sudo: ClassVar[bool] = True
     """Whether its administrator runs root's commands through ``sudo``; an administrator of
     a system without it runs them as it is."""
+    resolution: ClassVar[DesktopResolution | None] = None
+    """The one desktop resolution its Lanes have, where the system gives them no other."""
     own_paths: ClassVar[bool] = False
     """Whether each Lane has the paths the engine names on every Sandbox of the system as its
     own, as a mount namespace gives them. Without, a Lane has a stage root of its own
@@ -395,3 +411,71 @@ class Backend(ABC):
         """Connect to a Lane: guestd as its framework, the Gateway at the Lane's own address,
         and, with ``start_desktop``, the Lane's desktop opened at the request's resolution
         and drawn; without it, the desktop it already shows."""
+
+
+class Channel:
+    """SSH sessions into the machine, for the Gateway's tunnel."""
+
+    def __init__(self, machine: Machine) -> None:
+        self._machine = machine
+
+    async def argv(self, remote_command: str) -> list[str]:
+        return self._machine.argv(f"cd / && exec {remote_command}")
+
+
+class LaneMemory:
+    """What a Lane's memory watcher counted, which guestd's sessions consult when their
+    stream ends unasked: a process that ended for the Lane's memory may have been guestd."""
+
+    def __init__(self, memory_mb: int) -> None:
+        self.memory_mb = memory_mb
+        self.watcher: GuestEvents | None = None
+
+    async def close(self) -> None:
+        if self.watcher is not None:
+            await self.watcher.close()
+
+
+class LaneSession(StdioTransport):
+    """guestd over SSH as root: given the sudo password first, where the Run gives one, and
+    whose stream ending unasked, once guestd has answered, says whether the Lane's memory
+    ended a process first."""
+
+    def __init__(self, argv: list[str], memory: LaneMemory, preamble: bytes = b"") -> None:
+        super().__init__(argv)
+        self._memory = memory
+        self._preamble = preamble
+        self._answered = False
+        self._closing = False
+        self._explained: GuestUnreachableError | None = None
+
+    async def start(self) -> None:
+        await super().start()
+        if self._preamble:
+            await self.send(self._preamble)
+
+    async def recv(self) -> str:
+        line = await super().recv()
+        self._answered = True
+        return line
+
+    async def close(self) -> None:
+        self._closing = True
+        await super().close()
+
+    async def explain(self, error: GuestUnreachableError) -> GuestUnreachableError:
+        watcher = self._memory.watcher
+        if self._closing or not self._answered or watcher is None:
+            return error
+        if self._explained is not None:
+            return self._explained
+        await watcher.settled(_SETTLE_SEC)
+        explained = error
+        if (evidence := watcher.oom_killed()) is not None:
+            explained = MemoryExhaustedError(
+                f"the Lane was lost after its memory ended a process (its Task declares "
+                f"{self._memory.memory_mb} MiB): {evidence} ({error})"
+            )
+            explained.__cause__ = error
+        self._explained = explained
+        return explained

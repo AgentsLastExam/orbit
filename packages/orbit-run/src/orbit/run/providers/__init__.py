@@ -378,7 +378,9 @@ class ProviderRegistry:
 
             if settings.station is None:
                 raise ConfigError("the station Provider needs sandbox.station, its machine")
-            return StationProvider(settings.station)
+            return StationProvider(
+                settings.station, desktop_resolution=self.settings.desktop_resolution
+            )
         if provider_id in CLUSTERS:
             return leaf(provider_id, cluster=getattr(settings, provider_id))
         return leaf(provider_id, docker=settings.docker, podman=settings.podman, gce=settings.gce)

@@ -22,12 +22,7 @@ import uuid
 from pathlib import Path
 
 from orbit.core.capability import Arch
-from orbit.core.errors import (
-    GuestUnreachableError,
-    MemoryExhaustedError,
-    ProviderCapabilityError,
-    ProviderStartError,
-)
+from orbit.core.errors import GuestUnreachableError, ProviderCapabilityError, ProviderStartError
 from orbit.core.sandbox import SANDBOX_GATEWAY_PORT, SandboxRequest
 from orbit.core.taskspec import OperatingSystem
 from orbit.run.framework import station_framework
@@ -35,9 +30,18 @@ from orbit.run.guestd.gui import ACCOUNT_SOCKET, DRIVER_ENVIRONMENT
 from orbit.run.providers.desktop import await_drawn, require_resolution
 from orbit.run.providers.memory import WATCHER, GuestEvents
 from orbit.run.providers.station import stationctl
-from orbit.run.providers.station.machine import Backend, Facts, Lane, Machine, Opened
+from orbit.run.providers.station.machine import (
+    Backend,
+    Channel,
+    Facts,
+    Lane,
+    LaneMemory,
+    LaneSession,
+    Machine,
+    Opened,
+)
 from orbit.run.providers.tunnel import GatewayTunnel
-from orbit.run.transport import GuestClient, StdioTransport
+from orbit.run.transport import GuestClient
 
 __all__ = ["LinuxBackend"]
 
@@ -158,8 +162,6 @@ else:
     start(["sh", "-c", "exec " + command], "session")
 print(command)
 """
-#: How long a lost guestd session waits for the memory watcher's session to end too.
-_SETTLE_SEC = 10.0
 
 
 class LinuxBackend(Backend):
@@ -285,7 +287,7 @@ class LinuxBackend(Backend):
             "env", "-i", *(f"{name}={value}" for name, value in environment.items()),
             PYTHON, "-I", f"{ROOT}/guestd/main.py", "--stdio",
         ]  # fmt: skip
-        memory = _Memory(request.resources.memory_mb)
+        memory = LaneMemory(request.resources.memory_mb)
         opened: list[GuestClient] = []
         tunnel: GatewayTunnel | None = None
         try:
@@ -335,7 +337,7 @@ class LinuxBackend(Backend):
                     return machine.as_root(self.in_lane(lane, "tunnel", [*relay, *listening]))
 
                 tunnel = GatewayTunnel(
-                    _Channel(machine),
+                    Channel(machine),
                     listeners=[(SANDBOX_GATEWAY_PORT, 0)],
                     targets=targets,
                     relay=command,
@@ -364,10 +366,10 @@ class LinuxBackend(Backend):
         )
 
     async def _connect(
-        self, machine: Machine, lane: Lane, guestd: list[str], memory: _Memory, tag: str
+        self, machine: Machine, lane: Lane, guestd: list[str], memory: LaneMemory, tag: str
     ) -> GuestClient:
         command = machine.as_root(self.in_lane(lane, tag, guestd))
-        transport = _Session(
+        transport = LaneSession(
             machine.argv(f"cd / && exec {command}"), memory, machine.password_line()
         )
         await transport.start()
@@ -388,72 +390,3 @@ class LinuxBackend(Backend):
                 f"guestd in Lane {lane.id} serves {served}, not {lane.user} ({lane.uid}) as root"
             )
         return client
-
-
-class _Channel:
-    """SSH sessions into the machine, for the Gateway's tunnel."""
-
-    def __init__(self, machine: Machine) -> None:
-        self._machine = machine
-
-    async def argv(self, remote_command: str) -> list[str]:
-        return self._machine.argv(f"cd / && exec {remote_command}")
-
-
-class _Memory:
-    """The OOM kills in the Lane's slice as its cgroup counts them, which guestd's sessions
-    consult when their stream ends unasked: guestd runs in the slice, so its memory's limit
-    can end guestd too."""
-
-    def __init__(self, memory_mb: int) -> None:
-        self.memory_mb = memory_mb
-        self.watcher: GuestEvents | None = None
-
-    async def close(self) -> None:
-        if self.watcher is not None:
-            await self.watcher.close()
-
-
-class _Session(StdioTransport):
-    """guestd over SSH as root: given the sudo password first, where the Run gives one, and
-    whose stream ending unasked, once guestd has answered, says whether an OOM kill in the
-    Lane came first."""
-
-    def __init__(self, argv: list[str], memory: _Memory, preamble: bytes = b"") -> None:
-        super().__init__(argv)
-        self._memory = memory
-        self._preamble = preamble
-        self._answered = False
-        self._closing = False
-        self._explained: GuestUnreachableError | None = None
-
-    async def start(self) -> None:
-        await super().start()
-        if self._preamble:
-            await self.send(self._preamble)
-
-    async def recv(self) -> str:
-        line = await super().recv()
-        self._answered = True
-        return line
-
-    async def close(self) -> None:
-        self._closing = True
-        await super().close()
-
-    async def explain(self, error: GuestUnreachableError) -> GuestUnreachableError:
-        watcher = self._memory.watcher
-        if self._closing or not self._answered or watcher is None:
-            return error
-        if self._explained is not None:
-            return self._explained
-        await watcher.settled(_SETTLE_SEC)
-        explained = error
-        if (evidence := watcher.oom_killed()) is not None:
-            explained = MemoryExhaustedError(
-                f"the Lane was lost after an OOM kill in it (its Task declares "
-                f"{self._memory.memory_mb} MiB): {evidence} ({error})"
-            )
-            explained.__cause__ = error
-        self._explained = explained
-        return explained

@@ -1,6 +1,7 @@
 """The station Provider on the Host: configuration, what it serves and refuses, SSH access as
-the administrator, admission, handles, and the Linux and Windows backends' commands. A real
-machine runs the conformance suite: ``tests/conformance/test_provider_station.py`` on Linux,
+the administrator, admission, handles, and the Linux and Windows backends' commands; the
+macOS backend's are in ``test_station_macos.py``. A real machine runs the conformance suite:
+``tests/conformance/test_provider_station.py`` on Linux and macOS,
 ``test_provider_station_windows.py`` on Windows."""
 
 from __future__ import annotations
@@ -36,8 +37,15 @@ from orbit.run.guestd import gui
 from orbit.run.providers import ProviderRegistry, provider_named
 from orbit.run.providers.memory import GuestEvents
 from orbit.run.providers.station import StationProvider, stationctl
-from orbit.run.providers.station.linux import ROOT, LinuxBackend, _Memory, _Session
-from orbit.run.providers.station.machine import BUSY, Facts, Lane, Machine
+from orbit.run.providers.station.linux import ROOT, LinuxBackend
+from orbit.run.providers.station.machine import (
+    BUSY,
+    Facts,
+    Lane,
+    LaneMemory,
+    LaneSession,
+    Machine,
+)
 from orbit.run.providers.station.provider import StationSandbox
 from orbit.run.providers.station.windows import WindowsBackend
 from orbit.run.providers.tunnel import GatewayTunnel
@@ -167,7 +175,7 @@ async def test_every_root_session_reads_sudos_password_first(tmp_path: Path) -> 
     assert machine.password_line() == b"hunter2\n"
     received = tmp_path / "received"
     echo = ["sh", "-c", f"cat > {received}"]
-    session = _Session(echo, _Memory(1024), machine.password_line())
+    session = LaneSession(echo, LaneMemory(1024), machine.password_line())
     await session.start()
     await session.send(b'{"id": 1}\n')
     await session.close()

@@ -31,7 +31,9 @@ of the Task's own build or the image it names (the framework layer, listed in
   run it, so the agent's desktop tool and Harness helpers need no Python of the image's; the
   agent's PATH never includes it;
 - Cua Driver at a pinned version, the one desktop capture and input implementation, with
-  usage reports off, since the Task never asked for one to report on it;
+  usage reports off, since the Task never asked for one to report on it, except where
+  Sandboxes share a machine whose input Cua Driver cannot keep to one of them
+  ([Station](../../packages/orbit-run/src/orbit/run/providers/README.md#station));
 - sudo, installed with the image's package manager when the image lacks it, so any
   sandbox can be granted elevation; an image with neither serves only a Task that asks for
   none, and the grant itself is never part of the image ([Permissions](#permissions));

@@ -6,7 +6,7 @@ was.
 
 It runs against the machine ``ORBIT_TEST_STATION_HOST`` names, as the elevated administrator
 ``ORBIT_TEST_STATION_USER`` with the key ``ORBIT_TEST_STATION_KEY``, and is selected with
-``-m needs_station``; on a Linux machine, ``test_provider_station.py`` runs instead. Use a
+``-m needs_station``; on Linux or macOS, ``test_provider_station.py`` runs instead. Use a
 disposable Windows Server prepared as ``docs/guides/station.md`` says, with the Remote Desktop
 Session Host role, as three Lanes open at once, and no Orbit framework on it: the suite
 compares the machine before its first Lane and after the framework is gone. Docker on the Host
@@ -47,6 +47,8 @@ PROVIDER = StationProvider(
         user=os.environ.get("ORBIT_TEST_STATION_USER", "Administrator"),
         identity_file=os.environ.get("ORBIT_TEST_STATION_KEY") or None,
         port=int(os.environ.get("ORBIT_TEST_STATION_PORT", "22")),
+        # Another system's administrator may need it to answer the probe this suite skips by.
+        sudo_password_file=os.environ.get("ORBIT_TEST_STATION_SUDO_PASSWORD_FILE") or None,
         lanes=3,
         lane_wait_sec=600,
     )

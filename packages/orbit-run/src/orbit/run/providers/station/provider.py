@@ -13,9 +13,10 @@ with the default retention leaves the machine as it was before the Run:
   holds a token there while it runs (``stationctl.py``). The framework goes, and the record
   is put back, when no Lane of any Run is left, kept ones included.
 * **Lane.** Each Sandbox gets a fresh account, never reused, with its own desktop session,
-  guestd and Cua Driver, admitted only while the open Lanes plus this one, each its Task's
-  CPUs and memory with the system's per-Lane overhead, fit the machine, the sessions its
-  system allows and ``sandbox.station.lanes``; otherwise it waits up to ``lane_wait_sec``.
+  guestd and, but on macOS, where a screen relay drives its desktop, Cua Driver, admitted
+  only while the open Lanes plus this one, each its Task's CPUs and memory with the system's
+  per-Lane overhead, fit the machine, the sessions its system allows and
+  ``sandbox.station.lanes``; otherwise it waits up to ``lane_wait_sec``.
 * **Retention.** ``destroy`` tears the Lane down completely; ``keep`` leaves its account,
   session and workspace under a handle that ``orbit sandbox destroy`` tears down later.
 * **Refused.** A network other than ``open`` (Lanes share the machine's network), snapshots,
@@ -23,6 +24,7 @@ with the default retention leaves the machine as it was before the Run:
   machine has, and more storage than it has free: Lanes share its disk, which nothing holds a
   Lane to. Where Lanes cannot each have the paths the engine names on every Sandbox, a Task
   that shows its agent the stage that validates is refused too: every Lane would share it.
+  A Mac's Lanes have one desktop size, so a Run of another fails at preflight.
 """
 
 from __future__ import annotations
@@ -48,6 +50,7 @@ from orbit.core.ids import content_hash
 from orbit.core.sandbox import (
     SANDBOX_GATEWAY_PORT,
     SANDBOX_PIDS_LIMIT,
+    DesktopResolution,
     ImageKind,
     ImageRef,
     PreparedTaskImage,
@@ -65,6 +68,7 @@ from orbit.core.taskspec import NetworkMode, OperatingSystem
 from orbit.run.process import end
 from orbit.run.providers.station.linux import LinuxBackend
 from orbit.run.providers.station.machine import BUSY, Backend, Facts, Lane, Machine, Opened
+from orbit.run.providers.station.macos import MacosBackend
 from orbit.run.providers.station.windows import WindowsBackend
 from orbit.run.providers.tunnel import TunneledSandbox, tunnel_plan
 
@@ -74,6 +78,7 @@ HANDLE_PREFIX = "station:"
 #: Each operating system's backend.
 BACKENDS: dict[OperatingSystem, type[Backend]] = {
     OperatingSystem.LINUX: LinuxBackend,
+    OperatingSystem.MACOS: MacosBackend,
     OperatingSystem.WINDOWS: WindowsBackend,
 }
 #: How long a Sandbox waiting for room on the machine waits before it asks again.
@@ -173,8 +178,15 @@ class StationProvider(Provider):
 
     name = "station"
 
-    def __init__(self, config: StationProviderConfig | None) -> None:
+    def __init__(
+        self,
+        config: StationProviderConfig | None,
+        *,
+        desktop_resolution: DesktopResolution | None = None,
+    ) -> None:
         self.config = config
+        #: The Run's desktop resolution, which preflight checks against the machine's.
+        self._desktop_resolution = desktop_resolution
         self._machine = Machine.of(config) if config is not None else None
         #: This Run's token on the machine, which it holds there while it runs.
         self._token = uuid.uuid4().hex
@@ -219,13 +231,7 @@ class StationProvider(Provider):
                     f"cannot reach {self.machine.destination} over SSH as its administrator: "
                     f"{(stderr or stdout).strip()[-500:] or f'exit {code}'}"
                 )
-            backend = BACKENDS.get(system)
-            if backend is None:
-                raise ProviderCapabilityError(
-                    f"{self.machine.destination} runs {system}, for which the station Provider "
-                    "has no backend yet"
-                )
-            self._backend = backend()
+            self._backend = BACKENDS[system]()
             self._facts = await self._backend.probe(self.machine)
         return self._facts
 
@@ -348,10 +354,22 @@ class StationProvider(Provider):
         return tuple(problems)
 
     async def preflight(self, needs: Sequence[SandboxNeeds] = ()) -> SandboxCheck | None:
-        """The machine answers as its administrator, has what Lanes need, and runs this
-        engine's framework, installed now if it does not."""
+        """The machine answers as its administrator, has what Lanes need, can show the Run's
+        desktop resolution, and runs this engine's framework, installed now if it does not."""
+        await self.facts()
+        if self._desktop_resolution is not None:
+            self._refuse_resolution(self._desktop_resolution)
         await self._join()
         return None
+
+    def _refuse_resolution(self, requested: DesktopResolution) -> None:
+        fixed = self.backend.resolution
+        if fixed is not None and requested != fixed:
+            raise ProviderCapabilityError(
+                f"{self.machine.destination}'s Lanes have desktops of {fixed} alone, the one size "
+                f"its system gives them, not the Run's {requested}: set "
+                f'desktop_resolution = "{fixed}" for a Run on this Station'
+            )
 
     async def prepare_image(self, image: ImageRef | PreparedTaskImage) -> PreparedTaskImage:
         """The machine as it is, whatever image the Task names, which it does not use."""
@@ -377,6 +395,8 @@ class StationProvider(Provider):
 
     async def create(self, request: SandboxRequest) -> Sandbox:
         await self.accepts(request)
+        await self.facts()
+        self._refuse_resolution(request.desktop_resolution)
         await self._join()
         lane = await self._admit(request)
         try:

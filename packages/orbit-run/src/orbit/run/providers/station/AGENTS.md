@@ -2,9 +2,9 @@
 
 How this Provider works is in the Providers [README](../README.md#station). This file
 records what a Station, a machine the user keeps, forced on it, as measured on Ubuntu 24.04
-with XFCE ([Linux](#linux)) and on Windows Server 2022 with the Remote Desktop Session Host
-role ([Windows](#windows)). Every teardown step exists because a residue was measured
-without it; keep them all.
+with XFCE ([Linux](#linux)), on Windows Server 2022 with the Remote Desktop Session Host
+role ([Windows](#windows)) and on macOS 27 on Apple silicon ([macOS](#macos)). Every
+teardown step exists because a residue was measured without it; keep them all.
 
 ## Every Station
 
@@ -256,3 +256,129 @@ PowerShell command line hides what runs.
 Windows' own `tar.exe` unpacks in the administrator's home, and PowerShell runs a script
 with `-File`, which deletes itself as it starts. Every `stationctl` command line is checked
 to hold nothing `cmd.exe`, the SSH server's shell, would read.
+
+## macOS
+
+### A Lane is a login session of its own, which Screen Sharing opens
+
+**Problem.** A Lane needs a desktop of its own beside the console's, without taking the
+console's display, keyboard or mouse from its owner.
+
+**Background.** Screen Sharing (RFB 3.889) lets a client signed in as an account other than
+the console's select a separate session of that account, with its own virtual display,
+clipboard and focus. Measured: the session stays drawn and driven with no client connected;
+the first connection after `screensharingd` starts shows only black until it reconnects; a
+first login took 58 to 79 s, and several at once loaded a 16 GB Mac past a load of 250.
+
+**Decision.** `guestd/screen.py`, as root on the Mac, signs the Lane in at `127.0.0.1:5900`,
+reconnecting while it shows black, one sign-in at a time (a lock in the framework's state).
+Setup Assistant shows at every first login whatever its preferences say, and ending it ends
+the login, so `screen.py` clicks through it at fixed offsets from the screen's centre once
+its page has settled, in up to three rounds, and saves the last screen where it fails.
+
+### The desktop goes through Screen Sharing, not Cua Driver
+
+**Problem.** In a Lane, Cua Driver's input either reaches the console or is refused.
+
+**Background.** Cua Driver 0.38.0, measured and read in its source: desktop-scope input and
+`delivery_mode: foreground` clicks and keys post to the global HID tap, which from a session
+off the console reaches the console's; its window-targeted background routes refuse, since
+accessibility sees no windows in a Screen Sharing session (`ax_window_unresolved`); and it
+needs Accessibility and Screen Recording, which SIP leaves to System Settings alone. Screen
+Sharing's own input, from a connection that selected the Lane's session, reaches that
+session alone and needs no grant: clicks, keys with Command, and typing of characters of
+Unicode's Basic Multilingual Plane as keysyms.
+
+**Decision.** The Lane's screen relay (`screen.py`) keeps one connection and serves root and
+the Lane's processes over a socket in the Lane's directory, linked from
+`~/.orbit/run/screen.sock`; each end checks the other's peer credentials. `gui.py` routes
+every capture, key and click there, so guestd and the agent's `cua-desktop` tools use it
+alike. The Lane's random password stays in its directory for root alone, so nothing but the
+relay, which selects the Lane's own session, can sign in as the Lane. Characters beyond the
+Basic Multilingual Plane, such as emoji, are not typed.
+
+### guestd runs in the Lane's login session
+
+**Problem.** guestd started over SSH with plain sudo ran the agent's `open -a TextEdit` in
+the administrator's launchd domain, and the app came up in the console's session.
+
+**Decision.** guestd runs as root through `launchctl asuser <uid>`, so every program it
+starts belongs to the Lane's session.
+
+### One display size
+
+**Background.** Screen Sharing gives a session of its own a 1920x1080 display at a scale of
+1; CoreGraphics lists no other mode, and the server closes a connection that sends
+`SetDesktopSize`.
+
+**Decision.** Preflight and `create` refuse a Run of another resolution before any Lane is
+made, saying what to set.
+
+### The engine's paths are the machine's
+
+**Problem.** As on Windows, a Mac has no mount namespace to give each Lane the paths the
+episode writes on every macOS Sandbox, and Tasks write their result to the verifier
+directory `/opt/orbit/logs/verifier`.
+
+**Decision.** As on Windows: each Lane stages in a root of its own below the framework's
+directory, which only root enters; verifications take turns in the machine's one verifier
+directory, whose parents the install makes where absent; and a Task that shows its agent the
+stage that validates is refused.
+
+### The framework's Python is the only one the framework runs
+
+**Problem.** The engine names the framework's Python at `/opt/orbit-python` and takes
+`python3` from `PATH` for verification; on a Mac without the Command Line Tools
+`/usr/bin/python3` is a stub that offers to install them.
+
+**Decision.** `/opt/orbit-python` links to the framework's Python where nothing is there.
+Each Lane has an APFS clone of it (`cp -c`, no data copied) first on the framework's `PATH`
+and on no agent's, so verification adds its library to the Lane's own Python, which no other
+Lane sees.
+
+### Memory and CPUs
+
+**Problem.** macOS limits no account's memory or CPUs, and a Lane's session took 2.5 to
+3.6 GB of physical footprint idle.
+
+**Decision.** Admission counts 3.5 GiB per Lane beside its Task's memory. A watch as root
+reads the physical footprint of the Lane's processes every second and, past the Task's
+memory and that overhead, ends the largest, preferring one begun since the Lane opened and
+never its login window; a guestd lost then is reported as lost to memory. It counts every
+process of the Lane's uid, whatever started it: a cron job, or an SSH login of its own key
+where Remote Login admits every user. CPUs are not limited.
+
+### The Gateway's address is an alias of `lo0`
+
+**Decision.** macOS routes a Lane's own loopback address only as an alias of `lo0`, made
+with the Lane and removed with it.
+
+### Teardown and the Run's end
+
+**Problem.** Each of these outlived a deleted account in a measurement: its processes and
+its background domain, group memberships, private group, launchd's `disabled.<uid>.plist`,
+loginwindow's recent-user and first-login entries, last-user name and session count,
+`/dev/console` owned by the deleted uid, an open `console` login record,
+`/private/tmp/.AppleMiniSetupDidRun`, `at`'s job counter and lock, and about 900 files
+across the Data volume (`/private/var/folders`, `/private/var/db/mds`, Spotlight's and
+analytics' stores, launchd's sockets, Trial assets). `distnoted` and `mds` bring the
+background domain and launchd's file back a minute or two after the account goes.
+
+**Decision.** `stationctl teardown` stops the screen relay first, since its reconnection
+would sign the Lane in again, then ends the sessions (`launchctl bootout`), kills every
+process of the uid, removes its crontab and memberships while it resolves, deletes the
+account, home and group, launchd's and loginwindow's records and the `lo0` alias, removes
+everything the uid owns on the Data volume (`find -xdev`, by `lstat` and owner, never
+following a link; Trial assets are kept and given to root), ends its login records with
+`pututxline` and gives `/dev/console` back. The uninstall waits until two minutes after the
+last teardown, passes over every Lane uid again, and puts back what the install recorded of
+loginwindow, the first-login marker, `/dev/console` and, once no job is queued, `at`'s
+counter and lock.
+
+### Known residue
+
+What only a reboot clears stays, as the
+[guide](../../../../../../../docs/guides/station.md#what-stays) lists, among it the
+console-user key (`State:/Users/ConsoleUser`), and so do the diagnostic reports the system
+writes while Lanes load the Mac. Each Lane's login also makes the console's account start
+background agents of its own, as any login does; they get no input.
