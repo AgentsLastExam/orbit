@@ -395,3 +395,81 @@ def test_the_session_bus_named_in_the_environment_is_used_before_tmp(
     _, env = gui.session()
     assert env["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/home/lane/.orbit/run/bus"
     assert env["DISPLAY"] == ":90" and env["HOME"] == "/home/lane"
+
+
+def test_a_windows_account_finds_its_own_driver_pipe_named_in_its_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pipe names are the machine's: on a machine whose desktops are several accounts', each
+    agent's tools reach the Driver of its own desktop by the pipe its own profile names."""
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    path = tmp_path / gui.ACCOUNT_PIPE
+    path.parent.mkdir(parents=True)
+    assert gui._account_pipe() is None
+    path.write_text(gui._WINDOWS_PIPE + "-orbit_0a1b2c3d\n")
+    assert gui._account_pipe() == gui._WINDOWS_PIPE + "-orbit_0a1b2c3d"
+    path.write_text("\\\\.\\pipe\\something-else\n")  # not a Driver's pipe
+    assert gui._account_pipe() is None
+    path.unlink()
+    other = tmp_path / "elsewhere"
+    other.write_text(gui._WINDOWS_PIPE + "-orbit_other\n")
+    path.symlink_to(other)  # a link is never followed
+    assert gui._account_pipe() is None
+
+
+def test_a_guestd_serving_another_account_calls_the_driver_as_that_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cua Driver answers only the account it serves: a guestd that serves the agent as
+    another account (SYSTEM, for a Lane) runs the client through the launcher, which gives it
+    the agent's token and environment and the rest of its input."""
+    calls: list[tuple[list[str], str]] = []
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((command, str(kwargs["input"])))
+        reply = {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"width": 2}}}
+        return subprocess.CompletedProcess(command, 0, json.dumps(reply) + "\n", "")
+
+    monkeypatch.setattr(gui, "_binary", lambda: r"C:\ProgramData\Orbit\cua-driver\cua-driver.exe")
+    monkeypatch.setenv("ORBIT_CUA_DRIVER_SOCKET", r"\\.\pipe\orbit-cua-driver-orbit_0a1b2c3d")
+    monkeypatch.setattr(gui.subprocess, "run", run)
+    monkeypatch.setattr(gui, "served_account", lambda: "orbit_0a1b2c3d")
+    monkeypatch.setattr(gui.os, "name", "nt")
+    gui._invoke("get_screen_size", None)
+    monkeypatch.undo()
+    [(command, given)] = calls
+    assert command[1:3] == ["-I", "-S"] and command[3].endswith("windows.py")
+    first, *messages = given.splitlines()
+    request = json.loads(first)
+    assert request["account"] is True and request["stdin"] is True
+    assert request["argv"][1:] == ["mcp", "--socket", r"\\.\pipe\orbit-cua-driver-orbit_0a1b2c3d"]
+    assert request["env"] == {"CUA_TELEMETRY_ENABLED": "false"}
+    assert json.loads(messages[-1])["params"]["name"] == "get_screen_size"
+
+
+def test_the_windows_launcher_reads_only_its_request_and_merges_the_accounts_variables() -> None:
+    """The command inherits the launcher's input past the request's line, and the account's
+    own variables sit under the request's, whose names Windows compares without case."""
+    import os
+
+    from orbit.run.guestd import windows
+
+    reader, writer = os.pipe()
+    os.write(writer, b'{"argv": ["x"]}\nfor the command\n')
+    os.close(writer)
+    try:
+        assert windows._request(reader) == {"argv": ["x"]}
+        assert os.read(reader, 100) == b"for the command\n"
+    finally:
+        os.close(reader)
+    merged = windows._merged(
+        {"Path": "C:\\Windows", "USERPROFILE": "C:\\Users\\lane", "TEMP": "C:\\t"},
+        {"PATH": "C:\\tools", "ORBIT_EPISODE_ID": "e"},
+    )
+    assert merged == {
+        "USERPROFILE": "C:\\Users\\lane",
+        "TEMP": "C:\\t",
+        "PATH": "C:\\tools",
+        "ORBIT_EPISODE_ID": "e",
+    }
+    assert windows._variable(merged, "path") == "C:\\tools"

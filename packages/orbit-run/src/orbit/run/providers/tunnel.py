@@ -75,11 +75,13 @@ class CommandChannel(Protocol):
 @dataclass(frozen=True)
 class GuestdEndpoint:
     """Where the Host reaches a sandbox's guestd over TCP, such as a forwarded port, and the
-    sandbox's framework token every connection there presents."""
+    sandbox's framework token every connection there presents; ``bind`` is the loopback
+    address the tunnel listens on there, a Sandbox's own where several share a machine."""
 
     host: str
     port: int
     token: str
+    bind: str | None = None
 
 
 @dataclass
@@ -231,7 +233,10 @@ async def _guestd_pipe(endpoint: GuestdEndpoint, listeners: list[tuple[int, int]
         await transport.start(timeout_sec=_GUESTD_TIMEOUT_SEC)
         await GuestClient(transport).call(
             "tunnel",
-            {"listen": [[port, target] for port, target in listeners]},
+            {
+                "listen": [[port, target] for port, target in listeners],
+                **({"bind": endpoint.bind} if endpoint.bind else {}),
+            },
             timeout_sec=_GUESTD_TIMEOUT_SEC,
         )
         reader, writer = transport.detach()

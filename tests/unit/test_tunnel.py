@@ -477,3 +477,35 @@ async def test_the_sandbox_end_listens_on_the_loopback_address_it_is_given() -> 
             server.close()
         writer.close()
         right.close()
+
+
+async def test_a_host_tunnel_listens_at_the_sandboxs_own_loopback_address() -> None:
+    """Sandboxes that share a machine each take the Gateway's port at an address of their
+    own; one that names no loopback address is refused."""
+    server, target = await serve(echo)
+    sandbox_port = free_port()
+    with guestd() as (host, port):
+        claimant = TcpTransport(host, port, token=TOKEN)
+        await claimant.start(timeout_sec=10)
+        tunnel = GatewayTunnel(
+            GuestdEndpoint(host, port, TOKEN, bind="127.79.0.1"),
+            listeners=[(sandbox_port, 0)],
+            targets=[("127.0.0.1", target)],
+        )
+        await tunnel.start(timeout_sec=30)
+        try:
+            reader, writer = await asyncio.open_connection("127.79.0.1", sandbox_port)
+            writer.write(b"at its own address")
+            await writer.drain()
+            assert await asyncio.wait_for(reader.read(65536), 10) == b"at its own address"
+            writer.close()
+            with socket.socket() as probe:
+                assert probe.connect_ex(("127.0.0.1", sandbox_port)) != 0
+        finally:
+            await tunnel.close()
+            await claimant.close()
+        _, _, reply = await _request(
+            (host, port), "tunnel", listen=[[free_port(), 0]], bind="10.0.0.1"
+        )
+        assert reply["ok"] is False and "loopback" in str(reply["error"])
+    server.close()
