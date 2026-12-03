@@ -15,7 +15,8 @@ runtimes/
 ├── kubernetes-worker/   the Pod in which a Kubernetes Job runs an episode's Sandboxes
 └── gvisor/              runsc from Orbit's gVisor fork, a container runtime for Docker
 framework/
-└── multinode-ssh/       static OpenSSH for the nodes of a Sandbox of several
+├── multinode-ssh/       static OpenSSH for the nodes of a Sandbox of several
+└── station-x11/         Xvfb, a window manager and a session bus for a Linux Station
 ```
 
 Task repositories extend or reference only entries under `base/`. A VM Task names a VM

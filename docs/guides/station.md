@@ -1,0 +1,125 @@
+# Run episodes on a machine of your own
+
+The station Provider runs a Task's solver on a machine you reach over SSH as its
+administrator, such as your own computer or a VM you started, several at once in Lanes:
+each Lane is a fresh account with its own desktop session and a share of the machine's CPUs
+and memory. Orbit installs what it needs at the first Run and keeps it there for later
+Runs; with the default retention each Lane goes with everything it left, and
+`orbit station uninstall` returns the machine to what it was before Orbit came. Use it for
+Tasks that need software installed on that machine rather than in an image. Linux machines
+are supported. How it works is in
+[Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#station).
+
+## What the machine needs
+
+The machine needs an SSH server with an administrator account that accepts your key, the
+programs your Tasks use, installed for every account, and free disk for the Lanes' homes.
+Orbit makes the accounts and desktops. The first Run names what else below the machine
+lacks.
+
+### Linux
+
+- An administrator that is `root`, or that runs `sudo` without a password or with the one
+  `sudo_password_file` gives.
+- systemd with cgroup v2. Ubuntu 22.04 and later, Debian 12 and current Fedora have both.
+
+Nothing of a desktop is needed. A Lane uses the machine's own X11 desktop session, `Xvfb`
+and `dbus-daemon` where it has them, and Orbit brings its own on x86-64 where it does not.
+Without a desktop session of the machine's, a Lane's desktop is a plain window manager with
+no menu or launcher, so the agent starts programs from its shell. To give agents a full
+desktop, install one, for example on Ubuntu:
+
+```bash
+sudo apt-get install --no-install-recommends xfce4 dbus-x11
+```
+
+## Configure the Run
+
+```toml
+[sandbox]
+providers = ["station", "docker:runc"]   # Lanes here; separate verifiers on Docker
+
+[sandbox.station]
+host = "203.0.113.7"
+user = "admin"
+identity_file = "~/.ssh/id_ed25519"      # optional: else ssh-agent and ~/.ssh/config
+port = 22                                # optional
+lanes = 3                                # the most Lanes open on the machine at once
+# sudo_password_file = "~/.config/orbit/station.sudo"   # where sudo asks for a password
+```
+
+```bash
+uv run orbit run TASK --agent codex-cli --config station.toml --concurrency 3
+```
+
+Sandboxes wait for a Lane in the machine's own queue, first come first served, for as long
+as it takes, whichever Run they belong to: `--concurrency` above `lanes` is fine. A Lane
+opens once fewer than `lanes` are open, the open Lanes' `cpus` leave room for its Task's,
+and its Task's `memory_mb` and its desktop fit in the machine's physical memory beside what
+the open Lanes hold and what the machine's own programs use at that moment; swap never
+counts. Each wait is logged with its reason. With no Lane open, one that fits the machine's
+memory always opens.
+
+A Lane's desktop costs what Orbit measured on that machine, the most a Lane's desktop has
+taken there before its agent started; until then 512 MiB. Each Lane is held to its CPUs
+and to its Task's memory with its desktop's, and never swaps.
+
+The Task's image is not used: its solver runs on the machine as it is, and shared
+verification runs there too. A separate verifier goes to the next Provider listed that
+serves it, which builds the Task's image as usual.
+
+## What it refuses
+
+A Task whose `[environment].os` or architecture is not the machine's,
+whose network is not `open` (Lanes share the machine's network), or that asks for more
+`cpus` or `memory_mb` than the machine has beside one Lane's desktop session; snapshots, as
+`sandbox_retention.solver = "snapshot"` and snapshot verification ask for; GPUs; container
+features; `[agent].sudo`; and a `storage_mb` the machine does not have free, since Lanes
+share its disk and nothing holds them to it. Such a Sandbox goes to the next Provider listed
+that serves it.
+
+## Trust
+
+The agent runs as its Lane's account, which can neither log in, elevate nor reach another
+Lane's desktop or home, but which sees the machine's processes, network and shared
+directories, as any account there does. Task setup and verification run as root on the
+machine: run only Tasks whose `setup/` and `tests/` you would run there yourself.
+
+## What stays
+
+With `destroy` retention each Lane goes with everything its account owned. What system
+services wrote for Lanes outside their accounts is put back once no Lane is open, at a
+Run's end and again at the next Run's start. `keep` leaves the Lane, its desktop and
+workspace:
+
+```bash
+uv run orbit sandbox list --config station.toml
+uv run orbit sandbox destroy station:admin@203.0.113.7:22/<lane>
+```
+
+Orbit's framework stays on the machine, one version per engine, so later Runs start at
+once; a version no Run and no Lane uses goes when the next Run starts. To remove Orbit and
+put back what it changed, once no Run is using the machine and no Lane, kept ones included,
+is left:
+
+```bash
+uv run orbit station uninstall --config station.toml
+```
+
+What stays in any case is the system's logs (accounts made and removed, sign-ins and OOM
+kills), and whatever Task setup or verification changed outside the Lane as root.
+
+## Checking a machine
+
+`-m needs_station` runs the Provider's conformance suite on a disposable machine without
+Orbit, which it compares whole before its first Lane and after it uninstalls Orbit:
+
+```bash
+ORBIT_TEST_STATION_HOST=203.0.113.7 ORBIT_TEST_STATION_USER=admin \
+ORBIT_TEST_STATION_KEY=~/.ssh/id_ed25519 uv run pytest -m needs_station
+```
+
+`ORBIT_TEST_STATION_PORT`, `ORBIT_TEST_STATION_SUDO_PASSWORD_FILE` and
+`ORBIT_TEST_STATION_LANES`, the Lanes at once (3), name the rest. The machine also needs
+`mousepad`, `at`, `xwininfo` and `xdpyinfo`, and swap if the check that a Lane never uses it
+should also make the machine swap.

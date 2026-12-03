@@ -58,6 +58,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import urllib.parse
@@ -86,8 +87,9 @@ from orbit.run.images import (
     remove_disk,
     valid_qcow2,
 )
+from orbit.run.oci import Reference, Registry, api
 from orbit.run.process import run
-from orbit.run.sources import cache_root, fetched
+from orbit.run.sources import cache_root, cached, fetched
 
 __all__ = [
     "CUA_DRIVER_VERSION",
@@ -102,6 +104,7 @@ __all__ = [
     "MATERIALIZER_IMAGE",
     "MULTINODE_SSH_IMAGE",
     "QEMU_WINDOWS_PLATFORM",
+    "STATION_X11_IMAGE",
     "WINDOWS_MARKER",
     "SudoGrantSource",
     "WindowsVmPlatform",
@@ -180,6 +183,28 @@ _CUA_DRIVER_BINARY = {
     "linux-arm64": "cua-driver",
     "windows": "cua-driver.exe",
 }
+#: Orbit's X11 for a Linux Station that lacks its own (``images/framework/station-x11/``):
+#: Xvfb, a window manager, a session bus and the libraries Cua Driver needs, at the engine's
+#: version, under ``/x11``. Published for x86-64.
+STATION_X11_IMAGE = orbit_image("orbit-station-x11")
+#: The Station platforms whose framework brings it.
+_STATION_X11 = {"linux": "amd64"}
+#: How a Linux Station runs Cua Driver: with the machine's own X11 libraries where it has
+#: them, the framework's otherwise, which a machine without a desktop lacks.
+_STATION_DRIVER = """#!/bin/sh
+# Cua Driver, with the X11 libraries Orbit brings where the machine has none of its own.
+here=$(dirname "$0")/..
+for ldconfig in /sbin/ldconfig /usr/sbin/ldconfig; do [ -x "$ldconfig" ] && break; done
+known=$("$ldconfig" -p 2>/dev/null)
+for library in libX11.so.6 libXi.so.6 libxkbcommon.so.0; do
+    case $known in
+        *"$library "*) ;;
+        *) export LD_LIBRARY_PATH="$here/x11/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; break ;;
+    esac
+done
+[ -d /usr/share/X11/xkb ] || export XKB_CONFIG_ROOT="$here/x11/share/X11/xkb"
+exec "$here/libexec/cua-driver" "$@"
+"""
 #: Run inside the VM builder to install the Windows framework into a disk.
 _WINDOWS_INSTALLER = Path(__file__).with_name("framework_windows.py")
 
@@ -361,6 +386,150 @@ def macos_framework_identity(*, user: str) -> str:
             "user": user,
         }
     )
+
+
+def station_framework_identity(platform: str, program: Path) -> str:
+    """The identity of the framework a Station of ``platform`` installs (``station_framework``),
+    without making it."""
+    return content_hash(
+        {
+            "guestd": _guestd_digests(),
+            "cua_driver": _CUA_DRIVER[platform][1],
+            "python": _PYTHON[platform][1],
+            "program": hashlib.sha256(program.read_bytes()).hexdigest(),
+            **(
+                {
+                    "x11": STATION_X11_IMAGE,
+                    "driver": hashlib.sha256(_STATION_DRIVER.encode()).hexdigest(),
+                }
+                if platform in _STATION_X11
+                else {}
+            ),
+        }
+    )
+
+
+def station_framework(platform: str, program: Path) -> tuple[str, Path]:
+    """The framework a Station of ``platform`` installs into one directory, as its identity
+    and a gzipped tar of that directory, made once per identity: the framework's Python in
+    ``python/``, Cua Driver in ``libexec/``, run from ``bin/`` with the X11 libraries of
+    ``x11/`` where the machine lacks them, on x86-64 Orbit's X11 in ``x11/``
+    (``STATION_X11_IMAGE``), guestd in ``guestd/``, and ``program`` (the Station's own control
+    program) at its top."""
+    identity = station_framework_identity(platform, program)
+
+    def fill(into: Path) -> None:
+        with tarfile.open(into / "framework.tar.gz", "w:gz", compresslevel=6) as bundle:
+            bundle.add(_python(platform), arcname="python")
+            binary = _cua_driver(platform) / _CUA_DRIVER_BINARY[platform]
+            bundle.add(binary, arcname=f"libexec/{binary.name}")
+            wrapper = tarfile.TarInfo(f"bin/{binary.name}")
+            wrapper.size, wrapper.mode = len(_STATION_DRIVER.encode()), 0o755
+            bundle.addfile(wrapper, io.BytesIO(_STATION_DRIVER.encode()))
+            if platform in _STATION_X11:
+                bundle.add(_station_x11(platform), arcname="x11")
+            for name in guestd.FILES:
+                bundle.add(guestd.SOURCE / name, arcname=f"guestd/{name}")
+            bundle.add(program, arcname=program.name)
+
+    root = cached(cache_root() / "station" / identity.removeprefix("sha256:")[:32], fill)
+    return identity, root / "framework.tar.gz"
+
+
+def _station_x11(platform: str) -> Path:
+    """Orbit's X11 for a Linux Station, its ``x11`` tree, taken once per version from
+    ``STATION_X11_IMAGE``: Docker's copy where it has one, as it has one built before it is
+    published (``images/build.sh orbit-station-x11``), else the registry's."""
+    architecture = _STATION_X11[platform]
+
+    def fill(into: Path) -> None:
+        image = into / "image.tar"
+        if not _exported(STATION_X11_IMAGE, architecture, image):
+            try:
+                asyncio.run(_pulled_layer(STATION_X11_IMAGE, architecture, image))
+            except ProviderStartError as error:
+                raise ProviderStartError(
+                    f"{error}; Docker has no {STATION_X11_IMAGE} either: build it with "
+                    "images/build.sh orbit-station-x11"
+                ) from error
+        with tarfile.open(image) as tree:
+            members = [
+                member
+                for member in tree.getmembers()
+                if member.name.removeprefix("./").split("/")[0] == "x11"
+            ]
+            tree.extractall(into, members=members, filter="data")
+        image.unlink()
+        if not (into / "x11" / "bin" / "Xvfb").is_file():
+            raise ProviderStartError(f"{STATION_X11_IMAGE} has no x11/bin/Xvfb")
+
+    tag = STATION_X11_IMAGE.rpartition(":")[2]
+    return cached(cache_root() / "station-x11" / tag / platform, fill) / "x11"
+
+
+def _exported(reference: str, architecture: str, into: Path) -> bool:
+    """Write the files of Docker's copy of ``reference`` for ``architecture`` to ``into`` as
+    a tar; False where Docker has none."""
+    if shutil.which("docker") is None:
+        return False
+    inspected = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Architecture}}", reference],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if inspected.returncode or inspected.stdout.strip() != architecture:
+        return False
+    created = subprocess.run(
+        ["docker", "create", reference, "unused"], capture_output=True, text=True, check=False
+    )
+    if created.returncode:
+        raise ProviderStartError(f"could not read {reference}: {created.stderr.strip()}")
+    container = created.stdout.strip()
+    try:
+        with into.open("wb") as output:
+            exported = subprocess.run(
+                ["docker", "export", container], stdout=output, stderr=subprocess.PIPE, check=False
+            )
+        if exported.returncode:
+            raise ProviderStartError(f"could not read {reference}: {exported.stderr.decode()}")
+    finally:
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True, check=False)
+    return True
+
+
+async def _pulled_layer(reference: str, architecture: str, into: Path) -> None:
+    """Download the one layer of the published ``reference`` for ``architecture`` to
+    ``into``, checked against its digest."""
+    source = Reference.parse(reference)
+    async with Registry(api(source), connections=1) as registry:
+        data, _ = await registry.manifest(source.digest or source.tag or "latest")
+        manifest = json.loads(data)
+        if "manifests" in manifest:
+            chosen = next(
+                (
+                    each["digest"]
+                    for each in manifest["manifests"]
+                    if each.get("platform", {}).get("os") == "linux"
+                    and each["platform"].get("architecture") == architecture
+                ),
+                None,
+            )
+            if chosen is None:
+                raise ProviderStartError(f"{reference} is not published for linux/{architecture}")
+            manifest = json.loads((await registry.manifest(chosen))[0])
+        layers = manifest.get("layers") or []
+        if len(layers) != 1:
+            raise ProviderStartError(f"{reference} has {len(layers)} layers, not its build's one")
+        digest = layers[0]["digest"]
+        hasher = hashlib.sha256()
+        with into.open("wb") as output:
+            async with registry.blob(digest) as response:
+                async for block in response.content.iter_chunked(1 << 20):
+                    hasher.update(block)
+                    output.write(block)
+        if f"sha256:{hasher.hexdigest()}" != digest:
+            raise ProviderStartError(f"the layer of {reference} did not match its digest")
 
 
 def fleet_framework_identity() -> str:

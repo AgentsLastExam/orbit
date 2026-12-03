@@ -2,7 +2,7 @@
 # Make the Orbit images this engine uses available locally.
 #
 # Every Orbit image but the gVisor runtime is published once per version and never
-# overwritten. The builder, the runners and the framework's OpenSSH share the engine's
+# overwritten. The builder, the runners and the framework's pieces share the engine's
 # version (packages/orbit-run/pyproject.toml); a base has its own (BASES in
 # packages/orbit-run/src/orbit/run/__init__.py). A version the registry already
 # has is pulled; one not published yet is built here, for testing before CI publishes it.
@@ -27,7 +27,7 @@ command -v "$runtime" >/dev/null 2>&1 || {
 
 engine=$(sed -n 's/^version = "\(.*\)"$/\1/p' packages/orbit-run/pyproject.toml)
 images=("$@")
-(( ${#images[@]} )) || images=(container-ubuntu22-base orbit-vm-materializer vm-ubuntu24-base orbit-qemu-runner orbit-firecracker-runner orbit-multinode-ssh orbit-kubernetes-worker)
+(( ${#images[@]} )) || images=(container-ubuntu22-base orbit-vm-materializer vm-ubuntu24-base orbit-qemu-runner orbit-firecracker-runner orbit-multinode-ssh orbit-station-x11 orbit-kubernetes-worker)
 
 for repository in "${images[@]}"; do
     case "$repository" in
@@ -38,6 +38,7 @@ for repository in "${images[@]}"; do
         orbit-firecracker-runner) dockerfile=images/runtimes/firecracker-runner/Dockerfile context=images/runtimes/firecracker-runner ;;
         orbit-kubernetes-worker)  dockerfile=images/runtimes/kubernetes-worker/Dockerfile context=images/runtimes/kubernetes-worker ;;
         orbit-multinode-ssh)      dockerfile=images/framework/multinode-ssh/Dockerfile context=images/framework/multinode-ssh ;;
+        orbit-station-x11)        dockerfile=images/framework/station-x11/Dockerfile context=images/framework/station-x11 ;;
         *) echo "ERROR: unknown image: $repository" >&2; exit 1 ;;
     esac
     case "$repository" in

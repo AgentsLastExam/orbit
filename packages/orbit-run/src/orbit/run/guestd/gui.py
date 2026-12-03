@@ -385,6 +385,7 @@ _SHELLS = (
     "budgie-wm",
     "icewm",
     "fvwm",
+    "jwm",
 )
 
 

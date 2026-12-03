@@ -26,6 +26,7 @@ This directory is the maintained description of Orbit.
 | Run Sandboxes on a Fleet of machines | [guides/fleet.md](guides/fleet.md) |
 | Run episodes on Daytona | [guides/daytona.md](guides/daytona.md) |
 | Run VM episodes on Google Compute Engine | [guides/gce.md](guides/gce.md) |
+| Run episodes on a machine of your own over SSH | [guides/station.md](guides/station.md) |
 
 Living specifications describe what is true now and, briefly, why; superseded
 alternatives remain in Git history. Guides explain how to use the contracts without

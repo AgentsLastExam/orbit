@@ -2,7 +2,7 @@ name: images
 
 # Every Orbit image is published once per version and never again: a version the registry
 # already has is skipped, so an image never changes under the engines and Tasks that use it.
-# The builder, the runners and the framework's OpenSSH share the engine's version
+# The builder, the runners and the framework's pieces share the engine's version
 # (packages/orbit-run/pyproject.toml); a base has its own (BASES in
 # packages/orbit-run/src/orbit/run/__init__.py). To publish a changed image, raise its
 # version. The gVisor runtime is the exception: its version
@@ -67,6 +67,9 @@ jobs:
           - repository: orbit-multinode-ssh
             dockerfile: images/framework/multinode-ssh/Dockerfile
             context: images/framework/multinode-ssh
+          - repository: orbit-station-x11
+            dockerfile: images/framework/station-x11/Dockerfile
+            context: images/framework/station-x11
           - repository: orbit-kubernetes-worker
             dockerfile: images/runtimes/kubernetes-worker/Dockerfile
             context: images/runtimes/kubernetes-worker
