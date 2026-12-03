@@ -18,7 +18,7 @@ pytestmark = [pytest.mark.needs_docker, pytest.mark.needs_llm, LIVE]
 
 CASES = (
     ("grok-build", MODELS["xai"], "0.2.112"),
-    ("codex-cli", MODELS["openai"], "0.146.0"),
+    ("codex-cli", MODELS["openai"], "0.173.0"),
     ("openclaw-cli", MODELS["openai"], "2026.11.11"),
 )
 
@@ -52,18 +52,18 @@ def test_real_harness_uses_task_skill_and_task_mcp(
     calls = [
         value
         for value in trajectory_mcp_calls(steps).values()
-        if value["mcp"] == {"server": "lockers", "tool": "find_locker"}
+        if value["canonical"]["mcp"] == {"server_name": "lockers", "tool_name": "find_locker"}
     ]
     assert len(calls) == 1
-    call = calls[0]["call"]
-    result = calls[0]["result"]
-    assert result is not None
+    call = calls[0]
+    result = call["output"]
+    assert result and not call.get("errored")
     ticket = call["arguments"]["ticket"]
     assert len(ticket) == 4 and ticket.isdigit()
     assert native
 
     locker = int(ticket) % 24 + 1
-    assert str(locker) in result["content"]
+    assert any(str(locker) in part.get("text", "") for part in result)
     answer = artifact(episode, "/home/user/label.txt").read_text().rstrip("\n")
     assert answer == f"Ticket {ticket} | Locker {locker}"
     assert {(item["kind"], item["name"]) for item in lock["agent"]["resources"]} == {

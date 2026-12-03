@@ -99,11 +99,11 @@ async def test_a_bare_sealed_image_runs_the_agent_program(
 async def test_the_agent_judge_program_reaches_a_sealed_verifier(tmp_path: Path) -> None:
     async with bare_sandbox(tmp_path, "judge") as sandbox:
         executable = await install_agent_judge(
-            sandbox, "codex-cli", "0.146.0", "/opt/orbit/verification/judge", fetch=False
+            sandbox, "codex-cli", "0.173.0", "/opt/orbit/verification/judge", fetch=False
         )
-        assert executable.startswith("/opt/orbit/verification/judge/codex/0.146.0/")
+        assert executable.startswith("/opt/orbit/verification/judge/codex/0.173.0/")
         version = await sandbox.exec([executable, "--version"])
-        assert version.ok and "0.146.0" in version.stdout
+        assert version.ok and "0.173.0" in version.stdout
         # The framework's copy, out of the agent's reach.
         with pytest.raises(GuestUnreachableError, match="Permission denied"):
             await sandbox.exec([executable, "--version"], identity=Identity.AGENT)
@@ -120,11 +120,11 @@ async def test_the_agent_judge_program_is_the_frameworks_on_every_system(tmp_pat
             executable = await install_agent_judge(
                 sandbox,
                 "codex-cli",
-                "0.146.0",
+                "0.173.0",
                 f"/opt/orbit/verification/judge-{name}",
                 fetch=fetch,
             )
             version = await sandbox.exec([executable, "--version"])
-            assert version.ok and "0.146.0" in version.stdout
+            assert version.ok and "0.173.0" in version.stdout
             reach = await sandbox.exec(["/bin/test", "-x", executable], identity=Identity.AGENT)
             assert not reach.ok
