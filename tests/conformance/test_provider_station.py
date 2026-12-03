@@ -25,7 +25,7 @@ from tests.station_snapshot import differences, snapshot
 from orbit.core.config import StationProviderConfig
 from orbit.core.errors import ProviderCapabilityError
 from orbit.core.sandbox import Identity, ImageRef, Sandbox, SandboxRequest, SandboxRole
-from orbit.core.taskspec import NetworkMode, NetworkPolicy, Resources
+from orbit.core.taskspec import NetworkMode, NetworkPolicy, OperatingSystem, Resources
 from orbit.core.testkit import ProviderConformance
 from orbit.run.providers.station import StationProvider
 from orbit.run.providers.station.linux import ROOT
@@ -54,6 +54,8 @@ _BEFORE: dict[str, list[str]] = {}
 
 @pytest.fixture(scope="module", autouse=True)
 def machine_before() -> None:
+    if HOST and asyncio.run(PROVIDER.facts()).os is not OperatingSystem.LINUX:
+        pytest.skip("the machine does not run Linux: test_provider_station_windows.py serves it")
     if HOST and not _BEFORE:
         _BEFORE.update(asyncio.run(snapshot(PROVIDER.machine)))
 

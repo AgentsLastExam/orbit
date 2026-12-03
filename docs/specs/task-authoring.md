@@ -54,10 +54,10 @@ the `test` entry. `[environment].image` and `environment/` decide the solver's i
   on the VM image `image` names.
 - `image` alone is used directly.
 
-Windows and macOS Tasks run only in VMs, so a Dockerfile fails there. A Linux image used
-directly is a VM when `image` is an absolute path to a qcow2 or names an Orbit VM disk, and
-a container when it names a container image
-([Sandbox image](sandbox-image.md#source-selection-and-identity)). Every image build has
+Windows and macOS Tasks never run in a container, so a Dockerfile fails there. A Linux image
+used directly is a VM when `image` is an absolute path to a qcow2 or names an Orbit VM disk,
+and a container when it names a container image ([Sandbox
+image](sandbox-image.md#source-selection-and-identity)). Every image build has
 `environment/` as its context, `setup/` excluded.
 
 ## task.toml

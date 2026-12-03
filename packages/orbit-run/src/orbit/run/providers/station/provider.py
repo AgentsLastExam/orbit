@@ -14,8 +14,8 @@ with the default retention leaves the machine as it was before the Run:
   is put back, when no Lane of any Run is left, kept ones included.
 * **Lane.** Each Sandbox gets a fresh account, never reused, with its own desktop session,
   guestd and Cua Driver, admitted only while the open Lanes plus this one, each its Task's
-  CPUs and memory with the system's per-Lane overhead, fit the machine and
-  ``sandbox.station.lanes``; otherwise it waits up to ``lane_wait_sec``.
+  CPUs and memory with the system's per-Lane overhead, fit the machine, the sessions its
+  system allows and ``sandbox.station.lanes``; otherwise it waits up to ``lane_wait_sec``.
 * **Retention.** ``destroy`` tears the Lane down completely; ``keep`` leaves its account,
   session and workspace under a handle that ``orbit sandbox destroy`` tears down later.
 * **Refused.** A network other than ``open`` (Lanes share the machine's network), snapshots,
@@ -33,6 +33,7 @@ import logging
 import re
 import uuid
 from collections.abc import Sequence
+from types import MappingProxyType
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -64,13 +65,17 @@ from orbit.core.taskspec import NetworkMode, OperatingSystem
 from orbit.run.process import end
 from orbit.run.providers.station.linux import LinuxBackend
 from orbit.run.providers.station.machine import BUSY, Backend, Facts, Lane, Machine, Opened
+from orbit.run.providers.station.windows import WindowsBackend
 from orbit.run.providers.tunnel import TunneledSandbox, tunnel_plan
 
 __all__ = ["HANDLE_PREFIX", "StationProvider", "StationSandbox"]
 
 HANDLE_PREFIX = "station:"
 #: Each operating system's backend.
-BACKENDS: dict[OperatingSystem, type[Backend]] = {OperatingSystem.LINUX: LinuxBackend}
+BACKENDS: dict[OperatingSystem, type[Backend]] = {
+    OperatingSystem.LINUX: LinuxBackend,
+    OperatingSystem.WINDOWS: WindowsBackend,
+}
 #: How long a Sandbox waiting for room on the machine waits before it asks again.
 _ADMISSION_RETRY_SEC = 5.0
 _HANDLE = re.compile(
@@ -99,7 +104,7 @@ class StationSandbox(TunneledSandbox):
             resolved_image=resolved_image,
             allocation=allocation,
             agent_user=lane.user,
-            agent_home=lane.home,
+            agent_home=opened.home or lane.home,
         )
         self.lane = lane
         self._provider = provider
@@ -109,6 +114,7 @@ class StationSandbox(TunneledSandbox):
         self._local_gateway = local_gateway
         self._sealed = False
         self._relay = None
+        self._variables = MappingProxyType(dict(opened.variables))
         self.state = SandboxState.READY
 
     @property
@@ -250,20 +256,21 @@ class StationProvider(Provider):
                 f"{', '.join(facts.missing)}; see docs/guides/station.md"
             )
         await self.backend.install(self.machine, facts, self._token)
+        if facts.lanes is not None and self.config is not None and self.config.lanes > facts.lanes:
+            _log.warning(
+                "station %s: its system allows %d sessions at once, so it runs at most %d "
+                "Lanes, not sandbox.station.lanes = %d",
+                self.machine.destination,
+                facts.lanes,
+                facts.lanes,
+                self.config.lanes,
+            )
 
     async def _hold(self) -> None:
         """The session that holds the Run's token while the Run runs: a Run whose session
         ended, as its process's did, is one whose Lanes a later Run may remove."""
-        argv = self.backend.hold_argv(self.machine, self._token)
-        self._holder = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        assert self._holder.stdout is not None and self._holder.stdin is not None
-        if password := self.machine.password_line():
-            self._holder.stdin.write(password)
+        self._holder = await self.backend.hold(self.machine, self._token)
+        assert self._holder.stdout is not None
         try:
             line = await asyncio.wait_for(self._holder.stdout.readline(), 120)
         except TimeoutError:
@@ -286,10 +293,19 @@ class StationProvider(Provider):
         code, answer = await self.backend.control(self.machine, "leave", "--run", self._token)
         for line in answer.get("done", []):
             _log.info("station %s: %s", self.machine.destination, line)
+        if answer.get("uninstalled"):
+            await self.backend.uninstalled(self.machine)
         if code:
             raise ProviderStartError(
                 f"could not end this Run on {self.machine.destination}: {answer}"
             )
+
+    @property
+    def lanes(self) -> int:
+        """The most Lanes open at once: the Run's, or fewer where the system allows fewer."""
+        assert self.config is not None
+        limit = self._facts.lanes if self._facts is not None else None
+        return min(self.config.lanes, limit) if limit is not None else self.config.lanes
 
     # --- what it serves -----------------------------------------------------------------
 
@@ -386,7 +402,7 @@ class StationProvider(Provider):
                 "--cpus", str(resources.cpus),
                 "--memory-mb", str(resources.memory_mb),
                 "--overhead-mb", str(self.backend.overhead_mb),
-                "--lanes", str(self.config.lanes),
+                "--lanes", str(self.lanes),
                 "--tasks-max", str(SANDBOX_PIDS_LIMIT),
             )  # fmt: skip
             if code == 0:
@@ -562,6 +578,8 @@ class StationProvider(Provider):
         code, answer = await self.backend.control(self.machine, "discard", "--id", lane_id)
         for line in answer.get("done", []):
             _log.info("station %s: %s", self.machine.destination, line)
+        if answer.get("uninstalled"):
+            await self.backend.uninstalled(self.machine)
         if code:
             raise ProviderStartError(f"could not tear down Lane {lane_id}: {answer}")
 

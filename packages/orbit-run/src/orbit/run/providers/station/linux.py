@@ -227,9 +227,6 @@ class LinuxBackend(Backend):
                 f"could not install Orbit's framework on {machine.destination}: {said[0]}"
             )
 
-    def hold_argv(self, machine: Machine, token: str) -> list[str]:
-        return machine.argv(machine.as_root(self.stationctl("hold", "--run", token)))
-
     # --- a Lane ----------------------------------------------------------------------------
 
     def environment(

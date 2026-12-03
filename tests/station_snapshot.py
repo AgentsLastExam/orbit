@@ -6,7 +6,14 @@ leave: accounts, units, cgroups, processes, files in shared and state directorie
 mounts, ``/etc`` by content. Values that change on their own are left out or named for what
 they are (login session numbers, the observer's own login and its user manager), so that two
 snapshots differ only where the machine's state differs.
-"""
+
+
+``WINDOWS_SNAPSHOT`` does the same on Windows for what a Run or its Lanes could leave there:
+accounts, groups, profiles, services and their start types, scheduled tasks, firewall rules,
+user rights, the files accounts own where every account writes, Remote Desktop's per-session
+devices and keys, LogonUI's last account, and every registry key or value that names one of
+the machine's accounts by SID. What Windows changes on its own, timestamps, event logs and
+app caches, it leaves out."""
 
 from __future__ import annotations
 
@@ -15,7 +22,14 @@ import shlex
 
 from orbit.run.providers.station.machine import Machine
 
-__all__ = ["SNAPSHOT", "differences", "snapshot"]
+__all__ = [
+    "SNAPSHOT",
+    "WINDOWS_SNAPSHOT",
+    "WINDOWS_WALKER",
+    "differences",
+    "snapshot",
+    "windows_snapshot",
+]
 
 SNAPSHOT = r"""
 set -u
@@ -149,12 +163,185 @@ sec etc-links; find /etc -xdev -type l -printf '%p -> %l\n' | sort
 """
 
 
+#: Walking the registry and the files' owners in PowerShell takes many minutes; C# seconds.
+WINDOWS_WALKER = r"""Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.IO; using Microsoft.Win32;
+using System.Security.AccessControl; using System.Security.Principal;
+public static class OrbitSnapshot {
+  static bool Names(string text, string prefix) {
+    int at = text.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
+    while (at >= 0) {
+      int end = at + prefix.Length;
+      while (end < text.Length && char.IsDigit(text[end])) end++;
+      if (text.Substring(at + prefix.Length, end - at - prefix.Length) != "500") return true;
+      at = text.IndexOf(prefix, end, StringComparison.OrdinalIgnoreCase);
+    }
+    return false;
+  }
+  static bool Exactly(string text, string sid) {
+    int at = text.IndexOf(sid, StringComparison.OrdinalIgnoreCase);
+    while (at >= 0) {
+      int end = at + sid.Length;
+      if (end >= text.Length || !char.IsDigit(text[end])) return true;
+      at = text.IndexOf(sid, end, StringComparison.OrdinalIgnoreCase);
+    }
+    return false;
+  }
+  public static List<string> Naming(string root, string sid) {
+    var found = new List<string>();
+    foreach (string line in Mentions(root, sid, true)) found.Add(line);
+    return found;
+  }
+  public static List<string> Mentions(string root, string prefix) {
+    return Mentions(root, prefix, false);
+  }
+  static List<string> Mentions(string root, string prefix, bool exact) {
+    var found = new List<string>(); var pending = new Stack<string>(); pending.Push(root);
+    while (pending.Count > 0) {
+      string path = pending.Pop(); RegistryKey key = null;
+      try { key = Registry.LocalMachine.OpenSubKey(path, false); } catch { continue; }
+      if (key == null) continue;
+      using (key) {
+        if (exact ? Exactly(path, prefix) : Names(path, prefix)) found.Add("key " + path);
+        try {
+          foreach (string name in key.GetValueNames()) {
+            object value = null;
+            var raw = RegistryValueOptions.DoNotExpandEnvironmentNames;
+            try { value = key.GetValue(name, null, raw); } catch {}
+            string text = value is string[]
+              ? string.Join("|", (string[])value) : Convert.ToString(value);
+            string named = name + " " + text;
+            if (exact ? Exactly(named, prefix) : Names(named, prefix)) {
+              found.Add("value " + path + " [" + name + "]");
+            }
+          }
+          foreach (string child in key.GetSubKeyNames()) pending.Push(path + "\\" + child);
+        } catch {}
+      }
+    }
+    found.Sort(StringComparer.Ordinal); return found;
+  }
+  public static List<string> Owned(string root, bool below, string prefix) {
+    var found = new List<string>(); var pending = new Stack<string>(); pending.Push(root);
+    while (pending.Count > 0) {
+      string directory = pending.Pop(); string[] entries;
+      try { entries = Directory.GetFileSystemEntries(directory); } catch { continue; }
+      foreach (string entry in entries) {
+        FileAttributes attributes;
+        try { attributes = File.GetAttributes(entry); } catch { continue; }
+        bool folder = (attributes & FileAttributes.Directory) != 0;
+        bool link = (attributes & FileAttributes.ReparsePoint) != 0;
+        string owner = "?";
+        try {
+          var part = AccessControlSections.Owner;
+          FileSystemSecurity security = folder
+            ? (FileSystemSecurity)Directory.GetAccessControl(entry, part)
+            : File.GetAccessControl(entry, part);
+          owner = security.GetOwner(typeof(SecurityIdentifier)).Value;
+        } catch {}
+        if (Names(owner, prefix)) found.Add(entry + " " + owner);
+        if (folder && !link && below) pending.Push(entry);
+      }
+    }
+    found.Sort(StringComparer.Ordinal); return found;
+  }
+}
+'@
+"""
+WINDOWS_SNAPSHOT = (
+    r"""$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+Remove-Item -LiteralPath $PSCommandPath -ErrorAction SilentlyContinue
+function sec($name) { ''; "### $name" }
+"""
+    + WINDOWS_WALKER
+    + r"""
+$administrator = Get-LocalUser | Where-Object { $_.SID.Value -like 'S-1-5-21-*-500' }
+$machine = $administrator.SID.Value -replace '-500$', ''
+sec accounts
+Get-LocalUser | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.SID.Value) $($_.Enabled)" }
+sec groups
+foreach ($g in Get-LocalGroup | Sort-Object Name) {
+  $members = @(Get-LocalGroupMember -Group $g -ErrorAction SilentlyContinue |
+    ForEach-Object { $_.SID.Value } | Sort-Object)
+  "$($g.SID.Value) $($members -join ',')"
+}
+sec profiles
+Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' |
+  ForEach-Object { "$($_.PSChildName) $((Get-ItemProperty $_.PSPath).ProfileImagePath)" } |
+  Sort-Object
+Get-ChildItem -Force C:\Users | ForEach-Object Name | Sort-Object
+sec services
+Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services' | ForEach-Object {
+  $p = Get-ItemProperty $_.PSPath
+  "$($_.PSChildName) start=$($p.Start) delayed=$($p.DelayedAutostart)" } | Sort-Object
+sec tasks
+Get-ScheduledTask | ForEach-Object { "$($_.TaskPath)$($_.TaskName) $($_.Principal.UserId)" } |
+  Sort-Object
+sec firewall-rules
+Get-NetFirewallRule | ForEach-Object { "$($_.Name) $($_.Owner)" } | Sort-Object
+sec user-rights
+$rights = Join-Path $env:TEMP "orbit-rights-$PID.inf"
+secedit /export /areas USER_RIGHTS /cfg $rights /quiet | Out-Null
+Get-Content $rights | Where-Object { $_ -like 'Se*' } | Sort-Object
+Remove-Item $rights -Force -ErrorAction SilentlyContinue
+sec framework
+foreach ($p in 'C:\ProgramData\Orbit', 'C:\logs', 'C:\validation') {
+  "$p $(Test-Path -LiteralPath $p)"
+}
+sec owned-files
+$places = @(@('C:\ProgramData', $true), @('C:\Windows\Temp', $true),
+  @('C:\Users\Public', $true), @('C:\', $false), @('C:\$Recycle.Bin', $true))
+foreach ($place in $places) {
+  [OrbitSnapshot]::Owned($place[0], $place[1], "$machine-")
+}
+sec session-devices
+$rdp = '^(SWD\\REMOTEDISPLAYENUM|TERMINPUT_BUS|DISPLAY\\DEFAULT_MONITOR)'
+Get-PnpDevice | Where-Object { $_.InstanceId -match $rdp } | ForEach-Object InstanceId |
+  Sort-Object
+sec session-keys
+$volatile = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\VolatileUserMgrKey'
+Get-ChildItem $volatile -ErrorAction SilentlyContinue | ForEach-Object PSChildName | Sort-Object
+Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\bam\State\UserSettings' |
+  ForEach-Object PSChildName | Sort-Object
+sec logonui
+$logonui = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI'
+$values = Get-ItemProperty $logonui
+foreach ($n in 'SelectedUserSID', 'LastLoggedOnUser', 'LastLoggedOnSAMUser',
+             'LastLoggedOnUserSID') {
+  "$n=$($values.$n)"
+}
+sec registry-accounts
+# Every key, value name or string value of SOFTWARE and SYSTEM that names an account of the
+# machine's by SID, but for its built-in administrator.
+foreach ($hive in 'SOFTWARE', 'SYSTEM') {
+  [OrbitSnapshot]::Mentions($hive, "$machine-") | Where-Object { $_ -notmatch 'hivelist' }
+}
+"""
+)
+
+
+async def windows_snapshot(machine: Machine) -> dict[str, list[str]]:
+    """A Windows machine's state, by section, as its administrator sees it."""
+    from orbit.run.providers.station.windows import WindowsBackend
+
+    code, stdout, stderr = await WindowsBackend().powershell(
+        machine, WINDOWS_SNAPSHOT, timeout_sec=1200
+    )
+    assert code == 0, (stderr or stdout)[-2000:]
+    return _sections(stdout)
+
+
 async def snapshot(machine: Machine) -> dict[str, list[str]]:
     """The machine's state, by section, as its administrator sees it."""
     code, stdout, stderr = await machine.run(
         f"bash -c {shlex.quote(SNAPSHOT)}", root=True, timeout_sec=600
     )
     assert code == 0, stderr[-2000:]
+    return _sections(stdout)
+
+
+def _sections(stdout: str) -> dict[str, list[str]]:
     sections: dict[str, list[str]] = {}
     current: list[str] | None = None
     for line in stdout.splitlines():

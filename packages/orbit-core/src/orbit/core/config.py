@@ -601,7 +601,7 @@ class StationProviderConfig(BaseModel):
     """The machine's address or name, as ``ssh`` takes it."""
     user: str = Field(min_length=1, pattern=r"^[A-Za-z0-9._][A-Za-z0-9._-]*$")
     """The administrator: root, or an account that runs ``sudo`` without a password or with
-    the one ``sudo_password_file`` gives."""
+    the one ``sudo_password_file`` gives; on Windows, one whose SSH sessions are elevated."""
     identity_file: str | None = Field(default=None, min_length=1)
     port: int = Field(default=22, ge=1, le=65535, strict=True)
     lanes: int = Field(default=1, ge=1, strict=True)

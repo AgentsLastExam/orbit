@@ -366,8 +366,9 @@ def macos_framework_identity(*, user: str) -> str:
 def station_framework(platform: str, program: Path) -> tuple[str, Path]:
     """The framework a Station of ``platform`` installs into one directory, as its identity
     and a gzipped tar of that directory, made once per identity: the framework's Python in
-    ``python/``, Cua Driver in ``bin/``, guestd in ``guestd/``, and ``program`` (the
-    Station's own control program) at its top."""
+    ``python/``, Cua Driver in ``bin/`` (on Windows its whole release in ``cua-driver/``, as on
+    every Windows Sandbox), guestd in ``guestd/``, and ``program`` (the Station's own control
+    program) at its top."""
     identity = content_hash(
         {
             "guestd": _guestd_digests(),
@@ -380,8 +381,11 @@ def station_framework(platform: str, program: Path) -> tuple[str, Path]:
     def fill(into: Path) -> None:
         with tarfile.open(into / "framework.tar.gz", "w:gz", compresslevel=6) as bundle:
             bundle.add(_python(platform), arcname="python")
-            driver = _cua_driver(platform) / _CUA_DRIVER_BINARY[platform]
-            bundle.add(driver, arcname=f"bin/{driver.name}")
+            if platform == "windows":
+                bundle.add(_cua_driver(platform), arcname="cua-driver")
+            else:
+                driver = _cua_driver(platform) / _CUA_DRIVER_BINARY[platform]
+                bundle.add(driver, arcname=f"bin/{driver.name}")
             for name in guestd.FILES:
                 bundle.add(guestd.SOURCE / name, arcname=f"guestd/{name}")
             bundle.add(program, arcname=program.name)

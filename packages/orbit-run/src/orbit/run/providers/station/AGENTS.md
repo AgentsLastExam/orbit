@@ -2,7 +2,8 @@
 
 How this Provider works is in the Providers [README](../README.md#station). This file
 records what a Station, a machine the user keeps, forced on it, as measured on Ubuntu 24.04
-with XFCE ([Linux](#linux)). Every teardown step exists because a residue was measured
+with XFCE ([Linux](#linux)) and on Windows Server 2022 with the Remote Desktop Session Host
+role ([Windows](#windows)). Every teardown step exists because a residue was measured
 without it; keep them all.
 
 ## Every Station
@@ -13,7 +14,7 @@ without it; keep them all.
 missed to the next agent, and a reset cannot know everything an agent touched.
 
 **Decision.** Each Sandbox gets a new account with a random name, removed with everything it
-owns when the Sandbox goes. Its uid is never reused while the framework
+owns when the Sandbox goes. Its uid, or SID on Windows, is never reused while the framework
 is installed, so nothing one Lane left is a later one's.
 
 ### Lanes share the machine's network
@@ -152,3 +153,106 @@ loops were held to one CPU of a one-CPU Lane. Admission adds the same overhead. 
 in the slice, so a watcher outside it reads the slice's `memory.events`, as on Daytona, and
 a guestd lost after an OOM kill is reported as one. What the desktop wakes over the system
 bus runs outside the slice and is not limited.
+
+## Windows
+
+### The engine's paths are the machine's
+
+**Problem.** Every Windows Sandbox has the framework's Python and Cua Driver at
+`C:\ProgramData\Orbit`, which the agent's desktop tools and the episode name, its stages
+below that, and Tasks write their result to `C:\logs\verifier`. Windows has no mount
+namespace to give each Lane its own copies.
+
+**Decision.** The framework lives at those paths, and each Lane stages in a root of its own
+below it, which only SYSTEM and Administrators enter. Verification holds the machine's one
+slot from emptying `C:\logs\verifier` until its result is read, and a Task that shows its
+agent the stage that validates, at `C:\validation` for every Lane at once, is refused. The
+framework's own commands in a Lane run with its profile, temporary and Python user
+directories in the Lane's own, so a shared verifier's library and Task scripts' caches go
+with the Lane rather than into SYSTEM's profile.
+
+### A launcher service holds each Lane
+
+**Problem.** guestd must run as SYSTEM in the Lane's desktop session (SYSTEM's token moved
+there, which only SYSTEM may do), Cua Driver as the Lane (`WTSQueryUserToken`, SYSTEM only),
+and both in job objects some process holds for as long as the Lane lives; an administrator's
+SSH session ends with each command.
+
+**Decision.** `stationctl.py`'s `service` mode is the service `OrbitStation`, LocalSystem
+and demand start, reached over `\\.\pipe\orbit-station` by SYSTEM and Administrators alone;
+it only starts, stops and serves Lanes' processes. Everything else, accounts, teardown and
+the record, runs in the administrator's elevated session with the backup and restore
+privileges. A service was measured to behave as a SYSTEM scheduled task did and is what
+Windows offers for such a process; neither leaves anything once deleted.
+
+### The desktop comes from the Host
+
+**Problem.** A Windows Lane's desktop is a Remote Desktop session; Windows has no way to
+start one for an account from the machine itself.
+
+**Decision.** The Host signs each Lane in with FreeRDP 3 in an Xvfb of its own, in a
+container on the Host's network, through the Lane's SSH session, which forwards port 3389:
+nothing on the machine is opened to the network. The password, fresh for each Lane, reaches
+the client on its input from a file only the Host's account reads. The session was drawn 10
+to 15 s after the client started. The client reconnects after a dropped connection; a kept
+Lane's session stays signed in, disconnected, and a later Run's client reconnects to it.
+
+### An agent's commands stay its own and in its job
+
+**Problem.** guestd as SYSTEM would hand the agent SYSTEM's environment, and
+`CreateProcessWithTokenW` starts the agent's commands from the Secondary Logon service,
+outside the Lane's job, and leaves that service running. Cua Driver answers only the account
+it serves, and pipe names are the machine's.
+
+**Decision.** guestd gives the agent's commands the Lane's own environment under the
+request's, and starts them with `CreateProcessAsUserW`, which keeps them in its job, each
+console program with a console of its own (measured: one attached to guestd's, SYSTEM's,
+failed to read its own console buffer); the Task's variables and the Gateway travel with
+each command. Its Driver client runs as the Lane. Each Lane's Driver serves on a pipe named
+for it, which a file in the Lane's profile names for its agent's tools.
+
+### Memory and CPUs
+
+**Problem.** Windows has no per-account memory limit.
+
+**Decision.** guestd's job holds the Task's memory plus 512 MiB (0.3 to 0.5 GiB measured
+idle) and a hard cap of the Task's share of the CPUs, and the session's `explorer.exe` joins
+it, so programs started from the desktop are held too: measured, an allocation past the
+limit failed and guestd went on. Programs that Task Scheduler, WMI or another broker starts
+for the Lane, and a login of its own over SSH with a key it trusts, run outside the job;
+teardown ends them with every other process of its SID.
+
+### Teardown and the Run's end
+
+**Problem.** `DeleteProfileW` leaves much of a deleted account behind, each item measured:
+keys and values named by its SID (BAM, Group Policy, Store, StateRepository, IdentityCRL,
+UserManager, LogonUI's session data, AppX repair, SystemProtectedUserData), 24 hidden
+firewall rules of its AppContainers, LogonUI's selected account, its account picture,
+Windows Error Reporting's records of its processes Windows ended (some in a sign-in's first
+second, before its session names its account), the per-session keys and the four devices
+each Remote Desktop session makes, the desktop window manager's activity id of each session
+number, the last sign-out's time, the display adapter key the first session since boot
+makes, the lock screen's cached images, `PcaSvc` switched to automatic start, and `wlidsvc`,
+which a sign-in starts, writing IdentityCRL entries about three minutes after the account is
+gone. The Run's Python cannot remove its own directory while it runs.
+
+**Decision.** Teardown ends the jobs, deletes the Lane's stored credentials as itself,
+disables and signs the account out, ends its processes, waits for its hive to unload, then
+removes each of these, Windows Error Reporting's records by the processes the launcher saw
+of its SID ten times a second; a step that fails is reported and the next one runs. The
+Run's end puts back what the record says, stops `wlidsvc` where it was not running, sweeps
+the IdentityCRL entries of every torn-down Lane again, and leaves the empty framework
+directory for the Host, which removes it once `stationctl` has ended. What Windows keeps on
+its own stays, among it what its updaters install at a Lane's sign-in (measured: Edge
+Update's logon task installed a newer WebView2 runtime and its firewall rules), as the
+[guide](../../../../../../../docs/guides/station.md#what-stays) lists.
+
+### Files reach the machine as a tar stream
+
+**Problem.** A Windows SSH server need not serve SFTP (GCE's does not), and an encoded
+PowerShell command line hides what runs.
+
+**Decision.** The Host sends files as one tar stream on an SSH session's input, which
+Windows' own `tar.exe` unpacks in the administrator's home, and PowerShell runs a script
+with `-File`, which deletes itself as it starts. Every `stationctl` command line is checked
+to hold nothing `cmd.exe`, the SSH server's shell, would read.

@@ -1,41 +1,47 @@
 """Orbit's program on a Station: the framework's record, its Lanes and their removal.
 
-The station Provider runs this file as root, on the framework's own Python, from the
-framework directory it installed (``<root>/stationctl.py``). It is standard library only and
-imports nothing of the engine's, since it runs on the machine rather than on the Host.
+The station Provider runs this file as root, or on Windows as the elevated administrator, on
+the framework's own Python, from the framework directory it installed
+(``<root>/stationctl.py``); on Windows it is also the launcher service ``OrbitStation``
+(``service``). It is standard library only and imports nothing of the engine's, since it runs
+on the machine rather than on the Host.
 
-* **Record.** ``install`` notes, in ``<root>/state`` (root only), everything a Run changes
-  that is not a Lane's alone: the account databases' backup copies, the system services
-  that run, the names in the system's state directories, the counters a Lane advances.
+* **Record.** ``install`` notes, in ``<root>/state``, which only the administrator reads,
+  everything a Run changes that is not a Lane's alone (``record_linux``, ``record_windows``):
+  on Linux the account databases' backup copies, the system services that run, the names in
+  the system's state directories and the counters a Lane advances; on Windows LogonUI's last
+  account, what Remote Desktop makes per session and the services a sign-in changes.
   ``uninstall`` puts back what the record says and reports what else appeared.
 * **Runs.** Every Run that uses the machine registers a token and holds a lock on it for as
   long as it runs (``hold``); a token nobody holds, older than ``RUN_GRACE_SEC``, is a Run
   that ended without saying so. ``leave`` ends a Run, removes the Lanes such Runs left that
   were not kept, and uninstalls the framework once no Run and no Lane is left.
 * **Lanes.** ``create`` admits a Lane while the machine and the Run's ``--lanes`` have room
-  for it, else exits with ``BUSY``; it makes a fresh account that is never reused, with its
-  runtime directory, X cookie, cgroup slice and directories. ``teardown`` removes one and
-  everything it left, in an order each step of which exists because a residue was measured.
+  for it, else exits with ``BUSY``; it makes a fresh account that is never reused and what its
+  system's Lanes need beside it: on Linux its runtime directory, X cookie, cgroup slice and
+  mount namespace; on Windows Remote Desktop access, a password, a loopback address and a
+  guestd port and token. ``teardown`` removes one and everything it left, in an order each
+  step of which exists because a residue was measured.
 
 Every deletion goes through a descriptor or ``lstat``, and a link is removed, never followed;
-what a Lane may have left where other accounts write is removed only where its uid owns it.
-What an operating system does differently lives in the functions named for it, so another
-system's Station adds its own beside them.
+what a Lane may have left where other accounts write is removed only where its uid or SID owns
+it. What an operating system does differently lives in the functions named for it
+(``*_linux``, ``*_windows``), so another system's Station adds its own beside them.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
-import pwd
 import re
+import secrets
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -44,6 +50,18 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+    import ntpath
+    import threading
+    import traceback
+    import winreg
+    from ctypes import wintypes as w
+else:
+    import fcntl
+    import pwd
 
 #: The framework directory: this file's own.
 ROOT = Path(__file__).resolve().parent
@@ -144,10 +162,15 @@ def run(*argv: str, check: bool = False, quiet: bool = True) -> subprocess.Compl
 @contextlib.contextmanager
 def machine_lock(held: bool) -> Iterator[None]:
     """The lock every change to the framework and its Lanes takes: on the framework's parent
-    directory, which exists before the framework does and outlives it, so taking it leaves
-    nothing behind. ``held`` when the caller took it already, as the installer does."""
+    directory, which exists before the framework does and outlives it, or on Windows the
+    named mutex ``MUTEX``, so taking it leaves nothing behind. ``held`` when the caller took
+    it already, as the installer does."""
     if held:
         yield
+        return
+    if sys.platform == "win32":
+        with windows_mutex():
+            yield
         return
     descriptor = os.open(ROOT.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -155,6 +178,45 @@ def machine_lock(held: bool) -> Iterator[None]:
         yield
     finally:
         os.close(descriptor)
+
+
+#: Opens a file itself, never a link at its path, where the system can say so.
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def open_lockable(path: Path, *, create: bool = False) -> int:
+    """A descriptor of ``path`` to lock; on Windows one that lets another process delete the
+    file meanwhile, as ``leave`` deletes a Run's token that a session still holds."""
+    if sys.platform != "win32":
+        return os.open(path, (os.O_RDWR | os.O_CREAT if create else os.O_RDONLY) | _NOFOLLOW, 0o600)
+    handle = win().kernel.CreateFileW(
+        str(path),
+        0x80000000 | 0x40000000,  # GENERIC_READ | GENERIC_WRITE
+        0x7,  # FILE_SHARE_READ | WRITE | DELETE
+        None,
+        4 if create else 3,  # OPEN_ALWAYS, OPEN_EXISTING
+        0x80 | 0x00200000,  # NORMAL | OPEN_REPARSE_POINT
+        None,
+    )
+    if handle in (None, INVALID):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return msvcrt.open_osfhandle(handle, os.O_RDWR)
+
+
+def lock_file(descriptor: int, *, exclusive: bool, wait: bool) -> bool:
+    """Lock an open file, shared or exclusive, waiting for it or not; whether it was had. The
+    lock goes with the process that holds it."""
+    if sys.platform == "win32":
+        overlapped = (ctypes.c_byte * 32)()
+        flags = (0x2 if exclusive else 0) | (0 if wait else 0x1)  # EXCLUSIVE, FAIL_IMMEDIATELY
+        handle = msvcrt.get_osfhandle(descriptor)
+        return bool(win().kernel.LockFileEx(handle, flags, 0, 1, 0, overlapped))
+    try:
+        operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(descriptor, operation | (0 if wait else fcntl.LOCK_NB))
+        return True
+    except BlockingIOError:
+        return False
 
 
 def write_json(path: Path, value: object) -> None:
@@ -205,15 +267,14 @@ def live_runs() -> list[str]:
     for path in sorted(RUNS.glob("*")) if RUNS.is_dir() else []:
         if not _TOKEN.fullmatch(path.name):
             continue
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            held = False
-        except BlockingIOError:
-            held = True
+            descriptor = open_lockable(path)
+        except OSError:
+            continue  # gone meanwhile
+        try:
+            held = not lock_file(descriptor, exclusive=True, wait=False)
         finally:
-            os.close(descriptor)
+            os.close(descriptor)  # and with it the lock it had
         try:
             since = float(read_json(path).get("since", 0))
         except (OSError, ValueError):
@@ -228,8 +289,8 @@ def hold(token: str) -> None:
     path = RUNS / token
     if not _TOKEN.fullmatch(token) or not path.exists():
         raise Refused(f"Run {token} is not registered on this machine")
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    fcntl.flock(descriptor, fcntl.LOCK_SH)
+    descriptor = open_lockable(path)
+    lock_file(descriptor, exclusive=False, wait=True)
     print("held", flush=True)
     while os.read(0, 4096):
         pass
@@ -239,8 +300,8 @@ def slot() -> None:
     """Hold the machine's verification slot until the caller's session ends, which its
     standard input says: where Lanes share the verifier directory, which Tasks name by a
     fixed path, their verifications take turns."""
-    descriptor = os.open(STATE / "verification", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    fcntl.flock(descriptor, fcntl.LOCK_EX)
+    descriptor = open_lockable(STATE / "verification", create=True)
+    lock_file(descriptor, exclusive=True, wait=True)
     print("held", flush=True)
     while os.read(0, 4096):
         pass
@@ -254,8 +315,19 @@ def install(identity: str, token: str, made_parent: str | None) -> dict[str, Any
     are unpacked already. Called under the machine lock."""
     for directory in (STATE, LANES, RUNS, STATE / "etc"):
         directory.mkdir(mode=0o700, exist_ok=True)
-    os.chmod(ROOT, 0o755)
     LANE_DIRS.mkdir(mode=0o700, exist_ok=True)
+    if sys.platform == "win32":
+        record_machine()
+        install_windows()
+    else:
+        install_linux(made_parent)
+    (STATE / "identity").write_text(identity + "\n")
+    register_run(token)
+    return status()
+
+
+def install_linux(made_parent: str | None) -> None:
+    os.chmod(ROOT, 0o755)
     os.chmod(ROOT / "guestd", 0o700)
     record_machine()
     overlays = purelibs()
@@ -275,9 +347,6 @@ def install(identity: str, token: str, made_parent: str | None) -> dict[str, Any
     write_json(STATE / "mountpoints", created)
     if made_parent:
         (STATE / "created-parent").write_text(made_parent + "\n")
-    (STATE / "identity").write_text(identity + "\n")
-    register_run(token)
-    return status()
 
 
 def purelibs() -> list[str]:
@@ -302,11 +371,15 @@ def purelibs() -> list[str]:
 
 
 def record_machine() -> None:
-    """What the Run's Lanes will change that is not theirs alone (``record_linux``)."""
+    """What the Run's Lanes will change that is not theirs alone (``record_linux``,
+    ``record_windows``)."""
     if sys.platform.startswith("linux"):
         record_linux()
+    elif sys.platform == "win32":
+        record_windows()
     (STATE / "installed-epoch").write_text(f"{int(time.time())}\n")
     (STATE / "lane-uids").write_text("")
+    (STATE / "lane-numbers").write_text("")
 
 
 def record_linux() -> None:
@@ -339,6 +412,16 @@ def uninstall(teardown_left: bool = True) -> list[str]:
         for left in lanes():
             done.append(f"lane {left['id']} still recorded; tearing it down")
             done.extend(teardown(left["id"]))
+    if sys.platform == "win32":
+        done.extend(uninstall_windows())
+        # This program's own Python is in the framework's directory: all of it but that
+        # goes now, and the caller removes the rest once this program has ended.
+        for entry in sorted(ROOT.iterdir()):
+            if entry.name != "python":
+                remove_windows_tree(str(entry))
+        (ROOT / "uninstalled").write_text("")
+        done.append(f"left {ROOT} for its removal once stationctl has ended")
+        return done
     if sys.platform.startswith("linux"):
         done.extend(restore_linux())
     for path in sorted(read_json(STATE / "mountpoints"), key=len, reverse=True):
@@ -581,6 +664,8 @@ def sha256(path: Path) -> str:
 
 def machine() -> tuple[int, int]:
     """The machine's CPUs and memory in MiB, which every Lane's share comes out of."""
+    if sys.platform == "win32":
+        return machine_windows()
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
     memory = 0
     with open("/proc/meminfo") as handle:
@@ -667,7 +752,7 @@ def create(
         ):
             print(json.dumps({"busy": why}), flush=True)
             raise SystemExit(BUSY)
-        record = create_linux(lane_id, present)
+        record = (create_windows if sys.platform == "win32" else create_linux)(lane_id, present)
         record.update(
             run=token,
             episode=episode,
@@ -679,7 +764,8 @@ def create(
         )
         write_json(LANES / f"{lane_id}.json", record)
     try:
-        prepare_linux(record, tasks_max=tasks_max)
+        if sys.platform != "win32":
+            prepare_linux(record, tasks_max=tasks_max)
     except BaseException:
         teardown(lane_id)
         raise
@@ -847,14 +933,18 @@ def keep(lane_id: str) -> dict[str, Any]:
 
 
 def teardown(lane_id: str) -> list[str]:
-    """Remove one Lane and everything it left (``teardown_linux``), then its record."""
+    """Remove one Lane and everything it left (``teardown_linux``, ``teardown_windows``), then
+    its own directory and its record."""
     record = lane(lane_id)
     if record is None:
         return [f"no Lane {lane_id} recorded"]
-    done = teardown_linux(record) if sys.platform.startswith("linux") else []
+    if sys.platform == "win32":
+        done = teardown_windows(record)
+    else:
+        done = teardown_linux(record) if sys.platform.startswith("linux") else []
     own = LANE_DIRS / lane_id
     if os.path.lexists(own):
-        remove_tree(own)
+        remove_windows_tree(str(own)) if sys.platform == "win32" else remove_tree(own)
     (LANES / f"{lane_id}.json").unlink(missing_ok=True)
     done.append(f"teardown {lane_id}: done")
     return done
@@ -1086,6 +1176,2170 @@ def remove_owned(uid: int, gid: int) -> list[str]:
     return done
 
 
+# --- Windows: the system's interfaces -------------------------------------------------------
+#
+# A Windows Lane is a fresh local account allowed to sign in over Remote Desktop, whose desktop
+# session the Host opens with its RDP client. Its guestd runs as SYSTEM in that session and its
+# Cua Driver as the Lane, each in a job object, which only a SYSTEM process can start and hold:
+# the launcher service ``OrbitStation`` (this program's ``service`` mode, LocalSystem, demand
+# start), which the administrator's ``stationctl`` reaches over ``PIPE``. Everything else runs
+# in the administrator's own elevated session. What the Lanes change outside their accounts,
+# Windows' own per-session and per-account records, is recorded at install and put back at the
+# end; ``teardown_windows`` says, step by step, what a Lane leaves without each.
+
+#: The launcher service and its pipe, which SYSTEM and Administrators alone may open.
+SERVICE = "OrbitStation"
+PIPE = r"\\.\pipe\orbit-station"
+PIPE_SDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+#: The machine-wide lock of every change to the framework and its Lanes.
+MUTEX = "Global\\OrbitStation"
+#: Directories of the framework's own that only SYSTEM and Administrators may enter.
+PRIVATE_SDDL = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+#: Directories of the framework's own that every account may also read and run: the Python
+#: and Cua Driver the agent's desktop tools run on.
+SHARED_SDDL = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
+#: The verifier directory's parent, which the episode makes on any Windows Sandbox where
+#: Tasks name it (``C:\logs\verifier``): removed at the end when it was not there before.
+ENGINE_DIRS = ("C:\\logs",)
+#: Remote Desktop Users, which a Lane joins to sign in over Remote Desktop.
+REMOTE_DESKTOP_USERS = "S-1-5-32-555"
+#: Windows Server without the Remote Desktop Session Host role allows two sessions at once.
+ADMINISTRATION_SESSIONS = 2
+
+if sys.platform == "win32":
+    H, D, B, P, S = w.HANDLE, w.DWORD, w.BOOL, w.LPVOID, w.LPCWSTR
+    INVALID = ctypes.c_void_p(-1).value
+
+    class SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("length", D), ("descriptor", P), ("inherit", B)]
+
+    class STARTUPINFO(ctypes.Structure):
+        _fields_ = [
+            ("cb", D), ("reserved", w.LPWSTR), ("desktop", w.LPWSTR), ("title", w.LPWSTR),
+            ("x", D), ("y", D), ("xs", D), ("ys", D), ("xc", D), ("yc", D), ("fill", D),
+            ("flags", D), ("show", w.WORD), ("r2", w.WORD), ("r3", w.LPBYTE),
+            ("stdin", H), ("stdout", H), ("stderr", H),
+        ]  # fmt: skip
+
+    class STARTUPINFOEX(ctypes.Structure):
+        _fields_ = [("info", STARTUPINFO), ("attributes", P)]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [("process", H), ("thread", H), ("pid", D), ("tid", D)]
+
+    class WTS_SESSION_INFO(ctypes.Structure):
+        _fields_ = [("id", D), ("station", w.LPWSTR), ("state", ctypes.c_int)]
+
+    class WTS_PROCESS_INFO_EX(ctypes.Structure):
+        _fields_ = [
+            ("session", D), ("pid", D), ("name", w.LPWSTR), ("sid", P), ("threads", D),
+            ("handles", D), ("pagefile", D), ("peak_pagefile", D), ("working_set", D),
+            ("peak_working_set", D), ("user_time", ctypes.c_longlong),
+            ("kernel_time", ctypes.c_longlong),
+        ]  # fmt: skip
+
+    class LUID_AND_ATTRIBUTES(ctypes.Structure):
+        _pack_ = 4
+        _fields_ = [("luid", ctypes.c_longlong), ("attributes", D)]
+
+    class TOKEN_PRIVILEGES1(ctypes.Structure):
+        _pack_ = 4
+        _fields_ = [("count", D), ("privilege", LUID_AND_ATTRIBUTES)]
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_ulonglong) for name in ("r", "w", "o", "rb", "wb", "ob")]
+
+    class JOB_EXTENDED_LIMITS(ctypes.Structure):
+        _fields_ = [
+            ("per_process_time", ctypes.c_longlong), ("per_job_time", ctypes.c_longlong),
+            ("flags", D), ("min_ws", ctypes.c_size_t), ("max_ws", ctypes.c_size_t),
+            ("active", D), ("affinity", ctypes.c_size_t), ("priority", D), ("scheduling", D),
+            ("io", IO_COUNTERS), ("process_memory", ctypes.c_size_t),
+            ("job_memory", ctypes.c_size_t), ("peak_process_memory", ctypes.c_size_t),
+            ("peak_job_memory", ctypes.c_size_t),
+        ]  # fmt: skip
+
+    class JOB_CPU_RATE(ctypes.Structure):
+        _fields_ = [("flags", D), ("rate", D)]
+
+    class CREDENTIAL(ctypes.Structure):
+        _fields_ = [
+            ("flags", D), ("type", D), ("target", w.LPWSTR), ("comment", w.LPWSTR),
+            ("written", w.FILETIME), ("blob_size", D), ("blob", w.LPBYTE), ("persist", D),
+            ("attribute_count", D), ("attributes", P), ("alias", w.LPWSTR), ("user", w.LPWSTR),
+        ]  # fmt: skip
+
+    class USER_INFO_1(ctypes.Structure):
+        _fields_ = [
+            ("name", w.LPWSTR), ("password", w.LPWSTR), ("password_age", D), ("privilege", D),
+            ("home_dir", w.LPWSTR), ("comment", w.LPWSTR), ("flags", D), ("script_path", w.LPWSTR),
+        ]  # fmt: skip
+
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("length", D), ("load", D), ("total_physical", ctypes.c_ulonglong),
+            ("available_physical", ctypes.c_ulonglong), ("total_page", ctypes.c_ulonglong),
+            ("available_page", ctypes.c_ulonglong), ("total_virtual", ctypes.c_ulonglong),
+            ("available_virtual", ctypes.c_ulonglong), ("extended", ctypes.c_ulonglong),
+        ]  # fmt: skip
+
+    class SERVICE_STATUS(ctypes.Structure):
+        _fields_ = [
+            (name, D)
+            for name in ("type", "state", "accepted", "exit", "specific", "checkpoint", "hint")
+        ]
+
+    SERVICE_MAIN = ctypes.WINFUNCTYPE(None, D, ctypes.POINTER(w.LPWSTR))
+    HANDLER = ctypes.WINFUNCTYPE(D, D, D, P, P)
+
+    class SERVICE_TABLE_ENTRY(ctypes.Structure):
+        _fields_ = [("name", w.LPWSTR), ("proc", SERVICE_MAIN)]
+
+
+class _Api:
+    """The Windows functions this program calls, each declared once."""
+
+    def __init__(self) -> None:
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+        self.wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        self.userenv = ctypes.WinDLL("userenv", use_last_error=True)
+        self.netapi = ctypes.WinDLL("netapi32", use_last_error=True)
+        self.ntdll = ctypes.WinDLL("ntdll")
+        ref = ctypes.POINTER
+        size = ctypes.c_size_t
+        table = [
+            (self.kernel, "CloseHandle", B, [H]),
+            (self.kernel, "CreateFileW", H, [S, D, D, P, D, D, H]),
+            (self.kernel, "CreateDirectoryW", B, [S, P]),
+            (self.kernel, "GetFinalPathNameByHandleW", D, [H, w.LPWSTR, D, D]),
+            (self.kernel, "CreateNamedPipeW", H, [S, D, D, D, D, D, D, P]),
+            (self.kernel, "ConnectNamedPipe", B, [H, P]),
+            (self.kernel, "DisconnectNamedPipe", B, [H]),
+            (self.kernel, "ReadFile", B, [H, P, D, ref(D), P]),
+            (self.kernel, "WriteFile", B, [H, P, D, ref(D), P]),
+            (self.kernel, "FlushFileBuffers", B, [H]),
+            (self.kernel, "LockFileEx", B, [H, D, D, D, D, P]),
+            (self.kernel, "InitializeProcThreadAttributeList", B, [P, D, D, ref(size)]),
+            (self.kernel, "UpdateProcThreadAttribute", B, [P, D, size, P, size, P, P]),
+            (self.kernel, "DeleteProcThreadAttributeList", None, [P]),
+            (self.kernel, "GetCurrentProcess", H, []),
+            (self.kernel, "OpenProcess", H, [D, B, D]),
+            (self.kernel, "TerminateProcess", B, [H, w.UINT]),
+            (self.kernel, "GetExitCodeProcess", B, [H, ref(D)]),
+            (self.kernel, "QueryFullProcessImageNameW", B, [H, D, w.LPWSTR, ref(D)]),
+            (self.kernel, "LocalFree", P, [P]),
+            (self.kernel, "SetFileInformationByHandle", B, [H, ctypes.c_int, P, D]),
+            (self.kernel, "CreateJobObjectW", H, [P, S]),
+            (self.kernel, "SetInformationJobObject", B, [H, ctypes.c_int, P, D]),
+            (self.kernel, "QueryInformationJobObject", B, [H, ctypes.c_int, P, D, ref(D)]),
+            (self.kernel, "TerminateJobObject", B, [H, w.UINT]),
+            (self.kernel, "IsProcessInJob", B, [H, H, ref(B)]),
+            (self.kernel, "AssignProcessToJobObject", B, [H, H]),
+            (self.kernel, "GetDriveTypeW", w.UINT, [S]),
+            (self.kernel, "GlobalMemoryStatusEx", B, [P]),
+            (self.kernel, "CreateMutexW", H, [P, B, S]),
+            (self.kernel, "ReleaseMutex", B, [H]),
+            (self.kernel, "WaitForSingleObject", D, [H, D]),
+            (self.kernel, "GetDiskFreeSpaceExW", B, [S, P, P, P]),
+            (self.advapi, "OpenProcessToken", B, [H, D, ref(H)]),
+            (self.advapi, "DuplicateTokenEx", B, [H, D, P, ctypes.c_int, ctypes.c_int, ref(H)]),
+            (self.advapi, "SetTokenInformation", B, [H, ctypes.c_int, P, D]),
+            (self.advapi, "GetTokenInformation", B, [H, ctypes.c_int, P, D, ref(D)]),
+            (self.advapi, "CreateProcessAsUserW", B, [H, S, w.LPWSTR, P, P, B, D, P, S, P, P]),
+            (self.advapi, "LookupPrivilegeValueW", B, [S, S, ref(ctypes.c_longlong)]),
+            (self.advapi, "AdjustTokenPrivileges", B, [H, B, P, D, P, P]),
+            (self.advapi, "ConvertSidToStringSidW", B, [P, ref(w.LPWSTR)]),
+            (self.advapi, "ConvertStringSidToSidW", B, [S, ref(P)]),
+            (self.advapi, "LookupAccountNameW", B, [S, S, P, ref(D), w.LPWSTR, ref(D), ref(D)]),
+            (self.advapi, "LookupAccountSidW", B, [S, P, w.LPWSTR, ref(D), w.LPWSTR, ref(D),
+                                                   ref(D)]),
+            (self.advapi, "GetSecurityInfo", D, [H, ctypes.c_int, D, ref(P), ref(P), P, P, ref(P)]),
+            (self.advapi, "SetKernelObjectSecurity", B, [H, D, P]),
+            (self.advapi, "ConvertStringSecurityDescriptorToSecurityDescriptorW", B,
+             [S, D, ref(P), P]),
+            (self.advapi, "ImpersonateLoggedOnUser", B, [H]),
+            (self.advapi, "RevertToSelf", B, []),
+            (self.advapi, "CredEnumerateW", B, [S, D, ref(D), ref(P)]),
+            (self.advapi, "CredDeleteW", B, [S, D, D]),
+            (self.advapi, "CredFree", None, [P]),
+            (self.advapi, "RegisterServiceCtrlHandlerExW", H, [S, HANDLER, P]),
+            (self.advapi, "SetServiceStatus", B, [H, ref(SERVICE_STATUS)]),
+            (self.advapi, "StartServiceCtrlDispatcherW", B, [ref(SERVICE_TABLE_ENTRY)]),
+            (self.advapi, "OpenSCManagerW", H, [S, S, D]),
+            (self.advapi, "CreateServiceW", H, [H, S, S, D, D, D, D, S, S, P, S, S, S]),
+            (self.advapi, "OpenServiceW", H, [H, S, D]),
+            (self.advapi, "StartServiceW", B, [H, D, P]),
+            (self.advapi, "ControlService", B, [H, D, ref(SERVICE_STATUS)]),
+            (self.advapi, "QueryServiceStatus", B, [H, ref(SERVICE_STATUS)]),
+            (self.advapi, "DeleteService", B, [H]),
+            (self.advapi, "CloseServiceHandle", B, [H]),
+            (self.advapi, "RegOpenKeyExW", ctypes.c_long, [H, S, D, D, ref(H)]),
+            (self.advapi, "RegEnumKeyExW", ctypes.c_long, [H, D, w.LPWSTR, ref(D), P, P, P, P]),
+            (self.advapi, "RegCloseKey", ctypes.c_long, [H]),
+            (self.wts, "WTSEnumerateSessionsW", B, [H, D, D, ref(P), ref(D)]),
+            (self.wts, "WTSQuerySessionInformationW", B, [H, D, ctypes.c_int, ref(P), ref(D)]),
+            (self.wts, "WTSEnumerateProcessesExW", B, [H, ref(D), D, ref(P), ref(D)]),
+            (self.wts, "WTSFreeMemoryExW", B, [ctypes.c_int, P, D]),
+            (self.wts, "WTSFreeMemory", None, [P]),
+            (self.wts, "WTSLogoffSession", B, [H, D, B]),
+            (self.wts, "WTSQueryUserToken", B, [w.ULONG, ref(H)]),
+            (self.userenv, "CreateEnvironmentBlock", B, [ref(P), H, B]),
+            (self.userenv, "DestroyEnvironmentBlock", B, [P]),
+            (self.userenv, "DeleteProfileW", B, [S, S, S]),
+            (self.netapi, "NetUserAdd", D, [S, D, P, ref(D)]),
+            (self.netapi, "NetUserDel", D, [S, S]),
+            (self.netapi, "NetUserSetInfo", D, [S, S, D, P, ref(D)]),
+            (self.netapi, "NetLocalGroupAddMembers", D, [S, S, D, P, D]),
+        ]  # fmt: skip
+        for library, name, result, arguments in table:
+            function = getattr(library, name)
+            function.restype, function.argtypes = result, arguments
+        self.ntdll.NtDeleteKey.argtypes = [H]
+        self.ntdll.NtDeleteKey.restype = ctypes.c_long
+
+
+_api: _Api | None = None
+
+
+def win() -> _Api:
+    global _api
+    if _api is None:
+        _api = _Api()
+    return _api
+
+
+def check(ok: Any) -> Any:
+    if not ok:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return ok
+
+
+def opened(handle: Any) -> Any:
+    if handle in (None, 0, INVALID):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
+@contextlib.contextmanager
+def windows_mutex() -> Iterator[None]:
+    """The machine-wide lock: a named mutex, released by its holder's thread or its end."""
+    handle = opened(win().kernel.CreateMutexW(None, False, MUTEX))
+    try:
+        if win().kernel.WaitForSingleObject(handle, 0xFFFFFFFF) not in (0, 0x80):  # or abandoned
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield
+        finally:
+            win().kernel.ReleaseMutex(handle)
+    finally:
+        win().kernel.CloseHandle(handle)
+
+
+def sid_string(sid: Any) -> str:
+    text = w.LPWSTR()
+    check(win().advapi.ConvertSidToStringSidW(sid, ctypes.byref(text)))
+    try:
+        return str(text.value)
+    finally:
+        win().kernel.LocalFree(text)
+
+
+def sid_of(name: str) -> str:
+    """The SID of an account or group by its name."""
+    size, domain_size, use = D(0), D(0), D()
+    win().advapi.LookupAccountNameW(
+        None, name, None, ctypes.byref(size), None, ctypes.byref(domain_size), ctypes.byref(use)
+    )
+    sid = ctypes.create_string_buffer(size.value)
+    domain = ctypes.create_unicode_buffer(domain_size.value)
+    check(
+        win().advapi.LookupAccountNameW(
+            None,
+            name,
+            sid,
+            ctypes.byref(size),
+            domain,
+            ctypes.byref(domain_size),
+            ctypes.byref(use),
+        )
+    )
+    return sid_string(sid)
+
+
+def name_of(sid: str) -> str:
+    """The name of an account or group by its SID, as this machine's language has it."""
+    binary = P()
+    check(win().advapi.ConvertStringSidToSidW(sid, ctypes.byref(binary)))
+    try:
+        name, domain = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(256)
+        size, domain_size, use = D(256), D(256), D()
+        check(
+            win().advapi.LookupAccountSidW(
+                None,
+                binary,
+                name,
+                ctypes.byref(size),
+                domain,
+                ctypes.byref(domain_size),
+                ctypes.byref(use),
+            )
+        )
+        return name.value
+    finally:
+        win().kernel.LocalFree(binary)
+
+
+def descriptor(sddl: str) -> Any:
+    sd = P()
+    check(
+        win().advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, 1, ctypes.byref(sd), None
+        )
+    )
+    return sd
+
+
+#: What the launcher and the administrator's teardown use of their tokens.
+PRIVILEGES = (
+    "SeTcbPrivilege",
+    "SeAssignPrimaryTokenPrivilege",
+    "SeIncreaseQuotaPrivilege",
+    "SeBackupPrivilege",
+    "SeRestorePrivilege",
+    "SeTakeOwnershipPrivilege",
+    "SeDebugPrivilege",
+    "SeSecurityPrivilege",
+)
+
+
+def enable_privileges() -> None:
+    """Enable those of ``PRIVILEGES`` this process's token holds: all for SYSTEM; backup,
+    restore, ownership and debugging for an elevated administrator."""
+    token = H()
+    api = win()
+    check(api.advapi.OpenProcessToken(api.kernel.GetCurrentProcess(), 0x28, ctypes.byref(token)))
+    try:
+        for name in PRIVILEGES:
+            luid = ctypes.c_longlong()
+            if api.advapi.LookupPrivilegeValueW(None, name, ctypes.byref(luid)):
+                wanted = TOKEN_PRIVILEGES1(1, LUID_AND_ATTRIBUTES(luid.value, 2))
+                api.advapi.AdjustTokenPrivileges(token, False, ctypes.byref(wanted), 0, None, None)
+    finally:
+        api.kernel.CloseHandle(token)
+
+
+def own_token() -> Any:
+    """A primary copy of this process's token."""
+    own, primary = H(), H()
+    api = win()
+    check(api.advapi.OpenProcessToken(api.kernel.GetCurrentProcess(), 0xF01FF, ctypes.byref(own)))
+    try:
+        check(api.advapi.DuplicateTokenEx(own, 0x02000000, None, 2, 1, ctypes.byref(primary)))
+    finally:
+        api.kernel.CloseHandle(own)
+    return primary
+
+
+def user_token(session: int) -> Any:
+    """The token of the account signed in to ``session`` (SYSTEM alone may ask)."""
+    token = H()
+    check(win().wts.WTSQueryUserToken(session, ctypes.byref(token)))
+    return token
+
+
+def environment_of(token: Any) -> dict[str, str]:
+    """The environment Windows gives the account of ``token`` as it signs in."""
+    block = P()
+    check(win().userenv.CreateEnvironmentBlock(ctypes.byref(block), token, False))
+    values: dict[str, str] = {}
+    try:
+        address = block.value or 0
+        while entry := ctypes.wstring_at(address):
+            key, _, value = entry.partition("=")
+            if key:
+                values[key] = value
+            address += (len(entry) + 1) * 2
+    finally:
+        win().userenv.DestroyEnvironmentBlock(block)
+    return values
+
+
+def sessions() -> list[dict[str, Any]]:
+    """Every session of the machine: its id, station, state (0 active, 4 disconnected) and
+    the account signed in to it."""
+    table, count, found = P(), D(), []
+    api = win()
+    check(api.wts.WTSEnumerateSessionsW(None, 0, 1, ctypes.byref(table), ctypes.byref(count)))
+    try:
+        infos = ctypes.cast(table, ctypes.POINTER(WTS_SESSION_INFO))
+        for index in range(count.value):
+            info = infos[index]
+            buffer, size, user = P(), D(), ""
+            if api.wts.WTSQuerySessionInformationW(
+                None, info.id, 5, ctypes.byref(buffer), ctypes.byref(size)
+            ):
+                user = ctypes.wstring_at(buffer.value)
+                api.wts.WTSFreeMemory(buffer)
+            found.append(
+                {"id": info.id, "station": info.station, "state": info.state, "user": user}
+            )
+    finally:
+        api.wts.WTSFreeMemory(table)
+    return found
+
+
+def session_of(account: str, *, active: bool = True) -> int | None:
+    for each in sessions():
+        if each["user"].casefold() == account.casefold() and (each["state"] == 0 or not active):
+            return int(each["id"])
+    return None
+
+
+def processes(sid: str | None = None, session: int | None = None) -> list[dict[str, Any]]:
+    """The machine's processes, of ``sid`` or in ``session`` where named."""
+    for attempt in range(5):
+        try:
+            return _processes(sid, session)
+        except OSError:
+            if attempt == 4:
+                raise
+            time.sleep(0.2)
+    return []
+
+
+def _processes(sid: str | None, session: int | None) -> list[dict[str, Any]]:
+    level, table, count, found = D(1), P(), D(), []
+    api = win()
+    check(
+        api.wts.WTSEnumerateProcessesExW(
+            None, ctypes.byref(level), 0xFFFFFFFE, ctypes.byref(table), ctypes.byref(count)
+        )
+    )
+    try:
+        infos = ctypes.cast(table, ctypes.POINTER(WTS_PROCESS_INFO_EX))
+        for index in range(count.value):
+            info = infos[index]
+            owner = sid_string(info.sid) if info.sid else ""
+            if (sid is not None and owner != sid) or (
+                session is not None and info.session != session
+            ):
+                continue
+            found.append(
+                {"pid": info.pid, "name": info.name, "session": info.session, "sid": owner}
+            )
+    finally:
+        api.wts.WTSFreeMemoryExW(1, table, count)
+    return found
+
+
+def image_of(pid: int) -> str:
+    """The full path of a process's program; empty when it cannot be read."""
+    handle = win().kernel.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        size = D(1024)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        ok = win().kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size))
+        return buffer.value if ok else ""
+    finally:
+        win().kernel.CloseHandle(handle)
+
+
+def kill(pid: int) -> None:
+    handle = win().kernel.OpenProcess(0x1, False, pid)
+    if handle:
+        win().kernel.TerminateProcess(handle, 1)
+        win().kernel.CloseHandle(handle)
+
+
+class Job:
+    """A job object that ends every process in it once closed, with a memory limit on all of
+    them together and a hard cap on their share of the CPUs, where given."""
+
+    def __init__(self, memory_mb: int | None = None, cpu_percent: float | None = None) -> None:
+        api = win()
+        self.handle = opened(api.kernel.CreateJobObjectW(None, None))
+        limits = JOB_EXTENDED_LIMITS()
+        limits.flags = 0x2000  # KILL_ON_JOB_CLOSE
+        if memory_mb:
+            limits.flags |= 0x200  # JOB_MEMORY
+            limits.job_memory = int(memory_mb) << 20
+        check(
+            api.kernel.SetInformationJobObject(
+                self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)
+            )
+        )
+        if cpu_percent:
+            # In hundredths of a percent of all the machine's CPUs; ENABLE | HARD_CAP.
+            rate = JOB_CPU_RATE(0x1 | 0x4, max(1, min(10000, round(cpu_percent * 100))))
+            check(
+                api.kernel.SetInformationJobObject(
+                    self.handle, 15, ctypes.byref(rate), ctypes.sizeof(rate)
+                )
+            )
+
+    def pids(self) -> list[int]:
+        buffer = (ctypes.c_size_t * 1026)()
+        check(
+            win().kernel.QueryInformationJobObject(
+                self.handle, 3, buffer, ctypes.sizeof(buffer), None
+            )
+        )
+        count = ctypes.cast(buffer, ctypes.POINTER(D))[1]  # NumberOfProcessIdsInList
+        return [int(buffer[1 + index]) for index in range(count)]
+
+    def limits(self) -> dict[str, Any]:
+        limits = JOB_EXTENDED_LIMITS()
+        check(
+            win().kernel.QueryInformationJobObject(
+                self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits), None
+            )
+        )
+        rate = JOB_CPU_RATE()
+        win().kernel.QueryInformationJobObject(
+            self.handle, 15, ctypes.byref(rate), ctypes.sizeof(rate), None
+        )
+        return {
+            "memory_mb": limits.job_memory >> 20,
+            "peak_mb": limits.peak_job_memory >> 20,
+            "cpu_rate": rate.rate,
+            "pids": self.pids(),
+        }
+
+    def assign(self, pid: int) -> None:
+        process = opened(win().kernel.OpenProcess(0x1 | 0x100, False, pid))  # TERMINATE|SET_QUOTA
+        try:
+            check(win().kernel.AssignProcessToJobObject(self.handle, process))
+        finally:
+            win().kernel.CloseHandle(process)
+
+    def close(self) -> None:
+        if self.handle:
+            win().kernel.TerminateJobObject(self.handle, 1)
+            win().kernel.CloseHandle(self.handle)
+            self.handle = None
+
+
+def start_process(
+    token: Any, command: str, env: dict[str, str], output: str, job: Job, cwd: str
+) -> tuple[Any, int]:
+    """Start ``command`` hidden, with ``token``, on the session's interactive desktop, in
+    ``job`` from its first instruction, its output appended to ``output``, inheriting only
+    those handles."""
+    api = win()
+    inheritable = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), None, True)
+    out = opened(
+        api.kernel.CreateFileW(
+            output, 0x4 | 0x100000, 0x7, ctypes.byref(inheritable), 4, 0x80, None
+        )
+    )  # APPEND | SYNCHRONIZE, OPEN_ALWAYS
+    null = opened(
+        api.kernel.CreateFileW("NUL", 0x80000000, 0x3, ctypes.byref(inheritable), 3, 0, None)
+    )
+    size = ctypes.c_size_t()
+    api.kernel.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
+    attributes = ctypes.create_string_buffer(size.value)
+    check(api.kernel.InitializeProcThreadAttributeList(attributes, 2, 0, ctypes.byref(size)))
+    info = PROCESS_INFORMATION()
+    try:
+        handles = (H * 2)(null, out)
+        check(
+            api.kernel.UpdateProcThreadAttribute(
+                attributes, 0, 0x20002, handles, ctypes.sizeof(handles), None, None
+            )
+        )
+        jobs = (H * 1)(job.handle)
+        check(
+            api.kernel.UpdateProcThreadAttribute(
+                attributes, 0, 0x2000D, jobs, ctypes.sizeof(jobs), None, None
+            )
+        )
+        startup = STARTUPINFOEX()
+        startup.info.cb = ctypes.sizeof(STARTUPINFOEX)
+        startup.info.desktop = "winsta0\\default"
+        startup.info.flags = 0x1 | 0x100  # USESHOWWINDOW | USESTDHANDLES
+        startup.info.show = 0
+        startup.info.stdin, startup.info.stdout, startup.info.stderr = null, out, out
+        startup.attributes = ctypes.cast(attributes, P)
+        ordered = sorted(env.items(), key=lambda item: item[0].upper())
+        block = ctypes.create_unicode_buffer("\0".join(f"{k}={v}" for k, v in ordered) + "\0")
+        check(
+            api.advapi.CreateProcessAsUserW(
+                token,
+                None,
+                ctypes.create_unicode_buffer(command),
+                None,
+                None,
+                True,
+                0x400 | 0x10 | 0x80000,  # UNICODE_ENVIRONMENT | NEW_CONSOLE | EXTENDED_STARTUPINFO
+                block,
+                cwd,
+                ctypes.byref(startup),
+                ctypes.byref(info),
+            )
+        )
+    finally:
+        api.kernel.DeleteProcThreadAttributeList(attributes)
+        api.kernel.CloseHandle(out)
+        api.kernel.CloseHandle(null)
+    api.kernel.CloseHandle(info.thread)
+    return info.process, int(info.pid)
+
+
+def alive(process: Any) -> bool:
+    code = D()
+    return bool(win().kernel.GetExitCodeProcess(process, ctypes.byref(code))) and code.value == 259
+
+
+# --- Windows: files, never through a link ---------------------------------------------------
+
+
+def final_path(handle: Any) -> str:
+    size = 512
+    while True:
+        buffer = ctypes.create_unicode_buffer(size)
+        length = win().kernel.GetFinalPathNameByHandleW(handle, buffer, size, 0)
+        if not length:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if length < size:
+            break
+        size = length + 1
+    text = buffer.value
+    return ("\\\\" + text[8:]) if text.startswith("\\\\?\\UNC\\") else text.removeprefix("\\\\?\\")
+
+
+def open_exact(path: str, access: int) -> Any:
+    """A handle to ``path`` itself (a link, not its target), with backup semantics, only if no
+    directory on its way is a link: the handle's own final path must be ``path``."""
+    handle = win().kernel.CreateFileW(path, access, 0x7, None, 3, 0x02000000 | 0x00200000, None)
+    if handle in (None, INVALID):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        final = final_path(handle)
+        if final.casefold() != ntpath.normpath(path).casefold():
+            raise OSError(f"{path} leads to {final} through a link")
+    except BaseException:
+        win().kernel.CloseHandle(handle)
+        raise
+    return handle
+
+
+def owner_of(path: str) -> str:
+    handle = open_exact(path, 0x20000)  # READ_CONTROL
+    try:
+        owner, sd = P(), P()
+        error = win().advapi.GetSecurityInfo(
+            handle, 1, 0x1, ctypes.byref(owner), None, None, None, ctypes.byref(sd)
+        )
+        if error:
+            raise ctypes.WinError(error)
+        try:
+            return sid_string(owner)
+        finally:
+            win().kernel.LocalFree(sd)
+    finally:
+        win().kernel.CloseHandle(handle)
+
+
+def is_reparse(info: os.stat_result) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def scan(directory: str) -> list[tuple[str, os.stat_result]]:
+    try:
+        with os.scandir(directory) as entries:
+            return [(entry.path, entry.stat(follow_symlinks=False)) for entry in entries]
+    except OSError:
+        return []
+
+
+def delete_one(path: str) -> None:
+    try:
+        handle = open_exact(path, 0x10000)  # DELETE
+    except FileNotFoundError:
+        return
+    try:
+        flags = D(0x1 | 0x2 | 0x10)  # DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE
+        if not win().kernel.SetFileInformationByHandle(
+            handle, 21, ctypes.byref(flags), ctypes.sizeof(flags)
+        ):
+            one = ctypes.c_ubyte(1)
+            check(win().kernel.SetFileInformationByHandle(handle, 4, ctypes.byref(one), 1))
+    finally:
+        win().kernel.CloseHandle(handle)
+
+
+def remove_windows_tree(path: str) -> dict[str, Any]:
+    """Delete a file, a link (never its target) or a directory tree, whatever its access
+    lists say. Every directory is listed before it is deleted; a link is never entered."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return {"entries": 0, "links": []}
+    found, links = [path], []
+    if is_reparse(info):
+        links.append(path)
+    pending = [path] if stat.S_ISDIR(info.st_mode) and not is_reparse(info) else []
+    while pending:
+        for item, entry in scan(pending.pop()):
+            found.append(item)
+            if is_reparse(entry):
+                links.append(item)
+            elif stat.S_ISDIR(entry.st_mode):
+                pending.append(item)
+    for each in reversed(found):
+        delete_one(each)
+    if os.path.lexists(path):
+        raise OSError(f"{path} is still there")
+    return {"entries": len(found), "links": links}
+
+
+def make_private(path: str, sddl: str = PRIVATE_SDDL) -> None:
+    """Make a directory, or give one it finds, the access list ``sddl``."""
+    sd = descriptor(sddl)
+    try:
+        attributes = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), sd, False)
+        if win().kernel.CreateDirectoryW(path, ctypes.byref(attributes)):
+            return
+        if ctypes.get_last_error() != 183:  # ALREADY_EXISTS
+            raise ctypes.WinError(ctypes.get_last_error())
+        handle = open_exact(path, 0x40000 | 0x80000)  # WRITE_DAC | WRITE_OWNER
+        try:
+            # Owner and access list; protected, so nothing inherited stays beside them.
+            check(win().advapi.SetKernelObjectSecurity(handle, 0x1 | 0x4 | 0x80000000, sd))
+        finally:
+            win().kernel.CloseHandle(handle)
+    finally:
+        win().kernel.LocalFree(sd)
+
+
+def owned(root: str, sid: str, below: bool) -> list[str]:
+    """Entries under ``root`` that ``sid`` owns; a directory it owns is reported whole. With
+    ``below``, directories it does not own are searched too. Links are never entered."""
+    found, pending = [], [root]
+    while pending:
+        for item, info in scan(pending.pop()):
+            try:
+                owner = owner_of(item)
+            except OSError:
+                continue
+            if owner == sid:
+                found.append(item)
+            elif below and stat.S_ISDIR(info.st_mode) and not is_reparse(info):
+                pending.append(item)
+    return found
+
+
+def fixed_volumes() -> list[str]:
+    drives = os.listdrives() if hasattr(os, "listdrives") else ["C:\\"]
+    return [drive for drive in drives if win().kernel.GetDriveTypeW(drive) == 3]
+
+
+def shared_places(sid: str) -> list[tuple[str, bool | None]]:
+    """Where a Lane can write outside its profile, as (root, whether to search below it);
+    None marks the Lane's own recycle bin, which goes whole."""
+    system = os.environ.get("SYSTEMDRIVE", "C:") + "\\"
+    places: list[tuple[str, bool | None]] = [
+        (os.environ.get("PROGRAMDATA", system + "ProgramData"), True),
+        (os.path.join(os.environ.get("SYSTEMROOT", system + "Windows"), "Temp"), True),
+        (os.path.join(system, "Users", "Public"), True),
+        (system, False),
+        *((directory, True) for directory in ENGINE_DIRS if os.path.isdir(directory)),
+    ]
+    for volume in fixed_volumes():
+        recycled = os.path.join(volume, "$Recycle.Bin", sid)
+        if os.path.lexists(recycled):
+            places.append((recycled, None))
+        if volume.casefold() != system.casefold():
+            places.append((volume, True))
+    return places
+
+
+# --- Windows: the registry -------------------------------------------------------------------
+
+#: Where Windows keeps a deleted account's traces outside its profile, which DeleteProfileW
+#: leaves: keys named by the SID (or ``<SID>_...``) below these (HKLM); ``*`` is one level of
+#: any name (Winlogon's per-session keys).
+SID_NAMED_KEYS = (
+    r"SYSTEM\CurrentControlSet\Services\bam\State\UserSettings",
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\DataStore",
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\State",
+    r"SOFTWARE\Microsoft\Windows Search\UninstalledStoreApps",
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows Search\UninstalledStoreApps",
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\TouchKeyboard\Users",
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModel\StateRepository\Cache\User\Index\UserSid",
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileService\References",
+    r"SOFTWARE\Microsoft\IdentityCRL\NegativeCache",
+    r"SOFTWARE\Microsoft\IdentityCRL\NegativeCache\1",
+    r"SOFTWARE\Microsoft\IdentityCRL\ThrottleCache",
+    r"SOFTWARE\Microsoft\IdentityCRL\StoredIdentities",
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\VolatileUserMgrKey\*",
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\PackageRepair",
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\SystemProtectedUserData",
+)
+#: Values named by the SID.
+SID_NAMED_VALUES = (
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\NetCache\PurgeAtNextLogoff",
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI\UserTileRemote",
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\PackageRepair",
+)
+#: Keys (children of these) whose value of the given name is the SID.
+SID_VALUED_KEYS = (
+    (r"SOFTWARE\Microsoft\UserManager\Users", "Sid"),
+    (
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModel\StateRepository\Cache\User\Data",
+        "UserSid",
+    ),
+    (
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI\SessionData",
+        "LoggedOnUserSID",
+    ),
+)
+FIREWALL_POLICY = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy"
+BAM = r"SYSTEM\CurrentControlSet\Services\bam\State\UserSettings"
+VOLATILE = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\VolatileUserMgrKey"
+VIDEO = r"SYSTEM\CurrentControlSet\Control\Video"
+TERM_REASON = r"SOFTWARE\Microsoft\Windows\Windows Error Reporting\TermReason"
+PROFILES = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+#: Display adapters, keyboards, monitors, mice: removing a session's devices stamps their
+#: class's LastDeleteDate.
+DEVICE_CLASSES = (
+    "{4d36e968-e325-11ce-bfc1-08002be10318}",
+    "{4d36e96b-e325-11ce-bfc1-08002be10318}",
+    "{4d36e96e-e325-11ce-bfc1-08002be10318}",
+    "{4d36e96f-e325-11ce-bfc1-08002be10318}",
+)
+LOGONUI = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI"
+LOGONUI_VALUES = (
+    "SelectedUserSID",
+    "LastLoggedOnUser",
+    "LastLoggedOnSAMUser",
+    "LastLoggedOnUserSID",
+    "LastLoggedOnDisplayName",
+    "LastLoggedOnProvider",
+)
+#: Services whose start type a Lane's session changes (PcaSvc: demand to automatic, at a
+#: program's first launch).
+RESTORED_SERVICES = ("PcaSvc",)
+#: Demand-start services a Lane's sign-in starts that write its traces after it is gone
+#: (wlidsvc writes per-account IdentityCRL entries minutes later).
+STOPPED_AT_END = ("wlidsvc",)
+#: Values Windows writes at each Remote Desktop session or sign-out, whatever its account, by
+#: key and name prefix: the desktop window manager's activity id of each session number, and
+#: the time of the last sign-out. Put back as recorded.
+SESSION_VALUES = (
+    (r"SOFTWARE\Microsoft\Windows\Dwm", "DwmInitSessionActivityId_"),
+    (r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", "LastLogOffEndTimePerfCounter"),
+)
+#: A key Windows makes at the first Remote Desktop session since boot, naming the session's
+#: display adapter: put back as recorded, or removed where the record had none.
+SESSION_KEYS = (r"SYSTEM\CurrentControlSet\Services\WUDFRd\Video",)
+
+
+def session_values() -> dict[str, Any]:
+    """What ``SESSION_VALUES`` and ``SESSION_KEYS`` hold now: by key, each value's data and
+    type; None for a key that is absent."""
+
+    def plain(data: Any, kind: int) -> Any:
+        return bytes(data).hex() if kind == winreg.REG_BINARY else data
+
+    found: dict[str, Any] = {}
+    for key, prefix in SESSION_VALUES:
+        found[key] = {name: [plain(data, kind), kind] for name, data, kind in _key_values(key)
+                      if name.startswith(prefix)}  # fmt: skip
+    for key in SESSION_KEYS:
+        values = _key_values(key)
+        found[key] = (
+            {name: [plain(data, kind), kind] for name, data, kind in values} if values else None
+        )
+    return found
+
+
+def restore_session_values(recorded_values: dict[str, Any]) -> list[str]:
+    done = []
+    now = session_values()
+    for key, want in recorded_values.items():
+        have = now.get(key)
+        if want is None:
+            if have is not None and delete_key_tree(key):
+                done.append(f"removed {key}")
+            continue
+        for name in sorted(set(have or {}) - set(want)):
+            _delete_value(key, name)
+            done.append(f"removed {key} [{name}]")
+        for name, (data, kind) in want.items():
+            if (have or {}).get(name) != [data, kind]:
+                _set_value(
+                    key, name, kind, bytes.fromhex(data) if kind == winreg.REG_BINARY else data
+                )
+                done.append(f"restored {key} [{name}]")
+    return done
+
+
+def _key_names(path: str) -> list[str]:
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+        ) as key:
+            found, index = [], 0
+            while True:
+                try:
+                    found.append(winreg.EnumKey(key, index))
+                except OSError:
+                    return found
+                index += 1
+    except OSError:
+        return []
+
+
+def _key_values(path: str) -> list[tuple[str, Any, int]]:
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+        ) as key:
+            found, index = [], 0
+            while True:
+                try:
+                    found.append(winreg.EnumValue(key, index))
+                except OSError:
+                    return found
+                index += 1
+    except OSError:
+        return []
+
+
+def _delete_value(path: str, name: str) -> None:
+    handle = _open_key_backup(path)
+    if handle is None:
+        return
+    try:
+        winreg.DeleteValue(handle.value, name)
+    finally:
+        win().advapi.RegCloseKey(handle)
+
+
+def _set_value(path: str, name: str, kind: int, data: Any) -> None:
+    handle = _open_key_backup(path)
+    if handle is None:
+        raise FileNotFoundError(path)
+    try:
+        winreg.SetValueEx(handle.value, name, 0, kind, data)
+    finally:
+        win().advapi.RegCloseKey(handle)
+
+
+def _open_key_backup(path: str) -> Any:
+    """HKLM\\path opened with the backup and restore privileges, its access list ignored;
+    None where it does not exist."""
+    handle = H()
+    error = win().advapi.RegOpenKeyExW(
+        H(winreg.HKEY_LOCAL_MACHINE), path, 0x4, 0x100, ctypes.byref(handle)
+    )  # REG_OPTION_BACKUP_RESTORE
+    if error == 2:
+        return None
+    if error:
+        raise ctypes.WinError(error)
+    return handle
+
+
+def delete_key_tree(path: str) -> bool:
+    """Delete HKLM\\path and every key below it, whatever their access lists say; whether it
+    existed."""
+    api = win()
+    handle = _open_key_backup(path)
+    if handle is None:
+        return False
+    children = []
+    try:
+        index = 0
+        while True:
+            name = ctypes.create_unicode_buffer(256)
+            size = D(256)
+            if api.advapi.RegEnumKeyExW(
+                handle, index, name, ctypes.byref(size), None, None, None, None
+            ):
+                break
+            children.append(name.value)
+            index += 1
+    finally:
+        api.advapi.RegCloseKey(handle)
+    for child in children:
+        delete_key_tree(path + "\\" + child)
+    handle = _open_key_backup(path)
+    if handle is None:
+        return True
+    try:
+        status_code = api.ntdll.NtDeleteKey(handle)
+        if status_code:
+            raise OSError(f"NtDeleteKey {path}: {status_code & 0xFFFFFFFF:#x}")
+    finally:
+        api.advapi.RegCloseKey(handle)
+    return True
+
+
+def registry_residue(sid: str) -> dict[str, Any]:
+    """Remove the keys and values Windows keeps of a deleted account by its SID, and its
+    accounts' hidden firewall rules (a Lane's AppContainers each have some)."""
+    removed: list[str] = []
+    for parent in SID_NAMED_KEYS:
+        parents = (
+            [parent[:-2] + "\\" + child for child in _key_names(parent[:-2])]
+            if parent.endswith("\\*")
+            else [parent]
+        )
+        for each in parents:
+            for child in _key_names(each):
+                name, mine = child.casefold(), sid.casefold()
+                if name == mine or name.startswith(mine + "_") or name.endswith("_" + mine):
+                    delete_key_tree(each + "\\" + child)
+                    removed.append(each + "\\" + child)
+    for path in SID_NAMED_VALUES:
+        for name, _, _ in _key_values(path):
+            if name.casefold() == sid.casefold():
+                _delete_value(path, name)
+                removed.append(f"{path} [{name}]")
+    for parent, value_name in SID_VALUED_KEYS:
+        for child in _key_names(parent):
+            values = {name.casefold(): data for name, data, _ in _key_values(parent + "\\" + child)}
+            if str(values.get(value_name.casefold(), "")).casefold() == sid.casefold():
+                delete_key_tree(parent + "\\" + child)
+                removed.append(parent + "\\" + child)
+    rules = 0
+    pending = [FIREWALL_POLICY]
+    while pending:
+        path = pending.pop()
+        pending.extend(path + "\\" + child for child in _key_names(path))
+        if path.rsplit("\\", 1)[-1].casefold() == "firewallrules":
+            for name, data, _ in _key_values(path):
+                if f"|LUOwn={sid}|".casefold() in str(data).casefold():
+                    _delete_value(path, name)
+                    rules += 1
+    return {
+        "removed": removed,
+        "firewall_rule_values": rules,
+        "logonui": restore_logonui(only_if_sid=sid),
+    }
+
+
+def session_registry_cleanup(session_ids: list[int]) -> list[str]:
+    """The keys Windows makes per Remote Desktop session (its desktop window manager's
+    account in BAM, Winlogon's volatile per-session key), unless the record had them."""
+    state, removed = recorded(), []
+    for number in session_ids:
+        dwm = f"S-1-5-90-0-{number}"
+        if dwm not in (state.get("bam") or [dwm]) and delete_key_tree(BAM + "\\" + dwm):
+            removed.append(BAM + "\\" + dwm)
+        key = VOLATILE + "\\" + str(number)
+        if (
+            str(number) not in (state.get("volatile") or [str(number)])
+            and not _key_names(key)
+            and delete_key_tree(key)
+        ):
+            removed.append(key)
+    return removed
+
+
+def session_registry_sweep(state: dict[str, Any]) -> list[str]:
+    """At the end: the per-session keys of sessions that are gone, made since the record."""
+    removed = []
+    live = {str(each["id"]) for each in sessions()}
+    for child in _key_names(VOLATILE):
+        if (
+            child not in (state.get("volatile") or [])
+            and child not in live
+            and not _key_names(VOLATILE + "\\" + child)
+        ):
+            delete_key_tree(VOLATILE + "\\" + child)
+            removed.append(VOLATILE + "\\" + child)
+    for child in _key_names(BAM):
+        if (
+            child.startswith("S-1-5-90-0-")
+            and child not in (state.get("bam") or [])
+            and child.rsplit("-", 1)[-1] not in live
+        ):
+            delete_key_tree(BAM + "\\" + child)
+            removed.append(BAM + "\\" + child)
+    return removed
+
+
+def term_reason_cleanup(seen: dict[str, list[float]]) -> list[str]:
+    """Windows Error Reporting's records of the Lane's processes that Windows ended at its
+    sign-out, by process id, made while that id was the Lane's."""
+    removed = []
+    for child in _key_names(TERM_REASON):
+        if not child.isdigit() or child not in seen:
+            continue
+        values = {name: data for name, data, _ in _key_values(TERM_REASON + "\\" + child)}
+        try:
+            made = int(values.get("CreationTime", 0)) / 1e7 - 11644473600
+        except (TypeError, ValueError):
+            continue
+        first, last = seen[child]
+        if first - 2 <= made <= last + 30:
+            delete_key_tree(TERM_REASON + "\\" + child)
+            removed.append(child)
+    return removed
+
+
+def _last_delete(device_class: str) -> str | None:
+    for name, data, _ in _key_values(rf"SYSTEM\CurrentControlSet\Control\Class\{device_class}"):
+        if name == "LastDeleteDate":
+            return bytes(data).hex()
+    return None
+
+
+def restore_last_delete(wanted: dict[str, str | None]) -> list[str]:
+    changed = []
+    for device_class, value in wanted.items():
+        if _last_delete(device_class) == value:
+            continue
+        path = rf"SYSTEM\CurrentControlSet\Control\Class\{device_class}"
+        if value is None:
+            _delete_value(path, "LastDeleteDate")
+        else:
+            _set_value(path, "LastDeleteDate", winreg.REG_BINARY, bytes.fromhex(value))
+        changed.append(device_class)
+    return changed
+
+
+def recorded() -> dict[str, Any]:
+    try:
+        return dict(read_json(STATE / "windows.json"))
+    except OSError:
+        return {}
+
+
+def restore_logonui(only_if_sid: str | None = None) -> list[str] | str:
+    """LogonUI's selected and last signed-in account, as the record has them; with
+    ``only_if_sid``, only where that account is the one LogonUI selects."""
+    state = recorded().get("logonui")
+    if state is None:
+        return "nothing recorded"
+    current = {name: (data, kind) for name, data, kind in _key_values(LOGONUI)}
+    selected = str(current.get("SelectedUserSID", ("",))[0])
+    if only_if_sid and selected.casefold() != only_if_sid.casefold():
+        return "unchanged"
+    changed = []
+    for name in LOGONUI_VALUES:
+        want, have = state.get(name), current.get(name)
+        if want is None and have is not None:
+            _delete_value(LOGONUI, name)
+            changed.append(name)
+        elif want is not None and (have is None or list(have) != list(want)):
+            _set_value(LOGONUI, name, want[1], want[0])
+            changed.append(name)
+    return changed
+
+
+def _tree_files(root: str) -> list[str]:
+    found, pending = [], [root]
+    while pending:
+        for item, info in scan(pending.pop()):
+            found.append(os.path.relpath(item, root))
+            if stat.S_ISDIR(info.st_mode) and not is_reparse(info):
+                pending.append(item)
+    return sorted(found)
+
+
+def _start_type(name: str) -> list[int] | None:
+    values = {
+        key: data for key, data, _ in _key_values(rf"SYSTEM\CurrentControlSet\Services\{name}")
+    }
+    if "Start" not in values:
+        return None
+    return [int(values["Start"]), int(values.get("DelayedAutostart", 0))]
+
+
+def hive_loaded(sid: str) -> bool:
+    for key in (sid, f"{sid}_Classes"):
+        try:
+            winreg.OpenKey(winreg.HKEY_USERS, key).Close()
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def profile_path(sid: str) -> str | None:
+    for name, data, _ in _key_values(rf"{PROFILES}\ProfileList\{sid}"):
+        if name == "ProfileImagePath":
+            return os.path.expandvars(str(data))
+    return None
+
+
+def profile_registry_cleanup(sid: str) -> list[str]:
+    """The SID's ProfileList and ProfileGuid entries, where DeleteProfileW left any."""
+    removed = []
+    if delete_key_tree(rf"{PROFILES}\ProfileList\{sid}"):
+        removed.append(f"ProfileList\\{sid}")
+    for guid in _key_names(rf"{PROFILES}\ProfileGuid"):
+        values = {name: data for name, data, _ in _key_values(rf"{PROFILES}\ProfileGuid\{guid}")}
+        if values.get("SidString") == sid:
+            delete_key_tree(rf"{PROFILES}\ProfileGuid\{guid}")
+            removed.append(f"ProfileGuid\\{guid}")
+    return removed
+
+
+def account_picture_cleanup(name: str) -> str | None:
+    path = os.path.join(
+        os.environ.get("PROGRAMDATA", r"C:\ProgramData"),
+        "Microsoft",
+        "User Account Pictures",
+        f"{name}.dat",
+    )
+    if os.path.lexists(path):
+        remove_windows_tree(path)
+        return path
+    return None
+
+
+def lockscreen() -> str:
+    return os.path.join(
+        os.environ.get("PROGRAMDATA", r"C:\ProgramData"),
+        r"Microsoft\Windows\SystemData\S-1-5-18\ReadOnly",
+    )
+
+
+# --- Windows: services --------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def service_handle(name: str, access: int = 0xF01FF) -> Iterator[Any]:
+    api = win()
+    manager = opened(api.advapi.OpenSCManagerW(None, None, 0xF003F))
+    try:
+        service = api.advapi.OpenServiceW(manager, name, access)
+        try:
+            yield service or None
+        finally:
+            if service:
+                api.advapi.CloseServiceHandle(service)
+    finally:
+        api.advapi.CloseServiceHandle(manager)
+
+
+def service_state(name: str) -> int | None:
+    """A service's state (1 stopped, 4 running ...); None where it does not exist."""
+    with service_handle(name, 0x4) as service:  # QUERY_STATUS
+        if service is None:
+            return None
+        status_now = SERVICE_STATUS()
+        check(win().advapi.QueryServiceStatus(service, ctypes.byref(status_now)))
+        return int(status_now.state)
+
+
+def stop_service(name: str, timeout_sec: float = 30) -> bool:
+    """Stop a running service and wait for it; whether it was running."""
+    with service_handle(name, 0x20 | 0x4) as service:  # STOP | QUERY_STATUS
+        if service is None or service_state(name) in (None, 1):
+            return False
+        status_now = SERVICE_STATUS()
+        win().advapi.ControlService(service, 0x1, ctypes.byref(status_now))
+    deadline = time.monotonic() + timeout_sec
+    while service_state(name) not in (None, 1) and time.monotonic() < deadline:
+        time.sleep(0.25)
+    return True
+
+
+def install_service() -> None:
+    """The launcher: this program's ``service`` mode, LocalSystem, started on demand."""
+    api = win()
+    python = Path(sys.executable).resolve()
+    command = subprocess.list2cmdline(
+        [str(python), "-I", "-S", str(ROOT / "stationctl.py"), "service"]
+    )
+    manager = opened(api.advapi.OpenSCManagerW(None, None, 0xF003F))
+    try:
+        service = opened(
+            api.advapi.CreateServiceW(
+                manager,
+                SERVICE,
+                "Orbit Station launcher",
+                0xF01FF,
+                0x10,
+                0x3,
+                0x1,  # OWN_PROCESS, DEMAND_START, ERROR_NORMAL
+                command,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        )  # LocalSystem
+        api.advapi.CloseServiceHandle(service)
+    finally:
+        api.advapi.CloseServiceHandle(manager)
+
+
+def start_service() -> None:
+    """Start the launcher unless it runs, and wait for its pipe."""
+    if service_state(SERVICE) != 4:
+        with service_handle(SERVICE, 0x10) as service:  # START
+            if service is None:
+                raise Refused(f"the service {SERVICE} is not installed")
+            started = win().advapi.StartServiceW(service, 0, None)
+            if not started and ctypes.get_last_error() != 1056:  # ALREADY_RUNNING
+                raise ctypes.WinError(ctypes.get_last_error())
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if os.path.exists(PIPE):
+            return
+        time.sleep(0.2)
+    raise Refused(f"the service {SERVICE} did not open {PIPE}")
+
+
+def delete_service() -> list[str]:
+    done = []
+    if stop_service(SERVICE):
+        done.append(f"stopped {SERVICE}")
+    with service_handle(SERVICE) as service:
+        if service is not None and win().advapi.DeleteService(service):
+            done.append(f"deleted service {SERVICE}")
+    deadline = time.monotonic() + 30
+    while service_state(SERVICE) is not None and time.monotonic() < deadline:
+        time.sleep(0.25)
+    return done
+
+
+def call(request: dict[str, Any], *, start: bool = True) -> dict[str, Any]:
+    """One request to the launcher, over its pipe; its answer, or ``Refused``."""
+    if start:
+        start_service()
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            stream = open(PIPE, "r+b", buffering=0)  # noqa: SIM115 - closed below
+            break
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.2)
+    with stream:
+        stream.write(json.dumps(request).encode() + b"\n")
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            data += chunk
+    answer = json.loads(data or b"{}")
+    if not answer.get("ok"):
+        raise Refused(f"{SERVICE} {request.get('op')}: {answer.get('error', 'no answer')}")
+    return dict(answer)
+
+
+# --- Windows: the launcher service ---------------------------------------------------------
+
+
+class Started:
+    """A Lane's guestd and Cua Driver, each in a job of its own, as the launcher holds them."""
+
+    def __init__(self) -> None:
+        self.session = -1
+        self.guestd_job: Job | None = None
+        self.driver_job: Job | None = None
+        self.guestd: tuple[Any, int] | None = None
+        self.driver: tuple[Any, int] | None = None
+
+    def running(self) -> bool:
+        return all(each is not None and alive(each[0]) for each in (self.guestd, self.driver))
+
+    def stop(self) -> None:
+        for job in (self.guestd_job, self.driver_job):
+            if job is not None:
+                job.close()
+        for started in (self.guestd, self.driver):
+            if started is not None:
+                win().kernel.CloseHandle(started[0])
+        self.guestd = self.driver = self.guestd_job = self.driver_job = None
+
+
+class Launcher:
+    """The service: starts each Lane's guestd as SYSTEM in the Lane's session (SYSTEM's token
+    moved there) and its Cua Driver as the Lane, each in a job; ends them; deletes what the
+    Lane stored as itself; and notes which processes ran in each signed-in session, so that
+    a teardown knows which of Windows' per-process records are a Lane's."""
+
+    def __init__(self) -> None:
+        self.lanes: dict[str, Started] = {}
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+        #: account's SID -> process id -> [first seen, last seen]
+        self.seen: dict[str, dict[str, list[float]]] = {}
+
+    def sample(self) -> None:
+        """Note every process of an account by its SID, ten times a second: a process Windows
+        starts and ends within a sign-in's first second, such as its sign-in broker, went
+        unnoted when processes were noted by their session's account, and in one Lane of a
+        dozen when noted twice a second (measured). One enumeration takes about a
+        millisecond."""
+        while not self.stopping.wait(0.1):
+            try:
+                now = time.time()
+                for each in processes():
+                    if each["sid"].startswith("S-1-5-21-"):
+                        times = self.seen.setdefault(each["sid"], {}).setdefault(
+                            str(each["pid"]), [now, now]
+                        )
+                        times[1] = now
+            except Exception:
+                log(traceback.format_exc())
+
+    def handle(self, request: dict[str, Any]) -> dict[str, Any]:
+        method = getattr(self, f"op_{request.get('op')}", None)
+        if method is None:
+            return {"ok": False, "error": f"unknown op {request.get('op')!r}"}
+        try:
+            return {"ok": True, **(method(request) or {})}
+        except Exception as error:
+            log(f"{request.get('op')} failed: {traceback.format_exc()}")
+            return {"ok": False, "error": f"{type(error).__name__}: {error}"}
+
+    def op_ping(self, request: dict[str, Any]) -> dict[str, Any]:
+        return {"pid": os.getpid(), "lanes": sorted(self.lanes)}
+
+    def op_start(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Start the Lane's guestd and Driver in its session, unless they run there."""
+        lane_id, user, pipe = request["id"], request["user"], request["pipe"]
+        session = session_of(user)
+        if session is None:
+            raise RuntimeError(f"{user} has no active session")
+        with self.lock:
+            started = self.lanes.get(lane_id)
+            if started is not None and started.running() and started.session == session:
+                return {"session": session, "started": False}
+            if started is not None:
+                started.stop()
+            started = self.lanes[lane_id] = Started()
+        started.session = session
+        own = request["dir"]
+        token = user_token(session)
+        try:
+            profile = environment_of(token).get("USERPROFILE", "")
+            write_as(token, os.path.join(profile, *ACCOUNT_PIPE.split("/")), pipe + "\n")
+            started.guestd_job = Job(request.get("memory_mb"), request.get("cpu_percent"))
+            started.driver_job = Job()
+            system = own_token()
+            try:
+                moved = D(session)
+                check(win().advapi.SetTokenInformation(system, 12, ctypes.byref(moved), 4))
+                env = {**environment_of(system), **request["env"], "ORBIT_AGENT_HOME": profile}
+                # The framework's Python after the machine's own, as the Python that
+                # verification falls back on, which a Task's script names by name.
+                path = next((name for name in env if name.casefold() == "path"), "Path")
+                env[path] = env.get(path, "").rstrip(";") + ";" + str(ROOT / "python")
+                started.guestd = start_process(
+                    system,
+                    request["command"],
+                    env,
+                    os.path.join(own, "guestd.log"),
+                    started.guestd_job,
+                    str(ROOT),
+                )
+            finally:
+                win().kernel.CloseHandle(system)
+            driver_env = {**environment_of(token), "CUA_TELEMETRY_ENABLED": "false"}
+            driver = subprocess.list2cmdline([
+                str(ROOT / "cua-driver" / "cua-driver.exe"), "serve", "--socket", pipe,
+                "--permission-mode", "unrestricted", "--dangerously-bypass-approvals",
+            ])  # fmt: skip
+            started.driver = start_process(
+                token,
+                driver,
+                driver_env,
+                os.path.join(own, "cua-driver.log"),
+                started.driver_job,
+                profile or str(ROOT),
+            )
+        except BaseException:
+            started.stop()
+            raise
+        finally:
+            win().kernel.CloseHandle(token)
+        # Programs the agent starts from its desktop are the shell's children: with the shell
+        # in the job, they are held to the Lane's memory and CPUs too.
+        shells = [
+            each["pid"]
+            for each in processes(sid=request["sid"], session=session)
+            if each["name"].casefold() == "explorer.exe"
+        ]
+        for pid in shells:
+            with contextlib.suppress(OSError):
+                started.guestd_job.assign(pid)
+        return {
+            "session": session,
+            "profile": profile,
+            "started": True,
+            "guestd": started.guestd[1],
+            "driver": started.driver[1],
+            "shells": shells,
+        }
+
+    def op_stop(self, request: dict[str, Any]) -> dict[str, Any]:
+        with self.lock:
+            started = self.lanes.pop(request["id"], None)
+        if started is None:
+            return {"stopped": False}
+        started.stop()
+        return {"stopped": True}
+
+    def op_job(self, request: dict[str, Any]) -> dict[str, Any]:
+        started = self.lanes.get(request["id"])
+        if started is None or started.guestd_job is None:
+            raise RuntimeError(f"Lane {request['id']} has not started")
+        return {"session": started.session, **started.guestd_job.limits()}
+
+    def op_purge(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Delete, as the Lane, every credential it stored, while its session holds them."""
+        session = session_of(request["user"], active=False)
+        if session is None:
+            return {"deleted": []}
+        token = user_token(session)
+        api = win()
+        try:
+            check(api.advapi.ImpersonateLoggedOnUser(token))
+            try:
+                count, table = D(), P()
+                if not api.advapi.CredEnumerateW(None, 0, ctypes.byref(count), ctypes.byref(table)):
+                    if ctypes.get_last_error() == 1168:  # NOT_FOUND
+                        return {"deleted": []}
+                    raise ctypes.WinError(ctypes.get_last_error())
+                try:
+                    pointers = ctypes.cast(table, ctypes.POINTER(ctypes.POINTER(CREDENTIAL)))
+                    found = [
+                        (pointers[index].contents.target, pointers[index].contents.type)
+                        for index in range(count.value)
+                    ]
+                finally:
+                    api.advapi.CredFree(table)
+                return {
+                    "deleted": [
+                        target for target, kind in found if api.advapi.CredDeleteW(target, kind, 0)
+                    ]
+                }
+            finally:
+                api.advapi.RevertToSelf()
+        finally:
+            api.kernel.CloseHandle(token)
+
+    def op_seen(self, request: dict[str, Any]) -> dict[str, Any]:
+        return {"seen": self.seen.pop(request["sid"], {})}
+
+    def op_shutdown(self, request: dict[str, Any]) -> dict[str, Any]:
+        for lane_id in list(self.lanes):
+            self.op_stop({"id": lane_id})
+
+        def later() -> None:
+            time.sleep(0.5)  # the answer goes out first
+            self.stopping.set()
+            with contextlib.suppress(OSError), open(PIPE, "r+b", buffering=0) as stream:
+                stream.write(b'{"op":"ping"}\n')
+                stream.read(1)
+
+        threading.Thread(target=later, daemon=True).start()
+        return {"stopping": True}
+
+
+def write_as(token: Any, path: str, text: str) -> None:
+    """Write ``text`` to ``path`` as the account of ``token``, with its rights alone, so the
+    file is its own and nothing it could not write itself is written."""
+    api = win()
+    check(api.advapi.ImpersonateLoggedOnUser(token))
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as stream:
+            stream.write(text)
+    finally:
+        api.advapi.RevertToSelf()
+
+
+def log(message: str) -> None:
+    with contextlib.suppress(OSError), open(STATE / "service.log", "a", encoding="utf-8") as stream:
+        stream.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
+
+
+def serve(launcher: Launcher) -> None:
+    """Answer the pipe's requests, one connection a thread, until the launcher stops."""
+    api = win()
+    threading.Thread(target=launcher.sample, daemon=True).start()
+    sd = descriptor(PIPE_SDDL)
+    attributes = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), sd, False)
+    first = True
+    while not launcher.stopping.is_set():
+        mode = 0x3 | (0x00080000 if first else 0)  # DUPLEX | FIRST_PIPE_INSTANCE
+        handle = opened(
+            api.kernel.CreateNamedPipeW(
+                PIPE, mode, 0x8, 255, 65536, 65536, 0, ctypes.byref(attributes)
+            )
+        )  # REJECT_REMOTE
+        first = False
+        if not api.kernel.ConnectNamedPipe(handle, None) and ctypes.get_last_error() != 535:
+            api.kernel.CloseHandle(handle)
+            continue
+        threading.Thread(target=answer, args=(launcher, handle), daemon=True).start()
+    api.kernel.LocalFree(sd)
+
+
+def answer(launcher: Launcher, handle: Any) -> None:
+    api = win()
+    try:
+        data, chunk, got = b"", ctypes.create_string_buffer(65536), D()
+        while not data.endswith(b"\n"):
+            if (
+                not api.kernel.ReadFile(handle, chunk, 65536, ctypes.byref(got), None)
+                or not got.value
+            ):
+                break
+            data += chunk.raw[: got.value]
+        try:
+            request = json.loads(data or b"{}")
+        except ValueError:
+            request = {}
+        reply = memoryview(json.dumps(launcher.handle(request)).encode() + b"\n")
+        while reply:
+            done = D()
+            check(
+                api.kernel.WriteFile(
+                    handle, bytes(reply[:65536]), min(len(reply), 65536), ctypes.byref(done), None
+                )
+            )
+            reply = reply[done.value :]
+        api.kernel.FlushFileBuffers(handle)
+    except Exception:
+        log(traceback.format_exc())
+    finally:
+        api.kernel.DisconnectNamedPipe(handle)
+        api.kernel.CloseHandle(handle)
+
+
+def run_service() -> int:
+    """This program as the launcher service, under the service control manager."""
+    api = win()
+    launcher = Launcher()
+    status_handle = H()
+
+    def report(state: int) -> None:
+        accepted = 0x1 | 0x4 if state == 4 else 0  # STOP | SHUTDOWN while running
+        api.advapi.SetServiceStatus(
+            status_handle, ctypes.byref(SERVICE_STATUS(0x10, state, accepted, 0, 0, 0, 0))
+        )
+
+    @HANDLER
+    def control(code: int, event: int, data: Any, context: Any) -> int:
+        if code in (0x1, 0x5):  # STOP, SHUTDOWN
+            report(3)
+            launcher.op_shutdown({})
+        return 0
+
+    @SERVICE_MAIN
+    def service_main(argc: int, argv: Any) -> None:
+        status_handle.value = api.advapi.RegisterServiceCtrlHandlerExW(SERVICE, control, None)
+        report(4)
+        enable_privileges()
+        log("service started")
+        try:
+            serve(launcher)
+        except Exception:
+            log(traceback.format_exc())
+        report(1)
+
+    table = (SERVICE_TABLE_ENTRY * 2)(
+        SERVICE_TABLE_ENTRY(SERVICE, service_main), SERVICE_TABLE_ENTRY(None, SERVICE_MAIN())
+    )
+    check(api.advapi.StartServiceCtrlDispatcherW(table))
+    return 0
+
+
+# --- Windows: what the administrator does -------------------------------------------------
+
+#: Where an account whose desktop is one of several on a machine names its own Cua Driver's
+#: pipe, below its profile (guestd's ``gui.ACCOUNT_PIPE``): pipe names are the machine's.
+ACCOUNT_PIPE = ".orbit/run/cua-driver.pipe"
+#: What Windows' own tools tell about a Lane that this program has no interface for, run by
+#: PowerShell as the administrator, one kind at a time. It prints what it found and removed.
+CLEANUP_PS1 = r"""param(
+  [Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$Sid,
+  [Parameter(Mandatory)][ValidateSet('tasks', 'firewall', 'appx', 'pnp', 'pnp-list')]
+  [string]$What, [string]$Sessions = '', [string]$Record = '')
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+if ($Account -notmatch '^[A-Za-z0-9_-]{1,20}$' -or $Sid -notmatch '^S-1-5-21-[0-9-]+$') {
+  throw 'bad account or SID'
+}
+switch ($What) {
+  'tasks' {
+    # Tasks that run as the account, or that it registered.
+    $mine = @(Get-ScheduledTask | Where-Object {
+      $user = [string]$_.Principal.UserId
+      $author = ([string]$_.Author).Split('\')[-1]
+      $user -eq $Sid -or $user.Split('\')[-1] -eq $Account -or $author -eq $Account })
+    foreach ($t in $mine) {
+      "task $($t.TaskPath)$($t.TaskName)"
+      Unregister-ScheduledTask -InputObject $t -Confirm:$false
+    }
+  }
+  'firewall' {
+    $mine = @(Get-NetFirewallRule | Where-Object { $_.Owner -eq $Sid })
+    foreach ($r in $mine) { "rule $($r.Name)" }
+    if ($mine.Count) { $mine | Remove-NetFirewallRule }
+  }
+  'pnp-list' {
+    # Every device instance Windows knows of, present or not: recorded before the first Lane.
+    Get-PnpDevice | ForEach-Object InstanceId | Sort-Object
+  }
+  'pnp' {
+    # The devices Remote Desktop made for the given sessions ('all': any), now they are gone:
+    # keyboard, mouse, indirect display adapter and its monitor, and the adapter's video
+    # key. Never one the record had.
+    $state = Get-Content -Raw $Record | ConvertFrom-Json
+    $known = @{}
+    $state.pnp | ForEach-Object { $known[$_.ToUpperInvariant()] = 1 }
+    $ids = if ($Sessions -eq 'all') { '\d+' } else {
+      '(' + (($Sessions -split ',' | ForEach-Object { [int]$_ }) -join '|') + ')' }
+    $gone = @(Get-PnpDevice | Where-Object {
+      -not $_.Present -and -not $known[$_.InstanceId.ToUpperInvariant()] })
+    $display = "^SWD\\REMOTEDISPLAYENUM\\RDPIDD_INDIRECTDISPLAY&SESSIONID_0*$ids$"
+    $adapters = @($gone | Where-Object { $_.InstanceId -match $display })
+    $terminal = "^TERMINPUT_BUS\\UMB\\.*&SESSION$ids(KEYBOARD|MOUSE)\d+$"
+    $inputs = @($gone | Where-Object { $_.InstanceId -match $terminal })
+    $adapterIds = @($adapters | ForEach-Object { $_.InstanceId.ToUpperInvariant() })
+    $monitors = @($gone | Where-Object { $_.InstanceId -like 'DISPLAY\DEFAULT_MONITOR\*' } |
+      Where-Object {
+        $parent = [string](Get-PnpDeviceProperty -InstanceId $_.InstanceId `
+          -KeyName DEVPKEY_Device_Parent -ErrorAction SilentlyContinue).Data
+        $parent -and ($adapterIds -contains $parent.ToUpperInvariant() -or
+          ($Sessions -eq 'all' -and $parent -match 'RDPIDD_INDIRECTDISPLAY')) })
+    $video = @($state.video | ForEach-Object { $_.ToUpperInvariant() })
+    $enum = 'HKLM:\SYSTEM\CurrentControlSet\Enum'
+    $videoIds = @($adapters | ForEach-Object {
+      $parameters = "$enum\$($_.InstanceId)\Device Parameters"
+      (Get-ItemProperty $parameters -ErrorAction SilentlyContinue).VideoID } |
+      Where-Object { $_ })
+    foreach ($d in @($monitors) + @($inputs) + @($adapters)) {
+      $said = & pnputil.exe /remove-device "$($d.InstanceId)" 2>&1 | Out-String
+      $lines = $said -split "`r?`n" | Where-Object { $_ -match 'removed|fail|error' }
+      "device $($d.InstanceId): $($lines -join ' ')"
+    }
+    foreach ($v in $videoIds) {
+      $key = "HKLM:\SYSTEM\CurrentControlSet\Control\Video\$v"
+      if (($video -notcontains $v.ToUpperInvariant()) -and (Test-Path $key)) {
+        Remove-Item -Recurse -Force $key
+        "video key $v"
+      }
+    }
+  }
+  'appx' {
+    $mine = @(Get-AppxPackage -AllUsers | Where-Object {
+      $_.PackageUserInformation | Where-Object { $_.UserSecurityId.Sid -eq $Sid } })
+    # The deployment service's own cache of the account, which it clears itself.
+    if ($mine.Count) { "Windows still lists $($mine.Count) app packages as installed for it" }
+  }
+}
+"""
+
+
+def powershell(
+    what: str, account: str = "none", sid: str = "S-1-5-21-0-0-0-0", sessions_named: str = ""
+) -> tuple[int, str]:
+    """``CLEANUP_PS1``'s ``what`` for ``account``, as a script file and never an encoded
+    command line: its exit status and what it printed."""
+    script = STATE / "cleanup.ps1"
+    if not script.exists():
+        script.write_text(CLEANUP_PS1, encoding="utf-8")
+    argv = [
+        os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32", "WindowsPowerShell",
+                     "v1.0", "powershell.exe"),
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script),
+        "-Account", account, "-Sid", sid, "-What", what, "-Record", str(STATE / "windows.json"),
+    ]  # fmt: skip
+    if sessions_named:
+        argv += ["-Sessions", sessions_named]
+    done = subprocess.run(
+        argv, capture_output=True, text=True, errors="replace", timeout=600, check=False
+    )
+    return done.returncode, (done.stdout + done.stderr).strip()
+
+
+def machine_windows() -> tuple[int, int]:
+    status_now = MEMORYSTATUSEX()
+    status_now.length = ctypes.sizeof(MEMORYSTATUSEX)
+    check(win().kernel.GlobalMemoryStatusEx(ctypes.byref(status_now)))
+    return int(os.cpu_count() or 1), int(status_now.total_physical >> 20)
+
+
+def record_windows() -> None:
+    """What Lanes change outside their accounts, as it is before the first one: LogonUI's
+    last account, the per-session keys and devices Remote Desktop makes, the start types and
+    states of the services a sign-in changes, the lock screen's cached files, and which of
+    the engine's directories the machine had."""
+    code, said = powershell("pnp-list")
+    if code:
+        raise Refused(f"could not list the machine's devices: {said[-500:]}")
+    state = {
+        "logonui": {
+            name: [data, kind]
+            for name, data, kind in _key_values(LOGONUI)
+            if name in LOGONUI_VALUES
+        },
+        "bam": _key_names(BAM),
+        "volatile": _key_names(VOLATILE),
+        "video": _key_names(VIDEO),
+        "last_delete": {each: _last_delete(each) for each in DEVICE_CLASSES},
+        "services": {name: _start_type(name) for name in RESTORED_SERVICES},
+        "running": [name for name in STOPPED_AT_END if service_state(name) == 4],
+        "lockscreen": _tree_files(lockscreen()),
+        "pnp": [line for line in said.splitlines() if line.strip()],
+        "absent": [path for path in ENGINE_DIRS if not os.path.lexists(path)],
+        "session_values": session_values(),
+    }
+    write_json(STATE / "windows.json", state)
+
+
+def restore_windows() -> list[str]:
+    """Put back what the Lanes changed outside their accounts, once none is left."""
+    state, done = recorded(), []
+    if changed := restore_logonui():
+        done.append(f"restored LogonUI's {changed}")
+    for name, want in (state.get("services") or {}).items():
+        have = _start_type(name)
+        if want and have != want:
+            mode = {2: "delayed-auto" if want[1] else "auto", 3: "demand", 4: "disabled"}
+            if want[0] in mode:
+                run(
+                    os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32", "sc.exe"),
+                    "config",
+                    name,
+                    "start=",
+                    mode[want[0]],
+                )
+                done.append(f"restored {name}'s start type")
+    known = set(state.get("lockscreen") or [])
+    for relative in _tree_files(lockscreen()):
+        path = os.path.join(lockscreen(), relative)
+        if relative not in known and os.path.lexists(path):
+            remove_windows_tree(path)
+            done.append(f"removed {path}")
+    _, said = powershell("pnp", sessions_named="all")
+    done.extend(f"session devices: {line}" for line in said.splitlines() if line.strip())
+    done.extend(
+        f"restored LastDeleteDate of {each}"
+        for each in restore_last_delete(state.get("last_delete") or {})
+    )
+    for name in STOPPED_AT_END:
+        if name not in (state.get("running") or []) and stop_service(name):
+            done.append(f"stopped {name} (a Lane's sign-in started it)")
+    done.extend(f"removed {key}" for key in session_registry_sweep(state))
+    done.extend(restore_session_values(state.get("session_values") or {}))
+    for name, sid in (
+        read_json(STATE / "torn-down.json") if (STATE / "torn-down.json").exists() else []
+    ):
+        found = registry_residue(sid)
+        done.extend(
+            f"removed {path} (left by {name} after its teardown)" for path in found["removed"]
+        )
+    for path in state.get("absent") or []:
+        if os.path.lexists(path):
+            remove_windows_tree(path)
+            done.append(f"removed {path}")
+    return done
+
+
+def install_windows() -> None:
+    """The framework's own directories, the launcher service and the record."""
+    make_private(str(ROOT))
+    for directory in (STATE, LANES, RUNS, LANE_DIRS, ROOT / "guestd"):
+        make_private(str(directory))
+    for directory in (ROOT / "python", ROOT / "cua-driver"):
+        make_private(str(directory), SHARED_SDDL)
+    record_windows()
+    if service_state(SERVICE) is not None:
+        raise Refused(f"a service {SERVICE} exists already")
+    install_service()
+    start_service()
+
+
+def uninstall_windows() -> list[str]:
+    """The launcher goes, and the record is put back. The framework's directory goes last,
+    once nothing runs from it: the caller removes it (``uninstalled``), since this program's
+    own Python is in it."""
+    done = delete_service()
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        left = [
+            each
+            for each in processes()
+            if image_of(each["pid"]).casefold().startswith(str(ROOT).casefold() + "\\")
+            and each["pid"] != os.getpid()
+        ]
+        if not left:
+            break
+        for each in left:
+            kill(each["pid"])
+        time.sleep(0.5)
+    done.extend(restore_windows())
+    return done
+
+
+def gateway_address_windows(number: int) -> str:
+    return f"127.79.{number // 254}.{number % 254 + 1}"
+
+
+def free_port(address: str) -> int:
+    """A port that nothing listens on at ``address``, from the dynamic range."""
+    for _ in range(100):
+        port = secrets.randbelow(16000) + 49152
+        with socket.socket() as probe:
+            try:
+                probe.bind((address, port))
+            except OSError:
+                continue
+        return port
+    raise Refused(f"no port is free at {address}")
+
+
+def password() -> str:
+    """A fresh password Windows' complexity rules accept, never shown on a command line."""
+    alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789-_.~+"
+    while True:
+        chosen = "".join(secrets.choice(alphabet) for _ in range(28))
+        if (
+            any(c.islower() for c in chosen)
+            and any(c.isupper() for c in chosen)
+            and any(c.isdigit() for c in chosen)
+            and any(c in "-_.~+" for c in chosen)
+        ):
+            return chosen
+
+
+def create_windows(lane_id: str, present: list[dict[str, Any]]) -> dict[str, Any]:
+    """The account, under the machine lock: a standard user that may sign in over Remote
+    Desktop, with a fresh password only the framework and the Host's client hold, and its
+    own loopback address and guestd port."""
+    api = win()
+    name = f"orbit_{lane_id}"
+    secret = password()
+    info = USER_INFO_1(name, secret, 0, 1, None, "Orbit Lane", 0x1 | 0x10000 | 0x40, None)
+    # SCRIPT | DONT_EXPIRE_PASSWD | PASSWD_CANT_CHANGE, as a standard user (USER_PRIV_USER)
+    error = api.netapi.NetUserAdd(None, 1, ctypes.byref(info), None)
+    if error:
+        raise Refused(f"could not create the account {name}: NET error {error}")
+    sid = sid_of(name)
+    member = P()
+    check(api.advapi.ConvertStringSidToSidW(sid, ctypes.byref(member)))
+    try:
+        members = (P * 1)(member)
+        error = api.netapi.NetLocalGroupAddMembers(
+            None, name_of(REMOTE_DESKTOP_USERS), 0, members, 1
+        )
+    finally:
+        api.kernel.LocalFree(member)
+    if error:
+        api.netapi.NetUserDel(None, name)
+        raise Refused(f"could not let {name} sign in over Remote Desktop: NET error {error}")
+    numbers = [int(each) for each in (STATE / "lane-numbers").read_text().split()]
+    number = max([0, *numbers]) + 1
+    with open(STATE / "lane-numbers", "a") as handle:
+        handle.write(f"{number}\n")
+    address = gateway_address_windows(number)
+    record = {
+        "id": lane_id,
+        "user": name,
+        "sid": sid,
+        "uid": -1,
+        "home": "",
+        "display": 0,
+        "slice": "",
+        "address": address,
+        "port": free_port(address),
+    }
+    own = LANE_DIRS / lane_id
+    make_private(str(own))
+    for directory in ("stage", "temp", "profile", "python"):
+        make_private(str(own / directory))
+    write_json(own / "secret.json", {"token": secrets.token_hex(32), "password": secret})
+    (own / "token").write_text(read_json(own / "secret.json")["token"], encoding="utf-8")
+    return record
+
+
+def stage_root_windows(lane_id: str) -> str:
+    return str(LANE_DIRS / lane_id / "stage")
+
+
+def start_windows(lane_id: str, wait_sec: float) -> dict[str, Any]:
+    """Once the Host's client has signed the Lane in, its guestd and Cua Driver in its
+    session, unless they run there already: guestd as SYSTEM on the Lane's own loopback
+    address and port, with the Lane's token, its framework's variables naming the Lane's own
+    directories, held with its desktop's shell to the Lane's memory and CPUs."""
+    record = lane(lane_id)
+    if record is None:
+        raise Refused(f"no Lane {lane_id} on this machine")
+    deadline = time.monotonic() + wait_sec
+    while session_of(record["user"]) is None:
+        if time.monotonic() > deadline:
+            raise Refused(f"{record['user']} has no desktop session after {wait_sec:g}s")
+        time.sleep(0.5)
+    own = LANE_DIRS / lane_id
+    python = str(ROOT / "python" / "python.exe")
+    command = subprocess.list2cmdline([
+        python, "-I", "-S", str(ROOT / "guestd" / "main.py"),
+        "--tcp", f"{record['address']}:{record['port']}", "--token-file", str(own / "token"),
+    ])  # fmt: skip
+    pipe = rf"\\.\pipe\orbit-cua-driver-{record['user']}"
+    total_cpus, _ = machine_windows()
+    env = {
+        "ORBIT_AGENT_USER": record["user"],
+        "ORBIT_AGENT_SUDO": "0",
+        "ORBIT_CUA_DRIVER_SOCKET": pipe,
+        # What the framework's commands in the Lane write for themselves, as SYSTEM, goes in
+        # the Lane's own directories rather than SYSTEM's profile, the verifier's library
+        # included.
+        "USERPROFILE": str(own / "profile"),
+        "APPDATA": str(own / "profile"),
+        "LOCALAPPDATA": str(own / "profile"),
+        "TEMP": str(own / "temp"),
+        "TMP": str(own / "temp"),
+        "PYTHONUSERBASE": str(own / "python"),
+    }
+    started = call(
+        {
+            "op": "start",
+            "id": lane_id,
+            "user": record["user"],
+            "sid": record["sid"],
+            "pipe": pipe,
+            "dir": str(own),
+            "command": command,
+            "env": env,
+            "memory_mb": int(record["memory_mb"]) + int(record["overhead_mb"]),
+            "cpu_percent": 100.0 * int(record["cpus"]) / total_cpus,
+        }
+    )
+    if started.get("profile") and started["profile"] != record.get("home"):
+        with machine_lock(False):
+            record.update(home=started["profile"], session=started["session"])
+            write_json(LANES / f"{lane_id}.json", record)
+    return {**record, "started": started.get("started")}
+
+
+def teardown_windows(record: dict[str, Any]) -> list[str]:
+    """Order matters, and every step exists because a Lane left something without it: its
+    guestd and Driver end with their jobs; what it stored as itself goes while its session
+    holds it; the account is disabled and signed out; every process of it ends; its registry
+    hive unloads; then Windows' records of its processes, its scheduled tasks and firewall
+    rules, the account, its profile and the profile's records, what Windows keeps by its SID
+    and of its sessions, its account picture and its sessions' devices, and whatever it owns
+    anywhere else. A step that fails is reported (``LEFT``) and the next one runs."""
+    api = win()
+    name, sid = record["user"], record.get("sid") or ""
+    done: list[str] = []
+
+    def step(what: str, action: Any, *args: Any) -> Any:
+        """Run one step, noting what it did, or that it failed, and going on."""
+        try:
+            result = action(*args)
+        except Exception as error:
+            done.append(f"LEFT {what}: {type(error).__name__}: {error}")
+            return None
+        if result is True:
+            done.append(what)
+        elif result not in (None, [], {}, "", 0, False):
+            done.append(f"{what}: {result}")
+        return result
+
+    step(
+        "ended its guestd and Cua Driver",
+        lambda: call({"op": "stop", "id": record["id"]})["stopped"],
+    )
+    step("deleted its stored credentials", lambda: call({"op": "purge", "user": name})["deleted"])
+    disabled = ctypes.c_ulong(0x2 | 0x1)  # ACCOUNTDISABLE | SCRIPT
+    api.netapi.NetUserSetInfo(None, name, 1008, ctypes.byref(disabled), None)
+    signed_out = step("signed out of sessions", sign_out, name) or []
+    if sid:
+        step("ended its processes", end_processes, sid)
+        step("its registry hive", wait_for_unload, sid)
+    try:
+        seen = call({"op": "seen", "sid": sid}, start=False)["seen"] if sid else {}
+    except (Refused, OSError) as error:
+        seen = {}
+        done.append(f"LEFT Windows Error Reporting's records of its processes: {error}")
+    step("removed Windows Error Reporting's records of its processes", term_reason_cleanup, seen)
+    if sid:
+        for kind in ("tasks", "firewall"):
+            step(kind, cleaned, kind, name, sid)
+    profile = profile_path(sid) if sid else None
+    step(f"deleted account {name}", lambda: api.netapi.NetUserDel(None, name) == 0)
+    if profile and os.path.lexists(profile):
+        step(f"removed {profile}", lambda: remove_windows_tree(profile)["entries"])
+    if sid:
+        step("DeleteProfileW", delete_profile, sid)
+        step("removed its profile's records", profile_registry_cleanup, sid)
+        residue = step("removed what Windows keeps by its SID", registry_residue, sid)
+        if residue and residue["firewall_rule_values"]:
+            done.append(f"removed {residue['firewall_rule_values']} hidden firewall rules of it")
+    step("removed its sessions' keys", session_registry_cleanup, signed_out)
+    step("removed its account picture", account_picture_cleanup, name)
+    if signed_out and sid:
+        step("its sessions' devices", cleaned, "pnp", name, sid, ",".join(map(str, signed_out)))
+    if sid:
+        for root, below in shared_places(sid):
+            for target in [root] if below is None else owned(root, sid, below):
+                step(
+                    f"removed {target}",
+                    lambda target=target: remove_windows_tree(target)["entries"],
+                )
+        step("its app packages", cleaned, "appx", name, sid)
+        torn = read_json(STATE / "torn-down.json") if (STATE / "torn-down.json").exists() else []
+        write_json(STATE / "torn-down.json", [*torn, [name, sid]])
+    return done
+
+
+def sign_out(name: str) -> list[int]:
+    """Sign the account out of each of its sessions; their ids."""
+    signed_out = []
+    for each in sessions():
+        if each["user"].casefold() == name.casefold():
+            win().wts.WTSLogoffSession(None, each["id"], True)
+            signed_out.append(int(each["id"]))
+    return signed_out
+
+
+def end_processes(sid: str) -> list[str]:
+    """End every process of ``sid``, until none is left; those it ended."""
+    deadline = time.monotonic() + 90
+    killed: set[str] = set()
+    while left := processes(sid=sid):
+        for each in left:
+            kill(each["pid"])
+            killed.add(f"{each['name']}:{each['pid']}")
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"PROCESSES REMAIN {[each['name'] for each in left]}")
+        time.sleep(0.5)
+    return sorted(killed)
+
+
+def wait_for_unload(sid: str) -> None:
+    deadline = time.monotonic() + 120
+    while hive_loaded(sid):
+        if time.monotonic() > deadline:
+            raise RuntimeError("still loaded")
+        time.sleep(0.5)
+
+
+def delete_profile(sid: str) -> None:
+    if not win().userenv.DeleteProfileW(sid, None, None) and ctypes.get_last_error() != 2:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def cleaned(kind: str, name: str, sid: str, sessions_named: str = "") -> str:
+    code, said = powershell(kind, name, sid, sessions_named)
+    if code:
+        raise RuntimeError(said[-1000:])
+    return said[-1000:]
+
+
 # --- requests ------------------------------------------------------------------------------
 
 
@@ -1162,6 +3416,11 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("--made-parent")
     commands.add_parser("hold").add_argument("--run", required=True)
     commands.add_parser("slot")
+    commands.add_parser("service")
+    commands.add_parser("secret").add_argument("--id", required=True)
+    starting = commands.add_parser("start")
+    starting.add_argument("--id", required=True)
+    starting.add_argument("--wait-sec", type=float, default=120)
     commands.add_parser("leave").add_argument("--run", required=True)
     commands.add_parser("status")
     for name in ("lane", "keep", "teardown", "discard"):
@@ -1173,10 +3432,18 @@ def main(argv: list[str] | None = None) -> int:
     for option in ("--cpus", "--memory-mb", "--overhead-mb", "--lanes", "--tasks-max"):
         creating.add_argument(option, type=int, required=True)
     args = parser.parse_args(argv)
-    if os.geteuid() != 0:
+    if sys.platform == "win32":
+        if args.command == "service":
+            return run_service()
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            print("stationctl runs as an elevated administrator", file=sys.stderr)
+            return 2
+        enable_privileges()
+    elif os.geteuid() != 0:
         print("stationctl runs as root", file=sys.stderr)
         return 2
-    os.umask(0o022)
+    else:
+        os.umask(0o022)
     try:
         result: object
         if args.command == "install":
@@ -1196,6 +3463,10 @@ def main(argv: list[str] | None = None) -> int:
             result = status()
         elif args.command == "lane":
             result = lane(args.id)
+        elif args.command == "secret":
+            result = read_json(LANE_DIRS / args.id / "secret.json") if lane(args.id) else None
+        elif args.command == "start":
+            result = start_windows(args.id, args.wait_sec)
         elif args.command == "keep":
             result = keep(args.id)
         elif args.command == "teardown":
