@@ -301,14 +301,14 @@ class EpisodeContinuation(BaseModel):
     agent_run: AgentRun | None = None
     """The latest run that returned, which ``result.json``'s continuation names."""
     failure_phase: Phase | None = None
-    prepared_image: PreparedTaskImage | None = None
+    started_image: PreparedTaskImage | None = None
     resolved_image: ResolvedImage | None = None
     resource_allocation: ResourceAllocation | None = None
     sandbox_identity: SandboxProvenance | None = None
     home: str = ""
     resumed_from: ResumedFrom | None = None
     """The earlier episode this one continues, where it began with ``--continue-from``."""
-    prepared_validation_image: PreparedTaskImage | None = None
+    validation_started_image: PreparedTaskImage | None = None
     validation_resolved_image: ResolvedImage | None = None
     validation_resource_allocation: ResourceAllocation | None = None
     orbit_verify_provenance: OrbitVerifyProvenance | None = None
@@ -376,15 +376,19 @@ class EpisodeContext:
     runs, a validation round's, calibration's validation check or ``tests/``: a Judge's token
     that reaches the agent is refused in its later turns."""
     prepared_image: PreparedTaskImage | None = None
-    """Validated solver image selected before provisioning."""
+    """The solver's image as the Run prepared it, or named it for the Fleet's Nodes to
+    prepare, which every request for the solver, or for a Sandbox booted from its snapshot,
+    names. What a Sandbox started, which a Fleet Node prepares under its own identity, is
+    recorded apart (``started_image``)."""
     prepared_verifier_image: PreparedTaskImage | None = None
-    """Prepared dedicated verifier image; None for shared verification."""
+    """The image of ``tests/``'s verifier in a Sandbox of its own, as the Run prepared it;
+    None for shared verification."""
     shown_stage: Path | None = None
     """The folder on the Host of the stage that validates, where the Task shows it to its
     agent (``[verifier.validation].visibility``)."""
     prepared_validation_image: PreparedTaskImage | None = None
-    """The image of the verifier of validation rounds in a Sandbox of its own; None where
-    they validate shared or not at all."""
+    """The image of the verifier of validation rounds in a Sandbox of its own, as the Run
+    prepared it; None where they validate shared or not at all."""
     agent_stop: Exception | None = None
     """What ended the agent's run early. Its work is verified first, as in Harbor; this then
     decides the Episode's status."""
@@ -418,6 +422,9 @@ class EpisodeContext:
     """Observed at provisioning: which account the agent ran as, and whether it could
     elevate. Recorded rather than asserted, like the image digest beside it."""
 
+    started_image: PreparedTaskImage | None = None
+    """The image the solver started, as its Provider prepared it, which the RunLock
+    records."""
     resolved_image: ResolvedImage | None = None
     """Resolved when the Sandbox is provisioned; an image tag alone proves nothing."""
     resource_allocation: ResourceAllocation | None = None
@@ -463,8 +470,10 @@ class EpisodeContext:
     """The prompt that resumed the agent's turn a move cut, by the segment it resumed in,
     which marks where the move falls in its trajectory."""
     orbit_verify_provenance: OrbitVerifyProvenance | None = None
+    verifier_started_image: PreparedTaskImage | None = None
     verifier_resolved_image: ResolvedImage | None = None
     verifier_resource_allocation: ResourceAllocation | None = None
+    validation_started_image: PreparedTaskImage | None = None
     validation_resolved_image: ResolvedImage | None = None
     """The image of the first validation round's verifier of its own."""
     validation_resource_allocation: ResourceAllocation | None = None

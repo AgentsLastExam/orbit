@@ -15,8 +15,9 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer, unused_port
-from tests.support import MemoryProvider, MemorySandbox, TraceSink, edit_task_config
+from tests.support import MemoryProvider, MemorySandbox, TraceSink, Verifiers, edit_task_config
 
+from orbit.core.capability import CapabilityProfile
 from orbit.core.config import RunConfig
 from orbit.core.errors import (
     ConfigError,
@@ -90,9 +91,10 @@ class Fleet:
         restart: bool = False,
         saves_snapshots: bool = False,
         container_features: frozenset[ContainerFeature] = frozenset(),
+        leaf: MemoryProvider | None = None,
     ) -> NodeAgent:
-        """A node agent on a new Node, or, with ``restart``, the next agent on one whose
-        agent crashed: same port, state and Provider."""
+        """A node agent on a new Node, lending ``leaf`` if given, or, with ``restart``, the
+        next agent on one whose agent crashed: same port, state and Provider."""
         port = port or unused_port()
         state = self.tmp_path / name
         state.mkdir(exist_ok=restart)
@@ -109,7 +111,8 @@ class Fleet:
         provider = (
             self.providers[name]
             if restart
-            else MemoryProvider(
+            else leaf
+            or MemoryProvider(
                 "memory", saves_snapshots=saves_snapshots, container_features=container_features
             )
         )
@@ -917,6 +920,47 @@ class TestRetention:
             await provider.create(request(image, "episode-4", snapshot=saved.handle))
 
 
+class _ViewlessLeaf(MemoryProvider):
+    """Saves snapshots and mounts every candidate as a volume, but refuses each verifier
+    that would view one, as a Node too small for it does."""
+
+    def __init__(self) -> None:
+        super().__init__("memory", saves_snapshots=True)
+
+    async def profiles(self) -> tuple[CapabilityProfile, ...]:
+        return tuple(
+            profile.model_copy(update={"volumes": True}) for profile in await super().profiles()
+        )
+
+    async def create(self, request: SandboxRequest) -> MemorySandbox:
+        if request.volumes_from is not None:
+            self.requests.append(request)
+            raise ProviderCapabilityError("this Node cannot hold that verifier")
+        sandbox = await super().create(request)
+        assert isinstance(sandbox, MemorySandbox)
+        sandbox.volumes = request.volumes
+        return sandbox
+
+
+@contextlib.asynccontextmanager
+async def beating(fleet: Fleet) -> AsyncIterator[None]:
+    """The Nodes' heartbeats while it lasts: a Node destroys a snapshot at a heartbeat,
+    which the Run waits for."""
+
+    async def beat() -> None:
+        while True:
+            await fleet.beat()
+            await asyncio.sleep(0.2)
+
+    heart = asyncio.create_task(beat())
+    try:
+        yield
+    finally:
+        heart.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heart
+
+
 class TestValidationRounds:
     @pytest.mark.usefixtures("verifiers")
     async def test_a_validating_solver_and_its_rounds_stay_on_the_leaf_that_saves_them(
@@ -942,25 +986,13 @@ class TestValidationRounds:
         task = rounds_task(tmp_path, rounds=2)
         task.prepared_image = image
         registry = fleet_registry(provider, client, fleet.url)
-
-        async def beating() -> None:
-            # A Node destroys a snapshot at a heartbeat, which the Run waits for.
-            while True:
-                await fleet.beat()
-                await asyncio.sleep(0.2)
-
-        heart = asyncio.create_task(beating())
-        try:
+        async with beating(fleet):
             result = await run_episode(
                 task,
                 EpisodeProtocol(TurnsHarness(), validation_rounds=2),
                 registry,
                 run_dir=tmp_path / "runs",
             )
-        finally:
-            heart.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await heart
         assert result.verdict.status is Status.COMPLETED, result.verdict.failure
         assert [item.reward for item in result.record.validation_rounds] == [0.33, 0.67]
         assert fleet.providers["plain"].requests == []
@@ -975,3 +1007,103 @@ class TestValidationRounds:
         assert all(item.snapshot for item in validators)
         assert leaf.snapshots == {}
         assert await provider.list_retained() == []
+
+    async def test_every_rounds_verifier_asks_for_the_image_the_run_named(
+        self,
+        verifiers: Verifiers,
+        tmp_path: Path,
+        fleet: Fleet,
+        client: FleetClient,
+        provider: FleetProvider,
+        image: PreparedTaskImage,
+    ) -> None:
+        """Each round's verifier of its own, as the first round's, asks for the image the Run
+        named for the Nodes to prepare, never the one a Node prepared for an earlier Sandbox,
+        which no request can name; the RunLock records the images the Node prepared."""
+        from tests.support import TurnsHarness, fleet_registry, rounds_task
+        from tests.unit.test_runtime_contracts import make_lock
+
+        from orbit.core.verdict import Status
+        from orbit.run.episode import run_episode
+        from orbit.run.protocol.episode_protocol import EpisodeProtocol
+        from orbit.run.provenance import ProvenanceInputs
+
+        await fleet.add_node("saving", saves_snapshots=True)
+        task = rounds_task(
+            tmp_path,
+            rounds=3,
+            mode="separate",
+            validation={"environment_mode": "separate", "environment": {"cpus": 2}},
+        )
+        task.prepared_image = task.prepared_verifier_image = task.prepared_validation_image = image
+        node_image = await fleet.providers["saving"].prepare_image(REFERENCE)
+        assert node_image.prepared_identity != image.prepared_identity
+        lock = make_lock()
+        async with beating(fleet):
+            result = await run_episode(
+                task,
+                EpisodeProtocol(TurnsHarness(), validation_rounds=3),
+                fleet_registry(provider, client, fleet.url),
+                run_dir=tmp_path / "runs",
+                provenance=ProvenanceInputs(
+                    source=lock.task.source,
+                    agent=lock.agent,
+                    gateway=lock.gateway,
+                    config_hash=lock.config_hash,
+                    framework=lock.framework,
+                    validation_rounds=3,
+                ),
+            )
+        assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+        rounds = result.record.validation_rounds
+        assert [(item.status, item.failure) for item in rounds] == [(Status.COMPLETED, None)] * 3
+        stages = [stage for stage, _ in verifiers.runs]
+        assert stages == ["/opt/orbit/validation"] * 3 + ["/opt/orbit/tests"]
+        recorded = result.lock
+        assert recorded is not None
+        assert recorded.validation is not None and recorded.validation.image is not None
+        assert recorded.verification.image is not None
+        assert {
+            recorded.image.prepared_identity,
+            recorded.validation.image.prepared_identity,
+            recorded.verification.image.prepared_identity,
+        } == {node_image.prepared_identity}
+
+    @pytest.mark.usefixtures("verifiers")
+    async def test_a_snapshot_read_for_a_verifier_its_node_cannot_hold_asks_for_the_runs_image(
+        self,
+        tmp_path: Path,
+        fleet: Fleet,
+        client: FleetClient,
+        provider: FleetProvider,
+        image: PreparedTaskImage,
+    ) -> None:
+        """Where the solver's Node cannot start a verifier that views its snapshot's volumes,
+        the Sandbox booted from the snapshot to copy them asks for the solver's image as the
+        Run named it, as the solver did."""
+        from tests.support import ROUNDS_WORK, TurnsHarness, fleet_registry, rounds_task
+
+        from orbit.core.sandbox import SandboxRole
+        from orbit.core.verdict import Status
+        from orbit.run.episode import run_episode
+        from orbit.run.protocol.episode_protocol import EpisodeProtocol
+
+        leaf = _ViewlessLeaf()
+        await fleet.add_node("small", leaf=leaf)
+        task = rounds_task(tmp_path, rounds=1, mode="separate", artifacts=[ROUNDS_WORK])
+        task.prepared_image = task.prepared_verifier_image = task.prepared_validation_image = image
+        async with beating(fleet):
+            result = await run_episode(
+                task,
+                EpisodeProtocol(TurnsHarness(), validation_rounds=1),
+                fleet_registry(provider, client, fleet.url),
+                run_dir=tmp_path / "runs",
+            )
+        assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+        rounds = result.record.validation_rounds
+        assert [(item.status, item.failure) for item in rounds] == [(Status.COMPLETED, None)]
+        verifiers = [item for item in leaf.requests if item.role is SandboxRole.VERIFIER]
+        # For the round and for tests/: a viewer refused, a reader of the snapshot, and a
+        # verifier that mounts nothing.
+        booted = [(item.volumes_from is not None, item.snapshot is not None) for item in verifiers]
+        assert booted == [(True, False), (False, True), (False, False)] * 2

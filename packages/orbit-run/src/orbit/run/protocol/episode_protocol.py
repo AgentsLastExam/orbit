@@ -1032,8 +1032,9 @@ class EpisodeProtocol:
             # longer lead to this Sandbox, whatever happens to this episode.
             await _write_agent_episode(sandbox, spec.os, ctx.episode_id)
             ctx.resumed_from = resume.source
-        # The image the Sandbox runs: the request's, or one a Fleet Node prepared for it.
-        ctx.prepared_image = sandbox.request.prepared_image
+        # The image the Sandbox runs: the request's, or one a Fleet Node prepared for it,
+        # which the RunLock records; later requests name the Run's own.
+        ctx.started_image = sandbox.request.prepared_image
         ctx.resolved_image = sandbox.resolved_image
         ctx.resource_allocation = sandbox.allocation
         # Derived from the account the image declared, not configured anywhere. A run
@@ -1092,7 +1093,7 @@ class EpisodeProtocol:
         sandbox = await ctx.sandboxes.acquire(
             self._verifier_request(ctx, snapshot=snapshot, volumes_from=volumes_from, image=image)
         )
-        ctx.prepared_verifier_image = sandbox.request.prepared_image
+        ctx.verifier_started_image = sandbox.request.prepared_image
         ctx.verifier_resolved_image = sandbox.resolved_image
         ctx.verifier_resource_allocation = sandbox.allocation
         return sandbox
@@ -1155,7 +1156,7 @@ class EpisodeProtocol:
             )
         sandbox = await ctx.sandboxes.acquire(request, validation=True)
         if mode is not VerificationMode.SHARED and ctx.validation_resolved_image is None:
-            ctx.prepared_validation_image = sandbox.request.prepared_image
+            ctx.validation_started_image = sandbox.request.prepared_image
             ctx.validation_resolved_image = sandbox.resolved_image
             ctx.validation_resource_allocation = sandbox.allocation
         return sandbox
@@ -3595,6 +3596,7 @@ class ReverificationProtocol(EpisodeProtocol):
             self.solver.request.model_copy(update=_network(ctx, self.solver.request.network))
         )
         await _require_agent_episode(solver, ctx.spec.os, solver.request.episode_id)
+        ctx.started_image = solver.request.prepared_image
         ctx.resolved_image = solver.resolved_image
         ctx.resource_allocation = solver.allocation
         ctx.sandbox_identity = self.sandbox_identity
@@ -3644,6 +3646,8 @@ class ReverificationProtocol(EpisodeProtocol):
     async def _from_snapshot(
         self, task: Task, ctx: EpisodeContext, source: SolverSnapshot
     ) -> Verdict:
+        # The solver's, as its source episode recorded it.
+        ctx.started_image = ctx.prepared_image
         ctx.resolved_image = source.resolved_image
         ctx.resource_allocation = source.allocation
         ctx.sandbox_identity = self.sandbox_identity

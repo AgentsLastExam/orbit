@@ -55,3 +55,14 @@ count saves in a row from it as
 says, so placement and admission choose only a leaf whose profile saves that many
 (`CapabilityProfile.max_saves`). Under shared verification the request also carries each
 round's verifier resources, and one profile serves both, as for a snapshot verifier.
+
+## A later Sandbox asked for the image a Node had prepared
+
+**Problem.** A Fleet Sandbox runs the image its Node prepared, under the Node's own identity.
+The episode recorded that image for the RunLock in the field its later requests read, so a
+second validation round's separate verifier, or a Sandbox booted from a snapshot to copy
+volumes a verifier could not view, asked for it, and the Fleet refused it (`cannot run one
+prepared elsewhere`): only the key the Run named means anything to a Node.
+
+**Decision.** The episode keeps the images the Run prepared, which every request names, apart
+from those its Sandboxes started, which only the RunLock records.
