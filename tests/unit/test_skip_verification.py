@@ -119,6 +119,8 @@ async def test_the_agent_works_and_no_verifier_runs_or_scores_it(
     assert record.rewards is None and record.verification_skipped
     # One turn, no validation round, and no verifier Sandbox, stage or score.
     assert len(harness.prompts) == 1
+    # Nor do its terms tell the agent that its work is submitted or scored.
+    assert "submit" not in harness.prompts[0] and "scored" not in harness.prompts[0]
     assert record.validation_rounds == ()
     assert verifiers.runs == []
     (solver,) = provider.requests

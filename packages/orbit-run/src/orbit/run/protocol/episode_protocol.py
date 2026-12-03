@@ -207,7 +207,8 @@ TIME_LEFT = "Time left: {minutes} minutes."
 #: Below the instruction, first, the terms of the agent's work, from these sentences
 #: (:func:`_terms`): that ending its turn submits its work, what each validation round gives
 #: it where it has rounds, and its time, which all its turns share, where it is limited, and
-#: what is scored if that time runs out. Framework-owned and minimal: what the agent's work
+#: what is scored if that time runs out; in a Run that skips verification, nothing is
+#: submitted or scored, so only its time. Framework-owned and minimal: what the agent's work
 #: is checked against, and how, is the Task's to say, if anything.
 TIME_LIMIT = "Your time limit is {minutes} minutes."
 TIME_SHARED = "Your time limit is {minutes} minutes for all your turns together."
@@ -234,6 +235,8 @@ TIME_OUT = (
     "If your time runs out first, you are stopped at once and your work is scored as it is "
     "at that moment."
 )
+#: Last, in a Run that skips verification, where the agent's time is limited.
+TIME_OUT_UNSCORED = "If your time runs out first, you are stopped at once."
 #: Where its turns may end in rounds: its last submission, as a cut turn's work is not one.
 TIME_OUT_SUBMITTED = (
     "{when}, you are stopped at once and your latest submission is scored{instead}, without "
@@ -1903,12 +1906,17 @@ class EpisodeProtocol:
         rounds and its time, and the machine the solver was given, as provisioning recorded
         it."""
         spec = ctx.spec
-        below = [_terms(self.validation_rounds, self.timeouts.agent_time(spec))]
+        terms = _terms(
+            self.validation_rounds,
+            self.timeouts.agent_time(spec),
+            scored=not self.skip_verification,
+        )
+        below = [terms] if terms else []
         if ctx.resource_allocation is not None:
             below.append(_machine(ctx.resource_allocation))
         message = self.resume.source.message if self.resume is not None else None
         given = self._given(spec.instruction) if message is None else message
-        return given + "\n\n---\n\n" + "".join(below)
+        return given + "\n\n---\n\n" + "".join(below) if below else given
 
     def _given(self, instruction: str) -> str:
         """The Task's instruction, verbatim, between the Run's prefix and suffix, each a blank
@@ -3853,10 +3861,17 @@ def _apart(above: str, below: str) -> str:
     return above + "\n" * max(0, 2 - ending) + below
 
 
-def _terms(rounds: int | Literal["unlimited"], seconds: float | None) -> str:
+def _terms(
+    rounds: int | Literal["unlimited"], seconds: float | None, *, scored: bool = True
+) -> str:
     """The terms of the agent's work below its instruction: that ending its turn submits
     it, what ``rounds`` validation rounds give it, and its time, ``seconds`` where limited,
-    and what is scored if that time runs out."""
+    and what is scored if that time runs out. Where nothing is ``scored``, its time alone,
+    and nothing where that is unlimited."""
+    if not scored:
+        if seconds is None:
+            return ""
+        return f"{TIME_LIMIT.format(minutes=_minutes(seconds))} {TIME_OUT_UNSCORED}\n"
     free = ROUNDS_FREE if seconds is not None else ""
     if not rounds:
         sentences = [SUBMITTED_FINAL]

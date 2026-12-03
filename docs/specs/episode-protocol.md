@@ -91,7 +91,9 @@ where its time is limited the limit and what is scored if it runs out, and the m
 Sandbox was actually given (CPUs, memory, GPUs, and each node of a
 [multi-node](task-authoring.md#nodes) Sandbox), since tools in a container may report the
 Host's. It says nothing of what the work is checked against: the agent could game what it is
-told, so what it needs to know of that is the instruction's.
+told, so what it needs to know of that is the instruction's. In a Run that
+[skips verification](#verify) nothing is submitted or scored, so the terms state only the
+time limit, where there is one.
 
 Only the oracle's calibration case is uploaded, and only for an oracle episode. `tests/`
 and `validation/` are absent in every turn but for the read-only copy that `visibility`
