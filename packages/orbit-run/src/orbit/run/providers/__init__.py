@@ -120,8 +120,9 @@ def leaf(
     holds, ``podman:gvisor``, ``qemu``, ``firecracker``, ``orchard``, ``gce``, or a cluster's
     workload manager, ``slurm``, ``pbs``, ``lsf`` or ``kubernetes``. ``docker`` holds a
     Docker leaf's settings: the Host GPUs it may lease and the margin it admits a shared one
-    with; ``podman``, where rootless Podman keeps its store; ``cluster``, the cluster's;
-    ``gce``, the Google Cloud project, zones and network GCE's Sandboxes live in."""
+    with; ``podman``, where rootless Podman keeps its store, and those GPU settings of its
+    own; ``cluster``, the cluster's; ``gce``, the Google Cloud project, zones and network
+    GCE's Sandboxes live in."""
     if provider_id in CLUSTERS:
         from orbit.run.providers.cluster import ClusterProvider
 

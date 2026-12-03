@@ -108,3 +108,38 @@ limit, and the conformance suite skips what tests one.
 `--no-map-gw`, so the gateway's address is not the machine's loopback: an open Sandbox
 reached no service that listens on `127.0.0.1` alone, as slirp4netns's
 `allow_host_loopback=false` keeps a cluster node's.
+
+## GPU leases are records of the store
+
+**Problem.** A machine without a scheduler gives its GPUs to whoever opens them, several
+`orbit` processes may share a store, and a Sandbox outlives the process that made it, so no
+process can hold its lease as an open file.
+
+**Decision.** A Sandbox's record holds its GPUs, written under a lock file of the store from
+reading what is free until it is written, as its CPUs are, and removed with it; a snapshot,
+which stops the Sandbox, drops them. Admission is the Docker leaf's
+(`docker/gpu_sharing.py`). What a sharing Sandbox uses is its Sentry's row in the machine's
+`nvidia-smi`: the `gvisor_sentry` process listed there has the PID `podman inspect` gives as
+the container's, which the record keeps. Other stores and Docker leaves on the machine see
+those leases only as memory no longer free.
+
+## GPUs attach as on a cluster's node
+
+**Decision.** A GPU is Podman's CDI device `nvidia.com/gpu=<UUID>`, given under runsc's
+nvproxy with `NVIDIA_VISIBLE_DEVICES=void` (`worker.attaching`, which a cluster's node uses
+too), and `ldconfig` runs in the Sandbox before its `nvidia-smi` must show exactly the
+leased UUIDs; nvproxy reports no PCI address there. A shared Sandbox gets runsc's
+`--nvproxy-gpu-memory-limit`, and no watchdog: Docker's lives in the process that holds its
+Sandboxes, and none holds these.
+
+## GPUs are offered by nvidia-smi, checked by the preflight
+
+**Problem.** Whether runsc's nvproxy supports the machine's driver can only be asked of
+Orbit's runsc, which is in the store once it is prepared, after a Run has selected its
+Providers by their profiles.
+
+**Decision.** The profiles offer the GPUs `nvidia-smi` finds among those configured. The
+preflight of a Sandbox that asks for GPUs, and its creation, check that a CDI spec in the
+directories the store's configuration gives Podman names each of them, and that runsc lists
+their driver, and name what is missing; Podman's own default directories, `/etc/cdi` and
+`/var/run/cdi`, are written out so that the check and Podman read the same specs.

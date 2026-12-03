@@ -41,7 +41,7 @@ Each Provider states its capability profiles in `profiles()`, compared by
 |---|---|---|---|---|---|
 | `docker:runc` | Linux containers, on the machine's architecture, under a rootful daemon ([Docker writable storage](#docker-writable-storage)) | the Host's NVIDIA GPUs that `sandbox.docker.gpus` allows, by the models and memory nvidia-smi reports, shared by `gpu_memory_mb` and watched ([GPU memory](#gpu-memory)); none without a working nvidia-smi | yes | `raw_sockets` | — |
 | `docker:gvisor` | Linux containers, on the machine's architecture | as `docker:runc`'s, shared under a limit | yes | `user_namespaces`, `fuse` and `mount`, with `raw_sockets` in one profile and `nested_containers` in another | — |
-| `podman:gvisor` | Linux containers, on the machine's architecture, on as many of Orbit's CPUs as asked, sharing its memory ([Podman](#podman)) | none | yes | as `docker:gvisor`'s | — |
+| `podman:gvisor` | Linux containers, on the machine's architecture, on as many of Orbit's CPUs as asked, sharing its memory ([Podman](#podman)) | as `docker:gvisor`'s, among those `sandbox.podman.gpus` allows | yes | as `docker:gvisor`'s | — |
 | `slurm`, `pbs`, `lsf` | Linux containers on the cluster's `architecture`, x86-64 by default; a Slurm Sandbox on up to a partition's `max_nodes` nodes ([Slurm nodes](#slurm-nodes)) | whole GPUs of the partition's model, on each node | yes | as `docker:gvisor`'s | an episode whose job no configured partition holds, with the verifier booted from the solver's snapshot |
 | `firecracker` | Linux containers on x86-64, up to 32 CPUs | none | eight in a row | `perf`, `bpf`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | — |
 | `qemu` | Linux and Windows VMs on x86-64 | none: no Run or Node setting gives it its VFIO pool | yes | none: a VM takes none | — |
@@ -205,6 +205,7 @@ models it got with `orbit.core.capability.accepts_model`, which applies that rul
 | Provider | How it gives only the models the Task accepts |
 |---|---|
 | Docker | Reads the Host's GPUs with `nvidia-smi` and leases only those among `sandbox.docker.gpus`, or among all when it is unset, of an accepted model, whole or by memory ([GPU memory](#gpu-memory)). Too few refuses the Sandbox before it starts, and the container must then show exactly the leased UUIDs. `docker:gvisor` attaches them as runc does ([gVisor](#docker-on-gvisor)). The allocation records each GPU as the Host's `nvidia-smi` reports it |
+| Podman | As Docker, among `sandbox.podman.gpus`; each GPU is attached by its CDI device ([Podman](#podman)) |
 | Slurm, PBS, LSF | A partition names its one model (`gpu_model`); the job's GPUs are checked against the Task's names, the partition's model and the devices the guest sees |
 | GCE | Knows each model by the name `nvidia-smi` gives it (`machines.GPUS`) and asks for those the Task's names accept, in the order of its names, or, when it names none, every model, cheapest first; a Windows Sandbox only T4 and L4, as virtual workstations. The guest's `nvidia-smi` is read once it boots: another count, or a model the Task does not accept, destroys the Sandbox before any Task code runs |
 | Daytona | Maps the names to Daytona's GPU types as Harbor does: `h100` and `nvidia-h100-80gb` to `H100`, `h200` and `nvidia-h200-141gb` to `H200`, `rtx-pro-6000` and `nvidia-rtx-pro-6000` to `RTX-PRO-6000`, `rtx-4090` and `rtx-5090` to themselves, ignoring case, and asks for them in the Task's order, which Daytona tries in turn. A Task left with no type is refused before anything is created; one naming no model sends none, so Daytona chooses. `MI355X` is never asked for, as `nvidia-smi` cannot see it to record it |
@@ -216,22 +217,25 @@ A Task's `gpu_memory_mb` is what its Sandbox needs on each GPU
 ([GPUs](../../../../../../docs/specs/task-authoring.md#gpus)), each process's CUDA context
 included: a context took 516 MiB with the bare driver API and 608 MiB under PyTorch 2.7 on
 an H100 with driver 570, so a Task of two PyTorch processes needs 1216 MiB before its first
-tensor. `docker:runc` and `docker:gvisor` share a GPU among Sandboxes that name it. Daytona
-and the clusters give whole GPUs, and Daytona, whose GPU types state no memory, never checks
-`gpu_memory_mb`; GCE gives whole GPUs too and offers a Sandbox only the models whose memory,
-from its table, is at least its `gpu_memory_mb`. A Docker profile gives, as each model's
-memory, the most it admits a shared Sandbox with on an empty GPU of it, so a Sandbox that
-needs more goes to the next listed Provider.
+tensor. `docker:runc`, `docker:gvisor` and `podman:gvisor` share a GPU among Sandboxes that
+name it. Daytona and the clusters give whole GPUs, and Daytona, whose GPU types state no
+memory, never checks `gpu_memory_mb`; GCE gives whole GPUs too and offers a Sandbox only the
+models whose memory, from its table, is at least its `gpu_memory_mb`. A Docker or Podman
+profile gives, as each model's memory, the most it admits a shared Sandbox with on an empty
+GPU of it, so a Sandbox that needs more goes to the next listed Provider.
 
 **Admission.** A Docker leaf admits a Sandbox to the Host's GPUs under one lock per Docker
-daemon, and the running containers' labels record what each Sandbox holds. Runs through
-different daemons on one Host, such as each user's rootless one, see what each other's
-Sandboxes use, through nvidia-smi, but not what they reserved and do not use yet.
+daemon, and the running containers' labels record what each Sandbox holds. A Podman leaf
+admits under one lock per store, whose records hold what each Sandbox leased, and reads what
+a sharing Sandbox uses from its Sentry's row in nvidia-smi, by the PID its record keeps.
+Runs through different daemons or stores on one Host, such as each user's rootless one, see
+what each other's Sandboxes use, through nvidia-smi, but not what they reserved and do not
+use yet.
 
 | Sandbox | May take a GPU | Of those, takes |
 |---|---|---|
 | without `gpu_memory_mb` | that no Orbit Sandbox holds | the one with the most free memory |
-| with `gpu_memory_mb` | that no Orbit Sandbox holds whole, and whose headroom is at least `gpu_memory_mb` plus `sandbox.docker.gpu_memory_margin_mb` (4096 by default) | the one with the most headroom |
+| with `gpu_memory_mb` | that no Orbit Sandbox holds whole, and whose headroom is at least `gpu_memory_mb` plus the leaf's `gpu_memory_margin_mb` in `sandbox.docker` or `sandbox.podman` (4096 by default) | the one with the most headroom |
 
 Headroom is `memory.free` less what each Orbit Sandbox sharing the GPU reserved and does not
 use yet. The margin is for other tenants' jobs, which grow after they start; it cannot cover
@@ -242,20 +246,22 @@ records how the Sandbox holds its GPUs (`whole`, `limit` or `watched`), what it 
 each, and each GPU's memory when it was admitted.
 
 **Enforcement.** Under `docker:gvisor` a shared Sandbox gets the annotation
-`dev.gvisor.flag.nvproxy-gpu-memory-limit=<gpu_memory_mb in bytes>`: an allocation past it
-fails as CUDA out of memory (`cudaErrorMemoryAllocation`, `torch.OutOfMemoryError`), a
-context that does not fit fails to be created, and the Sandbox goes on
-([runtime](../../../../../../images/runtimes/gvisor/README.md#gpu-memory-limit)). Its
-preflight, whenever a Sandbox may share GPUs, checks that `runsc flags` lists
-`-nvproxy-gpu-memory-limit`, which only Orbit's build has. Under `docker:runc` nothing holds
-a process to a device memory limit, so every selection (`orbit run`, `orbit calibrate`, a
-reverification) says once, for the leaf and how many Sandboxes it serves so: `note
-docker:runc watches the gpu_memory_mb of N Sandboxes rather than enforcing it: a process
-past its share is killed`.
+`dev.gvisor.flag.nvproxy-gpu-memory-limit=<gpu_memory_mb in bytes>`, under `podman:gvisor`
+the runtime flag `--nvproxy-gpu-memory-limit` of that value: an allocation past it fails as
+CUDA out of memory (`cudaErrorMemoryAllocation`, `torch.OutOfMemoryError`), a context that
+does not fit fails to be created, and the Sandbox goes on
+([runtime](../../../../../../images/runtimes/gvisor/README.md#gpu-memory-limit)). The Docker
+leaf's preflight, whenever a Sandbox may share GPUs, checks that `runsc flags` lists
+`-nvproxy-gpu-memory-limit`, which only Orbit's build has; the Podman leaf runs only Orbit's
+build. Under `docker:runc` nothing holds a process to a device memory limit, so every
+selection (`orbit run`, `orbit calibrate`, a reverification) says once, for the leaf and how
+many Sandboxes it serves so: `note docker:runc watches the gpu_memory_mb of N Sandboxes
+rather than enforcing it: a process past its share is killed`.
 
 **Watchdog.** Each Docker leaf of a process, the Run's or a Node agent's, watches its shared
 Sandboxes every 5 s while that process holds them, comparing the memory of each Sandbox's
-processes on each GPU with its share.
+processes on each GPU with its share. A `podman:gvisor` Sandbox, which outlives the process
+that made it, is held by gVisor's limit alone.
 
 Under runc a Sandbox past its share loses its largest process on that GPU, and only that
 one, as the OOM killer kills a process past a memory limit: the episode goes on, and the
@@ -459,6 +465,10 @@ at the paths the NVIDIA CDI spec uses, `/etc/vulkan/icd.d/nvidia_icd.json` and
 `/usr/share/glvnd/egl_vendor.d/10_nvidia.json`, which a CDI spec's own replace where the
 paths match. It mounts no `/usr/share/nvidia/nvoptix.bin` either, so OptiX denoising is
 skipped.
+
+Podman attaches each GPU by its CDI device, with every library and device node the spec
+lists, and the Provider runs `ldconfig` as root before it reads the GPUs, as on a cluster's
+node.
 
 Daytona mounts its Host's whole driver into a GPU sandbox, as the CDI path does, whatever
 `NVIDIA_DRIVER_CAPABILITIES` says, but registers none of it with the linker, so EGL and
@@ -695,7 +705,16 @@ cluster's node runs for one ([Clusters](#clusters)), by the worker's own operati
   fewest Sandboxes of the store run on, and gVisor counts those. It shares the machine's
   memory, which its allocation records as `memory_limited = false`; where Orbit runs in a
   cgroup that limits memory and swap, as a job step does, gVisor keeps every Sandbox below
-  that limit. GPUs: none.
+  that limit.
+- **GPUs.** The machine's NVIDIA GPUs that `[sandbox.podman].gpus` names, all by default,
+  are leased as Docker's are ([GPU memory](#gpu-memory)) and attached through gVisor's
+  nvproxy as Podman's CDI device `nvidia.com/gpu=<UUID>`. A Sandbox's record holds its lease
+  from before it starts until it is destroyed: a kept Sandbox keeps its GPUs, and one saved
+  as a snapshot, which stops, gives them back. When a Sandbox asks for GPUs, the preflight
+  names what is missing: a CDI spec in `/etc/cdi` or `/var/run/cdi` naming each GPU, which
+  an administrator generates with `sudo nvidia-ctk cdi generate
+  --output=/etc/cdi/nvidia.yaml`, or a driver that `runsc nvproxy list-supported-drivers`
+  of Orbit's runsc lists.
 - **Retention.** Nothing of Orbit's holds a running Sandbox, so a kept one outlives the
   process that made it; its record in the store, by its handle `podman:orbit-<id>`, lets
   another `orbit` on the machine continue it, list it or destroy it. Its processes stay in
@@ -710,10 +729,14 @@ providers = ["podman:gvisor"]
 [sandbox.podman]
 store_dir = "/local/me/orbit"  # on this machine's own disk; Orbit's cache by default
 podman = "/usr/bin/podman"     # by default the first on PATH, else Orbit's static build
+gpus = [0, 1]                  # the GPU indices it may lease; default all
+gpu_memory_margin_mb = 4096    # free beyond a shared Sandbox's gpu_memory_mb; default 4096
 ```
 
 Its suites run with `uv run pytest -m needs_podman tests`, with the store in
-`ORBIT_TEST_PODMAN_STORE_DIR` where Orbit's cache is on a network filesystem.
+`ORBIT_TEST_PODMAN_STORE_DIR` where Orbit's cache is on a network filesystem; its GPU suite
+also with `ORBIT_TEST_PODMAN_GPU=1` and two GPU indices in `ORBIT_TEST_PODMAN_GPUS`
+(`0,1` by default).
 
 ## Clusters
 

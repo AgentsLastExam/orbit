@@ -25,6 +25,8 @@ import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
+
 from orbit.core.capability import Arch
 from orbit.core.config import PodmanProviderConfig
 from orbit.core.errors import ProviderCapabilityError, ProviderStartError
@@ -33,7 +35,15 @@ from orbit.run.providers.cluster import worker
 from orbit.run.providers.docker import gvisor
 from orbit.run.sources import cache_root, fetched
 
-__all__ = ["STATIC_VERSION", "Store", "check_machine", "store", "store_path"]
+__all__ = [
+    "CDI_SPEC_DIRS",
+    "STATIC_VERSION",
+    "Store",
+    "cdi_devices",
+    "check_machine",
+    "store",
+    "store_path",
+]
 
 #: The static build of Podman Orbit fetches where the machine has none: mgoltzsche's
 #: podman-static, which carries conmon, crun, pasta, netavark and catatonit beside Podman;
@@ -59,6 +69,9 @@ _REMOTE = ("nfs", "nfs4", "cifs", "smb3", "smbfs", "ceph", "glusterfs", "lustre"
 _REMOTE_PREFIXES = ("fuse.", "beegfs", "9p", "afs")
 #: What a Sandbox's network seal and its disk need of the machine, beside Podman.
 TOOLS = ("tc", "ip", "nsenter")
+#: Where Podman finds the CDI specs that name the devices a container is given, as the NVIDIA
+#: Container Toolkit writes them: Podman's own default, which the store's configuration names.
+CDI_SPEC_DIRS = ("/etc/cdi", "/var/run/cdi")
 
 
 @dataclass(frozen=True)
@@ -175,6 +188,7 @@ class Store:
                     "env_host = false",
                     "http_proxy = false",
                     "[engine]",
+                    f"cdi_spec_dirs = {json.dumps(list(CDI_SPEC_DIRS))}",
                     *engine,
                     "[network]",
                     'default_rootless_network_cmd = "pasta"',
@@ -258,6 +272,22 @@ def store_path(config: PodmanProviderConfig) -> Path:
     does."""
     named = os.path.expanduser(os.path.expandvars(config.store_dir))
     return (Path(named) if named else cache_root() / "podman").resolve()
+
+
+def cdi_devices(directories: tuple[str, ...] = CDI_SPEC_DIRS) -> set[str]:
+    """Every device the CDI specs in ``directories`` name, as ``<kind>=<name>``, which is how
+    Podman's ``--device`` names it; a spec it cannot read names none."""
+    named: set[str] = set()
+    for directory in directories:
+        for path in sorted(Path(directory).glob("*")):
+            if path.suffix not in (".yaml", ".yml", ".json"):
+                continue
+            try:
+                spec = yaml.safe_load(path.read_text())
+                named.update(f"{spec['kind']}={device['name']}" for device in spec["devices"])
+            except (OSError, yaml.YAMLError, LookupError, TypeError):
+                continue
+    return named
 
 
 def store(config: PodmanProviderConfig, arch: Arch) -> Store:

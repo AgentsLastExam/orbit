@@ -2197,7 +2197,7 @@ def _preflight_host(
 
     async def host_gpus(_provider: DockerProvider) -> dict[int, GpuDevice]:
         if not gpus:
-            raise ProviderCapabilityError("nvidia-smi is not installed on the Docker host")
+            raise ProviderCapabilityError("nvidia-smi is not installed on the Host")
         h100 = GpuDevice(id="GPU-0", model="NVIDIA H100 80GB HBM3", driver_version="570.124.06")
         return {0: h100}
 

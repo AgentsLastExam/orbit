@@ -363,6 +363,20 @@ class PodmanProviderConfig(BaseModel):
     podman: str = ""
     """The Podman program; empty: the first on ``PATH``, else Orbit's pinned static build,
     which it downloads into its cache."""
+    gpus: tuple[Annotated[int, Field(ge=0, strict=True)], ...] = ()
+    """The machine's GPU indices Podman may lease; empty leases any of them."""
+    gpu_memory_margin_mb: int = Field(default=GPU_MEMORY_MARGIN_MB, ge=0, strict=True)
+    """The device memory, in MiB, a GPU must have free beyond a shared Sandbox's
+    ``gpu_memory_mb`` to admit it: other tenants' jobs grow after they start."""
+
+    # --- validation ---
+
+    @field_validator("gpus")
+    @classmethod
+    def _gpu_indices(cls, values: tuple[int, ...]) -> tuple[int, ...]:
+        if len(set(values)) != len(values):
+            raise ValueError("Podman GPU indices must be unique")
+        return values
 
 
 _NAME = r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$"

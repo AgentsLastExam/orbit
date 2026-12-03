@@ -14,6 +14,11 @@ its own, which cluster nodes lack: each Sandbox runs on as many of Orbit's CPUs 
 for, which gVisor counts, and shares the machine's memory, which its allocation records;
 where Orbit itself runs in a cgroup that limits its memory, as a job step does, gVisor keeps
 every Sandbox below it.
+
+A Sandbox that asks for GPUs leases them as a Docker leaf's does (``docker/gpu_sharing.py``):
+whole, or shared by ``gpu_memory_mb``, which gVisor's nvproxy limits it to. Its record holds
+the lease, written under the store's lock before it starts, and with it its Sentry's PID, by
+which the machine's ``nvidia-smi`` shows what it uses; destroying it ends the lease.
 """
 
 from __future__ import annotations
@@ -27,12 +32,13 @@ import os
 import secrets
 import shutil
 import socket
+from collections import Counter
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Literal
 
-from orbit.core.capability import Arch, CapabilityProfile
+from orbit.core.capability import Arch, CapabilityProfile, GpuHold, GpuModel
 from orbit.core.config import PodmanProviderConfig
 from orbit.core.errors import (
     GuestUnreachableError,
@@ -43,6 +49,8 @@ from orbit.core.errors import (
 )
 from orbit.core.sandbox import (
     SANDBOX_PIDS_LIMIT,
+    GpuAllocation,
+    GpuDevice,
     ImageKind,
     ImageRef,
     PreparedTaskImage,
@@ -56,17 +64,25 @@ from orbit.core.sandbox import (
     SandboxRole,
     SandboxState,
 )
-from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem
+from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem, Resources
 from orbit.run import guestd
 from orbit.run.framework import container_framework, stage_container_framework
 from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.images import acquire_lock
+from orbit.run.process import run
 from orbit.run.providers import machine_arch, memory, relay, storage
 from orbit.run.providers.cluster import images, worker
 from orbit.run.providers.cluster.images import Recipe
 from orbit.run.providers.desktop import CONTAINER_VARIABLE, require_resolution
-from orbit.run.providers.docker import gvisor
-from orbit.run.providers.podman.store import Store, check_machine, store, store_path
+from orbit.run.providers.docker import gpu_sharing, gvisor
+from orbit.run.providers.podman.store import (
+    CDI_SPEC_DIRS,
+    Store,
+    cdi_devices,
+    check_machine,
+    store,
+    store_path,
+)
 from orbit.run.providers.privileges import set_and_prove_elevation
 from orbit.run.providers.tunnel import PROXY_PORT, GatewayTunnel, TunneledSandbox, tunnel_plan
 from orbit.run.transport import GuestClient, StdioTransport
@@ -85,6 +101,9 @@ SANDBOXES, SNAPSHOTS, IMAGES, PREPARING = ("sandboxes", "snapshots", "images", "
 USER = "user"
 #: How long a Sandbox may take to start, its disk laid and its volumes filled.
 START_TIMEOUT_SEC = 900
+#: Below the records: the lock every process of the store holds to lease GPUs, from reading
+#: what is free until the Sandbox's record holds what it took.
+GPU_LOCK = ".gpu.lock"
 
 
 def _handle(name: str) -> str:
@@ -315,6 +334,10 @@ class PodmanSandbox(TunneledSandbox):
                 timeout=gvisor.EXPORT_SEC,
             )
         )
+        # Stopped, it holds its GPUs no more.
+        for key in ("gpus", "gpu_memory_mb"):
+            self.record.pop(key, None)
+        self.provider.keep_record(self.record)
         handle = SNAPSHOT_PREFIX + self.sandbox_id
         _write(
             store.path / SNAPSHOTS / f"{self.sandbox_id}.json",
@@ -357,6 +380,8 @@ class PodmanProvider(Provider):
         self._store: Store | None = None
         self._runtime: Path | None = None
         self._ready = asyncio.Lock()
+        self._gpu_models: tuple[GpuModel, ...] | None = None
+        self._gpus_checked = False
 
     @property
     def id(self) -> str:
@@ -375,6 +400,7 @@ class PodmanProvider(Provider):
 
     async def profiles(self) -> tuple[CapabilityProfile, ...]:
         common = {ContainerFeature.FUSE, ContainerFeature.USER_NAMESPACES, ContainerFeature.MOUNT}
+        models = await self._models()
         return tuple(
             CapabilityProfile(
                 provider=self.id,
@@ -386,15 +412,76 @@ class PodmanProvider(Provider):
                 snapshot=True,
                 max_cpus=len(os.sched_getaffinity(0)),
                 max_memory_mb=_machine_memory_mb(),
+                gpus=bool(models),
+                gpu_models=models,
+                gpu_hold=GpuHold.LIMIT if models else GpuHold.WHOLE,
                 container_features=frozenset(common | {feature}),
                 volumes=True,
             )
             for feature in (ContainerFeature.RAW_SOCKETS, ContainerFeature.NESTED_CONTAINERS)
         )
 
+    async def _host_gpus(self) -> dict[int, GpuDevice]:
+        return await gpu_sharing.host_gpus()
+
+    async def _models(self) -> tuple[GpuModel, ...]:
+        """The models of the machine's GPUs it may lease, read once: a machine's GPUs are a
+        fact of it, which a Run selects by; none where nvidia-smi finds none. Whether it can
+        attach them is its preflight's to say (:meth:`_attachable`), once its runsc is there
+        to ask."""
+        if self._gpu_models is None:
+            try:
+                devices = await self._host_gpus()
+            except ProviderCapabilityError:
+                devices = {}
+            self._gpu_models = gpu_sharing.models(
+                devices, self.config.gpus, self.config.gpu_memory_margin_mb
+            )
+        return self._gpu_models
+
     async def preflight(self, needs: Sequence[SandboxNeeds] = ()) -> SandboxCheck | None:
-        await self._prepared()
+        """The store and its runsc made ready, and, where a Sandbox of ``needs`` asks for
+        GPUs, the machine checked able to attach them."""
+        runtime = await self._prepared()
+        if any(need.resources.gpus for need in needs):
+            await self._attachable(runtime)
         return None
+
+    async def _attachable(self, runtime: Path) -> None:
+        """Refuse, saying what to change, GPUs it cannot attach: Podman attaches each by its
+        CDI device, which a spec must name by its UUID, and Orbit's runsc's nvproxy must
+        support their driver. Checked once."""
+        if self._gpus_checked:
+            return
+        devices = await self._host_gpus()
+        leasable = [
+            device
+            for index, device in sorted(devices.items())
+            if not self.config.gpus or index in self.config.gpus
+        ]
+        named = await asyncio.to_thread(cdi_devices)
+        if unnamed := [
+            device.id for device in leasable if f"nvidia.com/gpu={device.id}" not in named
+        ]:
+            raise ProviderCapabilityError(
+                f"{self.id} attaches a GPU as Podman's CDI device nvidia.com/gpu=<its UUID>, "
+                f"and no CDI spec in {' or '.join(CDI_SPEC_DIRS)} names {', '.join(unnamed)}: "
+                "an administrator generates one with the NVIDIA Container Toolkit (`sudo "
+                "nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`)"
+            )
+        code, listed, stderr = await run(str(runtime / "runsc"), *gvisor.DRIVERS, timeout=30)
+        if code:
+            raise ProviderStartError(
+                f"runsc could not list the NVIDIA drivers it supports: {stderr.strip()}"
+            )
+        drivers = {device.driver_version for device in leasable}
+        if unsupported := sorted(drivers - set(listed.split())):
+            raise ProviderCapabilityError(
+                f"{self.id} attaches no GPU here: Orbit's runsc does not support NVIDIA driver "
+                f"{', '.join(unsupported)}, as `runsc {' '.join(gvisor.DRIVERS)}` shows; GPU "
+                "Tasks need a driver it lists, or another Provider"
+            )
+        self._gpus_checked = True
 
     async def _configured(self) -> Store:
         """The store, its program found or fetched, its configuration written and its user
@@ -562,6 +649,14 @@ class PodmanProvider(Provider):
         runtime = await self._prepared()
         store = self.store
         resources = request.resources
+        #: What it reserves on each GPU, which it shares; None when it takes them whole.
+        shared = resources.gpu_memory_mb if resources.gpus else None
+        candidates: tuple[str, ...] = ()
+        if resources.gpus:
+            await self._attachable(runtime)
+            candidates = gpu_sharing.eligible(
+                await self._host_gpus(), self.config.gpus, resources, leaf="Podman"
+            )
         written = 0
         stacks: dict[str, object] | None = None
         fill: str | None = None
@@ -608,6 +703,9 @@ class PodmanProvider(Provider):
         if gateway:
             env["ORBIT_GATEWAY_URL"] = gateway
         runtime_name, runtime_args = gvisor.podman_runtime(resources.container_features)
+        if shared is not None:
+            # An allocation past it fails as CUDA out of memory; the Sandbox goes on.
+            runtime_args.append(f"--runtime-flag={gvisor.GPU_MEMORY_FLAG}={shared << 20}")
         engines = (
             gvisor.ENGINE_STORAGE
             if ContainerFeature.NESTED_CONTAINERS in resources.container_features
@@ -660,6 +758,8 @@ class PodmanProvider(Provider):
         )
         connections = AsyncExitStack()
         try:
+            admitted = await self._lease(record, resources, candidates) if resources.gpus else ()
+            spec["gpus"] = [device.id for device in admitted]
             ready = json.loads(
                 await store.worker("boot", json.dumps(spec), timeout=START_TIMEOUT_SEC)
             )
@@ -667,12 +767,14 @@ class PodmanProvider(Provider):
                 mounts=ready["mounts"],
                 runtime_flags=ready["runtime_flags"],
                 volumes=[each["path"] for each in ready["mounts"] if each["kind"] == "candidate"],
+                pid=ready["pid"],
             )
             self.keep_record(record)
             client, file_client, home = await self._connect(record, request.user, connections)
             await gvisor.hold_tasks(client, SANDBOX_PIDS_LIMIT)
             await set_and_prove_elevation(client, request, request.user)
             health = await client.health(timeout_sec=90)
+            gpu = await _gpu_allocation(client, admitted, resources) if admitted else None
             desktop = None
             if health.get("gui") and request.role is not SandboxRole.VERIFIER:
                 async with asyncio.timeout(120):
@@ -719,6 +821,7 @@ class PodmanProvider(Provider):
                     memory_mb=resources.memory_mb,
                     memory_limited=False,
                     storage_mb=free,
+                    gpu=gpu,
                     sudo=request.sudo,
                     network_mode=request.network.mode,
                     provider=self.id,
@@ -763,6 +866,54 @@ class PodmanProvider(Provider):
             record["cpus"] = chosen
             self.keep_record(record)
         return chosen
+
+    async def _lease(
+        self, record: dict[str, object], resources: Resources, candidates: tuple[str, ...]
+    ) -> tuple[GpuDevice, ...]:
+        """The GPUs among ``candidates`` a new Sandbox of ``resources`` takes, as nvidia-smi
+        reports them now, which its record keeps, written under the store's GPU lock: what
+        each Sandbox of the store holds is in its record, and what one that shares its GPUs
+        uses there is its Sentry's row in nvidia-smi."""
+        folder = self.store.path / SANDBOXES
+        folder.mkdir(parents=True, exist_ok=True)
+        async with gpu_sharing.locked(folder / GPU_LOCK):
+            host = await self._host_gpus()
+            holders: list[gpu_sharing.Holder] = []
+            sentries: dict[int, str] = {}
+            for each in folder.glob("*.json"):
+                held = _read(each) or {}
+                if gpus := held.get("gpus"):
+                    memory_mb = held.get("gpu_memory_mb")
+                    holders.append(
+                        gpu_sharing.Holder(
+                            str(held["id"]),
+                            str(held["name"]),
+                            tuple(gpus),  # type: ignore[arg-type]
+                            int(memory_mb) if memory_mb else None,  # type: ignore[call-overload]
+                        )
+                    )
+                    if memory_mb and held.get("pid"):
+                        sentries[int(held["pid"])] = str(held["id"])  # type: ignore[call-overload]
+            in_use: Counter[tuple[str, str]] = Counter()
+            for pid, used, gpu in await gpu_sharing.compute_apps() if sentries else ():
+                if pid in sentries:
+                    in_use[sentries[pid], gpu] += used
+            admitted = gpu_sharing.admit(
+                [
+                    (index, device)
+                    for index, device in sorted(host.items())
+                    if device.id in candidates
+                ],
+                holders,
+                in_use,
+                count=resources.gpus,
+                memory_mb=resources.gpu_memory_mb,
+                margin_mb=self.config.gpu_memory_margin_mb,
+            )
+            record["gpus"] = [device.id for device in admitted]
+            record["gpu_memory_mb"] = resources.gpu_memory_mb
+            self.keep_record(record)
+        return admitted
 
     def keep_record(self, record: dict[str, object]) -> None:
         _write(self.store.path / SANDBOXES / f"{record['id']}.json", record)
@@ -1006,6 +1157,37 @@ class PodmanProvider(Provider):
         return sandbox
 
 
+async def _gpu_allocation(
+    client: GuestClient, admitted: tuple[GpuDevice, ...], resources: Resources
+) -> GpuAllocation:
+    """The Sandbox's GPUs, once it shows exactly ``admitted``, by UUID, the driver's libraries
+    registered: nvproxy reports no PCI address to nvidia-smi in it, so each is recorded as the
+    machine reported it when it was admitted."""
+    code, _, err, _ = await client.exec(["ldconfig"], timeout_sec=120)
+    if code:
+        raise ProviderStartError(f"could not register the GPU driver libraries: {err.strip()}")
+    code, out, err, _ = await client.exec(
+        ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"], timeout_sec=120
+    )
+    ids = tuple(device.id for device in admitted)
+    shown = [line.strip() for line in out.splitlines() if line.strip()]
+    if code or sorted(map(str.lower, shown)) != sorted(map(str.lower, ids)):
+        raise ProviderStartError(
+            f"the Sandbox leased the GPUs {', '.join(ids)} and shows {', '.join(shown) or 'none'}"
+            + (f": {err.strip()}" if err.strip() else "")
+        )
+    shared = resources.gpu_memory_mb
+    return GpuAllocation(
+        requested_count=resources.gpus,
+        provider_addresses=ids,
+        lease_keys=ids,
+        observed_devices=admitted,
+        runtime_identity="runsc" + gvisor.BUILD,
+        hold=GpuHold.WHOLE if shared is None else GpuHold.LIMIT,
+        memory_mb=shared,
+    )
+
+
 def _listing(handle: str, record: dict[str, object], role: str, running: bool) -> dict[str, object]:
     return {
         "provider": "podman",
@@ -1013,7 +1195,7 @@ def _listing(handle: str, record: dict[str, object], role: str, running: bool) -
         "episode": record.get("episode", ""),
         "role": role,
         "image": record.get("image", ""),
-        "gpus": (),
+        "gpus": tuple(record.get("gpus") or ()),  # type: ignore[call-overload]
         "running": running,
         "cleanup_command": f"orbit sandbox destroy {handle}",
     }
