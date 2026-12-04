@@ -8,11 +8,17 @@ DeepSeek's own model routes, account, credential store, search backends, session
 title and goal calls, sandbox, approval prompts and telemetry.
 
 Settings: `reasoning_effort`, `context_window`, `max_output_tokens` and `input`, the model's
-reasoning level, context window, output limit and modalities, and `catalog`.
+reasoning level, `contextWindow`, `maxTokens` and modalities, `auto_compact_threshold`, and
+`catalog`.
 
 - dsh knows nothing of a model on a route of Orbit's own: unset, it does not reason,
   assumes a 1,000,000-token context, asks for 128,000 output tokens on every request and
   takes text only, so no image, an MCP screenshot included, reaches the model.
+- dsh takes the threshold as the `thresholdRatio` of its `compaction-basic` row, a fraction
+  of the window, so Orbit writes `auto_compact_threshold` over `context_window` there and
+  takes a threshold only with a `context_window`. dsh compacts at the smaller of that and
+  the window less `max_output_tokens` and 65,536; unset, the fraction is 0.8. Its summaries
+  ask for 65,536 output tokens whatever `max_output_tokens` says.
 - `catalog = "deepseek"` names the route `deepseek`, Chat Completions only, so dsh speaks
   DeepSeek's request format and takes its catalog's reasoning levels and limits for the
   model; the preset runs `deepseek-v4-pro` that way at `high`. A route of Orbit's own sends

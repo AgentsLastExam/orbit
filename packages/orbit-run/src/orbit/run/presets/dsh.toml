@@ -9,6 +9,7 @@ mcp_servers = []
 # dsh's own DeepSeek route thinks at high unless told otherwise.
 reasoning_effort = "high"
 context_window = 1048576
+auto_compact_threshold = "default"
 max_output_tokens = "default"
 input = "default"
 catalog = "deepseek"
