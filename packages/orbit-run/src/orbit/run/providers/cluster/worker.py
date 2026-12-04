@@ -336,7 +336,7 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
         for path, stack in (stacks or {}).items():
             layers = list(stack["layers"])  # type: ignore[call-overload]
             if stack["kind"] != "engine":
-                below = [roots[fill] + path] if stack["fill"] else []
+                below = [from_layers(store, roots[fill]) + path] if stack["fill"] else []
                 plan.append(dict(stack, path=path, image=fill, lowers=[*layers, *below]))
             elif path in engines:
                 plan.append(dict(path=path, kind="engine", source=str(store / LAYERS / layers[0])))
@@ -400,7 +400,7 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
                     lower = os.path.join(store / LAYERS, lowers[0])
                     subprocess.run(["mount", "--bind", lower, str(source)], check=True)
                 elif lowers:
-                    # By the layers' names, from their directory: an overlay's options fit a page.
+                    # Each by its path from the layers' directory (``from_layers``).
                     subprocess.run(
                         ["mount", "-t", "overlay", "overlay", "-o",
                          f"ro,userxattr,lowerdir={':'.join(lowers)}", str(source)],
@@ -413,6 +413,13 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
             subprocess.run(
                 [*command, "image", "unmount", each], check=False, stdout=subprocess.DEVNULL
             )
+
+
+def from_layers(store: Path, directory: str) -> str:
+    """``directory`` of the store, as an image's mount, by its path from the store's layers,
+    from where an overlay of them is mounted: where mount uses the kernel's new mount API, an
+    overlay's ``lowerdir`` holds 255 bytes, which the store's own path is not to take."""
+    return os.path.relpath(os.path.realpath(directory), os.path.realpath(store / LAYERS))
 
 
 def hand_over(directory: str, request: dict[str, object]) -> dict[str, dict[str, object]]:
@@ -440,7 +447,8 @@ def hand_over(directory: str, request: dict[str, object]) -> dict[str, dict[str,
             lowers = [f"{layer}.top", *layers]
             command = podman(directory)
             if each["fill"]:
-                lowers.append(output(*command, "image", "mount", each["image"]) + each["path"])
+                root = output(*command, "image", "mount", each["image"])
+                lowers.append(from_layers(store, root) + each["path"])
             subprocess.run(
                 ["mount", "-t", "overlay", "overlay", "-o",
                  f"ro,userxattr,lowerdir={':'.join(lowers)}", str(seen)],

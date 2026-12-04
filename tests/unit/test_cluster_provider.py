@@ -1502,9 +1502,11 @@ def test_a_snapshots_volumes_are_read_only_overlays_of_its_layers_under_gvisors(
         ("/srv/vol", "volume", f"{disk}/1"),
         ("/var/lib/docker", "engine", f"{disk}/mnt/volumes/2"),
     ]
+    # The snapshot's image by its path from the layers, which the store's path does not
+    # lengthen: where mount uses the kernel's new mount API, lowerdir holds 255 bytes.
     assert [
         "mount", "-t", "overlay", "overlay", "-o",
-        f"ro,userxattr,lowerdir=x.1.0.0:x.0.0.0:{tmp_path}/saved/out", f"{disk}/0",
+        "ro,userxattr,lowerdir=x.1.0.0:x.0.0.0:../../saved/out", f"{disk}/0",
     ] in ran  # fmt: skip
     assert ["mount", "--bind", f"{store}/{worker.LAYERS}/x.1.0.2", f"{disk}/1"] in ran
     copies = [argv[-2:] for argv in ran if argv[:2] == ["sh", "-c"]]
@@ -1545,7 +1547,8 @@ def test_a_save_stacks_each_volumes_new_layer_and_moves_an_engines(monkeypatch, 
         "/var/lib/docker": {"kind": "engine", "layers": [layer[2]], "fill": False},
     }
     assert (store / worker.LAYERS / layer[2] / "f").read_text() == "engine"
-    lowers = f"ro,userxattr,lowerdir={layer[1]}.top:p:q:/image/deep"
+    image = os.path.relpath("/image", (store / worker.LAYERS).resolve())
+    lowers = f"ro,userxattr,lowerdir={layer[1]}.top:p:q:{image}/deep"
     assert ["mount", "-t", "overlay", "overlay", "-o", lowers, f"{disk}/1.seen"] in ran
     assert ["sh", "-c", worker.COPY, "sh", f"{disk}/1.seen", f"{store}/v/{layer[1]}"] in ran
 
