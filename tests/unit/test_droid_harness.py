@@ -58,6 +58,8 @@ def test_preset_is_complete_and_follows_the_gateway_dialect() -> None:
         {"max_output_tokens": -1},
         {"max_output_tokens": False},
         {"max_output_tokens": "unlimited"},
+        {"context_window": 0},
+        {"auto_compact_threshold": "off"},
         {"disabled_tools": [""]},
         {"disabled_tools": ["Read,Edit"]},
         {"no_image_support": "no"},
@@ -110,14 +112,26 @@ async def test_one_custom_model_is_the_gateway_and_holds_only_a_token_reference(
     assert all(b'token"' not in data and b': "token' not in data for data in sandbox.files.values())
 
 
+async def test_the_window_and_compaction_threshold_are_droid_s_own_settings() -> None:
+    sandbox = FakeSandbox()
+    harness = DroidHarness(settings={"context_window": 400000, "auto_compact_threshold": 300000})
+    await harness.install_resources(sandbox, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+
+    settings = json.loads(sandbox.files[f"{STATE}/settings.json"])
+    assert settings["customModels"][0]["maxContextLimit"] == 400000
+    assert settings["compactionTokenLimit"] == 300000
+
+
 async def test_default_output_ceiling_and_image_support_are_left_to_droid(
     tmp_path: Path,
 ) -> None:
     sandbox = FakeSandbox()
     await DroidHarness().install_resources(sandbox, session(), EffectiveAgentResources())  # type: ignore[arg-type]
     settings = json.loads(sandbox.files[f"{STATE}/settings.json"])
-    assert "maxOutputTokens" not in settings["customModels"][0]
-    assert "noImageSupport" not in settings["customModels"][0]
+    assert not {"maxContextLimit", "maxOutputTokens", "noImageSupport"} & set(
+        settings["customModels"][0]
+    )
+    assert "compactionTokenLimit" not in settings
     assert json.loads(sandbox.files[f"{STATE}/mcp.json"]) == {"mcpServers": {}}
 
 

@@ -6,7 +6,13 @@ CPU without AVX2). `FACTORY_HOME_OVERRIDE` keeps Droid's state in `.droid-orbit/
 whose `settings.json` holds one BYOK custom model: the episode Gateway, through Droid's
 `anthropic`, `openai` (Responses) or `generic-chat-completion-api` provider.
 
-Settings: `max_output_tokens`, `disabled_tools` and `no_image_support`.
+Settings: `disabled_tools`, `no_image_support`, and `context_window`,
+`auto_compact_threshold` and `max_output_tokens`, which set the custom model's
+`maxContextLimit`, Droid's `compactionTokenLimit` and the custom model's `maxOutputTokens`.
+
+- `maxContextLimit` is the input window. Droid lowers the threshold to it and the output
+  ceiling to half of it. Unset, it assumes an input window of 250,000 for a model it does
+  not know, compacts past 250,000 and asks for 32,000 output tokens, none in Responses.
 
 - No Factory account is involved. Droid still contacts Factory's API and telemetry hosts,
   which a sealed Sandbox refuses and an `open` one lets through.
