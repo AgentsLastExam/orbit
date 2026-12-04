@@ -200,6 +200,13 @@ class ClaudeCodeHarness(CliHarness):
             env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
         if session.authentication == "api-key":
             env["ANTHROPIC_API_KEY"] = session.token
+        for name, value in (
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", self.settings.context_window),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", self.settings.auto_compact_threshold),
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", self.settings.max_output_tokens),
+        ):
+            if isinstance(value, int):
+                env[name] = str(value)
         for alias in (
             "ANTHROPIC_DEFAULT_OPUS_MODEL",
             "ANTHROPIC_DEFAULT_SONNET_MODEL",

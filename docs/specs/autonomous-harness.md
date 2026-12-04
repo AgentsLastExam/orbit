@@ -187,7 +187,13 @@ successful result semantics are pinned to AgentsLastExam commit
 ## Limits
 
 - Gateway limits own model calls and provider-reported input, output and total tokens.
-- Harness settings own native controls such as Claude Code's `max_turns`.
+- Harness settings own native controls such as Claude Code's `max_turns`. Where the program
+  has them, every Harness takes the context window it assumes for the model, the context
+  size at which it compacts the conversation and the output-token ceiling it asks for as
+  `context_window`, `auto_compact_threshold` and `max_output_tokens`, in tokens, so a Run
+  sets them alike for any Harness. A program that places compaction relative to its window
+  is given the threshold in its own terms, which needs `context_window`. Each README names
+  the program's own settings and the limits it applies to them.
 - Episode protocol timeouts own setup, agent and verify wall time.
 
 An adapter never emulates a Gateway limit or hides a native one under a Gateway field, and

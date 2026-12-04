@@ -31,6 +31,9 @@ def test_selecting_claude_loads_the_complete_preset() -> None:
         "disallowed_tools": [],
         "append_system_prompt": "default",
         "effort": "default",
+        "context_window": "default",
+        "auto_compact_threshold": "default",
+        "max_output_tokens": "default",
     }
     assert settings.preset_name == "claude-code"
     assert settings.preset_digest and settings.preset_digest.startswith("sha256:")
@@ -153,7 +156,32 @@ def test_preset_and_effective_settings_are_recorded() -> None:
     assert provenance.preset
     assert provenance.preset.name == "claude-code"
     assert provenance.settings["max_turns"] == "unlimited"
-    assert provenance.native_limits == {"max_turns": "unlimited"}
+    assert provenance.native_limits == {
+        "max_turns": "unlimited",
+        "context_window": "default",
+        "auto_compact_threshold": "default",
+        "max_output_tokens": "default",
+    }
+
+
+def test_run_model_limits_are_recorded_as_native_limits(tmp_path: Path) -> None:
+    run = tmp_path / "run.toml"
+    run.write_text(
+        "[agent.settings]\n"
+        "context_window = 524288\n"
+        "auto_compact_threshold = 426216\n"
+        "max_output_tokens = 131072\n"
+    )
+    settings = load_run_config(run_path=run, preset_path=PRESET_DIR / "claude-code.toml")
+    harness = ClaudeCodeHarness(settings=settings.agent.settings)
+    provenance = agent_provenance(harness, settings.agent.model, settings)
+
+    assert provenance.native_limits == {
+        "max_turns": "unlimited",
+        "context_window": 524288,
+        "auto_compact_threshold": 426216,
+        "max_output_tokens": 131072,
+    }
 
 
 def test_a_provider_key_pairs_only_with_that_providers_endpoint(
