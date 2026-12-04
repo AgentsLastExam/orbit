@@ -433,14 +433,30 @@ def unlay(directory: str, name: str) -> None:
 
 
 def load_layers(command: list[str], directory: str, archives: dict[str, str]) -> None:
-    """Unpack a written-out snapshot's volume layers, below the cache, into the store."""
+    """Unpack a written-out snapshot's volume layers, below the cache, into the store, but
+    those it holds: snapshots of one Sandbox share the layers of the one it booted from. Each
+    is unpacked beside its place and renamed there, so a layer the store holds is whole."""
+    root = Path(directory) / LAYERS
+    if archives:
+        root.mkdir(parents=True, exist_ok=True)
     for layer, archive in archives.items():
-        (Path(directory) / LAYERS / layer).mkdir(parents=True)
-        subprocess.run(
-            [*command, "unshare", *TAR, "-xf", str(Path.cwd().parent / archive),
-             "-C", f"{directory}/{LAYERS}/{layer}"],
-            check=True,
-        )  # fmt: skip
+        if (root / layer).exists():
+            continue
+        unpacked = tempfile.mkdtemp(dir=root, prefix=".")
+        try:
+            subprocess.run(
+                [*command, "unshare", *TAR, "-xf", str(Path.cwd().parent / archive),
+                 "-C", unpacked],
+                check=True,
+            )  # fmt: skip
+            # Not where another process of the store unpacked it meanwhile.
+            with contextlib.suppress(OSError):
+                os.rename(unpacked, root / layer)
+        finally:
+            if os.path.lexists(unpacked):
+                subprocess.run([*command, "unshare", "rm", "-rf", "--", unpacked], check=False)
+        if not (root / layer).is_dir():
+            raise RuntimeError(f"could not unpack the volume layer {layer}")
 
 
 def in_namespace(command: list[str], mode: str, *args: str) -> str:
@@ -1179,11 +1195,11 @@ def launch(
         log.close()
 
 
-def load(command: list[str], archive: str, image: str) -> None:
-    """Load an image's archive, below the cache, into the store, and tag it: Podman removes
-    an untagged image with the last snapshot committed over it, which a Sandbox of the
-    image, a separate verifier's, or of a snapshot an earlier job wrote out, may start
-    after."""
+def load(command: list[str], archive: str, image: str, tag: str | None = None) -> None:
+    """Load an image's archive, below the cache, into the store, and tag it, by default as
+    an image prepared there: Podman removes an untagged image with the last snapshot
+    committed over it, which a Sandbox of the image, a separate verifier's, or of a snapshot
+    an earlier job wrote out, may start after."""
     subprocess.run(
         [*command, "load", "-q", "-i", str(Path.cwd().parent / archive)],
         check=True,
@@ -1191,7 +1207,7 @@ def load(command: list[str], archive: str, image: str) -> None:
     )
     if output(*command, "image", "inspect", "-f", "{{.Id}}", image) != image:
         raise RuntimeError("the staged archive holds a different image")
-    subprocess.run([*command, "tag", image, f"{LOADED_REPOSITORY}:{image[:12]}"], check=True)
+    subprocess.run([*command, "tag", image, tag or f"{LOADED_REPOSITORY}:{image[:12]}"], check=True)
 
 
 def stale_stores(node_local_dir: Path) -> list[Path]:
@@ -2124,6 +2140,17 @@ def main() -> None:
         return
     if mode == "frame":
         frame(args[0])
+        return
+    if mode == "write-out":
+        # A snapshot of the store with its volume layers, or an image prepared there, to a
+        # shared file system, from which another machine's store loads it.
+        export(podman(args[0]), args[0], args[1], args[2], args[3:])
+        return
+    if mode == "import":
+        # One another machine wrote out, tagged ``args[3]``, and its layers, by layer.
+        command = podman(args[0])
+        load(command, args[1], args[2], args[3])
+        load_layers(command, args[0], {args[i]: args[i + 1] for i in range(4, len(args), 2)})
         return
     stored = node_store()
     command = podman(stored["directory"])

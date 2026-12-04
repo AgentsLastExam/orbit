@@ -89,6 +89,21 @@ to open <home>/..., but found <link target>/...`).
 
 **Decision.** The store's path is resolved before anything uses it.
 
+## Snapshots another machine continues
+
+**Problem.** A long Slurm job runs Orbit with this Provider on one node, and its successor
+may land on another node, whose store on its own disk holds neither the snapshots the first
+saved nor the image they were taken from; a continuation also requires the image it
+started from, which a build on the other node gives another identity.
+
+**Decision.** `shared_fs_dir` names a directory every machine shares, where the store writes
+out what a cluster's job writes out to its shared directory, by the same worker operations:
+the images it prepares, which the directory's record then names for every machine, and the
+snapshots a Run may keep, each with its volume layers. Another machine loads one into its
+own store when it first uses it, so its Sandboxes still run on the machine's own disk. The
+directory's records are the snapshots `orbit sandbox list` shows, and the store's copy of
+one is dropped once they no longer name it.
+
 ## CPUs are pinned, memory is shared
 
 **Problem.** The account may create no cgroup without a delegated hierarchy or a systemd

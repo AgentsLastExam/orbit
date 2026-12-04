@@ -360,6 +360,11 @@ class PodmanProviderConfig(BaseModel):
     """The directory, on this machine's own disk, that holds Podman's store, the Sandboxes'
     disks and their snapshots; ``~`` and variables are expanded. Empty: ``podman`` in
     Orbit's cache."""
+    shared_fs_dir: str = ""
+    """A directory on a file system other machines share, where each machine of the same
+    setting writes out the images it prepares and the snapshots a Run may keep, and loads
+    them from into its own store: a snapshot saved on one continues on another; ``~`` and
+    variables are expanded. Empty: they stay in this machine's store."""
     podman: str = ""
     """The Podman program; empty: the first on ``PATH``, else Orbit's pinned static build,
     which it downloads into its cache."""

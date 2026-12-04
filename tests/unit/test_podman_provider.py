@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -18,6 +20,7 @@ from orbit.core.sandbox import ResourceAllocation
 from orbit.core.taskspec import ContainerFeature, NetworkMode, Resources
 from orbit.run.providers import ProviderRegistry, provider_named
 from orbit.run.providers.cluster import worker
+from orbit.run.providers.cluster.images import Recipe
 from orbit.run.providers.docker import gpu_sharing
 from orbit.run.providers.podman import PodmanProvider, provider
 from orbit.run.providers.podman import store as podman_store
@@ -318,6 +321,222 @@ async def test_a_listing_skips_a_sandbox_another_process_destroys_as_it_lists(
     monkeypatch.setattr(PodmanProvider, "store", property(lambda self: _plain(tmp_path)))
     listed = await leaf.list_retained()
     assert [item["handle"] for item in listed] == ["podman:orbit-aaa"]
+
+
+# --- A shared file system ---------------------------------------------------------------
+
+#: A snapshot of the store ``a`` whose one volume layer that store made.
+KEPT = {
+    "image": "sha256:" + "f" * 64,
+    "volumes": {"/out": {"kind": "candidate", "layers": ["a.aaa.0"]}},
+    "written": 0,
+    "prepared_identity": "sha256:" + "a" * 64,
+    "episode": "e1",
+    "roles": ["solver"],
+    "reason": "kept",
+}
+
+
+def _sharing(monkeypatch, tmp_path: Path) -> tuple[list[tuple[str, ...]], PodmanProvider, ...]:
+    """Two machines' leaves, with stores ``a`` and ``b``, that share ``shared``; what their
+    Podman ran, each call first naming its store, the worker's writing out what it names."""
+    calls: list[tuple[str, ...]] = []
+
+    async def worker_mode(self, mode, *args, cwd=None, timeout=600):
+        calls.append((self.path.name, mode, *args))
+        if mode == "write-out":
+            Path(args[1]).write_text("image")
+            for layer in args[2:]:
+                Path(worker.layer_archive(args[1], layer)).write_text(layer)
+        return ""
+
+    async def run(self, *args, timeout=300):
+        calls.append((self.path.name, *args))
+        return ""
+
+    async def configured(self):
+        return self.store
+
+    monkeypatch.setattr(podman_store.Store, "worker", worker_mode)
+    monkeypatch.setattr(podman_store.Store, "run", run)
+    monkeypatch.setattr(PodmanProvider, "_configured", configured)
+    monkeypatch.setattr(
+        PodmanProvider, "store", property(lambda self: _plain(Path(self.config.store_dir)))
+    )
+    shared = str(tmp_path / "shared")
+    leaves = (
+        PodmanProvider(PodmanProviderConfig(store_dir=str(tmp_path / name), shared_fs_dir=shared))
+        for name in "ab"
+    )
+    return calls, *leaves
+
+
+def test_the_shared_directory_is_expanded_and_none_by_default(monkeypatch, tmp_path):
+    monkeypatch.setenv("PLACE", str(tmp_path))
+    assert podman_store.shared_path(PodmanProviderConfig()) is None
+    named = PodmanProviderConfig(shared_fs_dir="$PLACE/shared")
+    assert podman_store.shared_path(named) == tmp_path / "shared"
+
+
+@pytest.mark.asyncio
+async def test_a_snapshot_written_out_is_loaded_on_another_machine_and_destroyed_from_it(
+    monkeypatch, tmp_path
+):
+    calls, here, there = _sharing(monkeypatch, tmp_path)
+    (tmp_path / "a" / "snapshots").mkdir(parents=True)
+    (tmp_path / "a" / "snapshots" / "aaa.json").write_text(json.dumps(KEPT))
+    await here.write_out("aaa", KEPT)
+    shared = tmp_path / "shared" / "snapshots"
+    assert sorted(path.name for path in shared.iterdir()) == [
+        "aaa.a.aaa.0.tar",
+        "aaa.json",
+        "aaa.tar",
+    ]
+    assert json.loads((shared / "aaa.json").read_text()) == KEPT
+    assert json.loads((tmp_path / "a" / "snapshots" / "aaa.json").read_text())["written_out"]
+    # Each machine lists it once, the shared file system's.
+    for leaf in (here, there):
+        assert [item["handle"] for item in await leaf.list_retained()] == ["podman:snapshot:aaa"]
+    calls.clear()
+    loaded = await there._saved("podman:snapshot:aaa")
+    assert loaded["volumes"] == KEPT["volumes"]
+    assert calls == [
+        (
+            "b",
+            "import",
+            str(shared / "aaa.tar"),
+            "f" * 64,
+            "localhost/orbit-snapshot:aaa",
+            "a.aaa.0",
+            str(shared / "aaa.a.aaa.0.tar"),
+        )
+    ]
+    # Loaded once: its store holds it now.
+    await there._saved("podman:snapshot:aaa")
+    assert len(calls) == 1
+    await there.destroy_retained("podman:snapshot:aaa")
+    assert ("b", "rmi", "localhost/orbit-snapshot:aaa") in calls
+    assert list(shared.iterdir()) == []
+    assert not (tmp_path / "b" / "snapshots" / "aaa.json").exists()
+    # The machine that wrote it out drops its copy when it next collects.
+    await here._collect()
+    assert ("a", "rmi", "localhost/orbit-snapshot:aaa") in calls
+    assert not (tmp_path / "a" / "snapshots" / "aaa.json").exists()
+    for leaf in (here, there):
+        assert await leaf.list_retained() == []
+        with pytest.raises(ProviderCapabilityError, match="holds no snapshot"):
+            await leaf._saved("podman:snapshot:aaa")
+
+
+@pytest.mark.asyncio
+async def test_a_snapshot_that_cannot_be_written_out_stays_saved_here_saying_so(
+    monkeypatch, tmp_path
+):
+    _, here, _ = _sharing(monkeypatch, tmp_path)
+
+    async def failing(self, mode, *args, cwd=None, timeout=600):
+        Path(worker.layer_archive(args[1], "a.aaa.0") + ".part").write_text("")
+        raise ProviderStartError("podman's write-out failed: No space left on device")
+
+    monkeypatch.setattr(podman_store.Store, "worker", failing)
+    local = tmp_path / "a" / "snapshots" / "aaa.json"
+    local.parent.mkdir(parents=True)
+    local.write_text(json.dumps(KEPT))
+    with pytest.raises(
+        ProviderStartError,
+        match=r"saved podman:snapshot:aaa on this machine, but could not write it out to "
+        r".*No space left on device",
+    ):
+        await here.write_out("aaa", KEPT)
+    assert list((tmp_path / "shared" / "snapshots").iterdir()) == []
+    assert json.loads(local.read_text()) == KEPT
+    assert [item["handle"] for item in await here.list_retained()] == ["podman:snapshot:aaa"]
+
+
+@pytest.mark.asyncio
+async def test_every_machine_of_the_setting_uses_the_image_the_shared_directory_records(
+    monkeypatch, tmp_path
+):
+    calls, here, there = _sharing(monkeypatch, tmp_path)
+    older, framed_image = "sha256:" + "c" * 64, "sha256:" + "d" * 64
+    held = {"a": set(), "b": {older}}
+    framed: list[str] = []
+
+    async def prepared(self):
+        return Path("/runsc")
+
+    async def holds(self, image):
+        return image in held[self.store.path.name]
+
+    async def frame(self, recipe):
+        framed.append(self.store.path.name)
+        return {"image": framed_image}
+
+    monkeypatch.setattr(PodmanProvider, "_prepared", prepared)
+    monkeypatch.setattr(PodmanProvider, "_holds", holds)
+    monkeypatch.setattr(PodmanProvider, "_frame", frame)
+    first = Recipe(key="sha256:" + "1" * 64, source="external-ref", reference="r")
+    # One prepared before the setting is written out as it is, then loaded elsewhere.
+    (tmp_path / "b" / "images").mkdir(parents=True)
+    (tmp_path / "b" / "images" / f"{'1' * 64}.json").write_text(
+        json.dumps({"image": older, "user": "user"})
+    )
+    kept, reused = await there.prepare_recipe(first)
+    assert kept.prepared_identity == older and reused
+    archive = str(tmp_path / "shared" / "images" / f"{'1' * 64}.tar")
+    assert calls == [("b", "write-out", "c" * 64, archive)]
+    loaded, reused = await here.prepare_recipe(first)
+    assert loaded.prepared_identity == older and reused
+    assert calls[1:] == [("a", "import", archive, "c" * 64, "localhost/orbit-image:cccccccccccc")]
+    # One no machine prepared is prepared once, and loaded by the other.
+    second = Recipe(key="sha256:" + "2" * 64, source="external-ref", reference="r")
+    calls.clear()
+    made, reused = await here.prepare_recipe(second)
+    assert made.prepared_identity == framed_image and not reused and framed == ["a"]
+    loaded, reused = await there.prepare_recipe(second)
+    assert loaded.prepared_identity == framed_image and reused and framed == ["a"]
+    assert [call[:2] for call in calls] == [("a", "write-out"), ("b", "import")]
+
+
+def test_a_store_unpacks_only_the_layers_it_lacks_each_whole_under_its_name(tmp_path):
+    # Podman's ``unshare`` runs what follows it; this one runs it as it is.
+    program = tmp_path / "podman"
+    program.write_text('#!/bin/sh\nshift\nexec "$@"\n')
+    program.chmod(0o755)
+    source = tmp_path / "source" / "data"
+    source.mkdir(parents=True)
+    (source / "file").write_text("layer")
+    subprocess.run(
+        ["tar", "-cf", str(tmp_path / "new.tar"), "-C", str(source.parent), "."], check=True
+    )
+    store = tmp_path / "store"
+    (store / worker.LAYERS / "held").mkdir(parents=True)
+    worker.load_layers(
+        [str(program)],
+        str(store),
+        {"held": str(tmp_path / "absent.tar"), "new": str(tmp_path / "new.tar")},
+    )
+    assert sorted(os.listdir(store / worker.LAYERS)) == ["held", "new"]
+    assert (store / worker.LAYERS / "new" / "data" / "file").read_text() == "layer"
+
+
+def test_a_machines_store_imports_an_image_with_the_tag_and_the_layers_given(monkeypatch):
+    calls = []
+    monkeypatch.setattr(worker, "podman", lambda directory: ["podman"])
+    monkeypatch.setattr(worker, "load", lambda *args: calls.append(("load", *args)))
+    monkeypatch.setattr(worker, "load_layers", lambda *args: calls.append(("layers", *args)))
+    archive = "/shared/snapshots/s.tar"
+    tag = "localhost/orbit-snapshot:s"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["worker.py", "import", "/store", archive, "a" * 64, tag, "L", "/shared/snapshots/s.L.tar"],
+    )
+    worker.main()
+    assert calls == [
+        ("load", ["podman"], archive, "a" * 64, tag),
+        ("layers", ["podman"], "/store", {"L": "/shared/snapshots/s.L.tar"}),
+    ]
 
 
 # --- GPUs ----------------------------------------------------------------------------------

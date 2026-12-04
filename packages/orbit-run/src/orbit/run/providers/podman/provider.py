@@ -8,6 +8,10 @@ Orbit's own on this machine's disk ([`store`](store.py)). Nothing of Orbit's hol
 Sandbox, so one kept outlives the process that made it: its handle names its container,
 whose record in the store lets another process on the machine drive it again or destroy it.
 A snapshot is an image of the store, its volumes layers there, which records keep too.
+Where ``shared_fs_dir`` names a directory on a file system other machines share, the images
+prepared here and the snapshots a Run may keep are written out there too, as a cluster's
+jobs write theirs below its shared directory, and another machine of the same setting loads
+one into its own store when it first uses it.
 
 No cgroup is the account's to make without a delegated hierarchy or a systemd manager of
 its own, which cluster nodes lack: each Sandbox runs on as many of Orbit's CPUs as it asks
@@ -73,6 +77,7 @@ from orbit.run.process import run
 from orbit.run.providers import machine_arch, memory, relay, storage
 from orbit.run.providers.cluster import images, worker
 from orbit.run.providers.cluster.images import Recipe
+from orbit.run.providers.cluster.job import exists
 from orbit.run.providers.desktop import CONTAINER_VARIABLE, require_resolution
 from orbit.run.providers.docker import gpu_sharing, gvisor
 from orbit.run.providers.podman.store import (
@@ -80,6 +85,7 @@ from orbit.run.providers.podman.store import (
     Store,
     cdi_devices,
     check_machine,
+    shared_path,
     store,
     store_path,
 )
@@ -339,18 +345,19 @@ class PodmanSandbox(TunneledSandbox):
             self.record.pop(key, None)
         self.provider.keep_record(self.record)
         handle = SNAPSHOT_PREFIX + self.sandbox_id
-        _write(
-            store.path / SNAPSHOTS / f"{self.sandbox_id}.json",
-            dict(
-                image="sha256:" + str(saved["image"]),
-                volumes=saved["volumes"],
-                written=written,
-                prepared_identity=self.request.prepared_image.prepared_identity,
-                episode=self.request.episode_id,
-                roles=list(roles),
-                reason=reason,
-            ),
+        record: dict[str, object] = dict(
+            image="sha256:" + str(saved["image"]),
+            volumes=saved["volumes"],
+            written=written,
+            prepared_identity=self.request.prepared_image.prepared_identity,
+            episode=self.request.episode_id,
+            roles=list(roles),
+            reason=reason,
         )
+        _write(store.path / SNAPSHOTS / f"{self.sandbox_id}.json", record)
+        # One a Run may keep, not one a validation round boots from, which goes with it.
+        if self.request.retention != "destroy" and not self.request.planned_saves:
+            await self.provider.write_out(self.sandbox_id, record)
         return RetainedSandbox(
             provider=self.provider.name,
             handle=handle,
@@ -567,7 +574,13 @@ class PodmanProvider(Provider):
             await acquire_lock(lock)
             prepared = _read(root / f"{key}.json")
             reused = prepared is not None and await self._holds(str(prepared["image"]))
-            if not reused:
+            shared = shared_path(self.config)
+            if shared is not None:
+                prepared, reused = await self._shared_image(
+                    recipe, shared / IMAGES, prepared if reused else None
+                )
+                _write(root / f"{key}.json", prepared)
+            elif not reused:
                 prepared = await self._frame(recipe) | {"user": recipe.user}
                 _write(root / f"{key}.json", prepared)
         assert prepared is not None
@@ -585,6 +598,40 @@ class PodmanProvider(Provider):
             ),
             reused,
         )
+
+    async def _shared_image(
+        self, recipe: Recipe, folder: Path, held: dict[str, object] | None
+    ) -> tuple[dict[str, object], bool]:
+        """The image ``recipe`` describes as the shared ``folder`` records it, which every
+        machine of the setting then uses: loaded from there unless the store holds it, else
+        the one the store ``held``, or one prepared here, written out there; what was
+        prepared, and whether an earlier preparation had prepared it."""
+        key = recipe.key.removeprefix("sha256:")
+        archive = folder / f"{key}.tar"
+        await asyncio.to_thread(folder.mkdir, mode=0o700, parents=True, exist_ok=True)
+        with (folder / f"{key}.lock").open("a") as lock:
+            await acquire_lock(lock)
+            found = folder / f"{key}.json"
+            if (recorded := _read(found) if exists(found) else None) is not None:
+                image = str(recorded["image"])
+                if not await self._holds(image):
+                    image = image.removeprefix("sha256:")
+                    tag = f"{worker.LOADED_REPOSITORY}:{image[:12]}"
+                    await self.store.worker("import", str(archive), image, tag, timeout=3600)
+                return recorded, True
+            prepared = held or await self._frame(recipe) | {"user": recipe.user}
+            try:
+                await self.store.worker(
+                    "write-out",
+                    str(prepared["image"]).removeprefix("sha256:"),
+                    str(archive),
+                    timeout=3600,
+                )
+            except BaseException:
+                archive.unlink(missing_ok=True)
+                raise
+            _write(found, prepared)
+            return prepared, held is not None
 
     async def _holds(self, image: str) -> bool:
         try:
@@ -662,7 +709,7 @@ class PodmanProvider(Provider):
         fill: str | None = None
         reads: set[str] = set()
         if request.snapshot is not None:
-            snapshot = self._snapshot(request.snapshot)
+            snapshot = await self._saved(request.snapshot)
             if snapshot["prepared_identity"] != request.prepared_image.prepared_identity:
                 raise ProviderCapabilityError(
                     f"{request.snapshot!r} was not taken from the Task's prepared solver image"
@@ -687,7 +734,7 @@ class PodmanProvider(Provider):
             )
             if request.volumes_from is not None:
                 # A view of a snapshot's volume candidates, over what its image holds there.
-                viewed = self._snapshot(request.volumes_from)
+                viewed = await self._saved(request.volumes_from)
                 stacks = {
                     path: stack
                     for path, stack in dict(viewed["volumes"]).items()  # type: ignore[call-overload]
@@ -918,12 +965,113 @@ class PodmanProvider(Provider):
     def keep_record(self, record: dict[str, object]) -> None:
         _write(self.store.path / SANDBOXES / f"{record['id']}.json", record)
 
-    def _snapshot(self, handle: str) -> dict[str, object]:
+    async def _saved(self, handle: str) -> dict[str, object]:
+        """The record of the snapshot ``handle`` names, which the store holds or loads from
+        the shared file system."""
         identity = _snapshot_id(handle)
         record = _read(self.store.path / SNAPSHOTS / f"{identity}.json")
+        if record is not None and record.get("written_out") and self._destroyed(identity):
+            record = None  # destroyed from another machine: its copy here goes when collected
+        elif record is None and self._shared_snapshots() is not None:
+            record = await self._import(identity)
         if record is None:
             raise ProviderCapabilityError(f"{self.id} holds no snapshot {handle}")
         return record
+
+    def _shared_snapshots(self) -> Path | None:
+        shared = shared_path(self.config)
+        return None if shared is None else shared / SNAPSHOTS
+
+    def _written_out(self) -> dict[str, dict[str, object]]:
+        """The records of the snapshots written out to the shared file system, by id."""
+        folder = self._shared_snapshots()
+        if folder is None:
+            return {}
+        try:
+            names = sorted(os.listdir(folder))
+        except FileNotFoundError:
+            return {}
+        records: dict[str, dict[str, object]] = {}
+        # A record being written has a dot first.
+        for name in (name for name in names if name.endswith(".json") and name[0] != "."):
+            if (record := _read(folder / name)) is not None:
+                records[name.removesuffix(".json")] = record
+        return records
+
+    def _destroyed(self, identity: str) -> bool:
+        """Whether a snapshot this store wrote out or loaded is gone from the shared file
+        system; not known where that is not there, as when it is not mounted."""
+        folder = self._shared_snapshots()
+        return folder is not None and folder.is_dir() and not exists(folder / f"{identity}.json")
+
+    async def write_out(self, identity: str, record: dict[str, object]) -> None:
+        """Write a snapshot of the store to the shared file system, if one is configured: its
+        image and its volume layers, each ``<id>.<layer>.tar`` beside it, then its record. The
+        store's record of it then says it was written out, which another machine may destroy."""
+        folder = self._shared_snapshots()
+        if folder is None:
+            return
+        await asyncio.to_thread(folder.mkdir, mode=0o700, parents=True, exist_ok=True)
+        try:
+            await self.store.worker(
+                "write-out",
+                str(record["image"]).removeprefix("sha256:"),
+                str(folder / f"{identity}.tar"),
+                *sorted(_layers(record)),
+                timeout=3600,
+            )
+            _write(folder / f"{identity}.json", record)
+        except BaseException as error:
+            for path in folder.glob(f"{identity}.*"):
+                path.unlink(missing_ok=True)
+            if not isinstance(error, (ProviderStartError, OSError)):
+                raise
+            raise ProviderStartError(
+                f"saved {SNAPSHOT_PREFIX + identity} on this machine, but could not write it "
+                f"out to {folder}: {error}"
+            ) from None
+        _write(self.store.path / SNAPSHOTS / f"{identity}.json", record | {"written_out": True})
+
+    async def _import(self, identity: str) -> dict[str, object] | None:
+        """Load a snapshot another machine wrote out into the store: its image, tagged as a
+        snapshot saved here is, and the volume layers it does not hold; its record, or
+        nothing where the shared file system holds no such snapshot."""
+        folder = self._shared_snapshots()
+        assert folder is not None
+        local = self.store.path / SNAPSHOTS
+        local.mkdir(parents=True, exist_ok=True)
+        with (local / f".{identity}.lock").open("a") as lock:
+            await acquire_lock(lock)
+            if (record := _read(local / f"{identity}.json")) is not None:
+                return record  # loaded by another process meanwhile
+            found = folder / f"{identity}.json"
+            if (record := _read(found) if exists(found) else None) is None:
+                return None
+            record["written_out"] = True
+            # Recorded first, so that no collection drops the layers it unpacks.
+            _write(local / f"{identity}.json", record)
+            archive = folder / f"{identity}.tar"
+            try:
+                await self.store.worker(
+                    "import",
+                    str(archive),
+                    str(record["image"]).removeprefix("sha256:"),
+                    f"{worker.SNAPSHOT_REPOSITORY}:{identity}",
+                    *(
+                        part
+                        for layer in sorted(_layers(record))
+                        for part in (layer, str(folder / worker.layer_archive(archive.name, layer)))
+                    ),
+                    timeout=3600,
+                )
+            except BaseException:
+                (local / f"{identity}.json").unlink(missing_ok=True)
+                with contextlib.suppress(ProviderStartError):
+                    await asyncio.shield(
+                        self.store.run("rmi", f"{worker.SNAPSHOT_REPOSITORY}:{identity}")
+                    )
+                raise
+            return record
 
     async def _connect(
         self, record: dict[str, object], user: str, connections: AsyncExitStack
@@ -971,7 +1119,9 @@ class PodmanProvider(Provider):
         await self._collect()
 
     async def _collect(self) -> None:
-        """Drop the volume layers no snapshot keeps and no Sandbox reads or is saving."""
+        """Drop the copies of snapshots destroyed from another machine, and the volume layers
+        no snapshot keeps and no Sandbox reads or is saving."""
+        await self._forget_destroyed()
         layers = self.store.path / worker.LAYERS
         if not layers.is_dir():
             return
@@ -982,13 +1132,13 @@ class PodmanProvider(Provider):
             kept.update(record.get("reads") or ())  # type: ignore[arg-type]
             live.add(str(record.get("id")))
         for each in (self.store.path / SNAPSHOTS).glob("*.json"):
-            for stack in dict((_read(each) or {}).get("volumes") or {}).values():  # type: ignore[call-overload]
-                kept.update(stack["layers"])
+            kept.update(_layers(_read(each) or {}))
         dropped = []
         for layer in layers.iterdir():
             name = layer.name.removesuffix(".top")
             parts = name.rsplit(".", 2)
-            if name in kept or (len(parts) == 3 and parts[1] in live):
+            # A layer being unpacked is named with a dot first until it is whole.
+            if name in kept or name.startswith(".") or (len(parts) == 3 and parts[1] in live):
                 continue
             dropped.append(str(layer))
         if dropped:
@@ -996,15 +1146,31 @@ class PodmanProvider(Provider):
                 "unshare", "rm", "-rf", "--one-file-system", "--", *dropped, timeout=3600
             )
 
+    async def _forget_destroyed(self) -> None:
+        """Drop the store's copy of each snapshot it wrote out or loaded that was destroyed
+        from another machine, but one a Sandbox still runs on."""
+        for each in sorted((self.store.path / SNAPSHOTS).glob("*.json")):
+            record = _read(each) or {}
+            if not record.get("written_out") or not self._destroyed(each.stem):
+                continue
+            try:
+                await self.store.run("rmi", f"{worker.SNAPSHOT_REPOSITORY}:{each.stem}")
+            except ProviderStartError as error:
+                if "image not known" not in str(error):
+                    continue  # a Sandbox booted from it still runs
+            each.unlink(missing_ok=True)
+            each.with_name(f".{each.stem}.lock").unlink(missing_ok=True)
+
     async def list_retained(self) -> list[dict[str, object]]:
         """Every Sandbox the store holds, kept or left by a process that ended without
-        destroying it, and every snapshot."""
+        destroying it, and every snapshot, the store's and those written out to the shared
+        file system."""
         found = store_path(self.config)
-        if not any(any((found / folder).glob("*.json")) for folder in (SANDBOXES, SNAPSHOTS)):
-            return []  # a machine whose store holds none
-        await self._configured()
+        sandboxes = sorted((found / SANDBOXES).glob("*.json"))
+        if sandboxes:
+            await self._configured()
         listed: list[dict[str, object]] = []
-        for each in sorted((found / SANDBOXES).glob("*.json")):
+        for each in sandboxes:
             record = _read(each)
             if record is None:
                 continue  # destroyed by another process as this one listed it
@@ -1020,30 +1186,49 @@ class PodmanProvider(Provider):
             listed.append(
                 _listing(handle, record, ",".join(record.get("roles") or ()), running)  # type: ignore[arg-type]
             )
-        for each in sorted((found / SNAPSHOTS).glob("*.json")):
-            record = _read(each) or {}
-            handle = SNAPSHOT_PREFIX + each.stem
+        snapshots = {each.stem: _read(each) or {} for each in (found / SNAPSHOTS).glob("*.json")}
+        # The store's copy of one written out is listed as the shared file system lists it.
+        snapshots = {
+            identity: record
+            for identity, record in snapshots.items()
+            if not record.get("written_out")
+        } | self._written_out()
+        for identity, record in sorted(snapshots.items()):
+            handle = SNAPSHOT_PREFIX + identity
             listed.append(_listing(handle, record, ",".join(record.get("roles") or ()), False))  # type: ignore[arg-type]
         return listed
 
     async def destroy_retained(self, handle: str) -> None:
         if handle.startswith(SNAPSHOT_PREFIX):
             identity = _snapshot_id(handle)
-            self._snapshot(handle)
-            # Not forced: a Sandbox booted from the snapshot still runs on its image.
-            await self._configured()
-            try:
-                await self.store.run("rmi", f"{worker.SNAPSHOT_REPOSITORY}:{identity}")
-            except ProviderStartError as error:
-                if "in use by a container" in str(error):
-                    raise ProviderStartError(
-                        f"could not destroy {handle}: a Sandbox booted from it still runs, "
-                        "which is destroyed first"
-                    ) from None
-                if "image not known" not in str(error):
-                    raise ProviderStartError(f"could not destroy {handle}: {error}") from None
-            (self.store.path / SNAPSHOTS / f"{identity}.json").unlink(missing_ok=True)
-            await self._collect()
+            local = store_path(self.config) / SNAPSHOTS / f"{identity}.json"
+            shared = self._shared_snapshots()
+            there = shared is not None and exists(shared / f"{identity}.json")
+            held = local.is_file()
+            if not held and not there:
+                raise ProviderCapabilityError(f"{self.id} holds no snapshot {handle}")
+            if held:
+                # Not forced: a Sandbox booted from the snapshot still runs on its image.
+                await self._configured()
+                try:
+                    await self.store.run("rmi", f"{worker.SNAPSHOT_REPOSITORY}:{identity}")
+                except ProviderStartError as error:
+                    if "in use by a container" in str(error):
+                        raise ProviderStartError(
+                            f"could not destroy {handle}: a Sandbox booted from it still runs, "
+                            "which is destroyed first"
+                        ) from None
+                    if "image not known" not in str(error):
+                        raise ProviderStartError(f"could not destroy {handle}: {error}") from None
+                local.unlink(missing_ok=True)
+                local.with_name(f".{identity}.lock").unlink(missing_ok=True)
+            if shared is not None and there:
+                # Its record first: no machine loads a snapshot whose archives go.
+                (shared / f"{identity}.json").unlink(missing_ok=True)
+                for path in shared.glob(f"{identity}.*"):
+                    path.unlink(missing_ok=True)
+            if held:
+                await self._collect()
             return
         await self._destroy(handle, retained=True)
 
@@ -1155,6 +1340,15 @@ class PodmanProvider(Provider):
             await connections.aclose()
             raise
         return sandbox
+
+
+def _layers(record: dict[str, object]) -> set[str]:
+    """The volume layers a snapshot's record names."""
+    return {
+        str(layer)
+        for stack in dict(record.get("volumes") or {}).values()  # type: ignore[call-overload]
+        for layer in stack["layers"]
+    }
 
 
 async def _gpu_allocation(
