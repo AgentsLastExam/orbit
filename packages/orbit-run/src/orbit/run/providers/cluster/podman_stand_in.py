@@ -313,15 +313,18 @@ class Store:
     def normalize(name: str) -> str:
         """A reference as Podman names it: a registry, a repository and a tag."""
         name = name.removeprefix("sha256:") if re.fullmatch(r"sha256:[0-9a-f]{64}", name) else name
-        if "@" in name:
-            return name
+        name, _, digest = name.partition("@")
         first, _, rest = name.partition("/")
         if not rest:
             name = "docker.io/library/" + name
         elif not ("." in first or ":" in first or first == "localhost"):
             name = "docker.io/" + name
-        last = name.rpartition("/")[2]
-        return name if ":" in last else name + ":latest"
+        repository, _, last = name.rpartition("/")
+        if repository == "docker.io":
+            repository = "docker.io/library"
+        if digest:
+            return f"{repository}/{last.partition(':')[0]}@{digest}"
+        return f"{repository}/{last}" if ":" in last else f"{repository}/{last}:latest"
 
     def resolve(self, ref: str, data: dict | None = None) -> str | None:
         """The ID of the image ``ref`` names: an ID, a unique prefix of one, or a name."""
@@ -1077,7 +1080,7 @@ def pull(store: Store, ref: str) -> str:
     meta = {
         "id": image_id, "layers": [lid], "config": config.get("config") or {},
         "os": config.get("os", "linux"), "architecture": config.get("architecture", arch),
-        "repo_digests": [f"{name.partition('@')[0] if '@' in name else name.rpartition(':')[0]}@{d}"
+        "repo_digests": [f"{registry}/{repository}@{d}"
                          for d in digests if d],
     }  # fmt: skip
     store.add_image(meta, [name])
@@ -1234,7 +1237,17 @@ class Build:
         body = body.strip()
         if body.startswith("["):
             return json.loads(body)
-        return ["/bin/sh", "-c", body]
+        return [*(self.config.get("Shell") or ["/bin/sh", "-c"]), body]
+
+    def do_shell(self, body: str) -> None:
+        shell = json.loads(body)
+        if (
+            not isinstance(shell, list)
+            or not shell
+            or not all(isinstance(arg, str) for arg in shell)
+        ):
+            fail("SHELL needs a JSON array of command arguments")
+        self.config["Shell"] = shell
 
     def do_cmd(self, body: str) -> None:
         self.config["Cmd"] = self._form(body)
@@ -1245,7 +1258,7 @@ class Build:
     def do_expose(self, body: str) -> None:
         return
 
-    do_volume = do_shell = do_stopsignal = do_healthcheck = do_onbuild = do_maintainer = do_expose
+    do_volume = do_stopsignal = do_healthcheck = do_onbuild = do_maintainer = do_expose
 
     def step(self, change) -> None:
         """A new layer: what ``change`` does to the image's files, mounted with it on top."""
@@ -1293,17 +1306,19 @@ class Build:
             target = fields.get("target") or fields.get("dst") or fields.get("destination")
             readonly = fields.get("rw", fields.get("readwrite", "false")) not in ("true", "")
             mounts.append(bind(os.path.realpath(source), target, readonly))
-        args = self._form(self.expand(body) if not body.startswith("[") else body)
+        args = self._form(body)
         self.step(lambda root: self._execute(root, args, mounts))
 
     def _execute(self, root: Path, args: list[str], mounts: list[dict]) -> None:
-        env = [f"{k}={v}" for k, v in self.args.items()]
+        env = dict(self.args)
         if self.proxies:
             for name in PROXIES:
                 for variable in (name, name.upper()):
                     if os.environ.get(variable):
-                        env.append(f"{variable}={os.environ[variable]}")
-        process = process_spec(root, self.config, args, env)
+                        env.setdefault(variable, os.environ[variable])
+        # An image ENV takes precedence over a build ARG with the same name.
+        env.update(item.partition("=")[::2] for item in self.config.get("Env") or [])
+        process = process_spec(root, self.config, args, [f"{k}={v}" for k, v in env.items()])
         spec = base_spec(root, process, hostname="buildkitsandbox", sysfs=False)
         spec["mounts"] += [
             bind("/etc/resolv.conf", "/etc/resolv.conf", True),

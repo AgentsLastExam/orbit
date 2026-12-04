@@ -2,6 +2,8 @@
 specs and Podman's templates, and the NUMA workaround of a GPU Sandbox."""
 
 import io
+import json
+import subprocess
 import tarfile
 from pathlib import Path
 
@@ -25,6 +27,71 @@ def test_references_are_named_as_podman_names_them():
     )
     assert normalize("localhost/orbit-snapshot:3") == "localhost/orbit-snapshot:3"
     assert normalize("registry:5000/team/image") == "registry:5000/team/image:latest"
+
+
+@pytest.mark.parametrize(
+    ("name", "registry", "repo"),
+    [
+        ("alpine:3.22", "registry-1.docker.io", "library/alpine"),
+        ("docker.io/library/alpine:3.22", "registry-1.docker.io", "library/alpine"),
+        ("registry.example:5000/team/image", "registry.example:5000", "team/image"),
+    ],
+)
+def test_from_fetches_pinned_base_by_digest(tmp_path, monkeypatch, name, registry, repo):
+    store = stand_in.Store(
+        stand_in.Options(root=str(tmp_path / "root"), runroot=str(tmp_path / "run"))
+    )
+    build = stand_in.Build(store, tmp_path, {}, proxies=False)
+    digest = "sha256:" + "a" * 64
+    requests = []
+
+    def fetch(url, token, accept="*/*"):
+        requests.append(url)
+        if "/manifests/" in url:
+            result = {"config": {"digest": digest}, "layers": []}
+        else:
+            result = {"config": {"User": "root"}}
+        response = io.BytesIO(json.dumps(result).encode())
+        response.headers = {"Docker-Content-Digest": digest}
+        return response
+
+    monkeypatch.setattr(stand_in, "registry_token", lambda *_: None)
+    monkeypatch.setattr(stand_in, "registry_get", fetch)
+    build.do_from(f"{name}@{digest}")
+    assert requests == [
+        f"https://{registry}/v2/{repo}/manifests/{digest}",
+        f"https://{registry}/v2/{repo}/blobs/{digest}",
+    ]
+    assert build.config["User"] == "root"
+
+
+def test_run_leaves_expansion_to_the_images_shell(tmp_path, monkeypatch):
+    store = stand_in.Store(
+        stand_in.Options(
+            root=str(tmp_path / "root"), runroot=str(tmp_path / "run"), tmpdir=str(tmp_path / "tmp")
+        )
+    )
+    build = stand_in.Build(store, tmp_path, {}, proxies=False)
+    build.do_arg("GREETING=hello")
+    build.do_arg("TARGET=from-arg")
+    build.do_env("TARGET=from-image")
+    build.do_shell('["/bin/sh", "-eu", "-c"]')
+    ran = []
+
+    def run(*argv, **kwargs):
+        if argv[0] == "crun" and "--bundle" in argv:
+            bundle = Path(argv[argv.index("--bundle") + 1])
+            process = json.loads((bundle / "config.json").read_text())["process"]
+            env = dict(item.partition("=")[::2] for item in process["env"])
+            ran.append(process["args"][:-1])
+            return subprocess.run(process["args"], env=env, check=True)
+        if argv[0] == "crun" and "delete" in argv:
+            return subprocess.CompletedProcess(argv, 0)
+        return subprocess.run(argv, check=True)
+
+    monkeypatch.setattr(stand_in, "run", run)
+    build.do_run('value="$GREETING $TARGET"; test "$value" = "hello from-image"')
+    assert ran == [["/bin/sh", "-eu", "-c"]]
 
 
 def test_dockerfile_instructions_and_continuations():
