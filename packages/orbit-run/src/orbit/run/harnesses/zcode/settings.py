@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, StrictBool, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+
+PositiveInt = Annotated[int, Field(gt=0, strict=True)]
 
 
 class InputFormat(BaseModel):
@@ -46,6 +48,10 @@ class ZCodeSettings(BaseModel):
     toolsearch_mode: Literal["default", "auto", "native", "local", "off"] = "default"
     #: Overlaid on the catalog's ``inputFormat`` for the run's model.
     input_format: InputFormat | Literal["default"] = "default"
+    #: Overlaid on the catalog's ``contextWindow`` for the run's model.
+    context_window: PositiveInt | Literal["default"] = "default"
+    #: Overlaid on the catalog's ``maxOutputTokens.max`` for the run's model.
+    max_output_tokens: PositiveInt | Literal["default"] = "default"
 
     # --- validation ---
 

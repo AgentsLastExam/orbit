@@ -213,12 +213,16 @@ class ZCodeHarness(CliHarness):
         }
         if isinstance(self.settings.input_format, InputFormat):
             properties["inputFormat"] = self.settings.input_format.native
+        if isinstance(self.settings.context_window, int):
+            properties["contextWindow"] = self.settings.context_window
+        model_config: dict[str, Any] = {"properties": properties}
+        if isinstance(self.settings.max_output_tokens, int):
+            # Laid over the catalog's entry field by field, which keeps its wire mapping.
+            model_config["optionSpecs"] = {
+                "maxOutputTokens": {"max": self.settings.max_output_tokens}
+            }
         # A partial rule, which ZCode lays over what its catalog says of the model.
-        rule = {
-            "providerId": "orbit",
-            "modelId": session.model,
-            "config": {"properties": properties},
-        }
+        rule = {"providerId": "orbit", "modelId": session.model, "config": model_config}
         personal = {
             "schemaVersion": 1,
             "config": {

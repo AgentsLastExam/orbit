@@ -10,6 +10,8 @@ disallowed_tools = []
 workflow_mode = "default"
 toolsearch_mode = "default"
 input_format = "default"
+context_window = "default"
+max_output_tokens = "default"
 
 [gateway]
 provider = "zai"

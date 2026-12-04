@@ -6,7 +6,14 @@ Orbit takes that bundle and its built-in provider file from the release's Linux 
 each accepted only by its pinned digest, and runs it on its own Node.js on every system,
 as `zcode --mode yolo --output-format stream-json`.
 
-Settings: `disallowed_tools`, `workflow_mode`, `toolsearch_mode` and `input_format`.
+Settings: `disallowed_tools`, `workflow_mode`, `toolsearch_mode`, and `input_format`,
+`context_window` and `max_output_tokens`, laid over the catalog's `inputFormat`,
+`contextWindow` and `maxOutputTokens.max` for the run's model.
+
+- A model the catalog does not list has a window of 1,000,000 and an output ceiling of
+  128,000. ZCode compacts once the context reaches the window less 13,000 and less the
+  output ceiling, counted as 21,000 at most; no setting moves that, so it has no
+  `auto_compact_threshold`.
 
 - The model route is a personal provider file named by
   `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`. ZCode reads only a literal API key there, so the

@@ -178,6 +178,19 @@ async def test_input_format_is_laid_over_the_catalogs_for_the_model() -> None:
     }
 
 
+async def test_the_window_and_output_ceiling_are_laid_over_the_catalogs() -> None:
+    sandbox = FakeSandbox()
+    harness = ZCodeHarness(settings={"context_window": 524288, "max_output_tokens": 65536})
+    await harness.install_resources(sandbox, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+    (rule,) = json.loads(sandbox.files[PROVIDER])["config"]["modelConfigRules"][
+        "providerModelRules"
+    ]
+    assert rule["config"] == {
+        "properties": {"supportsNativeWebSearch": False, "contextWindow": 524288},
+        "optionSpecs": {"maxOutputTokens": {"max": 65536}},
+    }
+
+
 @pytest.mark.parametrize(
     ("dialect", "open_network", "native"),
     [
