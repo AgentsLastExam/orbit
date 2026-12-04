@@ -352,7 +352,8 @@ the commands and options the worker gives, done with the node's tools, and anyth
 refused with Podman's status 125. Standing in for Podman's command line, rather than adding a
 second way for the worker to run runsc, keeps one worker path for every PBS and LSF node; a
 test checks that the stand-in reads every option the worker creates a container with. Its
-saved images are its own archives, which only its `load` reads.
+saved images are its own archives, which only its `load` reads. OCI layer whiteouts remove
+entries only under the image root, before the layer adds entries of its own.
 
 ## GPUs on NUMA nodes past 3
 

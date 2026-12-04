@@ -1094,21 +1094,40 @@ def unpack(archive: str, layer: Path) -> None:
         elif os.path.lexists(path):
             path.unlink()
 
+    root = layer.resolve(strict=True)
     with tarfile.open(archive) as tar:
         members = []
         for member in tar.getmembers():
-            directory, base = os.path.split(member.name)
-            if base == ".wh..wh..opq":
-                target = layer / directory
-                for entry in list(target.iterdir()) if target.is_dir() else []:
+            marker = Path(member.name)
+            if not marker.name.startswith(".wh."):
+                if not (member.isdev() or member.isfifo()):
+                    members.append(member)
+                continue
+
+            # Whiteouts apply to the lower layers before extracting this layer's entries.
+            # Resolve their parent, not the final entry: a removed symlink is only unlinked.
+            if marker.is_absolute() or ".." in marker.parts:
+                fail(f"invalid image whiteout path: {member.name}")
+            parent = (root / marker.parent).resolve()
+            if not parent.is_relative_to(root):
+                fail(f"whiteout parent outside the image: {member.name}")
+            if marker.name == ".wh..wh..opq":
+                for entry in list(parent.iterdir()) if parent.is_dir() else []:
                     remove(entry)
-            elif base.startswith(".wh."):
-                remove(layer / directory / base[4:])
-            elif not (member.isdev() or member.isfifo()):
-                members.append(member)
+            else:
+                name = marker.name.removeprefix(".wh.")
+                if name in ("", ".", ".."):
+                    fail(f"invalid image whiteout name: {member.name}")
+                remove(parent / name)
 
         def keep(member, path):
-            checked = tarfile.tar_filter(member, path)
+            # A tar hard link also reads a path on the host. Absolute symlinks, on the
+            # other hand, are image metadata and are interpreted under the guest root.
+            checked = (
+                tarfile.data_filter(member, path)
+                if member.islnk()
+                else tarfile.tar_filter(member, path)
+            )
             return checked.replace(mode=member.mode, uid=member.uid, gid=member.gid, deep=False)
 
         tar.extractall(layer, members=members, numeric_owner=True, filter=keep)

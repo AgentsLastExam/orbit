@@ -1,6 +1,8 @@
 """The cluster worker's stand-in for Podman: what it reads of references, Dockerfiles, CDI
 specs and Podman's templates, and the NUMA workaround of a GPU Sandbox."""
 
+import io
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -58,6 +60,57 @@ def test_a_container_never_started_is_stopped_without_its_runtime(tmp_path, monk
     )
     monkeypatch.setattr(stand_in, "run", lambda *argv, **kwargs: pytest.fail(f"ran {argv}"))
     stand_in.stop_container(store, {"id": "c", "runtime": "runsc", "runtime_flags": []}, 1)
+
+
+def test_image_whiteouts_apply_before_new_entries_and_unlink_only_the_named_entry(tmp_path):
+    layer = tmp_path / "layer"
+    data = layer / "data"
+    data.mkdir(parents=True)
+    (data / "old").write_text("old")
+    (layer / "link").symlink_to("data/old")
+    (layer / "kept").write_text("keep")
+    archive = tmp_path / "layer.tar"
+    with tarfile.open(archive, "w") as tar:
+        new = tarfile.TarInfo("data/new")
+        new.size = 3
+        tar.addfile(new, io.BytesIO(b"new"))
+        for name in ("data/.wh..wh..opq", ".wh.link"):
+            tar.addfile(tarfile.TarInfo(name))
+
+    stand_in.unpack(str(archive), layer)
+    assert sorted(p.name for p in layer.iterdir()) == ["data", "kept"]
+    assert list(data.iterdir()) == [data / "new"]
+    assert (data / "new").read_text() == "new"
+
+
+def test_whiteout_requires_its_resolved_parent_in_the_image(tmp_path, monkeypatch):
+    layer = tmp_path / "image"
+    layer.mkdir()
+    archive = tmp_path / "layer.tar"
+    with tarfile.open(archive, "w") as tar:
+        tar.addfile(tarfile.TarInfo("data/.wh.old"))
+
+    # Exercise the boundary check independently of host paths or filesystem permissions.
+    resolve = Path.resolve
+
+    def resolved(path, *args, **kwargs):
+        if path == layer / "data":
+            return tmp_path / "unrelated"
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolved)
+    with pytest.raises(stand_in.Failure, match="whiteout parent outside the image"):
+        stand_in.unpack(str(archive), layer)
+
+
+def test_an_empty_whiteout_name_is_rejected(tmp_path):
+    archive = tmp_path / "layer.tar"
+    with tarfile.open(archive, "w") as tar:
+        tar.addfile(tarfile.TarInfo(".wh."))
+    layer = tmp_path / "layer"
+    layer.mkdir()
+    with pytest.raises(stand_in.Failure, match="invalid image whiteout name"):
+        stand_in.unpack(str(archive), layer)
 
 
 def test_the_templates_the_worker_formats():
