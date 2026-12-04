@@ -1543,11 +1543,64 @@ def set_up(command: list[str], directory: str, spec: dict[str, object], rank: in
     return version
 
 
+def step_lock(directory: str, index: str) -> Path:
+    """A job-cgroup step's foreground commands hold this lock while they can change its store."""
+    return Path(directory) / f"step-{index}.lock"
+
+
+def step_command(lock: str, argv: list[str]) -> int:
+    # Keep the lock in this foreground waiter: conmon and ptq must not inherit it.
+    with open(lock, "a") as file:
+        fcntl.flock(file, fcntl.LOCK_SH)
+        if os.fstat(file.fileno()).st_size:
+            return 1  # The supervisor has seen the step exit.
+        return subprocess.call(argv)
+
+
+def remove_step(directory: str, index: str) -> None:
+    """Wait for a killed step's foreground commands, then tear down what they left."""
+    with step_lock(directory, index).open("ab") as file:
+        file.write(b"closed")
+        file.flush()
+        fcntl.flock(file, fcntl.LOCK_EX)
+    # Later commands see the marker before they can touch the store.
+    command = podman(directory)
+    name = container(index)
+    remove_container(command, name + "-saved")
+    remove(command, directory, name, f"{index}.0", check_lookup=True)
+
+
+def finish_step(
+    directory: str, index: str, code: int, removals: dict[str, subprocess.Popen]
+) -> bool:
+    if delegated is not None:
+        if delegated.sandbox_cgroups == "job" and code:
+            # A killed step can leave a disk helper finishing its mounts or a snapshot
+            # holder being created. Keep its resources until cleanup has finished.
+            if index not in removals:
+                with (SANDBOXES / index / "step.log").open("ab") as log:
+                    removals[index] = subprocess.Popen(
+                        [sys.executable, "-I", __file__, "remove-step", directory, index],
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                    )
+            status = removals[index].poll()
+            if status is None:
+                return False
+            if status:
+                raise RuntimeError(f"could not clean up Sandbox {index} (status {status})")
+            del removals[index]
+        delegated.allocation.end(index, SANDBOXES / index / NODES / "0" / "memory")
+    write(SANDBOXES / index / "done", code)
+    return True
+
+
 def supervise() -> None:
     spec = json.loads(Path("allocation.json").read_text())
     nodes = job_nodes()
     directory, command, node_local_dir = store(spec)
     steps: dict[str, subprocess.Popen[bytes]] = {}
+    removals: dict[str, subprocess.Popen] = {}
     holders: subprocess.Popen[bytes] | None = None
     try:
         if delegated is not None:
@@ -1595,17 +1648,9 @@ def supervise() -> None:
                             write(request.parent / "error", str(exc))
                             write(request.parent / "done", 1)
             for index, step in list(steps.items()):
-                if (code := step.poll()) is not None:
-                    if delegated is not None:
-                        if delegated.sandbox_cgroups == "job":
-                            # No cgroup of its own to kill what a killed step left running.
-                            subprocess.run(
-                                [*command, "rm", "-f", "-t", "1", container(index)],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                            )
-                        delegated.allocation.end(index, SANDBOXES / index / NODES / "0" / "memory")
-                    write(SANDBOXES / index / "done", code)
+                if (code := step.poll()) is not None and finish_step(
+                    directory, index, code, removals
+                ):
                     del steps[index]
             if holders is not None and holders.poll() is not None:
                 raise RuntimeError("a node's store ended: " + read("hold.log")[-2000:])
@@ -1615,15 +1660,19 @@ def supervise() -> None:
         # steps, which srun ends on a signal.
         for step in steps.values():
             step.terminate()
+        step_error = None
         for index, step in steps.items():
             try:
                 step.wait(timeout=60)
             except subprocess.TimeoutExpired:
                 step.kill()
                 step.wait()
-            if delegated is not None:
-                delegated.allocation.end(index, SANDBOXES / index / NODES / "0" / "memory")
-            write(SANDBOXES / index / "done", step.returncode)
+            try:
+                while not finish_step(directory, index, step.returncode, removals):
+                    time.sleep(0.1)
+            except Exception as exc:
+                # Reap the other steps and release the whole store, including these mounts.
+                step_error = exc
         if holders is not None and not read("stop"):
             # Each removes its node's store once the job is stopped or released: a signal
             # would not let it, as srun turns SIGTERM into SIGKILL for its tasks.
@@ -1636,6 +1685,8 @@ def supervise() -> None:
             Path("memory").write_text((delegated.allocation.group / "memory.events").read_text())
         try:
             clean(command, directory)
+            if step_error is not None:
+                raise step_error
         finally:
             if delegated is not None and delegated.allocation is not None:
                 delegated.allocation.close()
@@ -1773,6 +1824,10 @@ def start(index: str) -> None:
             f"{this_node()}"
         )
     command = podman(stored["directory"])
+    job_cgroups = delegated is not None and delegated.sandbox_cgroups == "job"
+    if job_cgroups:
+        lock = str(step_lock(stored["directory"], index))
+        command = [sys.executable, "-I", __file__, "step-command", lock, *command]
     name = container(index)
     gpus = devices() if spec["gpus"] else []
     if gpus and delegated is not None:
@@ -1881,11 +1936,14 @@ def start(index: str) -> None:
         if delegated is None or delegated.sandbox_cgroups == "delegated":
             # Only a private step cgroup can report a host OOM for this Sandbox.
             (own / "memory").write_text((limit / "memory.events").read_text())
-        subprocess.run(
-            [*command, "rm", "-f", "-t", "1", name],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        if job_cgroups:
+            remove_container(command, name)
+        else:
+            subprocess.run(
+                [*command, "rm", "-f", "-t", "1", name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         if pods:
             subprocess.run(
                 [*command, "pod", "rm", "-f", "-t", "1", *pods],
@@ -2082,19 +2140,23 @@ def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
     return dict(mounts=mounts, runtime_flags=runtime_flags, server=server, pid=sentry)
 
 
-def remove(command: list[str], directory: str, name: str, disk: str) -> None:
+def remove(
+    command: list[str], directory: str, name: str, disk: str, *, check_lookup: bool = False
+) -> None:
     """Remove a Sandbox's container ``name`` and its ``disk``, but what its snapshot took;
     either may be gone already. A container that is still there keeps its disk, and the
     failure its record, by which a later removal tries again."""
-    removed = subprocess.run([*command, "rm", "-f", "-t", "1", name], stdout=subprocess.DEVNULL)
-    if (
-        removed.returncode
-        and not subprocess.run(
-            [*command, "container", "exists", name], stdout=subprocess.DEVNULL
-        ).returncode
-    ):
-        raise RuntimeError(f"podman could not remove the container {name}")
+    remove_container(command, name, check_lookup=check_lookup)
     in_namespace(command, "unlay", directory, disk)
+
+
+def remove_container(command: list[str], name: str, *, check_lookup: bool = True) -> None:
+    removed = subprocess.run([*command, "rm", "-f", "-t", "1", name], stdout=subprocess.DEVNULL)
+    if removed.returncode:
+        exists = subprocess.run([*command, "container", "exists", name], stdout=subprocess.DEVNULL)
+        # Job-mode cleanup must establish that the container is gone before releasing its lease.
+        if exists.returncode == 0 or (check_lookup and exists.returncode != 1):
+            raise RuntimeError(f"podman could not remove the container {name}")
 
 
 def sealed(command: list[str], name: str) -> bool:
@@ -2133,6 +2195,14 @@ def main() -> None:
     path = os.environ.get("PATH", "").split(os.pathsep)
     os.environ["PATH"] = os.pathsep.join([*path, *(d for d in SYSTEM_PATH if d not in path)])
     mode, args = sys.argv[1], sys.argv[2:]
+    if mode == "step-command":
+        sys.exit(step_command(args[0], args[1:]))
+    if mode == "remove-step":
+        # An unmount can stall in the kernel. The supervisor keeps serving other steps.
+        signal.signal(signal.SIGALRM, terminated)
+        signal.alarm(GROUP_TIMEOUT_SEC)
+        remove_step(*args)
+        return
     if mode == "supervise":
         try:
             supervise()

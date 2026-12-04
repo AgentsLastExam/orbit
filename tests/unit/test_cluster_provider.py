@@ -12,6 +12,7 @@ import tarfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -737,6 +738,137 @@ async def test_a_job_whose_worker_ended_starts_nothing_more(monkeypatch):
     held.job._worker = SimpleNamespace(returncode=1)
     with pytest.raises(ProviderStartError, match="worker ended"):
         await slurm.create(_snapshot_request(_saved(slurm, held)[0]))
+
+
+def test_recovery_waits_for_a_killed_steps_disk_helper(tmp_path, monkeypatch):
+    disk = tmp_path / worker.DISKS / "1.0"
+    sibling = tmp_path / worker.DISKS / "2.0"
+    sibling.mkdir(parents=True)
+    lock = str(worker.step_lock(str(tmp_path), "1"))
+    started, finish, closed = Event(), Event(), Event()
+
+    def lay(argv):
+        started.set()
+        assert finish.wait(5)
+        disk.mkdir()
+        (disk / "data").write_text("partial volume")
+        return 0
+
+    flock = worker.fcntl.flock
+
+    def locking(fd, flags):
+        if flags == worker.fcntl.LOCK_EX:
+            closed.set()
+        return flock(fd, flags)
+
+    removed, detached = [], []
+
+    def unshare(command, mode, directory, name):
+        assert mode == "unlay"
+        worker.unlay(directory, name)
+
+    monkeypatch.setattr(worker.fcntl, "flock", locking)
+    monkeypatch.setattr(worker.subprocess, "call", lay)
+    monkeypatch.setattr(worker, "podman", lambda directory: ["podman"])
+    monkeypatch.setattr(
+        worker, "remove_container", lambda command, name, **kwargs: removed.append(name)
+    )
+    monkeypatch.setattr(worker, "in_namespace", unshare)
+    monkeypatch.setattr(worker, "unmount_below", detached.append)
+    with ThreadPoolExecutor(2) as pool:
+        laying = pool.submit(worker.step_command, lock, ["disk"])
+        assert started.wait(5)
+        removal = pool.submit(worker.remove_step, str(tmp_path), "1")
+        try:
+            assert closed.wait(5)
+            assert not removed
+        finally:
+            finish.set()
+        assert laying.result() == 0
+        removal.result()
+    assert removed == ["sandbox-1-saved", "sandbox-1"]
+    assert detached == [disk] and not disk.exists() and sibling.exists()
+    assert worker.step_command(lock, ["late-create"]) != 0
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_job_step_release_depends_on_cleanup_and_the_store_is_always_released(
+    tmp_path, monkeypatch, status
+):
+    monkeypatch.chdir(tmp_path)
+    box = tmp_path / worker.SANDBOXES / "1"
+    box.mkdir(parents=True)
+    (box / "request.json").write_text("{}")
+    Path("allocation.json").write_text('{"gpus": 0}')
+    Path("memory.events").write_text("oom_kill 0")
+    step = SimpleNamespace(
+        poll=lambda: -9, returncode=-9, terminate=lambda: None, wait=lambda **kw: -9
+    )
+    released = []
+
+    cleared = Event()
+
+    def end(index, counters):
+        assert cleared.is_set()
+        released.append("step")
+        Path("stop").write_text("1")
+
+    allocation = SimpleNamespace(
+        launch=lambda *a: step, end=end, group=tmp_path, close=lambda: released.append("allocation")
+    )
+    monkeypatch.setattr(
+        worker,
+        "delegated",
+        SimpleNamespace(
+            node="node",
+            gpu_count=0,
+            allocation=allocation,
+            sandbox_cgroups="job",
+            open=lambda gpus: None,
+            runtime_available=lambda cmd: None,
+        ),
+    )
+    monkeypatch.setattr(worker, "store", lambda spec: (str(tmp_path), ["podman"], tmp_path))
+    monkeypatch.setattr(worker, "hold_namespace", lambda *a: None)
+    monkeypatch.setattr(worker, "set_up", lambda *a: "runsc")
+
+    def removal(argv, **kwargs):
+        assert argv[-3:] == ["remove-step", str(tmp_path), "1"]
+        pending = iter([None])
+
+        def poll():
+            result = next(pending, status)
+            if result is not None:
+                cleared.set()
+            return result
+
+        return SimpleNamespace(poll=poll)
+
+    monkeypatch.setattr(worker.subprocess, "Popen", removal)
+    monkeypatch.setattr(worker.time, "sleep", lambda delay: None)
+    monkeypatch.setattr(worker, "clean", lambda *a: released.append("store"))
+    if status:
+        with pytest.raises(RuntimeError, match="could not clean up Sandbox 1"):
+            worker.supervise()
+        assert released == ["store", "allocation"]
+        assert not (box / "done").exists()
+    else:
+        worker.supervise()
+        assert released == ["step", "store", "allocation"]
+        assert (box / "done").read_text() == "-9"
+
+
+def test_job_cleanup_requires_a_definitive_container_lookup(monkeypatch):
+    monkeypatch.setattr(
+        subprocess, "run", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 125)
+    )
+    detached = []
+    monkeypatch.setattr(worker, "in_namespace", lambda *args: detached.append(args[-1]))
+    with pytest.raises(RuntimeError, match="could not remove"):
+        worker.remove(["podman"], "/store", "sandbox", "disk", check_lookup=True)
+    assert not detached
+    worker.remove(["podman"], "/store", "sandbox", "disk")
+    assert detached == ["disk"]
 
 
 def test_a_job_removes_only_the_stores_of_jobs_that_ended(tmp_path, monkeypatch):

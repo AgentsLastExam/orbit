@@ -206,6 +206,9 @@ container engine's storage is a plain directory of the disk, as an inner engine 
 - A Sandbox's step unmounts its disk as it ends, and `Allocation.end` waits ten minutes:
   Linux 6.12's `inode_switch_wbs` worker can hold every unmount on a Host for minutes, while
   on Linux 6.8 a disk unmounted in under a second.
+- In a PBS or LSF job without a delegated cgroup, a killed step can leave its disk helper
+  running. The supervisor waits for that step's store commands to finish, then removes its
+  containers and unmounts its disk before assigning its CPUs and GPUs again.
 
 ## Saving a Sandbox
 
