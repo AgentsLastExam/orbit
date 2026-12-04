@@ -72,11 +72,24 @@ def test_release_binaries_are_pinned_for_every_system() -> None:
         {"max_model_steps": False},
         {"reasoning_effort": "none"},
         {"reminders": "off"},
+        {"context_window": 0},
+        {"auto_compact_threshold": 100000},
+        {"max_output_tokens": 100000},
     ],
 )
 def test_settings_are_strict(settings: dict[str, object]) -> None:
     with pytest.raises(ConfigError):
         MuseCodeHarness(settings=settings)
+
+
+async def test_the_context_window_is_the_limit_muse_compacts_against() -> None:
+    sandbox = FakeSandbox()
+    harness = MuseCodeHarness(settings={"context_window": 400000})
+
+    await harness.install_resources(sandbox, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+
+    rendered = json.loads(sandbox.files[SETTINGS])
+    assert rendered["context_compaction"] == {"provider_context_limit_tokens": 400000}
 
 
 async def test_settings_file_holds_episode_resources(tmp_path: Path) -> None:

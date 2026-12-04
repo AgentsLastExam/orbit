@@ -117,6 +117,9 @@ class MuseCodeHarness(CliHarness):
             "telemetry": {"enabled": False},
             "mcp_servers": servers,
         }
+        if isinstance(self.settings.context_window, int):
+            limit = self.settings.context_window
+            settings["context_compaction"] = {"provider_context_limit_tokens": limit}
         await sandbox.write_file(
             config / "settings.json",
             (json.dumps(settings, ensure_ascii=False, indent=2) + "\n").encode(),

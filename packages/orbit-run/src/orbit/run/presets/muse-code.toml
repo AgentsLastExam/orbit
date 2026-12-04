@@ -10,6 +10,7 @@ reasoning_effort = "default"
 max_model_steps = "unlimited"
 reminders = true
 web_tools = true
+context_window = "default"
 
 [gateway]
 provider = "meta"
