@@ -57,6 +57,8 @@ def test_preset_is_complete_and_follows_the_gateway_dialect() -> None:
     [
         {"reasoning_effort": "extreme"},
         {"context_window": 0},
+        {"auto_compact_threshold": 300000},
+        {"context_window": 200000, "auto_compact_threshold": 300000},
         {"max_output_tokens": -1},
         {"max_output_tokens": True},
         {"max_steps": "unlimited"},
@@ -95,6 +97,7 @@ async def test_the_gateway_is_the_only_usable_provider(
         settings={
             "reasoning_effort": "high",
             "context_window": 400000,
+            "auto_compact_threshold": 300000,
             "max_output_tokens": 64000,
             "input": ["text", "image", "pdf"],
             "max_steps": 40,
@@ -138,6 +141,7 @@ async def test_the_gateway_is_the_only_usable_provider(
         "websearch": {"provider": "tavily"},
         "mcp": {"servers": {}},
         "agents": {"build": {"steps": 40}},
+        "compaction": {"buffer": 100000},
     }
     assert all(b'"token"' not in data for data in sandbox.files.values())
 
@@ -148,7 +152,7 @@ async def test_defaults_leave_the_model_to_opencode_and_remove_websearch() -> No
     config = json.loads(sandbox.files[f"{STATE}/orbit.json"])
     assert config["providers"]["orbit"]["models"] == {"test-model": {}}
     assert config["websearch"] is False
-    assert "agents" not in config
+    assert "agents" not in config and "compaction" not in config
 
 
 async def test_a_model_opencode_cannot_name_fails_before_launch() -> None:

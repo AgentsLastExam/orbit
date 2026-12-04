@@ -14,16 +14,21 @@ hosted models included. The catalog refresh, the updater, session sharing and th
 discovery of local Ollama, LM Studio and vLLM servers are off. Orbit installs the ripgrep
 build OpenCode would download on its first search before the network is sealed.
 
-Settings: `reasoning_effort`, `context_window`, `max_output_tokens`, `input`, `max_steps`
-and `web_search` (default `off`).
+Settings: `reasoning_effort`, `context_window`, `auto_compact_threshold`,
+`max_output_tokens`, `input`, `max_steps` and `web_search` (default `off`).
 
 - A `reasoning_effort` declares that one level as the model's reasoning capability and
   selects the variant OpenCode builds from it; a level OpenCode builds no variant of for
   the model fails the invocation.
 - `context_window`, `max_output_tokens` and `input` are the model's `limit.context`,
   `limit.output` and `capabilities.input`; unset, OpenCode assumes 200,000, asks for
-  32,000 and sends images. `max_steps` is the `build` agent's `steps`, after which OpenCode
+  32,000 and sends images. It asks for 256,000 output tokens at most, and less when the
+  window has less room. `max_steps` is the `build` agent's `steps`, after which OpenCode
   asks for a final answer without tools.
+- OpenCode takes the threshold as `compaction.buffer`, the room it leaves below the window,
+  so Orbit writes `context_window` less `auto_compact_threshold` there and takes a threshold
+  only with a `context_window`. Unset, it compacts 15% or at least 16,000 below the window.
+  It may write the summary in the background up to 60,000 tokens before the threshold.
 - A model whose name contains `#`, OpenCode's variant separator, fails before launch.
 - MCP tools are on the model's tool list (`codemode: false`); under OpenCode's default Code
   Mode a script would call them and the session would keep no results. Two servers whose

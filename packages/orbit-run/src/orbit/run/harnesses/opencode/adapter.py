@@ -350,6 +350,9 @@ class OpenCodeHarness(CliHarness):
         }
         if isinstance(self.settings.max_steps, int):
             config["agents"] = {"build": {"steps": self.settings.max_steps}}
+        window, threshold = self.settings.context_window, self.settings.auto_compact_threshold
+        if isinstance(window, int) and isinstance(threshold, int):
+            config["compaction"] = {"buffer": window - threshold}
         await sandbox.write_file(
             str(home / trajectory.CONFIG),
             (json.dumps(config, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode(),
