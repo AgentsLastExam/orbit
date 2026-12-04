@@ -1041,7 +1041,9 @@ sandbox_cgroups = "job"   # every Sandbox in the job's own cgroup
   lets a user namespace give files to subordinate IDs, such as the job's local disk; Lustre
   does not. A GPU Sandbox on a node with NUMA node IDs past 3, such as a GB200 node, also
   needs the node's C compiler for a workaround of a gVisor bug ([GPUs on NUMA nodes past
-  3](cluster/AGENTS.md#gpus-on-numa-nodes-past-3)).
+  3](cluster/AGENTS.md#gpus-on-numa-nodes-past-3)). Sandboxes in one job can save snapshots
+  while their siblings are being removed. The stand-in publishes each image's new layers
+  together with its store record.
 - `sandbox_cgroups = "job"` pins each Sandbox to CPUs and GPUs of its own, but only the job's
   limit holds the memory of every Sandbox it runs at once. The job must see only its own CPUs
   and have a memory limit.

@@ -278,6 +278,7 @@ class Store:
             each.mkdir(parents=True, exist_ok=True)
         self.index_path = self.root / "store.json"
         self.lock_path = self.root / "store.lock"
+        self.pending: dict[str, Path] = {}
 
     @contextlib.contextmanager
     def index(self):
@@ -299,12 +300,15 @@ class Store:
         return json.loads(self.index_path.read_text())
 
     def layer(self, lid: str) -> Path:
-        return self.root / "layers" / lid
+        return self.pending.get(lid, self.root / "layers" / lid)
 
     def new_layer(self) -> tuple[str, Path]:
         lid = uuid.uuid4().hex[:16]
-        path = self.layer(lid)
+        # A build can mount its own unfinished stages. Other commands see each layer only
+        # once add_image publishes it under the same lock the collector uses.
+        path = self.root / "layers" / ("." + lid)
         path.mkdir(mode=0o755)
+        self.pending[lid] = path
         return lid, path
 
     # --- names
@@ -348,11 +352,19 @@ class Store:
             fail(f"{ref}: image not known")
         return data["images"][image_id]
 
-    def add_image(self, meta: dict, names: list[str] = ()) -> str:
+    def add_image(self, meta: dict, names: list[str] = (), *, unpacked: Path | None = None) -> str:
         meta.setdefault("id", hashlib.sha256(json.dumps(
             {"layers": meta["layers"], "config": meta["config"], "nonce": uuid.uuid4().hex}
         ).encode()).hexdigest())  # fmt: skip
         with self.index() as data:
+            for lid in meta["layers"]:
+                if unpacked is not None:
+                    target = self.root / "layers" / lid
+                    if not target.exists():
+                        (unpacked / lid).rename(target)
+                elif lid in self.pending:
+                    self.pending[lid].rename(self.root / "layers" / lid)
+                    del self.pending[lid]
             data["images"][meta["id"]] = meta
             for name in names:
                 data["tags"][self.normalize(name)] = meta["id"]
@@ -1601,11 +1613,7 @@ def cmd_load(store: Store, argv: list[str]) -> None:
     try:
         run(*TAR, "-x", "-f", archive, "-C", str(scratch))
         image = json.loads((scratch / "orbit-image.json").read_text())
-        for lid in image["layers"]:
-            if not store.layer(lid).exists():
-                (scratch / lid).rename(store.layer(lid))
-        with store.index() as data:
-            data["images"][image["id"]] = image
+        store.add_image(image, unpacked=scratch)
     finally:
         run("rm", "-rf", "--one-file-system", str(scratch), check=False)
     print("Loaded image: sha256:" + image["id"])
@@ -1739,20 +1747,36 @@ def main() -> None:
     options, argv = parse_global(sys.argv[1:])
     if not argv:
         fail("no command given")
-    command, rest = argv[0], argv[1:]
     enter(options)
     store = Store(options)
     os.environ["TMPDIR"] = options.tmpdir
+    try:
+        dispatch(store, argv)
+    finally:
+        # Failed builds and discarded Dockerfile stages may still have private layers.
+        if store.pending:
+            run(
+                "rm",
+                "-rf",
+                "--one-file-system",
+                "--",
+                *map(str, store.pending.values()),
+                check=False,
+            )
+
+
+def dispatch(store: Store, argv: list[str]) -> None:
+    command, rest = argv[0], argv[1:]
     if command == "unshare":
         os.execvp(rest[0], rest)
     elif command == "pull":
         for ref in parse(rest, {"-q"}, set())[1]:
             print(pull(store, ref))
     elif command == "create":
-        create(store, options, rest)
+        create(store, store.options, rest)
     elif command == "start":
         for name in rest:
-            start_container(store, named(store, name), options.runtime_flags)
+            start_container(store, named(store, name), store.options.runtime_flags)
     elif command in ("pause", "unpause", "kill"):
         found, names = parse(rest, set(), {"--signal"})
         for name in names:

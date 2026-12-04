@@ -266,3 +266,52 @@ def test_a_gpu_sandbox_preloads_the_numa_fix_ahead_of_its_own(tmp_path):
     spec = {"process": {"env": []}, "mounts": [], "linux": {"devices": []}}
     stand_in.apply_cdi(spec, tmp_path, [])
     assert spec["process"]["env"] == [] and spec["mounts"] == []
+
+
+def test_snapshot_keeps_its_new_layer_while_another_sandbox_is_removed(
+    tmp_path, monkeypatch, capfdbinary
+):
+    options = stand_in.Options(
+        root=str(tmp_path / "root"), runroot=str(tmp_path / "run"), tmpdir=str(tmp_path)
+    )
+    store = stand_in.Store(options)
+    base, layer = store.new_layer()
+    (layer / "seed").write_text("from the image")
+    image = store.add_image({"layers": [base], "config": {}})
+    for name in ("solver-saved", "sibling"):
+        overlay = store.root / "overlay" / name
+        (overlay / "upper").mkdir(parents=True)
+        meta = {
+            "id": name, "name": name, "image": image, "layers": [base], "env": [],
+            "dir": str(store.root / "containers" / name), "upper": str(overlay / "upper"),
+            "merged": str(overlay / "merged"),
+        }  # fmt: skip
+        store.save_container(meta)
+        with store.index() as data:
+            data["containers"][name] = name
+    upper = Path(store.container("solver-saved")["upper"])
+    (upper / "result").write_text("the solver's work")
+    run = stand_in.run
+
+    def remove_sibling_after_copy(*argv, **kwargs):
+        done = run(*argv, **kwargs)
+        if argv[0] == "cp":
+            stand_in.cmd_rm(stand_in.Store(options), ["-f", "sibling"])
+        return done
+
+    monkeypatch.setattr(stand_in, "run", remove_sibling_after_copy)
+    stand_in.cmd_commit(store, ["-q", "solver-saved", "snapshot"])
+    snapshot = capfdbinary.readouterr().out.decode().strip()
+    assert store.container("sibling") is None
+    stand_in.cmd_save(store, [snapshot])
+    archive = tmp_path / "snapshot.tar"
+    archive.write_bytes(capfdbinary.readouterr().out)
+    restored = stand_in.Store(
+        stand_in.Options(
+            root=str(tmp_path / "restore"), runroot=str(tmp_path / "run"), tmpdir=str(tmp_path)
+        )
+    )
+    stand_in.cmd_load(restored, ["-i", str(archive)])
+    lower, upper = (restored.layer(lid) for lid in restored.image(snapshot)["layers"])
+    assert (lower / "seed").read_text() == "from the image"
+    assert (upper / "result").read_text() == "the solver's work"

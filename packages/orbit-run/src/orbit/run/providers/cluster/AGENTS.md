@@ -355,6 +355,10 @@ test checks that the stand-in reads every option the worker creates a container 
 saved images are its own archives, which only its `load` reads. OCI layer whiteouts remove
 entries only under the image root, before the layer adds entries of its own.
 
+Removing one Sandbox collects layers in the shared store while another may be committing its
+snapshot. The stand-in builds new layers under private names and publishes them and the
+image record under the collector's lock. A teardown can finish during a long copy.
+
 ## GPUs on NUMA nodes past 3
 
 **Problem.** On a GB200 node (NVIDIA driver 610.57.04, Orbit's runsc build `316575b30acc`,
