@@ -303,7 +303,7 @@ out.
 |---|---|---|---|---|
 | `docker:runc` | its cgroup on the Host | killed alone | many processes: the OOM killer reaches supervisord; `/dev/shm`, half its memory, is too small to | Docker's `OOMKilled`, which it sets at any OOM kill in the container and keeps after it stops ([Docker](docker/AGENTS.md#a-sandbox-that-runs-out-of-its-memory)) |
 | `docker:gvisor` | its cgroup on the Host, the Sentry's memory included, which the Sentry keeps 16 MiB below | killed alone, by the Sentry | a mounted tmpfs written full: the Sentry ends every process it may choose, guestd among them | the Sentry's `oom_kill`, which a watcher in the sandbox reports, and Docker's `OOMKilled` for the Host's OOM killer ([gVisor](../../../../../../images/runtimes/gvisor/README.md#out-of-memory)) |
-| `slurm`, `pbs`, `lsf` | the Sandbox's step on Slurm, its cgroup in the job on PBS and LSF, the Sentry's memory included | killed alone, by the Sentry | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports |
+| `slurm`, `pbs`, `lsf` | the Sandbox's step on Slurm, its cgroup on PBS and LSF (the whole job's with `sandbox_cgroups = "job"`), the Sentry's memory included | killed alone, by the Sentry | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports, or the Sandbox's own step counters where available |
 | `podman:gvisor` | none of its own: a cgroup around Orbit that limits memory, for every Sandbox together, else none | killed alone by the Sentry at that limit | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports |
 | `firecracker`, `qemu`, Linux | the VM's memory | killed alone | a tmpfs written full; many processes are killed one by one, guestd at times among them | the kernel's OOM-killer lines on the guest's serial console since it booted ([QEMU](qemu/AGENTS.md#a-vm-that-runs-out-of-its-memory)) |
 | `gce`, Linux | the VM's memory, which may be more than `memory_mb` ([GCE machines](#gce-machines)) | as under `qemu` | as under `qemu` | the same lines, read through GCE's API (`getSerialPortOutput`) |
@@ -1024,6 +1024,32 @@ ORBIT_TEST_PBS_CONFIG=run.toml ORBIT_TEST_BATCH_GPUS=1 \
 
 Use four GPUs to exercise the whole-node queue. For LSF, set `ORBIT_TEST_LSF_CONFIG` to the
 site's Run TOML and select `-m needs_lsf`.
+
+A site whose compute nodes have no Podman, or that delegates no job's cgroup to the account,
+sets either or both in `[sandbox.pbs]` or `[sandbox.lsf]`:
+
+```toml
+podman_stand_in = true    # the worker's stand-in for Podman drives Orbit's runsc
+sandbox_cgroups = "job"   # every Sandbox in the job's own cgroup
+```
+
+- `podman_stand_in` runs `cluster/podman_stand_in.py` wherever the worker would run Podman.
+  It keeps its images, snapshots and jobs under `shared_fs_dir/podman-stand-in-v1`, so
+  existing Podman jobs can use the same shared directory with their own archive format.
+  A node needs `newuidmap` and `newgidmap` with a subordinate ID range for the account,
+  `crun`, `pasta`, `nsenter`, `ip` and `tar`. `node_local_dir` must be on a file system that
+  lets a user namespace give files to subordinate IDs, such as the job's local disk; Lustre
+  does not. A GPU Sandbox on a node with NUMA node IDs past 3, such as a GB200 node, also
+  needs the node's C compiler for a workaround of a gVisor bug ([GPUs on NUMA nodes past
+  3](cluster/AGENTS.md#gpus-on-numa-nodes-past-3)). Sandboxes in one job can save snapshots
+  while their siblings are being removed. The stand-in publishes each image's new layers
+  together with its store record.
+- `sandbox_cgroups = "job"` pins each Sandbox to CPUs and GPUs of its own, but only the job's
+  limit holds the memory of every Sandbox it runs at once. Its RunLock records
+  `memory_limited = false`. The job must see only its own CPUs. Its effective cgroup v2
+  `memory.max` must match the memory the queue grants the job. This cap must be on the
+  job's entry cgroup or within a parent identifiable by the scheduler job ID. A node with
+  host swap also needs `memory.swap.max = 0` on that cgroup for gVisor to monitor its limit.
 
 ### Kubernetes
 

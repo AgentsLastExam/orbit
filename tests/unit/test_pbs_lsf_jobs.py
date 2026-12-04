@@ -10,9 +10,16 @@ from pathlib import Path
 import pytest
 
 from orbit.core.config import LSFProviderConfig, LSFQueue, PBSProviderConfig, PBSQueue
-from orbit.core.errors import ProviderStartError
+from orbit.core.errors import GuestUnreachableError, MemoryExhaustedError, ProviderStartError
 from orbit.run.providers.cluster import delegated
-from orbit.run.providers.cluster.job import Allocation, CurrentAllocation, JobReady
+from orbit.run.providers.cluster.job import (
+    Allocation,
+    CurrentAllocation,
+    JobReady,
+    JobTransport,
+    SandboxSteps,
+    StepReady,
+)
 from orbit.run.providers.cluster.lsf import LSFJob
 from orbit.run.providers.cluster.pbs import PBSAllocation, PBSJob
 
@@ -310,6 +317,34 @@ def _current(**update) -> CurrentAllocation:
     return CurrentAllocation(**(fields | update))
 
 
+@pytest.mark.parametrize("sentry_oom", [False, True])
+async def test_a_shared_jobs_guest_loss_requires_its_own_oom_evidence(tmp_path, sentry_oom):
+    config = job(tmp_path, "pbs").config.model_copy(update={"sandbox_cgroups": "job"})
+    allocation = PBSAllocation(config, _current())
+    allocation.directory.mkdir(parents=True)
+    (allocation.directory / "memory").write_text("oom_kill 1\n")
+
+    class Watcher:
+        async def settled(self, seconds):
+            pass
+
+        def oom_killed(self):
+            return "1 OOM kill in the Sentry" if sentry_oom else None
+
+    transport = JobTransport(
+        [],
+        SandboxSteps(allocation, "1", "cn1"),
+        StepReady(image="i", devices=(), step="1", node="cn1"),
+        [Watcher()],
+    )
+    lost = GuestUnreachableError("guest ended")
+    explained = await transport.explain(lost)
+    if sentry_oom:
+        assert isinstance(explained, MemoryExhaustedError)
+    else:
+        assert explained is lost
+
+
 async def test_the_job_orbit_runs_in_gives_its_worker_the_grant_and_the_cgroup(
     tmp_path, monkeypatch
 ):
@@ -343,6 +378,8 @@ async def test_the_job_orbit_runs_in_gives_its_worker_the_grant_and_the_cgroup(
         "workload_manager": "pbs",
         "job_variable": "PBS_JOBID",
         "podman": None,
+        "podman_stand_in": False,
+        "sandbox_cgroups": "delegated",
         "cpus": 16,
         "memory_mb": 65536,
         "gpus": 4,
@@ -355,3 +392,50 @@ async def test_the_job_orbit_runs_in_gives_its_worker_the_grant_and_the_cgroup(
     assert await allocation.step_accounting_state("1") == ""
     await allocation.close()
     assert not subtree.exists() and allocation.group is None
+
+
+async def test_a_job_without_delegation_or_podman_stages_the_stand_in(tmp_path, monkeypatch):
+    """``sandbox_cgroups = "job"`` splits no cgroup; ``podman_stand_in`` stages the worker's
+    stand-in for Podman beside it."""
+    base = job(tmp_path, "pbs").config
+    config = base.model_copy(update={"podman_stand_in": True, "sandbox_cgroups": "job"})
+    allocation = PBSAllocation(config, _current())
+
+    def delegate(group, pid):
+        raise AssertionError("a job whose cgroup is not delegated splits none")
+
+    async def open_(self, spec):
+        self.stage(spec)
+        self._worker = None
+        return JobReady(runtime="runsc", node="cn1", nodes=("cn1",))
+
+    async def close(self):
+        return None
+
+    monkeypatch.setattr(delegated, "delegate", delegate)
+    monkeypatch.setattr(Allocation, "open", open_)
+    monkeypatch.setattr(Allocation, "close", close)
+    await allocation.open({"seeds": []})
+    staged = json.loads((allocation.directory / "delegated.json").read_text())
+    assert (staged["podman_stand_in"], staged["sandbox_cgroups"], staged["cgroup"]) == (
+        True,
+        "job",
+        None,
+    )
+    assert (allocation.directory / "podman_stand_in.py").is_file()
+    await allocation.close()
+
+
+def test_the_stand_in_and_job_cgroups_serve_only_pbs_and_lsf(tmp_path):
+    from orbit.core.config import LSFProviderConfig, PBSProviderConfig, SlurmProviderConfig
+
+    with pytest.raises(ValueError, match="only PBS and LSF"):
+        SlurmProviderConfig(shared_fs_dir=str(tmp_path), sandbox_cgroups="job")
+    with pytest.raises(ValueError, match="only PBS and LSF"):
+        SlurmProviderConfig(shared_fs_dir=str(tmp_path), podman_stand_in=True)
+    with pytest.raises(ValueError, match="exclude each other"):
+        PBSProviderConfig(shared_fs_dir=str(tmp_path), podman_stand_in=True, podman="/bin/podman")
+    config = LSFProviderConfig(
+        shared_fs_dir=str(tmp_path), podman_stand_in=True, sandbox_cgroups="job"
+    )
+    assert config.podman_stand_in and config.sandbox_cgroups == "job"

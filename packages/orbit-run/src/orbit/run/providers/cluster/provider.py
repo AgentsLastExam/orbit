@@ -1229,6 +1229,7 @@ class ClusterProvider(Provider):
                 allocation=ResourceAllocation(
                     cpus=resources.cpus,
                     memory_mb=resources.memory_mb,
+                    memory_limited=chain.job.sandbox_memory_limited,
                     storage_mb=min(free),
                     gpu=gpu,
                     sudo=request.sudo,
