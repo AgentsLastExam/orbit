@@ -43,6 +43,9 @@ def test_preset_pins_the_official_commit() -> None:
         {"max_turns": "unlimited"},
         {"reasoning_effort": "ultra"},
         {"supports_vision": "yes"},
+        {"context_window": 0},
+        {"auto_compact_threshold": "off"},
+        {"max_output_tokens": 64000},
     ],
 )
 def test_settings_are_strict(settings: dict[str, object]) -> None:
@@ -126,6 +129,19 @@ async def test_supports_vision_declares_whether_the_model_takes_images(
     )
     config = yaml.safe_load(sandbox.files[f"{STATE}/config.yaml"])
     assert config["model"]["supports_vision"] is supports_vision
+
+
+async def test_the_window_and_compaction_threshold_are_hermes_own_settings() -> None:
+    declared, unset = FakeSandbox(), FakeSandbox()
+    harness = HermesHarness(settings={"context_window": 400000, "auto_compact_threshold": 300000})
+    await harness.install_resources(declared, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+    await HermesHarness().install_resources(unset, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+
+    config = yaml.safe_load(declared.files[f"{STATE}/config.yaml"])
+    assert config["model"]["context_length"] == 400000
+    assert config["compression"] == {"threshold": 1.0, "threshold_tokens": 300000}
+    default = yaml.safe_load(unset.files[f"{STATE}/config.yaml"])
+    assert "context_length" not in default["model"] and "compression" not in default
 
 
 @pytest.mark.parametrize("native_session_id", [None, SESSION_ID])

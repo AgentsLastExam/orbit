@@ -5,7 +5,13 @@ Runs `openclaw agent --local --agent main` with `--message-file`. Agent `main`'s
 
 Settings: `provider` (default `openai`, the provider ID OpenClaw names the model by),
 `thinking`, `timeout_seconds` (default `unlimited`), `tool_profile` (default `coding`;
-`tools_allow` needs `full`), `tools_allow`, `tools_deny`, `model_params` and `input`.
+`tools_allow` needs `full`), `tools_allow`, `tools_deny`, `model_params`, and
+`context_window`, `max_output_tokens` and `input`, the model's `contextWindow`, `maxTokens`
+and `input`.
+
+- Unset, OpenClaw takes a model it does not know to have a window of 200,000 and an output
+  ceiling of 32,768. It compacts at 75% of the window, and no setting moves that, so it has
+  no `auto_compact_threshold`.
 
 - Unset, `input` makes OpenClaw take the model to be text-only, even one its catalog lists
   as taking images, and drop every image, an MCP screenshot included.

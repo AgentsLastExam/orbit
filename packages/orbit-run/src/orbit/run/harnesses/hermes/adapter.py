@@ -187,6 +187,8 @@ class HermesHarness(CliHarness):
         model: dict[str, Any] = {"provider": "orbit", "default": session.model}
         if self.settings.supports_vision != "default":
             model["supports_vision"] = self.settings.supports_vision
+        if isinstance(self.settings.context_window, int):
+            model["context_length"] = self.settings.context_window
         config: dict[str, Any] = {
             # The schema version the pinned installer seeds, so no migration runs.
             "_config_version": 51,
@@ -216,6 +218,9 @@ class HermesHarness(CliHarness):
             "security": {"allow_lazy_installs": False},
             "mcp_servers": servers,
         }
+        if isinstance(self.settings.auto_compact_threshold, int):
+            threshold = self.settings.auto_compact_threshold
+            config["compression"] = {"threshold": 1.0, "threshold_tokens": threshold}
         await sandbox.write_file(
             str(home / trajectory.CONFIG),
             yaml.safe_dump(config, sort_keys=False, allow_unicode=True).encode(),

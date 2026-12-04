@@ -9,6 +9,8 @@ mcp_servers = []
 max_turns = "default"
 reasoning_effort = "default"
 supports_vision = true
+context_window = "default"
+auto_compact_threshold = "default"
 
 [gateway]
 provider = "openai"

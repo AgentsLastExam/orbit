@@ -3,7 +3,14 @@
 Runs `codex exec --json`, or `codex exec resume <thread id>`, reading the prompt from
 stdin, with `CODEX_HOME` at `.codex-orbit`.
 
-Settings: `reasoning_effort` and `web_search` (default on).
+Settings: `reasoning_effort`, `web_search` (default on), and `context_window` and
+`auto_compact_threshold`, which set `model_context_window` and
+`model_auto_compact_token_limit` in its `config.toml`.
+
+- Codex lowers `context_window` to the model's catalog maximum, 272,000 for a model its
+  catalog does not list, and `auto_compact_threshold` to 90% of the window, which is also
+  where it compacts by default. It asks the Responses API for no output-token ceiling, so it
+  has no `max_output_tokens`.
 
 - Codex takes a model its bundled catalog does not list to accept text and images. Only a
   whole replacement catalog changes that, so Orbit offers no setting for it.

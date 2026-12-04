@@ -70,6 +70,12 @@ class CodexCliHarness(CliHarness):
         ]
         if self.settings.reasoning_effort != "default":
             lines.append(f"model_reasoning_effort = {json.dumps(self.settings.reasoning_effort)}")
+        for key, value in (
+            ("model_context_window", self.settings.context_window),
+            ("model_auto_compact_token_limit", self.settings.auto_compact_threshold),
+        ):
+            if isinstance(value, int):
+                lines.append(f"{key} = {value}")
         lines.extend(
             [
                 "",

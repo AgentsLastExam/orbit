@@ -63,6 +63,10 @@ UNKNOWN_COMMIT = "unknown"
 #: The commit of the checkout an installed copy was installed from, which the installer
 #: writes beside this module, as a cluster's engine is installed below its cache.
 INSTALLED_COMMIT = Path(__file__).with_name("commit")
+#: The Harness settings that bound the program itself, which the RunLock lists apart.
+_NATIVE_LIMITS = frozenset(
+    {"max_turns", "context_window", "auto_compact_threshold", "max_output_tokens"}
+)
 
 
 def _git_commit() -> str:
@@ -162,7 +166,7 @@ def agent_provenance(
     )
     harness_settings = settings.agent.settings if settings else {}
     given = settings.agent if settings and agent_env is not None else None
-    native_limits = {key: value for key, value in harness_settings.items() if key == "max_turns"}
+    native_limits = {key: value for key, value in harness_settings.items() if key in _NATIVE_LIMITS}
     resource_records = (
         tuple(
             AgentResourceProvenance(

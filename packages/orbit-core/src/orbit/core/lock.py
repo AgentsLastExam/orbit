@@ -237,6 +237,8 @@ class AgentProvenance(BaseModel):
     allowed: only in a Task whose network is ``open``. ``settings`` says whether the program
     was asked to use them."""
     native_limits: dict[str, int | float | str] = Field(default_factory=dict)
+    """The settings among ``settings`` that bound the program itself: its turns, and the
+    context window, auto-compaction threshold and output-token ceiling it gives its model."""
     resources: tuple[AgentResourceProvenance, ...] = ()
     resources_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
     authentication: AuthenticationProvenance = AuthenticationProvenance()

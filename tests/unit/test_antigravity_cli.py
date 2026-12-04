@@ -49,7 +49,17 @@ def test_preset_is_complete_and_selects_the_gemini_provider() -> None:
     assert config.agent.model in agy.CATALOG
 
 
-@pytest.mark.parametrize("settings", [{"efort": "high"}, {"effort": 1}, {"model": "x"}])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"efort": "high"},
+        {"effort": 1},
+        {"model": "x"},
+        {"context_window": 100000},
+        {"auto_compact_threshold": "80%"},
+        {"max_output_tokens": 0},
+    ],
+)
 def test_settings_are_strict(settings: dict[str, object]) -> None:
     with pytest.raises(ConfigError):
         AntigravityCliHarness(settings=settings)
@@ -277,6 +287,34 @@ async def test_default_effort_leaves_the_native_choice() -> None:
         native_session_id=None,
     )
     assert "--effort" not in command.script
+
+
+async def test_compaction_threshold_and_output_ceiling_are_agy_s_variables() -> None:
+    settings = {"auto_compact_threshold": 300000, "max_output_tokens": 32000}
+    declared, unset = [
+        await AntigravityCliHarness(settings=chosen).prepare_command(
+            "/home/agent/.orbit-harness/prompt.md",
+            FakeSandbox(),  # type: ignore[arg-type]
+            session(model="gemini-3.5-flash"),
+            native_session_id=None,
+        )
+        for chosen in (settings, {})
+    ]
+    assert declared.env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] == "300000"
+    assert declared.env["AGY_CLI_MODEL_MAX_OUTPUT_TOKENS"] == "32000"
+    variables = {"AGY_CLI_AUTO_COMPACT_OVERRIDE", "AGY_CLI_MODEL_MAX_OUTPUT_TOKENS"}
+    assert not variables & set(unset.env)
+
+
+async def test_an_output_ceiling_is_refused_for_a_catalog_model_agy_ignores_it_for() -> None:
+    harness = AntigravityCliHarness(settings={"max_output_tokens": 32000})
+    with pytest.raises(ConfigError, match="outside its catalog"):
+        await harness.prepare_command(
+            "/home/agent/.orbit-harness/prompt.md",
+            FakeSandbox(),  # type: ignore[arg-type]
+            session(model=MODEL),
+            native_session_id=None,
+        )
 
 
 async def test_windows_command_runs_the_exe_with_the_framework_python() -> None:

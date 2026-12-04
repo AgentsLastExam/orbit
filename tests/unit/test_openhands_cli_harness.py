@@ -38,8 +38,13 @@ def test_preset_pins_the_final_linux_release() -> None:
 
 
 def test_settings_and_other_versions_fail_closed() -> None:
-    with pytest.raises(ConfigError):
-        OpenHandsCliHarness(settings={"reasoning_effort": "high"})
+    for settings in (
+        {"reasoning_effort": "high"},
+        {"context_window": 200000},
+        {"max_output_tokens": 0},
+    ):
+        with pytest.raises(ConfigError):
+            OpenHandsCliHarness(settings=settings)
     with pytest.raises(ConfigError):
         OpenHandsCliHarness(cli_version="1.15.0")
     with pytest.raises(ConfigError, match="dialect"):
@@ -105,6 +110,30 @@ async def test_skills_mcp_and_an_empty_public_skills_cache(tmp_path: Path) -> No
             }
         }
     }
+
+
+async def test_limits_persist_the_cli_s_default_agent_with_them() -> None:
+    declared, unset = FakeSandbox(), FakeSandbox()
+    harness = OpenHandsCliHarness(
+        settings={"auto_compact_threshold": 120000, "max_output_tokens": 16000}
+    )
+    await harness.install_resources(declared, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+    await OpenHandsCliHarness().install_resources(unset, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+
+    llm = {"model": "anthropic/test-model", "usage_id": "agent", "max_output_tokens": 16000}
+    assert json.loads(declared.files[f"{STATE}/agent_settings.json"]) == {
+        "kind": "Agent",
+        "llm": llm,
+        "system_prompt_kwargs": {"cli_mode": True},
+        "condenser": {
+            "kind": "LLMSummarizingCondenser",
+            "llm": {**llm, "usage_id": "condenser"},
+            "max_size": 80,
+            "keep_first": 4,
+            "max_tokens": 120000,
+        },
+    }
+    assert f"{STATE}/agent_settings.json" not in unset.files
 
 
 @pytest.mark.parametrize("native_session_id", [None, SESSION_ID])

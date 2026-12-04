@@ -44,7 +44,10 @@ def test_preset_is_complete_and_uses_chat_completions() -> None:
         {"max_session_turns": -1},
         {"max_session_turns": False},
         {"reasoning_effort": "ultra"},
-        {"context_window_size": 0},
+        {"context_window": 0},
+        {"max_output_tokens": 0},
+        {"auto_compact_threshold": 150000},
+        {"context_window": 100000, "auto_compact_threshold": 150000},
         {"modalities": ["vision"]},
         {"modalities": ["image", "image"]},
     ],
@@ -112,7 +115,9 @@ async def test_native_controls_translate_totally() -> None:
         settings={
             "max_session_turns": 30,
             "reasoning_effort": "high",
-            "context_window_size": 200000,
+            "context_window": 200000,
+            "auto_compact_threshold": 150000,
+            "max_output_tokens": 64000,
             "modalities": ["image", "pdf"],
         }
     )
@@ -125,8 +130,10 @@ async def test_native_controls_translate_totally() -> None:
     }
     assert settings["modelProviders"]["openai"][0]["generationConfig"] == {
         "contextWindowSize": 200000,
+        "samplingParams": {"max_tokens": 64000},
         "modalities": {"image": True, "pdf": True},
     }
+    assert settings["context"] == {"autoCompactThreshold": 0.75}
 
     sandbox = FakeSandbox()
     await QwenCodeHarness(settings={"max_session_turns": "default"}).install_resources(
@@ -137,6 +144,7 @@ async def test_native_controls_translate_totally() -> None:
     settings = json.loads(sandbox.files[SETTINGS])
     assert settings["model"] == {"name": "test-model"}
     assert "generationConfig" not in settings["modelProviders"]["openai"][0]
+    assert "context" not in settings
 
 
 async def test_http_mcp_servers_use_the_streamable_http_field() -> None:

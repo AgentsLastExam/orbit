@@ -9,6 +9,8 @@ mcp_servers = []
 [agent.settings]
 reasoning_effort = "default"
 web_search = true
+context_window = "default"
+auto_compact_threshold = "default"
 
 [gateway]
 provider = "openai"

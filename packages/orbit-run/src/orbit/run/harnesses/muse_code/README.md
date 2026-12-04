@@ -7,7 +7,14 @@ Muse keeps settings in `.config` and sessions in `.local/share` below the agent 
 (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`).
 
 Settings: `reasoning_effort`, `max_model_steps` (default `unlimited`), `reminders`
-(default on) and `web_tools` (default on).
+(default on), `web_tools` (default on) and `context_window`, which sets
+`context_compaction.provider_context_limit_tokens`, the limit Muse plans compaction
+against in place of its catalog's.
+
+- Muse compacts at two fractions of that limit, `context_compaction.soft_threshold` in the
+  background and `hard_threshold` before going on (0.75 and 0.9 by default); one token
+  threshold does not map onto the pair, so there is no `auto_compact_threshold`. Muse has no
+  output ceiling setting either; its requests ask for 128,000 tokens.
 
 - Muse speaks only Meta's own Responses API (namespace tools, dotted tool names), so the
   preset's model provider is `meta`.

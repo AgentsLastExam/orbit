@@ -21,3 +21,6 @@ class MuseCodeSettings(BaseModel):
     reminders: StrictBool = True
     #: Muse's web tools; Orbit turns them off unless the Task's network is open.
     web_tools: StrictBool = True
+    #: ``context_compaction.provider_context_limit_tokens``, the context limit Muse plans
+    #: compaction against instead of the catalog's.
+    context_window: PositiveInt | Literal["default"] = "default"

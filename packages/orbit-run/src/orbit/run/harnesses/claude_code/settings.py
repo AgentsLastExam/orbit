@@ -28,6 +28,13 @@ class ClaudeCodeSettings(BaseModel):
     disallowed_tools: tuple[str, ...] = ()
     append_system_prompt: str | Literal["default"] = "default"
     effort: Literal["default", "low", "medium", "high", "xhigh", "max", "ultracode"] = "default"
+    #: ``CLAUDE_CODE_MAX_CONTEXT_TOKENS``, which Claude Code applies to a model ID it does not
+    #: recognize; a Claude model it knows keeps that model's window.
+    context_window: PositiveInt | Literal["default"] = "default"
+    #: ``CLAUDE_CODE_AUTO_COMPACT_WINDOW``: Claude Code compacts about 33,000 tokens below it.
+    auto_compact_threshold: PositiveInt | Literal["default"] = "default"
+    #: ``CLAUDE_CODE_MAX_OUTPUT_TOKENS``, which Claude Code lowers to 128,000 at most.
+    max_output_tokens: PositiveInt | Literal["default"] = "default"
 
     # --- validation ---
 

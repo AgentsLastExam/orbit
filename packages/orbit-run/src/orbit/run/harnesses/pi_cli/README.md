@@ -4,8 +4,15 @@ Runs `pi --mode json` with the prompt on stdin. `PI_CODING_AGENT_DIR` points at
 `.pi-orbit/agent`, whose `models.json` holds one custom provider, the episode Gateway.
 `PI_OFFLINE` stops version checks, catalog refreshes and telemetry at start.
 
-Settings: `thinking`, `context_window`, `max_output_tokens`, `disabled_tools` and
-`input`, the model's `input` in `models.json`.
+Settings: `thinking`, `context_window` and `max_output_tokens`, the model's
+`contextWindow` and `maxTokens` in `models.json`, `auto_compact_threshold`,
+`disabled_tools` and `input`, the model's `input`.
+
+- Pi compacts once the context passes the window less `compaction.reserveTokens` in its
+  `settings.json`, so Orbit writes `context_window` less `auto_compact_threshold` there and
+  takes a threshold only with a `context_window`. Unset, a model Orbit declares has a window
+  of 128,000 and a reserve of 16,384. Pi lowers each request's `maxTokens` to what the
+  window leaves, less 4,096.
 
 - Unset, `input` makes pi take the model to be text-only and replace each image, an MCP
   screenshot included, with a note that the model does not support images.

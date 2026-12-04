@@ -92,8 +92,10 @@ class QwenCodeHarness(CliHarness):
         if wire_api is not None:
             route["wireApi"] = wire_api
         generation: dict[str, Any] = {}
-        if isinstance(self.settings.context_window_size, int):
-            generation["contextWindowSize"] = self.settings.context_window_size
+        if isinstance(self.settings.context_window, int):
+            generation["contextWindowSize"] = self.settings.context_window
+        if isinstance(self.settings.max_output_tokens, int):
+            generation["samplingParams"] = {"max_tokens": self.settings.max_output_tokens}
         if self.settings.modalities != "default":
             generation["modalities"] = {name: True for name in self.settings.modalities}
         if generation:
@@ -139,6 +141,13 @@ class QwenCodeHarness(CliHarness):
             "telemetry": {"enabled": False},
             "general": {"enableAutoUpdate": False},
         }
+        if isinstance(self.settings.context_window, int) and isinstance(
+            self.settings.auto_compact_threshold, int
+        ):
+            settings["context"] = {
+                "autoCompactThreshold": self.settings.auto_compact_threshold
+                / self.settings.context_window
+            }
         # System settings override a workspace's own .qwen/settings.json; the system
         # defaults file replaces any machine-wide one.
         await sandbox.write_file(

@@ -43,8 +43,10 @@ def test_preset_is_complete_and_selects_the_native_chat_protocol() -> None:
         {"max_steps_per_turn": 0},
         {"max_steps_per_turn": -1},
         {"max_steps_per_turn": False},
-        {"max_context_size": 0},
-        {"max_context_size": "default"},
+        {"context_window": 0},
+        {"context_window": "default"},
+        {"context_window": 262144, "auto_compact_threshold": 262144},
+        {"max_output_tokens": 0},
         {"thinking_effort": "high"},
         {"thinking_effort": "ultra", "capabilities": ["thinking"]},
         {"capabilities": ["vision"]},
@@ -106,7 +108,9 @@ async def test_native_controls_translate_totally() -> None:
     sandbox = FakeSandbox()
     harness = KimiCodeHarness(
         settings={
-            "max_context_size": 1048576,
+            "context_window": 1048576,
+            "auto_compact_threshold": 917504,
+            "max_output_tokens": 65536,
             "capabilities": ["image_in", "thinking"],
             "thinking_effort": "max",
             "max_steps_per_turn": 40,
@@ -117,14 +121,18 @@ async def test_native_controls_translate_totally() -> None:
     assert "max_context_size = 1048576" in config
     assert 'capabilities = ["image_in", "thinking"]' in config
     assert '[thinking]\nenabled = true\neffort = "max"' in config
-    assert "max_steps_per_turn = 40" in config
+    assert "max_output_size = 65536" in config
+    assert (
+        "[loop_control]\nmax_steps_per_turn = 40\n"
+        "reserved_context_size = 131072\ncompaction_trigger_ratio = 0.99\n"
+    ) in config
 
     sandbox = FakeSandbox()
     harness = KimiCodeHarness(settings={"thinking_effort": "off", "max_steps_per_turn": "default"})
     await harness.install_resources(sandbox, session(), EffectiveAgentResources())  # type: ignore[arg-type]
     config = sandbox.files[CONFIG].decode()
     assert "[thinking]\nenabled = false" in config
-    assert "loop_control" not in config
+    assert "loop_control" not in config and "max_output_size" not in config
 
 
 async def test_http_mcp_servers_use_the_native_url_form(tmp_path: Path) -> None:
@@ -161,6 +169,9 @@ async def test_command_isolates_discovery_and_resumes_the_exact_session() -> Non
     assert "--output-format stream-json" in launch.script
     assert "--session" not in launch.script
     assert launch.script.startswith("unset KIMI_MODEL_NAME ")
+    # Either would replace the model's max_output_size.
+    unset = launch.script.split(";")[0].split()
+    assert {"KIMI_MODEL_MAX_COMPLETION_TOKENS", "KIMI_MODEL_MAX_TOKENS"} <= set(unset)
     assert launch.env["KIMI_CODE_HOME"] == "/home/agent/.kimi-orbit"
     assert launch.env["ORBIT_GATEWAY_TOKEN"] == "token"
     assert launch.env["KIMI_CODE_NO_AUTO_UPDATE"] == "1"

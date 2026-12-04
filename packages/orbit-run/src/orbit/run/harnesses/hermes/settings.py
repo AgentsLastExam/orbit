@@ -18,3 +18,8 @@ class HermesSettings(BaseModel):
     ] = "default"
     #: ``model.supports_vision``: whether the model takes images.
     supports_vision: StrictBool | Literal["default"] = "default"
+    #: ``model.context_length``.
+    context_window: PositiveInt | Literal["default"] = "default"
+    #: ``compression.threshold_tokens``, with ``compression.threshold`` at 1 so that
+    #: Hermes' own fraction of the window falls back to 85% of it.
+    auto_compact_threshold: PositiveInt | Literal["default"] = "default"

@@ -72,10 +72,36 @@ def test_web_search_is_disallowed_unless_the_task_network_is_open() -> None:
     assert harness._flags(native_session()).split().count("WebSearch") == 1
 
 
-@pytest.mark.parametrize("value", [0, -1, False])
-def test_invalid_limit_values_fail(value: object) -> None:
+MODEL_LIMIT_VARIABLES = {
+    "context_window": "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+    "auto_compact_threshold": "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "max_output_tokens": "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+}
+
+
+def test_model_limits_reach_claude_code_as_its_own_variables() -> None:
+    harness = ClaudeCodeHarness(
+        settings={
+            "context_window": 524288,
+            "auto_compact_threshold": 426216,
+            "max_output_tokens": 131072,
+        }
+    )
+    env = harness._env(native_session())
+    assert {name: env[name] for name in MODEL_LIMIT_VARIABLES.values()} == {
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "524288",
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "426216",
+        "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "131072",
+    }
+    # Unset, Claude Code keeps its own defaults.
+    assert not MODEL_LIMIT_VARIABLES.values() & ClaudeCodeHarness()._env(native_session()).keys()
+
+
+@pytest.mark.parametrize("setting", ["max_turns", *MODEL_LIMIT_VARIABLES])
+@pytest.mark.parametrize("value", [0, -1, False, "1000"])
+def test_invalid_limit_values_fail(setting: str, value: object) -> None:
     with pytest.raises(ConfigError):
-        ClaudeCodeHarness(settings={"max_turns": value})
+        ClaudeCodeHarness(settings={setting: value})
 
 
 def test_native_limits_are_classified_and_gateway_refusals_left_to_the_gateway() -> None:

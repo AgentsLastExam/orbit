@@ -6,10 +6,17 @@ holding `.forge.toml`, the episode token in `.credentials.json`, `.mcp.json` and
 Forge keeps conversations only in SQLite, so after each invocation `forge conversation dump`
 exports the conversation for the parser.
 
-Settings: `reasoning_effort`, `max_output_tokens`, `max_requests_per_turn` and
-`input_modalities`. Unset, `input_modalities` makes forge take the model to be text-only,
-which only keeps its `read` tool from reading images and PDFs; MCP images and attached
-files reach the model either way.
+Settings: `reasoning_effort`, `max_requests_per_turn`, `input_modalities`, and
+`context_window`, `auto_compact_threshold` and `max_output_tokens`, which set the model's
+`context_length`, `compact.token_threshold` and `max_tokens`. Unset, `input_modalities`
+makes forge take the model to be text-only, which only keeps its `read` tool from reading
+images and PDFs; MCP images and attached files reach the model either way.
+
+- Forge compacts at the lower of `compact.token_threshold` and a fraction of the window,
+  so Orbit sets that fraction, `compact.token_threshold_percentage`, to 1. Unset, it
+  assumes a window of 128,000 and compacts at 89,600, 70% of it; it also compacts past 200
+  messages. It asks for 20,480 output tokens and ignores a `max_tokens` above 100,000,
+  which Orbit refuses.
 
 - Forge's self-update is off. Its telemetry reaches the network when the Task's network is
   `open`; a sealed Sandbox refuses it.

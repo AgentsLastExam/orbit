@@ -13,6 +13,9 @@ allowed_tools = []
 disallowed_tools = []
 append_system_prompt = "default"
 effort = "default"
+context_window = "default"
+auto_compact_threshold = "default"
+max_output_tokens = "default"
 
 [gateway]
 provider = "anthropic"

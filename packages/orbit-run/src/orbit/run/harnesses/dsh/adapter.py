@@ -191,6 +191,10 @@ class DshHarness(CliHarness):
             {"id": "tool-web", "config": {"search": False}},
             *({"id": row, "disabled": True} for row in _DISABLED),
         ]
+        window, threshold = self.settings.context_window, self.settings.auto_compact_threshold
+        if isinstance(window, int) and isinstance(threshold, int):
+            ratio = threshold / window
+            rows.append({"id": "compaction-basic", "config": {"thresholdRatio": ratio}})
         inserted: list[dict[str, Any]] = [{"id": "orbit-env", "name": str(dsh_home / PLUGIN)}]
         windows = is_windows(session.home)
         for resolved in resources.mcp_servers:

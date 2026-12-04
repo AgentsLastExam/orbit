@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 PositiveInt = Annotated[int, Field(gt=0, strict=True)]
 Modality = Literal["text", "image", "pdf", "audio", "video"]
@@ -20,6 +20,9 @@ class OpenCodeSettings(BaseModel):
     #: The model's ``limit.context``; OpenCode assumes 200,000 for a model it has no
     #: catalog entry for.
     context_window: PositiveInt | Literal["default"] = "default"
+    #: OpenCode takes it as ``compaction.buffer``, the room left below the window, so a
+    #: threshold needs ``context_window``.
+    auto_compact_threshold: PositiveInt | Literal["default"] = "default"
     #: The model's ``limit.output``; OpenCode otherwise asks for 32,000.
     max_output_tokens: PositiveInt | Literal["default"] = "default"
     #: The model's ``capabilities.input``; OpenCode otherwise takes text and images.
@@ -47,3 +50,12 @@ class OpenCodeSettings(BaseModel):
             # OpenCode offers no session a model that does not take text.
             raise ValueError("input must include text")
         return value
+
+    @model_validator(mode="after")
+    def _threshold_within_window(self) -> OpenCodeSettings:
+        if isinstance(self.auto_compact_threshold, int) and not (
+            isinstance(self.context_window, int)
+            and self.auto_compact_threshold <= self.context_window
+        ):
+            raise ValueError("auto_compact_threshold needs a context_window at least as large")
+        return self

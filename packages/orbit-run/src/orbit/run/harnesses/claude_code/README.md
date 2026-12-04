@@ -5,8 +5,15 @@ Runs `claude --print --output-format=stream-json` with the prompt on stdin and
 
 Settings: `max_turns` (default `unlimited`), `permission_mode` (default
 `bypassPermissions`; `manual` passes Claude's own `default` mode), `allowed_tools`,
-`disallowed_tools`, `append_system_prompt` and `effort`.
+`disallowed_tools`, `append_system_prompt`, `effort`, and `context_window`,
+`auto_compact_threshold` and `max_output_tokens`, which set
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS`.
 
+- Claude Code applies `context_window` only to a model ID it does not recognize; a Claude
+  model it knows keeps that model's window, and `auto_compact_threshold` still moves its
+  compaction. It compacts about 33,000 tokens below `auto_compact_threshold`, which it
+  raises to 100,000 at least, and lowers a `max_output_tokens` above 128,000 to 128,000.
 - Claude Code sends the model every image, an MCP tool's included; it has no setting for a
   model without image input.
 - It defers WebSearch, WebFetch and every MCP tool: the model loads one with `ToolSearch`

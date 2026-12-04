@@ -6,6 +6,8 @@ skills = []
 mcp_servers = []
 
 [agent.settings]
+context_window = "default"
+auto_compact_threshold = "default"
 max_output_tokens = "default"
 disabled_tools = []
 no_image_support = false

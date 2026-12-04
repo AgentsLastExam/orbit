@@ -50,6 +50,8 @@ def test_preset_is_complete_and_follows_the_gateway_dialect() -> None:
         {"reasoning_effort": "off"},
         {"reasoning_effort": "ultra"},
         {"context_window": 0},
+        {"auto_compact_threshold": 393216},
+        {"context_window": 393215, "auto_compact_threshold": 393216},
         {"max_output_tokens": -1},
         {"max_output_tokens": True},
         {"input": ["text", "pdf"]},
@@ -173,6 +175,17 @@ async def test_defaults_leave_model_limits_reasoning_and_input_to_dsh() -> None:
     route = patch_rows(sandbox)["llm-pi-ai"]["config"]["providers"]["orbit"]  # type: ignore[index]
     assert route["models"] == [{"id": "test-model"}]
     assert "reasoning" not in route
+    assert "compaction-basic" not in patch_rows(sandbox)
+
+
+async def test_the_compaction_threshold_is_dsh_s_fraction_of_the_window() -> None:
+    sandbox = FakeSandbox()
+    harness = DshHarness(settings={"context_window": 524288, "auto_compact_threshold": 393216})
+    await harness.install_resources(sandbox, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+    assert patch_rows(sandbox)["compaction-basic"] == {
+        "id": "compaction-basic",
+        "config": {"thresholdRatio": 0.75},
+    }
 
 
 async def test_a_catalog_names_the_route_and_keeps_its_reasoning_levels() -> None:

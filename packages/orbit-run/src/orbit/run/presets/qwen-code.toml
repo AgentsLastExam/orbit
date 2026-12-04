@@ -8,7 +8,9 @@ mcp_servers = []
 [agent.settings]
 max_session_turns = "unlimited"
 reasoning_effort = "default"
-context_window_size = "default"
+context_window = "default"
+auto_compact_threshold = "default"
+max_output_tokens = "default"
 modalities = "default"
 
 [gateway]

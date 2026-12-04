@@ -22,7 +22,12 @@ class KimiCodeSettings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     #: Kimi requires every model to declare its context window; there is no native default.
-    max_context_size: PositiveInt = 262144
+    context_window: PositiveInt = 262144
+    #: Kimi's ``loop_control.reserved_context_size``, the window less this threshold, with
+    #: ``compaction_trigger_ratio`` at its highest, 0.99, so that the reserve decides.
+    auto_compact_threshold: PositiveInt | Literal["default"] = "default"
+    #: The model's ``max_output_size``.
+    max_output_tokens: PositiveInt | Literal["default"] = "default"
     capabilities: tuple[Capability, ...] = ()
     thinking_effort: Literal["default", "off", "low", "medium", "high", "xhigh", "max"] = "default"
     max_steps_per_turn: PositiveInt | Literal["default", "unlimited"] = "unlimited"
@@ -38,4 +43,10 @@ class KimiCodeSettings(BaseModel):
             raise ValueError("thinking_effort requires the thinking or always_thinking capability")
         if len(set(self.capabilities)) != len(self.capabilities):
             raise ValueError("capabilities must be unique")
+        if (
+            isinstance(self.auto_compact_threshold, int)
+            and self.auto_compact_threshold >= self.context_window
+        ):
+            # Kimi ignores a reserve that is not smaller than the window.
+            raise ValueError("auto_compact_threshold must be below context_window")
         return self

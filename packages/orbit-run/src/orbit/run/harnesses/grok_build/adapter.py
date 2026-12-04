@@ -93,6 +93,15 @@ class GrokBuildHarness(CliHarness):
             'env_key = "ORBIT_GATEWAY_TOKEN"',
             f"api_backend = {_toml(_API_BACKENDS[self.gateway_dialect])}",
             "supports_reasoning_effort = true",
+        ]
+        window, threshold = self.settings.context_window, self.settings.auto_compact_threshold
+        if isinstance(window, int):
+            lines.append(f"context_window = {window}")
+            if isinstance(threshold, int):
+                lines.append(f"auto_compact_threshold_percent = {threshold * 100 // window}")
+        if isinstance(self.settings.max_output_tokens, int):
+            lines.append(f"max_completion_tokens = {self.settings.max_output_tokens}")
+        lines += [
             "",
             "[harness]",
             "disable_codebase_upload = true",

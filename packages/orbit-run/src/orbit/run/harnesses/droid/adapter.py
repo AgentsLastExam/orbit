@@ -137,13 +137,14 @@ class DroidHarness(CliHarness):
         }
         if self.settings.no_image_support != "default":
             model["noImageSupport"] = self.settings.no_image_support
+        if isinstance(self.settings.context_window, int):
+            model["maxContextLimit"] = self.settings.context_window
         if isinstance(self.settings.max_output_tokens, int):
             model["maxOutputTokens"] = self.settings.max_output_tokens
-        await _write_json(
-            sandbox,
-            state / "settings.json",
-            {"customModels": [model], "cloudSessionSync": False},
-        )
+        config: dict[str, Any] = {"customModels": [model], "cloudSessionSync": False}
+        if isinstance(self.settings.auto_compact_threshold, int):
+            config["compactionTokenLimit"] = self.settings.auto_compact_threshold
+        await _write_json(sandbox, state / "settings.json", config)
 
     async def prepare_command(
         self,
