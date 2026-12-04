@@ -8,7 +8,17 @@ runs in the Sandbox with `curl` and downloads its own uv, CPython, ffmpeg, Node.
 ripgrep, which takes minutes in a fresh Sandbox; on macOS the image must provide Git.
 Windows is declared, as upstream supports it, but has not run on a Windows guest.
 
-Settings: `max_turns`, `reasoning_effort` and `supports_vision`.
+Settings: `max_turns`, `reasoning_effort`, `supports_vision`, and `context_window` and
+`auto_compact_threshold`, which set `model.context_length` and
+`compression.threshold_tokens`.
+
+- Hermes compacts at the lower of `compression.threshold_tokens` and a fraction of the
+  window, which Orbit sets to 1; at the whole window Hermes takes 85% of it instead, so the
+  threshold holds up to 85% of the window. Unset, Hermes assumes a window of 256,000 for a
+  model it does not know and compacts at half the window, at least 75% of one below
+  512,000 and at least 64,000 tokens. It refuses a window below 64,000.
+- Hermes has no output ceiling: this release removed its settings for one. It asks for no
+  ceiling over Chat Completions or Responses and for 128,000 tokens over Anthropic Messages.
 
 - `config.yaml` makes the episode Gateway Hermes' one custom provider and turns off update
   checks, the model catalog, shared telemetry, logins adopted from other agents and
