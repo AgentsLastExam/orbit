@@ -39,7 +39,9 @@ uv run orbit sandbox destroy HANDLE
 ```
 
 A Sandbox a `tests/` or `validation/` run failed in is kept as it is for debugging, whatever
-the retention; `orbit sandbox list` lists it with the other kept ones.
+the retention; `orbit sandbox list` lists it with the other kept ones. A Provider that cannot
+list its own, as Docker where `docker` is Podman's emulation, is reported on stderr after the
+others' and the command exits non-zero.
 
 Configuration is layered as CLI overrides, run TOML, Harness preset and model defaults.
 For `run`, `calibrate`, `prepare`, and `reverify`, `ORBIT_RUN_CONFIG` selects the default
