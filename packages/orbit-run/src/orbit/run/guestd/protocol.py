@@ -3,6 +3,11 @@
 JSON Lines in both directions. One request per line, one terminal response per request,
 optional interim events in between for streamed operations.
 
+While the Host waits for a reply, it writes ``{"op": "keepalive"}`` whenever it has
+written nothing on the connection for ``KEEPALIVE_SEC``, and guestd skips such a line
+wherever it reads one. A relay may close a connection on which the Host has sent nothing
+for long, and an agent's command can run for hours with nothing to send it.
+
 A ``put_tree`` request is followed by a body: one header line per entry, each naming the
 request id, and a ``file`` header is followed by exactly ``size`` raw bytes. The body ends
 with ``{"id": n, "end": true}``, or ``{"id": n, "abort": reason}`` when the sender cannot
@@ -21,6 +26,10 @@ PROTOCOL_VERSION = 3
 
 MAX_LINE_BYTES = 8 * 1024 * 1024
 CHUNK_BYTES = 4 * 1024 * 1024
+KEEPALIVE = "keepalive"
+#: The longest the Host waits for a reply without writing on the connection, well inside
+#: the idle limits of the relays a session crosses.
+KEEPALIVE_SEC = 60
 #: Orbit's own room on the Sandbox's disk, a file the agent's ``storage_mb`` does not reach,
 #: by operating system: sized so that the disk shows the agent its ``storage_mb`` free, at
 #: least ``RESERVE_MB`` of it, and freed when Orbit's own files need the room.

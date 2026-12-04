@@ -18,6 +18,7 @@ import fcntl
 import json
 import os
 import stat
+import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Protocol
@@ -29,7 +30,13 @@ from orbit.core.errors import (
     StorageExhaustedError,
 )
 from orbit.core.sandbox import ExecOutputSink, SandboxFile
-from orbit.run.guestd.protocol import ERR_NO_SPACE, READY_MARGIN_MB, RESERVE_MB
+from orbit.run.guestd.protocol import (
+    ERR_NO_SPACE,
+    KEEPALIVE,
+    KEEPALIVE_SEC,
+    READY_MARGIN_MB,
+    RESERVE_MB,
+)
 from orbit.run.process import end
 
 __all__ = ["GuestClient", "StdioTransport", "TcpTransport", "Transport"]
@@ -227,6 +234,8 @@ class GuestClient:
         self._lock = asyncio.Lock()
         self._next_id = 0
         self._health: dict[str, Any] | None = None
+        #: When this client last wrote on the connection, by ``time.monotonic()``.
+        self._written = time.monotonic()
 
     async def call(
         self,
@@ -255,7 +264,7 @@ class GuestClient:
             output_sequence = 0
             acknowledged_output = op == "exec" and bool((params or {}).get("output_ack"))
             while True:
-                line = await self._receive(timeout_sec)
+                line = await self._next_line(timeout_sec)
                 if not line:
                     continue
                 message = json.loads(line)
@@ -308,12 +317,30 @@ class GuestClient:
         """Send ``data``, or raise what the transport says of the guest it lost."""
         try:
             await self._transport.send(data)
+            self._written = time.monotonic()
             return
         except GuestUnreachableError as error:
             ended = error
         except OSError as error:  # the pipe or connection broke under the write
             ended = GuestUnreachableError(f"guest connection lost: {error}")
         raise await self._transport.explain(ended)
+
+    async def _next_line(self, timeout_sec: float | None) -> str:
+        """The next line within ``timeout_sec``, writing a keepalive line whenever this
+        client has written nothing for ``KEEPALIVE_SEC``, whatever the guest sends: a relay
+        may close a connection idle for long."""
+        deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
+        while True:
+            if time.monotonic() - self._written >= KEEPALIVE_SEC:
+                await self._send(_line({"op": KEEPALIVE}))
+            wait = self._written + KEEPALIVE_SEC - time.monotonic()
+            if deadline is not None:
+                wait = min(wait, deadline - time.monotonic())
+            try:
+                return await self._receive(wait)
+            except TimeoutError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise
 
     async def _receive(self, timeout_sec: float | None) -> str:
         """The next line within ``timeout_sec``, or what the transport says of its end. The

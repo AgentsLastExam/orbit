@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import os
 import socket
@@ -17,6 +18,7 @@ from typing import Any
 import pytest
 
 import orbit.run.guestd.main as guestd_main
+import orbit.run.transport as transport_module
 from orbit.core.errors import OutputStreamError
 from orbit.run.guestd.main import Handler, _Descriptor, _Server, _TCPHandler
 from orbit.run.transport import GuestClient, StdioTransport
@@ -113,6 +115,67 @@ def test_guest_timeout_reaps_children_after_launcher_exit() -> None:
     assert time.monotonic() - started < 2
 
 
+def test_guestd_skips_a_keepalive_without_a_reply() -> None:
+    replies = io.StringIO()
+    guestd_main.serve_stream(
+        io.BytesIO(b'{"op":"keepalive"}\n{"id":1,"op":"health","params":{}}\n{"op":"keepalive"}\n'),
+        replies,
+    )
+    answered = [json.loads(line) for line in replies.getvalue().splitlines()]
+    assert [(reply["id"], reply["ok"]) for reply in answered] == [(1, True)]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="acknowledged output needs POSIX pipes")
+def test_acknowledged_output_skips_a_keepalive_read_with_an_acknowledgement() -> None:
+    events: list[dict[str, Any]] = []
+    result: dict[str, Any] = {}
+    read_end, write_end = os.pipe()
+    handler = Handler(events.append, reader=os.fdopen(read_end, "rb"))
+    command = {"argv": [sys.executable, "-c", "print('x')"], "output_ack": True}
+    thread = threading.Thread(target=lambda: result.update(handler.dispatch(1, "exec", command)))
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not events and time.monotonic() < deadline:
+            time.sleep(0.01)
+        acknowledgement = {"id": 1, "op": "exec_output_ack", "seq": 1}
+        os.write(write_end, b'{"op":"keepalive"}\n' + json.dumps(acknowledgement).encode() + b"\n")
+        thread.join(timeout=5)
+    finally:
+        os.close(write_end)
+    assert result["data"] == {"exit_code": 0, "timed_out": False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="the session's requests arrive on a pipe")
+@pytest.mark.parametrize("acknowledged", [False, True], ids=["plain", "acknowledged"])
+async def test_keepalives_during_a_silent_command_leave_the_session_answering(
+    monkeypatch: pytest.MonkeyPatch, acknowledged: bool
+) -> None:
+    """A relay may close a connection on which the Host has sent nothing for long, as IAP
+    does after an hour, while an agent's command sends nothing back either."""
+    monkeypatch.setattr(transport_module, "KEEPALIVE_SEC", 0.1)
+    transport = StdioTransport([sys.executable, "-I", str(Path(guestd_main.__file__)), "--stdio"])
+    sent: list[bytes] = []
+    send = transport.send
+
+    async def recording(data: bytes) -> None:
+        sent.append(data)
+        await send(data)
+
+    monkeypatch.setattr(transport, "send", recording)
+    await transport.start()
+    client = GuestClient(transport, acknowledge_exec_output=acknowledged)
+    try:
+        silent = await client.exec([sys.executable, "-c", "import time; time.sleep(.6)"])
+        after = await client.exec([sys.executable, "-c", "print('still connected')"])
+    finally:
+        await transport.close()
+    assert silent == (0, "", "", False)
+    assert after == (0, "still connected\n", "", False)
+    assert sent.count(b'{"op":"keepalive"}\n') >= 3
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="the session's requests arrive on a pipe")
 async def test_a_command_killed_at_its_deadline_leaves_the_stdio_session_open() -> None:
@@ -153,6 +216,58 @@ class FakeTransport:
         return None
 
 
+class PacedTransport(FakeTransport):
+    """Messages that arrive ``gap_sec`` apart, and none after the last; what the Host
+    writes is recorded."""
+
+    def __init__(self, messages: list[dict[str, Any]], *, gap_sec: float) -> None:
+        super().__init__(messages)
+        self.gap_sec = gap_sec
+        self.started = time.monotonic()
+        self.sent: list[dict[str, Any]] = []
+
+    async def send(self, line: bytes) -> None:  # type: ignore[override]
+        self.sent.append(json.loads(line))
+
+    async def recv(self) -> str:
+        if not self.messages:
+            await asyncio.Event().wait()
+        await asyncio.sleep(self.started + self.gap_sec * (self.read + 1) - time.monotonic())
+        return await super().recv()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chunks", "gap_sec"), [(0, 0.5), (10, 0.05)], ids=["silent guest", "busy guest"]
+)
+async def test_the_host_writes_a_keepalive_whenever_it_wrote_nothing_for_a_while(
+    monkeypatch: pytest.MonkeyPatch, chunks: int, gap_sec: float
+) -> None:
+    """The Host keeps writing on its own schedule, whatever the guest sends."""
+    monkeypatch.setattr(transport_module, "KEEPALIVE_SEC", 0.12)
+    transport = PacedTransport(
+        [{"id": 1, "event": "chunk", "data": {}}] * chunks + [{"id": 1, "ok": True, "data": {}}],
+        gap_sec=gap_sec,
+    )
+    _, events = await GuestClient(transport).call("health", timeout_sec=5)
+    assert len(events) == chunks
+    request, *keepalives = transport.sent
+    assert request["op"] == "health"
+    assert len(keepalives) >= 2
+    assert all(line == {"op": "keepalive"} for line in keepalives)
+
+
+@pytest.mark.asyncio
+async def test_keepalives_leave_a_call_its_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(transport_module, "KEEPALIVE_SEC", 0.1)
+    transport = PacedTransport([], gap_sec=0)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        await GuestClient(transport).call("health", timeout_sec=0.35)
+    assert 0.3 < time.monotonic() - started < 1
+    assert transport.sent[1:] == [{"op": "keepalive"}] * 3
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("actions", "expected_timeout"),
@@ -170,13 +285,13 @@ class FakeTransport:
 )
 async def test_input_timeout_allows_requested_waits(monkeypatch, actions, expected_timeout):
     timeouts = []
-    wait_for = asyncio.wait_for
+    call = GuestClient.call
 
-    async def observe_timeout(awaitable, *, timeout):
-        timeouts.append(timeout)
-        return await wait_for(awaitable, timeout=timeout)
+    async def observe_timeout(self, op, params=None, *, timeout_sec=None, **kwargs):
+        timeouts.append(timeout_sec)
+        return await call(self, op, params, timeout_sec=timeout_sec, **kwargs)
 
-    monkeypatch.setattr(asyncio, "wait_for", observe_timeout)
+    monkeypatch.setattr(GuestClient, "call", observe_timeout)
     transport = FakeTransport([{"id": 1, "ok": True, "data": {"applied": len(actions)}}])
     assert await GuestClient(transport).inject_input(actions) == len(actions)
     assert timeouts == [expected_timeout]
