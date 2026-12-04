@@ -53,6 +53,7 @@ from protocol import (
     ERR_PERMISSION,
     ERR_UNAUTHORIZED,
     ERR_UNSUPPORTED,
+    KEEPALIVE,
     MAX_LINE_BYTES,
     PROTOCOL_VERSION,
     RESERVE,
@@ -282,13 +283,15 @@ class Handler:
                     if not block:
                         raise _Desync("exec output acknowledgement channel closed")
                     ack.extend(block)
-                    if len(ack) > 1024:
-                        raise _Desync("exec output acknowledgement exceeds its limit")
-                    if b"\n" in ack:
+                    while b"\n" in ack:
+                        line, _, rest = ack.partition(b"\n")
+                        ack = bytearray(rest)
                         try:
-                            message = json.loads(ack)
+                            message = json.loads(line)
                         except (ValueError, UnicodeError) as exc:
                             raise _Desync("invalid exec output acknowledgement") from exc
+                        if isinstance(message, dict) and message.get("op") == KEEPALIVE:
+                            continue
                         if (
                             not awaiting_ack
                             or not isinstance(message, dict)
@@ -298,8 +301,9 @@ class Handler:
                             or message["seq"] != sequence
                         ):
                             raise _Desync("unexpected exec output acknowledgement")
-                        ack.clear()
                         awaiting_ack = False
+                    if len(ack) > 1024:
+                        raise _Desync("exec output acknowledgement exceeds its limit")
                     continue
                 for descriptor in ready:
                     block = os.read(descriptor, 64 * 1024)
@@ -1393,6 +1397,8 @@ def serve_stream(
             op = message.get("op")
             if not isinstance(op, str):
                 raise ProtocolError(ERR_BAD_REQUEST, "missing op")
+            if op == KEEPALIVE:
+                continue
             if op == "exec_output_ack" and req_id == last_acknowledged_exec:
                 # A command deadline may finish before its last output is consumed.
                 continue

@@ -252,3 +252,19 @@ listeners; on Windows, shutting a socket down does not end a receive already wai
 loop (`_Tunnel` in [`guestd/main.py`](../../guestd/main.py)), which closes its listeners.
 The other stale connections are left, as each holds only a thread in guestd, a few for each
 attach of a kept Sandbox.
+
+## IAP closes a connection the Host has sent nothing on for an hour
+
+**Problem.** Every agent phase longer than an hour ended in `GuestUnreachableError`, on a
+guest that had not restarted.
+
+**Background.** IAP disconnects a forwarded TCP session after an hour of inactivity. A
+Harness command sends its CLI's output to files, and the Host sends nothing while it waits
+for the command, so nothing crossed that connection and IAP closed it 3,600 s after the
+command's request. gcloud 572 then reconnected to the session, but gcloud 586 ends the
+local connection.
+
+**Decision.** While a call waits for its reply, the Host writes a `keepalive` line after
+each `KEEPALIVE_SEC` (60 s) in which it wrote nothing
+([`guestd/protocol.py`](../../guestd/protocol.py)), on every Provider, as a line a minute
+costs nothing.
