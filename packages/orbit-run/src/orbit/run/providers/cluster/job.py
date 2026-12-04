@@ -367,6 +367,11 @@ class Allocation:
         return self.current.nodes
 
     @property
+    def sandbox_memory_limited(self) -> bool:
+        """Whether each Sandbox has a memory limit and host OOM counters of its own."""
+        return self.config.sandbox_cgroups != "job"
+
+    @property
     def running(self) -> bool:
         """Whether the worker runs, and with it every node's store."""
         return self._worker is not None and self._worker.returncode is None
@@ -583,6 +588,8 @@ class JobTransport(StdioTransport):
         for watcher in self.watchers:
             if counted := watcher.oom_killed():
                 return MemoryExhaustedError(f"{job.job_label}: {counted} ({error})")
+        if not job.sandbox_memory_limited:
+            return error
         counters = [box / "nodes" / str(rank) / "memory" for rank in range(len(self.watchers))]
         for _ in range(5):
             if all(exists(each) for each in counters):

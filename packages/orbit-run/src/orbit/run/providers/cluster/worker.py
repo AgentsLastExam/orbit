@@ -1879,7 +1879,7 @@ def start(index: str) -> None:
             time.sleep(1)
     finally:
         if delegated is None or delegated.sandbox_cgroups == "delegated":
-            # The job's own cgroup counts every Sandbox's: the allocation writes this one's.
+            # Only a private step cgroup can report a host OOM for this Sandbox.
             (own / "memory").write_text((limit / "memory.events").read_text())
         subprocess.run(
             [*command, "rm", "-f", "-t", "1", name],

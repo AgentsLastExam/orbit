@@ -129,11 +129,13 @@ def test_compute_node_defaults_cannot_inject_scheduler_environment(tmp_path, mon
 
 def test_a_job_whose_cgroup_is_not_delegated_holds_sandboxes_in_its_own(tmp_path, monkeypatch):
     """``sandbox_cgroups = "job"``: no cgroup is made or joined; each Sandbox is pinned to CPUs
-    and GPUs of its own, and counts the OOM kills the job counted while it ran."""
+    and GPUs of its own. An OOM in their shared group belongs to neither Sandbox's record."""
     monkeypatch.setenv("PBS_JOBID", "5.server")
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     (tmp_path / "memory.events").write_text("oom 1\noom_kill 1\n")
-    monkeypatch.setattr(worker, "limiting_cgroup", lambda: tmp_path)
+    (tmp_path / "memory.max").write_text(str(4096 << 20))
+    (tmp_path / "memory.swap.max").write_text("0")
+    monkeypatch.setattr(worker, "process_cgroup", lambda pid="self": tmp_path)
     monkeypatch.setattr(worker.os, "sched_getaffinity", lambda pid: {0, 1, 2, 3})
     started = []
 
@@ -144,7 +146,7 @@ def test_a_job_whose_cgroup_is_not_delegated_holds_sandboxes_in_its_own(tmp_path
     monkeypatch.setattr(worker.subprocess, "Popen", Started)
     delegated = worker.Delegated(
         {"workload_manager": "pbs", "job_variable": "PBS_JOBID", "gpus": 2, "cpus": 4,
-         "sandbox_cgroups": "job"}
+         "sandbox_cgroups": "job", "memory_mb": 4096}
     )  # fmt: skip
     delegated.open([{"id": "GPU-a"}, {"id": "GPU-b"}])
     allocation = delegated.allocation
@@ -163,26 +165,104 @@ def test_a_job_whose_cgroup_is_not_delegated_holds_sandboxes_in_its_own(tmp_path
     box = tmp_path / "box"
     box.mkdir()
     allocation.end("1", box / "memory")
-    assert (box / "memory").read_text() == "oom_kill 2\n"
+    assert not (box / "memory").exists()
     pinned = []
     monkeypatch.setattr(worker.os, "sched_setaffinity", lambda pid, cpus: pinned.append(cpus))
     monkeypatch.setenv("ORBIT_BATCH_STEP_CGROUP", str(tmp_path))
     monkeypatch.setenv("ORBIT_BATCH_CPUS", "2,3")
     assert delegated.join() == tmp_path and pinned == [{2, 3}]
-    delegated.verify_process(1, tmp_path / "elsewhere")  # Not its cgroup: no cgroup is checked.
+    delegated.verify_process(1, tmp_path)
+    with pytest.raises(RuntimeError, match="left the Sandbox resource cgroup"):
+        delegated.verify_process(1, tmp_path / "elsewhere")
 
 
 def test_a_job_whose_cgroup_is_not_delegated_must_pin_and_limit(tmp_path, monkeypatch):
     monkeypatch.setenv("PBS_JOBID", "5.server")
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setattr(worker, "limiting_cgroup", lambda: tmp_path)
+    monkeypatch.setattr(worker, "process_cgroup", lambda: tmp_path)
+    (tmp_path / "memory.max").write_text(str(4096 << 20))
+    (tmp_path / "memory.swap.max").write_text("0")
     monkeypatch.setattr(worker.os, "sched_getaffinity", lambda pid: set(range(8)))
     delegated = worker.Delegated(
         {"workload_manager": "pbs", "job_variable": "PBS_JOBID", "gpus": 0, "cpus": 4,
-         "sandbox_cgroups": "job"}
+         "sandbox_cgroups": "job", "memory_mb": 4096}
     )  # fmt: skip
     with pytest.raises(RuntimeError, match="sees only its own CPUs"):
         delegated.open([])
+
+
+@pytest.mark.parametrize(
+    ("job_limit", "parent_limit", "error"),
+    [
+        ("max", "max", "needs a cgroup memory limit"),
+        ("max", str(16384 << 20), "job granted 4096 MiB"),
+        (str(4096 << 20), str(2048 << 20), "job granted 4096 MiB"),
+    ],
+)
+def test_job_mode_checks_the_effective_memory_against_its_grant(
+    tmp_path, job_limit, parent_limit, error
+):
+    job = tmp_path / "jobs" / "123"
+    job.mkdir(parents=True)
+    (job / "memory.max").write_text(job_limit)
+    (job.parent / "memory.max").write_text(parent_limit)
+    with pytest.raises(RuntimeError, match=error):
+        worker.job_memory_cgroup(job, 4096, "lsf", "123")
+
+
+@pytest.mark.parametrize("swap_max", ["max", "1048576", None])
+def test_job_mode_accepts_no_swap_on_the_job_or_the_node(tmp_path, monkeypatch, swap_max):
+    job = tmp_path / "5.server"
+    task = job / "task"
+    task.mkdir(parents=True)
+    (task / "memory.max").write_text("max")
+    (job / "memory.max").write_text(str(4096 << 20))
+    if swap_max is not None:
+        (job / "memory.swap.max").write_text(swap_max)
+    monkeypatch.setattr(worker, "host_has_swap", lambda: False)
+    assert worker.job_memory_cgroup(task, 4096, "pbs", "5.server") == job
+    monkeypatch.setattr(worker, "host_has_swap", lambda: True)
+    with pytest.raises(RuntimeError, match=r"memory\.swap\.max = 0"):
+        worker.job_memory_cgroup(task, 4096, "pbs", "5.server")
+    (job / "memory.swap.max").write_text("0")
+    assert worker.job_memory_cgroup(task, 4096, "pbs", "5.server") == job
+
+
+@pytest.mark.parametrize(
+    ("manager", "job_id", "index", "group_name", "belongs"),
+    [
+        ("pbs", "5.server", "0", "account.slice", False),
+        ("pbs", "5.server", "0", "15.server", False),
+        ("pbs", "5[2].server", "0", r"pbspro-5\x5b2\x5d.server.slice", True),
+        ("lsf", "5", "0", "job.5.831.17290", True),
+        ("lsf", "5", "0", "5", False),
+        ("lsf", "5", "2", "job.5.831.17290", False),
+        ("lsf", "5", "2", "5[2]", True),
+    ],
+)
+def test_a_shared_ancestor_with_the_same_cap_does_not_substitute_for_the_job(
+    tmp_path, monkeypatch, manager, job_id, index, group_name, belongs
+):
+    group = tmp_path / group_name
+    entry = group / "batch-task"
+    entry.mkdir(parents=True)
+    (entry / "memory.max").write_text("max")
+    (group / "memory.max").write_text(str(4096 << 20))
+    (group / "memory.swap.max").write_text("0")
+    variable = "LSB_JOBID" if manager == "lsf" else "PBS_JOBID"
+    monkeypatch.setenv(variable, job_id)
+    monkeypatch.setenv("LSB_JOBINDEX", index)
+    monkeypatch.setattr(worker, "process_cgroup", lambda: entry)
+    delegated = worker.Delegated(
+        dict(workload_manager=manager, job_variable=variable, gpus=0, memory_mb=4096,
+             sandbox_cgroups="job")
+    )  # fmt: skip
+    if belongs:
+        delegated.open([])
+        assert delegated.allocation.group == group
+    else:
+        with pytest.raises(RuntimeError, match="cannot identify"):
+            delegated.open([])
 
 
 def test_the_stand_in_runs_in_place_of_podman(tmp_path, monkeypatch):

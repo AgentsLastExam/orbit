@@ -10,9 +10,16 @@ from pathlib import Path
 import pytest
 
 from orbit.core.config import LSFProviderConfig, LSFQueue, PBSProviderConfig, PBSQueue
-from orbit.core.errors import ProviderStartError
+from orbit.core.errors import GuestUnreachableError, MemoryExhaustedError, ProviderStartError
 from orbit.run.providers.cluster import delegated
-from orbit.run.providers.cluster.job import Allocation, CurrentAllocation, JobReady
+from orbit.run.providers.cluster.job import (
+    Allocation,
+    CurrentAllocation,
+    JobReady,
+    JobTransport,
+    SandboxSteps,
+    StepReady,
+)
 from orbit.run.providers.cluster.lsf import LSFJob
 from orbit.run.providers.cluster.pbs import PBSAllocation, PBSJob
 
@@ -308,6 +315,34 @@ def _current(**update) -> CurrentAllocation:
         partition="gpu",
     )
     return CurrentAllocation(**(fields | update))
+
+
+@pytest.mark.parametrize("sentry_oom", [False, True])
+async def test_a_shared_jobs_guest_loss_requires_its_own_oom_evidence(tmp_path, sentry_oom):
+    config = job(tmp_path, "pbs").config.model_copy(update={"sandbox_cgroups": "job"})
+    allocation = PBSAllocation(config, _current())
+    allocation.directory.mkdir(parents=True)
+    (allocation.directory / "memory").write_text("oom_kill 1\n")
+
+    class Watcher:
+        async def settled(self, seconds):
+            pass
+
+        def oom_killed(self):
+            return "1 OOM kill in the Sentry" if sentry_oom else None
+
+    transport = JobTransport(
+        [],
+        SandboxSteps(allocation, "1", "cn1"),
+        StepReady(image="i", devices=(), step="1", node="cn1"),
+        [Watcher()],
+    )
+    lost = GuestUnreachableError("guest ended")
+    explained = await transport.explain(lost)
+    if sentry_oom:
+        assert isinstance(explained, MemoryExhaustedError)
+    else:
+        assert explained is lost
 
 
 async def test_the_job_orbit_runs_in_gives_its_worker_the_grant_and_the_cgroup(

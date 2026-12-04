@@ -13,10 +13,12 @@ from pathlib import Path
 import pytest
 
 from orbit.core.config import load_run_config
+from orbit.core.lock import TaskSource
 from orbit.core.verdict import Status
 from orbit.run.episode import run_episode
 from orbit.run.harnesses.builtin import OracleHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
+from orbit.run.provenance import ProvenanceInputs, agent_provenance, gateway_provenance
 from orbit.run.providers import ProviderRegistry
 from orbit.run.tasksets.manifest import load_tasks
 from tests.support import provider_in_job, write_task
@@ -113,6 +115,12 @@ PYTHON
             registry,
             run_dir=tmp_path / "runs",
             destroy_failed_sandboxes=True,
+            provenance=ProvenanceInputs(
+                source=TaskSource(kind="local", path=str(task_dir)),
+                agent=agent_provenance(OracleHarness(), "none"),
+                gateway=gateway_provenance(config),
+                config_hash=config.config_hash,
+            ),
         )
     finally:
         await provider.close()
@@ -123,3 +131,8 @@ PYTHON
         "verifier",
     }
     assert all(item.outcome == "destroyed" for item in result.record.sandboxes)
+    limited = provider.config.sandbox_cgroups != "job"
+    assert result.lock and result.lock.resources and result.lock.verification
+    assert result.lock.resources.effective.memory_limited == limited
+    assert result.lock.verification.resources
+    assert result.lock.verification.resources.effective.memory_limited == limited

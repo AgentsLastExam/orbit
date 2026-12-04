@@ -337,9 +337,12 @@ controller, so every job there is refused.
 **Decision.** The site's configuration may choose `sandbox_cgroups = "job"`: each Sandbox runs
 in the job's own cgroup, pinned to CPUs and GPUs of its own, and gVisor keeps below the job's
 memory limit (`--enclosing-cgroup`). Sandboxes the job runs at once share that limit, so one
-may take another's memory, which is why it is a choice, not a fallback; and a Sandbox counts
-every OOM kill of the job while it ran. A job that sees more CPUs than it holds, or whose
-cgroup limits no memory, is refused: nothing would hold its Sandboxes.
+may take another's memory. Each records `memory_limited = false` and only its own Sentry's
+OOM evidence can explain a guest loss. The job must see exactly its allocated CPUs and its
+effective memory limit must match its grant. A cap on the worker's entry cgroup needs no
+naming convention. A cap inherited from an ancestor must fall inside a cgroup identifiable
+by its scheduler job ID, including the array index when present. Where the node has swap,
+runsc requires `memory.swap.max = 0` on the group it monitors.
 
 ## Compute nodes without Podman
 

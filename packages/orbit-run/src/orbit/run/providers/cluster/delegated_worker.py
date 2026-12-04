@@ -10,6 +10,7 @@ import ctypes
 import fcntl
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -221,11 +222,6 @@ class SharedAllocation(Allocation):
     CPUs and GPUs of its own but runs in the job's cgroup, ``group``, whose memory limit alone
     holds them all."""
 
-    def __init__(self, group: Path, gpu_ids: list[str]) -> None:
-        super().__init__(group, gpu_ids)
-        #: The job's OOM kills as each running Sandbox started.
-        self.oom_kills: dict[str, int] = {}
-
     def open(self) -> None:
         if not self.pinned:
             raise RuntimeError(
@@ -238,35 +234,64 @@ class SharedAllocation(Allocation):
 
     def launch(self, index: str, request: dict, script: str, log):
         cpus, gpus = self.free(request)
-        self.oom_kills[index] = self.counted()
         return self.step(index, script, log, self.group, cpus, gpus)
 
     def end(self, index: str, counters: Path) -> None:
-        """The OOM kills the job counted while the Sandbox ran: any of its Sandboxes'."""
+        """Job-wide OOM counters cannot identify which Sandbox lost a process."""
         self.steps.pop(index)
-        started = self.oom_kills.pop(index)
-        if counters.parent.is_dir():
-            counters.write_text(f"oom_kill {self.counted() - started}\n")
-
-    def counted(self) -> int:
-        events = (self.group / "memory.events").read_text().split()
-        return int(events[events.index("oom_kill") + 1])
 
 
-def limiting_cgroup() -> Path:
-    """The nearest cgroup, this process's or one above it, that limits its memory, as a PBS or
-    LSF job's does."""
-    relative = next(
-        line[3:]
-        for line in Path("/proc/self/cgroup").read_text().splitlines()
-        if line.startswith("0::")
-    )
-    own = Path("/sys/fs/cgroup") / relative.lstrip("/")
+def process_cgroup(pid: int | str = "self") -> Path:
+    for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+        if line.startswith("0::"):
+            return Path("/sys/fs/cgroup") / line[3:].lstrip("/")
+    raise RuntimeError(f"process {pid} is outside a cgroup v2 hierarchy")
+
+
+def host_has_swap() -> bool:
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("SwapTotal:"):
+            return int(line.split()[1]) > 0
+    raise RuntimeError("/proc/meminfo does not report SwapTotal")
+
+
+def names_job(name: str, manager: str, job: str) -> bool:
+    """Recognize a scheduler job boundary above its individual task cgroups."""
+    if name == job and not job.isdecimal():
+        return True
+    if manager == "pbs":
+        # A PBS cgroup hook may put the systemd-escaped job ID in a slice name.
+        name = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m[1], 16)), name)
+        return name == f"pbspro-{job}.slice"
+    # LSF appends the PID and timestamp to the job ID on some sites.
+    return re.fullmatch(rf"job\.{re.escape(job)}(?:\.[0-9]+\.[0-9]+)?", name) is not None
+
+
+def job_memory_cgroup(own: Path, memory_mb: int, manager: str, job: str) -> Path:
+    """Use the effective hard limit if it belongs to the job. A directly capped entry cgroup
+    may have any name. For a cap above it, establish a job boundary before accepting it."""
+    limits: dict[Path, int] = {}
     for each in (own, *own.parents):
         limit = each / "memory.max"
-        if limit.is_file() and limit.read_text().strip() != "max":
-            return each
-    raise RuntimeError(f'sandbox_cgroups = "job" needs a job whose cgroup limits memory: {own}')
+        if limit.is_file() and (value := limit.read_text().strip()) != "max":
+            limits[each] = int(value)
+    if not limits:
+        raise RuntimeError(f'{own}: sandbox_cgroups = "job" needs a cgroup memory limit')
+    group, cap = min(limits.items(), key=lambda item: item[1])
+    if cap != memory_mb << 20:
+        raise RuntimeError(
+            f"{group}: effective memory.max is {cap} bytes for a job granted {memory_mb} MiB"
+        )
+    if group != own and not any(names_job(p.name, manager, job) for p in (group, *group.parents)):
+        raise RuntimeError(
+            f"{own}: cannot identify {group} as part of {manager} job {job}; "
+            "set memory.max on the job's entry cgroup or a parent identifiable by its job ID"
+        )
+    # runsc reads this directory's swap setting when it opens its enclosing memory cgroup.
+    swap = group / "memory.swap.max"
+    if (not swap.is_file() or swap.read_text().strip() != "0") and host_has_swap():
+        raise RuntimeError(f"{group}: a job on a node with swap needs memory.swap.max = 0")
+    return group
 
 
 #: The worker's stand-in for Podman, staged beside it for ``podman_stand_in``.
@@ -281,6 +306,7 @@ class Delegated:
         self.job = os.environ[config["job_variable"]]
         self.gpu_count = config["gpus"]
         self.cpu_count = config.get("cpus")
+        self.memory_mb = config.get("memory_mb")
         self.podman = config.get("podman") or "podman"
         self.stand_in = config.get("podman_stand_in", False)
         self.sandbox_cgroups = config.get("sandbox_cgroups", "delegated")
@@ -307,7 +333,13 @@ class Delegated:
     def open(self, visible: list[dict]) -> None:
         gpus = [gpu["id"] for gpu in allocated(visible, self.gpu_count)]
         if self.sandbox_cgroups == "job":
-            allocation = SharedAllocation(limiting_cgroup(), gpus)
+            job = self.job
+            if self.workload_manager == "lsf" and job.isdecimal():
+                index = os.environ.get("LSB_JOBINDEX", "0")
+                if index != "0":
+                    job = f"{job}[{index}]"
+            group = job_memory_cgroup(process_cgroup(), self.memory_mb, self.workload_manager, job)
+            allocation = SharedAllocation(group, gpus)
         elif self.cgroup:
             allocation = Allocation(Path(self.cgroup), gpus)
         else:
@@ -368,17 +400,7 @@ class Delegated:
         subids(command)
 
     def verify_process(self, pid: int, limit: Path) -> None:
-        if self.sandbox_cgroups == "job":
-            return  # No Sandbox has a cgroup of its own.
-        path = next(
-            (
-                line[3:]
-                for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines()
-                if line.startswith("0::")
-            ),
-            "",
-        )
-        if not path or not (Path("/sys/fs/cgroup") / path.lstrip("/")).is_relative_to(limit):
+        if not process_cgroup(pid).is_relative_to(limit):
             raise RuntimeError(f"Podman process {pid} left the Sandbox resource cgroup {limit}")
 
     def join(self) -> Path:
