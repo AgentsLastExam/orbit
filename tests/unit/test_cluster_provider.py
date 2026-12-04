@@ -19,6 +19,7 @@ import pytest
 from orbit.core.capability import SandboxNeeds
 from orbit.core.config import (
     KubernetesProviderConfig,
+    PBSProviderConfig,
     RunConfig,
     SlurmPartition,
     SlurmProviderConfig,
@@ -900,6 +901,36 @@ async def test_an_image_is_prepared_on_the_cluster_once_per_key(tmp_path, monkey
     assert not reused and prepared == [PREPARED, PREPARED]
     # Images are prepared where no GPU is held.
     assert images.build_partition(config).name == "cpu"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_stand_in", [False, True])
+async def test_pbs_switching_engines_reuses_only_compatible_archives(
+    tmp_path, monkeypatch, first_stand_in
+):
+    async def prepare_archive(config, recipe):
+        archive = job_module.cache(config) / images.archive(recipe.key)
+        image = OTHER if config.podman_stand_in else PREPARED
+        archive.write_text(image)
+        return {"image": image, "size": 1}
+
+    monkeypatch.setattr(images, "_prepare", prepare_archive)
+    recipe = images.Recipe(
+        key=PREPARED, source="external-ref", reference=f"registry.example/image@{PREPARED}"
+    )
+    for mode, reused in (
+        (first_stand_in, False),
+        (not first_stand_in, False),
+        (first_stand_in, True),
+    ):
+        config = PBSProviderConfig(shared_fs_dir=str(tmp_path), podman_stand_in=mode)
+        prepared, hit = await images.prepare(config, recipe)
+        assert hit is reused
+        assert images.recorded(config, prepared)["image"] == (OTHER if mode else PREPARED)
+        assert (
+            job_module.cache(config) / prepared.runtime_ref
+        ).read_text() == prepared.prepared_identity
+    assert (tmp_path / images.archive(recipe.key)).read_text() == PREPARED
 
 
 def test_the_job_takes_a_sandbox_only_while_it_lasts_long_enough():

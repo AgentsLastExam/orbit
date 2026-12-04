@@ -1034,6 +1034,8 @@ sandbox_cgroups = "job"   # every Sandbox in the job's own cgroup
 ```
 
 - `podman_stand_in` runs `cluster/podman_stand_in.py` wherever the worker would run Podman.
+  It keeps its images, snapshots and jobs under `shared_fs_dir/podman-stand-in-v1`, so
+  existing Podman jobs can use the same shared directory with their own archive format.
   A node needs `newuidmap` and `newgidmap` with a subordinate ID range for the account,
   `crun`, `pasta`, `nsenter`, `ip` and `tar`. `node_local_dir` must be on a file system that
   lets a user namespace give files to subordinate IDs, such as the job's local disk; Lustre

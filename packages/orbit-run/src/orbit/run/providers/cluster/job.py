@@ -51,7 +51,9 @@ CLOSE_TIMEOUT_SEC = 900
 
 def cache(config: ClusterProviderConfig) -> Path:
     """Orbit's directory on the cluster's shared file system."""
-    return Path(os.path.expandvars(config.shared_fs_dir)).expanduser()
+    root = Path(os.path.expandvars(config.shared_fs_dir)).expanduser()
+    # Prepared images and saved snapshots both carry archives specific to their engine.
+    return root / "podman-stand-in-v1" if config.podman_stand_in else root
 
 
 def without_credentials() -> dict[str, str]:
