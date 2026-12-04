@@ -6,6 +6,8 @@ skills = []
 mcp_servers = []
 
 [agent.settings]
+auto_compact_threshold = "default"
+max_output_tokens = "default"
 
 [gateway]
 provider = "anthropic"

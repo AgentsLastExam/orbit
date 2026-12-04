@@ -138,6 +138,13 @@ class OpenHandsCliHarness(CliHarness):
             (json.dumps({"mcpServers": servers}, sort_keys=True, indent=2) + "\n").encode(),
             identity=Identity.AGENT,
         )
+        agent = self._agent_settings(session.model)
+        if agent is not None:
+            await sandbox.write_file(
+                str(home / STATE / "agent_settings.json"),
+                (json.dumps(agent, indent=2) + "\n").encode(),
+                identity=Identity.AGENT,
+            )
 
     async def prepare_command(
         self,
@@ -186,6 +193,33 @@ class OpenHandsCliHarness(CliHarness):
 
     def parse_trajectory(self, context: TrajectoryParseContext) -> AtifTrajectory:
         return trajectory.parse_trajectory(context)
+
+    def _agent_settings(self, model: str) -> dict[str, Any] | None:
+        """The CLI's default agent with Orbit's limits, which the CLI loads in place of
+        building it; the environment still sets its model, and the CLI its tools."""
+        settings = self.settings
+        threshold, ceiling = settings.auto_compact_threshold, settings.max_output_tokens
+        if threshold == ceiling == "default":
+            return None
+        provider, _ = self._route(model)
+        llm: dict[str, Any] = {"model": f"{provider}/{model}", "usage_id": "agent"}
+        if isinstance(ceiling, int):
+            llm["max_output_tokens"] = ceiling
+        condenser: dict[str, Any] = {
+            "kind": "LLMSummarizingCondenser",
+            "llm": {**llm, "usage_id": "condenser"},
+            # The CLI's own condenser settings.
+            "max_size": 80,
+            "keep_first": 4,
+        }
+        if isinstance(threshold, int):
+            condenser["max_tokens"] = threshold
+        return {
+            "kind": "Agent",
+            "llm": llm,
+            "system_prompt_kwargs": {"cli_mode": True},
+            "condenser": condenser,
+        }
 
     def _route(self, model: str) -> tuple[str, str]:
         """The LiteLLM route for the Gateway dialect, if the pinned SDK sends it there."""

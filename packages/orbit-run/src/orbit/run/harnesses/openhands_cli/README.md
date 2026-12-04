@@ -7,8 +7,17 @@ supports Windows only through WSL, so this Harness runs on Linux and macOS. The 
 provide Git.
 
 The model comes from `LLM_MODEL`, `LLM_BASE_URL` and `LLM_API_KEY`, which make the CLI
-build its default agent around the episode Gateway; nothing else about that agent is
-configurable without replacing its definition, so the Harness has no settings.
+build its default agent around the episode Gateway.
+
+Settings: `auto_compact_threshold` and `max_output_tokens`, which set the condenser's
+`max_tokens` and the `max_output_tokens` of the agent's model and the condenser's. Either
+one makes Orbit write the CLI's default agent with it to `agent_settings.json`, which the
+CLI then loads instead of building it; it still sets the model and the tools.
+
+- The condenser also condenses past 80 events, and unset it has no token threshold. The
+  model's input window, `max_input_tokens`, is unused by the pinned SDK, so there is no
+  `context_window`. Unset, the SDK asks for no output ceiling over OpenAI's APIs and
+  LiteLLM for 4,096 tokens over Anthropic Messages for a model it does not know.
 
 - The SDK chooses the wire API from the model name: one containing `gpt-5` or
   `codex-mini-latest` goes over OpenAI Responses, any other OpenAI-routed model over Chat
