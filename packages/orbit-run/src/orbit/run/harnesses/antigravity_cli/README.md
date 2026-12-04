@@ -13,9 +13,16 @@ parameters agy sends, such as its thinking configuration and output limit; agy's
 and tools are the same for every model. Where the name is not the run's model, the RunLock
 records it as `agent.native_model`.
 
-Setting: `effort` (default `high`) is agy's `--effort`; `default` omits it. agy refuses an
+Settings: `effort` (default `high`) is agy's `--effort`; `default` omits it. agy refuses an
 effort the model's entry lacks, such as `medium` for `gemini-3.1-pro`, and the run fails
-with agy's message, as it does with the API's own error.
+with agy's message, as it does with the API's own error. `auto_compact_threshold` and
+`max_output_tokens` set `AGY_CLI_AUTO_COMPACT_OVERRIDE` and
+`AGY_CLI_MODEL_MAX_OUTPUT_TOKENS`.
+
+- agy compacts past 512,000 tokens unless the model's window is smaller. It applies an
+  output ceiling only to a model outside its catalog, which otherwise asks for 65,536, so
+  Orbit refuses `max_output_tokens` for a catalog model. agy takes a window only from a
+  custom-model entry, which Orbit does not write, so there is no `context_window`.
 
 - `search_web` has Google Search run on Google's side, and no agy setting removes it.
   Unless the Task's network is `open`, a `PreToolUse` hook denies every call to it,

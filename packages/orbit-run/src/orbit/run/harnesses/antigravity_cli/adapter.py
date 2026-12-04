@@ -7,6 +7,7 @@ import shlex
 from pathlib import PurePosixPath
 from typing import Any
 
+from orbit.core.errors import ConfigError
 from orbit.core.harness import EffectiveAgentResources, HarnessSession, TrajectoryParseContext
 from orbit.core.sandbox import Identity, Sandbox
 from orbit.core.taskspec import OperatingSystem, StdioMcpServer
@@ -182,6 +183,11 @@ class AntigravityCliHarness(CliHarness):
         *,
         native_session_id: str | None,
     ) -> CliCommand:
+        if isinstance(self.settings.max_output_tokens, int) and session.model in CATALOG:
+            raise ConfigError(
+                f"agy keeps its catalog's output ceiling for {session.model!r}; "
+                "max_output_tokens applies only to a model outside its catalog"
+            )
         home = agent_path(session.home)
         request_path = str(home / REQUEST_PATH)
         argv = [
@@ -212,6 +218,12 @@ class AntigravityCliHarness(CliHarness):
             "GOOGLE_GEMINI_BASE_URL": session.gateway_url,
             "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
         }
+        for variable, value in (
+            ("AGY_CLI_AUTO_COMPACT_OVERRIDE", self.settings.auto_compact_threshold),
+            ("AGY_CLI_MODEL_MAX_OUTPUT_TOKENS", self.settings.max_output_tokens),
+        ):
+            if isinstance(value, int):
+                env[variable] = str(value)
         return CliCommand(script, env, native_session_id)
 
     def read_result(self, stdout: str) -> NativeResult:
