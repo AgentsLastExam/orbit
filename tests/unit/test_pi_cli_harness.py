@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path, PurePosixPath
 
 import pytest
+from pydantic import ValidationError
 from tests.unit.test_cli_harnesses import FakeSandbox, resources, session
 
 from orbit.core.config import load_run_config
@@ -15,6 +16,7 @@ from orbit.core.taskspec import StreamableHttpMcpServer
 from orbit.run.cli.tasks import PRESET_DIR, _harness
 from orbit.run.harnesses.base import INVOCATIONS_PATH, STDOUT_PATH
 from orbit.run.harnesses.pi_cli import PiCliHarness
+from orbit.run.harnesses.pi_cli.settings import PiCliSettings
 from orbit.run.recording import BlobStore
 
 pytestmark = pytest.mark.unit
@@ -103,11 +105,24 @@ async def test_the_gateway_is_the_only_provider_and_holds_a_token_reference(
     assert all(b'"token"' not in data for data in sandbox.files.values())
 
 
+async def test_the_compaction_threshold_becomes_pi_s_reserve_below_the_window() -> None:
+    sandbox = FakeSandbox()
+    harness = PiCliHarness(settings={"context_window": 524288, "auto_compact_threshold": 426216})
+    await harness.install_resources(sandbox, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+
+    settings = json.loads(sandbox.files[f"{AGENT_DIR}/settings.json"])
+    assert settings["compaction"] == {"reserveTokens": 98072}
+    for missing_window in ({}, {"context_window": 426215}):
+        with pytest.raises(ValidationError, match="auto_compact_threshold"):
+            PiCliSettings(auto_compact_threshold=426216, **missing_window)
+
+
 async def test_defaults_leave_model_limits_thinking_and_input_to_pi() -> None:
     sandbox = FakeSandbox()
     await PiCliHarness().install_resources(sandbox, session(), EffectiveAgentResources())  # type: ignore[arg-type]
     (model,) = json.loads(sandbox.files[f"{AGENT_DIR}/models.json"])["providers"]["orbit"]["models"]
     assert model == {"id": "test-model"}
+    assert "compaction" not in json.loads(sandbox.files[f"{AGENT_DIR}/settings.json"])
     off = FakeSandbox()
     await PiCliHarness(settings={"thinking": "off"}).install_resources(
         off,  # type: ignore[arg-type]

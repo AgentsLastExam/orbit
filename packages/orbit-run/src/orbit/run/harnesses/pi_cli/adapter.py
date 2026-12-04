@@ -132,16 +132,19 @@ class PiCliHarness(CliHarness):
                 }
             },
         )
-        await _write_json(
-            sandbox,
-            agent_dir / "settings.json",
-            {
-                "defaultProvider": _PROVIDER,
-                "defaultModel": session.model,
-                "quietStartup": True,
-                "enableInstallTelemetry": False,
-            },
-        )
+        config: dict[str, Any] = {
+            "defaultProvider": _PROVIDER,
+            "defaultModel": session.model,
+            "quietStartup": True,
+            "enableInstallTelemetry": False,
+        }
+        if isinstance(self.settings.context_window, int) and isinstance(
+            self.settings.auto_compact_threshold, int
+        ):
+            # Pi compacts once the context passes the window less this reserve.
+            reserve = self.settings.context_window - self.settings.auto_compact_threshold
+            config["compaction"] = {"reserveTokens": reserve}
+        await _write_json(sandbox, agent_dir / "settings.json", config)
 
     async def prepare_command(
         self,
