@@ -168,6 +168,13 @@ class ForgecodeHarness(CliHarness):
         ]
         if self.settings.reasoning_effort != "default":
             lines += ["", "[reasoning]", f"effort = {_toml(self.settings.reasoning_effort)}"]
+        if isinstance(self.settings.auto_compact_threshold, int):
+            lines += [
+                "",
+                "[compact]",
+                f"token_threshold = {self.settings.auto_compact_threshold}",
+                "token_threshold_percentage = 1.0",
+            ]
         lines += [
             "",
             "[[providers]]",
@@ -183,6 +190,8 @@ class ForgecodeHarness(CliHarness):
             "tools_supported = true",
             "supports_parallel_tool_calls = true",
         ]
+        if isinstance(self.settings.context_window, int):
+            lines.append(f"context_length = {self.settings.context_window}")
         if self.settings.input_modalities != "default":
             rendered = ", ".join(_toml(value) for value in self.settings.input_modalities)
             lines.append(f"input_modalities = [{rendered}]")

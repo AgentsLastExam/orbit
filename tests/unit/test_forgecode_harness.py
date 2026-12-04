@@ -63,6 +63,9 @@ def test_preset_pins_release_binaries_for_both_systems() -> None:
         {"reasoning": "high"},
         {"reasoning_effort": "ultra"},
         {"max_output_tokens": 0},
+        {"max_output_tokens": 131072},
+        {"context_window": 0},
+        {"auto_compact_threshold": "off"},
         {"max_requests_per_turn": -1},
         {"max_requests_per_turn": "unlimited"},
         {"input_modalities": ["text", "pdf"]},
@@ -148,9 +151,21 @@ async def test_defaults_leave_reasoning_limits_and_input_to_forge() -> None:
     sandbox = FakeSandbox()
     await ForgecodeHarness().install_resources(sandbox, session(), EffectiveAgentResources())  # type: ignore[arg-type]
     config = tomllib.loads(sandbox.files[f"{STATE}/.forge.toml"].decode())
-    assert {"reasoning", "max_tokens", "max_requests_per_turn"}.isdisjoint(config)
+    assert {"reasoning", "max_tokens", "max_requests_per_turn", "compact"}.isdisjoint(config)
     model = config["providers"][0]["models"][0]
-    assert {"supports_reasoning", "input_modalities"}.isdisjoint(model)
+    assert {"supports_reasoning", "input_modalities", "context_length"}.isdisjoint(model)
+
+
+async def test_the_window_and_compaction_threshold_are_forge_s_own_settings() -> None:
+    sandbox = FakeSandbox()
+    harness = ForgecodeHarness(
+        settings={"context_window": 400000, "auto_compact_threshold": 300000}
+    )
+    await harness.install_resources(sandbox, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+
+    config = tomllib.loads(sandbox.files[f"{STATE}/.forge.toml"].decode())
+    assert config["compact"] == {"token_threshold": 300000, "token_threshold_percentage": 1.0}
+    assert config["providers"][0]["models"][0]["context_length"] == 400000
 
 
 async def test_skills_and_mcp_servers_are_native_config(tmp_path: Path) -> None:

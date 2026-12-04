@@ -7,6 +7,8 @@ mcp_servers = []
 
 [agent.settings]
 reasoning_effort = "default"
+context_window = "default"
+auto_compact_threshold = "default"
 max_output_tokens = "default"
 max_requests_per_turn = "default"
 input_modalities = ["text", "image"]
