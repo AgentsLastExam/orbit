@@ -734,6 +734,20 @@ async def test_openclaw_declares_explicit_reasoning_support(tmp_path: Path) -> N
     assert rendered["models"]["providers"]["openai"]["models"][0]["reasoning"] is True
 
 
+async def test_openclaw_declares_the_models_window_and_output_ceiling() -> None:
+    config = "/home/agent/.openclaw-orbit/openclaw.json"
+    unset, declared = FakeSandbox(), FakeSandbox()
+    await OpenClawCliHarness().install_resources(unset, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+    await OpenClawCliHarness(
+        settings={"context_window": 400000, "max_output_tokens": 64000}
+    ).install_resources(declared, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+
+    (model,) = json.loads(declared.files[config])["models"]["providers"]["openai"]["models"]
+    assert (model["contextWindow"], model["maxTokens"]) == (400000, 64000)
+    (model,) = json.loads(unset.files[config])["models"]["providers"]["openai"]["models"]
+    assert not {"contextWindow", "maxTokens"} & model.keys()
+
+
 async def test_openclaw_leaves_the_models_input_to_openclaw_unless_set() -> None:
     unset, declared = FakeSandbox(), FakeSandbox()
     await OpenClawCliHarness().install_resources(unset, session(), EffectiveAgentResources())  # type: ignore[arg-type]

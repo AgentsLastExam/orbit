@@ -67,6 +67,10 @@ class OpenClawCliHarness(CliHarness):
             provider_model["input"] = list(self.settings.input)
         if self.settings.thinking != "default":
             provider_model["reasoning"] = self.settings.thinking != "off"
+        if isinstance(self.settings.context_window, int):
+            provider_model["contextWindow"] = self.settings.context_window
+        if isinstance(self.settings.max_output_tokens, int):
+            provider_model["maxTokens"] = self.settings.max_output_tokens
         tools: dict[str, Any] = {
             "profile": self.settings.tool_profile,
             "deny": list(self.settings.tools_deny),

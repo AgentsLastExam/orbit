@@ -23,6 +23,10 @@ class OpenClawCliSettings(BaseModel):
     tools_allow: tuple[str, ...] = ()
     tools_deny: tuple[str, ...] = ()
     model_params: dict[str, Any] = Field(default_factory=dict)
+    #: The model's ``contextWindow``.
+    context_window: PositiveInt | Literal["default"] = "default"
+    #: The model's ``maxTokens``, above which ``model_params`` cannot raise a request.
+    max_output_tokens: PositiveInt | Literal["default"] = "default"
     #: The model's ``input``. OpenClaw's schema also takes ``video`` and ``audio``, but it
     #: sends a model only text and images.
     input: tuple[Literal["text", "image"], ...] | Literal["default"] = "default"
