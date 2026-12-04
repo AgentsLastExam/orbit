@@ -687,8 +687,9 @@ cluster's node runs for one ([Clusters](#clusters)), by the worker's own operati
   Orbit's own `containers.conf`, `storage.conf`, `registries.conf`, `policy.json` and
   runtime directory, in the store, and none of the machine's or the account's, so a site's
   configuration does not reach it; its locks are files in the store, not the shared-memory
-  segment every Podman of the account shares ([AGENTS.md](podman/AGENTS.md)). runsc is
-  copied from `orbit-gvisor` as a cluster's node copies it.
+  segment every Podman of the account shares, and Podman is given its runtime directory by
+  a short link in `/tmp` ([AGENTS.md](podman/AGENTS.md)). runsc is copied from
+  `orbit-gvisor` as a cluster's node copies it.
 - **The store**, `[sandbox.podman].store_dir`, `podman` in Orbit's cache by default, holds
   the images prepared for it, each Sandbox's disk and every snapshot. It must be on the
   machine's own disk: one on a network filesystem or without a block map, as tmpfs, is

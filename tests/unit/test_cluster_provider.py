@@ -756,6 +756,45 @@ def test_a_job_removes_only_the_stores_of_jobs_that_ended(tmp_path, monkeypatch)
     assert worker.stale_stores(tmp_path) == [tmp_path / f"{worker.STORE_PREFIX}ended"]
 
 
+def test_a_stores_runtime_state_stays_in_it_by_a_short_name_made_again_when_gone(
+    tmp_path, monkeypatch
+):
+    store = tmp_path / "store"
+    (store / "run").mkdir(parents=True)
+    (store / "run" / "storage.lock").touch()
+    # Podman's database records the runroot it was given and compares it through links: a
+    # store an earlier Orbit made, whose database names its run, keeps it.
+    link = Path(worker.runroot(str(store)))
+    assert link.resolve() == store / "run" and (link / "storage.lock").exists()
+    link.unlink()
+    assert Path(worker.runroot(str(store))).resolve() == store / "run"
+    # What a Podman command made at its name while the link was gone gives way to it.
+    link.unlink()
+    (link / "overlay-layers").mkdir(parents=True)
+    assert Path(worker.runroot(str(store))).resolve() == store / "run"
+    uid = os.getuid()
+    with monkeypatch.context() as other:
+        other.setattr(worker.os, "getuid", lambda: uid + 1)
+        with pytest.raises(RuntimeError, match="belongs to another account"):
+            worker.runroot(str(store))
+        worker.forget_runroot(str(store))
+        assert link.is_symlink()
+    worker.forget_runroot(str(store))
+    assert not os.path.lexists(link)
+
+
+def test_a_store_a_job_removes_takes_its_runtime_states_name_with_it(tmp_path, monkeypatch):
+    ended, ours = (tmp_path / f"{worker.STORE_PREFIX}{name}" for name in ("ended", "ours"))
+    for store in (ended, ours):
+        worker.runroot(str(store))
+    monkeypatch.setattr(worker.subprocess, "run", lambda argv, **_: None)
+    monkeypatch.setattr(worker, "stale_stores", lambda node_local_dir: [ended])
+    worker.hold_namespace(["podman"], tmp_path)
+    assert not os.path.lexists(worker.runroot_link(str(ended)))
+    worker.release(["podman"], str(ours))
+    assert not os.path.lexists(worker.runroot_link(str(ours)))
+
+
 @pytest.mark.parametrize(
     ("proxies", "flags"),
     [
@@ -1463,9 +1502,11 @@ def test_a_snapshots_volumes_are_read_only_overlays_of_its_layers_under_gvisors(
         ("/srv/vol", "volume", f"{disk}/1"),
         ("/var/lib/docker", "engine", f"{disk}/mnt/volumes/2"),
     ]
+    # The snapshot's image by its path from the layers, which the store's path does not
+    # lengthen: where mount uses the kernel's new mount API, lowerdir holds 255 bytes.
     assert [
         "mount", "-t", "overlay", "overlay", "-o",
-        f"ro,userxattr,lowerdir=x.1.0.0:x.0.0.0:{tmp_path}/saved/out", f"{disk}/0",
+        "ro,userxattr,lowerdir=x.1.0.0:x.0.0.0:../../saved/out", f"{disk}/0",
     ] in ran  # fmt: skip
     assert ["mount", "--bind", f"{store}/{worker.LAYERS}/x.1.0.2", f"{disk}/1"] in ran
     copies = [argv[-2:] for argv in ran if argv[:2] == ["sh", "-c"]]
@@ -1506,7 +1547,8 @@ def test_a_save_stacks_each_volumes_new_layer_and_moves_an_engines(monkeypatch, 
         "/var/lib/docker": {"kind": "engine", "layers": [layer[2]], "fill": False},
     }
     assert (store / worker.LAYERS / layer[2] / "f").read_text() == "engine"
-    lowers = f"ro,userxattr,lowerdir={layer[1]}.top:p:q:/image/deep"
+    image = os.path.relpath("/image", (store / worker.LAYERS).resolve())
+    lowers = f"ro,userxattr,lowerdir={layer[1]}.top:p:q:{image}/deep"
     assert ["mount", "-t", "overlay", "overlay", "-o", lowers, f"{disk}/1.seen"] in ran
     assert ["sh", "-c", worker.COPY, "sh", f"{disk}/1.seen", f"{store}/v/{layer[1]}"] in ran
 

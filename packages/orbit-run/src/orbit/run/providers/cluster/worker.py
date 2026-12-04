@@ -40,6 +40,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import fcntl
+import hashlib
 import json
 import os
 import platform
@@ -96,6 +97,8 @@ IMAGES = "images"
 STORE_PREFIX = "orbit-slurm-"
 #: In each store, the ID of the job it belongs to.
 OWNER = "job"
+#: Where each store's runtime state has the short name Podman is given (``runroot``).
+RUNROOT_LINKS = "/tmp"
 #: Below each store: the volume layers its snapshots keep, and each Sandbox node's disk, a
 #: quota passthrough FUSE (ptq) of a directory there, with its views' mount points.
 LAYERS, DISKS = "v", "q"
@@ -225,12 +228,12 @@ def podman(directory: str) -> list[str]:
 
 def store_options(directory: str) -> list[str]:
     """Podman's options that keep its store, its runtime state and its temporary files in
-    ``directory``, whatever its configuration says."""
+    ``directory``, whatever its configuration says; its runtime state by a short name."""
     return [
         "--root",
         directory + "/root",
         "--runroot",
-        directory + "/run",
+        runroot(directory),
         "--tmpdir",
         directory + "/libpod",
         "--volumepath",
@@ -240,6 +243,57 @@ def store_options(directory: str) -> list[str]:
         "--storage-opt",
         "overlay.skip_mount_home=true",
     ]
+
+
+def runroot(directory: str) -> str:
+    """The store ``directory``'s runtime state, its ``run``, by the short name Podman is
+    given: a symbolic link in /tmp named by a hash of the store's path, made again wherever
+    it is gone. Podman 4 refuses a runroot longer than 50 characters, and its database,
+    which records the runroot, compares it through links, so a store an earlier Orbit made,
+    whose database names its ``run``, keeps it."""
+    target = os.path.join(os.path.abspath(directory), "run")
+    link = runroot_link(directory)
+    os.makedirs(target, mode=0o700, exist_ok=True)
+    try:
+        found = os.lstat(link)
+    except FileNotFoundError:
+        found = None
+    if found is not None:
+        # In Podman's namespace the account is root, and its own files are root's.
+        if found.st_uid != os.getuid():
+            raise RuntimeError(
+                f"{link}, the short name of the Podman store {directory}'s runtime state, "
+                "belongs to another account"
+            )
+        if stat.S_ISLNK(found.st_mode) and os.readlink(link) == target:
+            return link
+        if stat.S_ISDIR(found.st_mode):
+            # One a Podman command made while the link was gone, as /tmp's cleaning removes.
+            shutil.rmtree(link, ignore_errors=True)
+    partial = f"{link}.{os.getpid()}"
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(partial)
+    os.symlink(target, partial)
+    os.replace(partial, link)
+    return link
+
+
+def runroot_link(directory: str) -> str:
+    digest = hashlib.sha256(os.path.abspath(directory).encode()).hexdigest()
+    return os.path.join(RUNROOT_LINKS, "orbit-run-" + digest[:16])
+
+
+def forget_runroot(directory: str) -> None:
+    """Remove what is at the name of the store ``directory``'s runtime state, if it is this
+    account's: once the store is gone."""
+    link = runroot_link(directory)
+    with contextlib.suppress(FileNotFoundError):
+        found = os.lstat(link)
+        if found.st_uid == os.getuid():
+            if stat.S_ISDIR(found.st_mode):
+                shutil.rmtree(link, ignore_errors=True)
+            else:
+                os.unlink(link)
 
 
 def container(index: str) -> str:
@@ -282,7 +336,7 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
         for path, stack in (stacks or {}).items():
             layers = list(stack["layers"])  # type: ignore[call-overload]
             if stack["kind"] != "engine":
-                below = [roots[fill] + path] if stack["fill"] else []
+                below = [from_layers(store, roots[fill]) + path] if stack["fill"] else []
                 plan.append(dict(stack, path=path, image=fill, lowers=[*layers, *below]))
             elif path in engines:
                 plan.append(dict(path=path, kind="engine", source=str(store / LAYERS / layers[0])))
@@ -346,7 +400,7 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
                     lower = os.path.join(store / LAYERS, lowers[0])
                     subprocess.run(["mount", "--bind", lower, str(source)], check=True)
                 elif lowers:
-                    # By the layers' names, from their directory: an overlay's options fit a page.
+                    # Each by its path from the layers' directory (``from_layers``).
                     subprocess.run(
                         ["mount", "-t", "overlay", "overlay", "-o",
                          f"ro,userxattr,lowerdir={':'.join(lowers)}", str(source)],
@@ -359,6 +413,13 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
             subprocess.run(
                 [*command, "image", "unmount", each], check=False, stdout=subprocess.DEVNULL
             )
+
+
+def from_layers(store: Path, directory: str) -> str:
+    """``directory`` of the store, as an image's mount, by its path from the store's layers,
+    from where an overlay of them is mounted: where mount uses the kernel's new mount API, an
+    overlay's ``lowerdir`` holds 255 bytes, which the store's own path is not to take."""
+    return os.path.relpath(os.path.realpath(directory), os.path.realpath(store / LAYERS))
 
 
 def hand_over(directory: str, request: dict[str, object]) -> dict[str, dict[str, object]]:
@@ -386,7 +447,8 @@ def hand_over(directory: str, request: dict[str, object]) -> dict[str, dict[str,
             lowers = [f"{layer}.top", *layers]
             command = podman(directory)
             if each["fill"]:
-                lowers.append(output(*command, "image", "mount", each["image"]) + each["path"])
+                root = output(*command, "image", "mount", each["image"])
+                lowers.append(from_layers(store, root) + each["path"])
             subprocess.run(
                 ["mount", "-t", "overlay", "overlay", "-o",
                  f"ro,userxattr,lowerdir={':'.join(lowers)}", str(seen)],
@@ -1259,6 +1321,7 @@ def release(command: list[str], directory: str) -> None:
     )
     # Podman sets up an empty store at its configured path again as it exits.
     subprocess.run(["rm", "-rf", "--one-file-system", "--", directory], check=True)
+    forget_runroot(directory)
 
 
 def terminated(signum: int, frame: object) -> None:
@@ -1315,15 +1378,18 @@ def hold_namespace(command: list[str], node_local_dir: Path) -> None:
             [*command, "unshare", "rm", "-rf", "--one-file-system", "--", str(stale)],
             check=False,
         )
+        forget_runroot(str(stale))
     for empty in empty_stores(node_local_dir):
         with contextlib.suppress(OSError):
             empty.rmdir()
+            forget_runroot(str(empty))
 
 
 def clean(command: list[str], directory: str) -> None:
     if delegated is not None and not (Path(directory) / "root").exists():
         # Preflight may have rejected the node before Podman created a store.
         shutil.rmtree(directory)
+        forget_runroot(directory)
         return
     try:
         subprocess.run([*command, "rm", "-a", "-f", "-v", "-t", "1"], check=True)

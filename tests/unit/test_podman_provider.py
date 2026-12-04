@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import stat
 import subprocess
 import sys
 import tomllib
@@ -141,6 +142,27 @@ def test_every_podman_command_gets_orbits_configuration_and_none_of_the_machines
     plain = podman_store.Store(tmp_path / "plain", Path("/usr/bin/podman"))
     plain.configure()
     assert "helper_binaries_dir" not in (plain.config / "containers.conf").read_text()
+
+
+def test_podman_is_given_a_runroot_within_its_limit_however_long_the_stores_path(
+    monkeypatch, tmp_path
+):
+    """Podman 4 refuses a runroot longer than 50 characters: it is given the store's own
+    ``run`` by a short link, whatever the store's path."""
+    long = "/" + "a-worker-folder-of-a-long-name/" * 8 + "podman"
+    with monkeypatch.context() as machine:
+        machine.setattr(worker, "RUNROOT_LINKS", "/tmp")
+        assert len(worker.runroot_link(long)) <= 50
+    store = podman_store.Store(
+        tmp_path / ("a-worker-folder-of-a-long-name-" * 4) / "podman", Path("/usr/bin/podman")
+    )
+    store.configure()
+    link = worker.runroot_link(str(store.path))
+    assert f'runroot = "{link}"' in (store.config / "storage.conf").read_text()
+    options = store.options()
+    assert options[options.index("--runroot") + 1] == link
+    assert Path(link).resolve() == store.path / "run"
+    assert stat.S_IMODE((store.path / "run").stat().st_mode) == 0o700
 
 
 def test_the_podman_used_is_the_configured_then_the_one_on_path_then_orbits(monkeypatch, tmp_path):
