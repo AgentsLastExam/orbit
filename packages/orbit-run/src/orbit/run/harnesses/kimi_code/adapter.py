@@ -45,6 +45,8 @@ _OVERRIDES = (
     "KIMI_MODEL_PROVIDER_TYPE",
     "KIMI_MODEL_THINKING_EFFORT",
     "KIMI_LOOP_MAX_STEPS_PER_TURN",
+    "KIMI_MODEL_MAX_COMPLETION_TOKENS",
+    "KIMI_MODEL_MAX_TOKENS",
 )
 
 
@@ -97,8 +99,10 @@ class KimiCodeHarness(CliHarness):
             f"[models.{model}]",
             'provider = "orbit"',
             f"model = {model}",
-            f"max_context_size = {self.settings.max_context_size}",
+            f"max_context_size = {self.settings.context_window}",
         ]
+        if isinstance(self.settings.max_output_tokens, int):
+            lines.append(f"max_output_size = {self.settings.max_output_tokens}")
         if self.settings.capabilities:
             rendered = ", ".join(_toml(value) for value in self.settings.capabilities)
             lines.append(f"capabilities = [{rendered}]")
@@ -113,6 +117,7 @@ class KimiCodeHarness(CliHarness):
                     f"effort = {_toml(self.settings.thinking_effort)}",
                 ]
             )
+        loop_control: list[str] = []
         if self.settings.max_steps_per_turn != "default":
             # Kimi reads 0 as no step ceiling.
             steps = (
@@ -120,7 +125,16 @@ class KimiCodeHarness(CliHarness):
                 if self.settings.max_steps_per_turn == "unlimited"
                 else self.settings.max_steps_per_turn
             )
-            lines.extend(["", "[loop_control]", f"max_steps_per_turn = {steps}"])
+            loop_control.append(f"max_steps_per_turn = {steps}")
+        if isinstance(self.settings.auto_compact_threshold, int):
+            # Kimi compacts at the trigger ratio of the window or once only the reserve is
+            # left, whichever comes first.
+            reserve = self.settings.context_window - self.settings.auto_compact_threshold
+            loop_control.extend(
+                [f"reserved_context_size = {reserve}", "compaction_trigger_ratio = 0.99"]
+            )
+        if loop_control:
+            lines.extend(["", "[loop_control]", *loop_control])
         await sandbox.write_file(
             kimi_home / "config.toml",
             ("\n".join(lines) + "\n").encode(),
