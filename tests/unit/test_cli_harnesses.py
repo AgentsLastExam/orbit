@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import ClassVar
@@ -679,6 +680,20 @@ async def test_provider_web_tools_follow_the_task_network(
     )
     assert ("--disable-web-tools" in muse.script) is not open_network
     assert (muse.env.get("MUSE_WEB_SEARCH_MODE") == "hosted") is open_network
+
+
+async def test_codex_writes_its_context_window_and_compaction_threshold() -> None:
+    config = "/home/agent/.codex-orbit/config.toml"
+    unset, declared = FakeSandbox(), FakeSandbox()
+    await CodexCliHarness().install_resources(unset, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+    await CodexCliHarness(
+        settings={"context_window": 200000, "auto_compact_threshold": 150000}
+    ).install_resources(declared, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+
+    rendered = tomllib.loads(declared.files[config].decode())
+    assert rendered["model_context_window"] == 200000
+    assert rendered["model_auto_compact_token_limit"] == 150000
+    assert "model_context_window" not in tomllib.loads(unset.files[config].decode())
 
 
 async def test_openclaw_declares_explicit_reasoning_support(tmp_path: Path) -> None:
