@@ -8,7 +8,7 @@ Policy Harnesses run an agent-owned rollout against Orbit's stepwise Sandbox env
 | Harness | Pinned program | Preset's model provider | Gateway dialects, preset's first | Subscription |
 |---|---|---|---|---|
 | `claude-code` | `@anthropic-ai/claude-code@2.1.326` | `anthropic` | `anthropic` | yes |
-| `codex-cli` | `@openai/codex@0.146.0` | `openai` | `openai-responses` | yes |
+| `codex-cli` | `@openai/codex@0.173.0` | `openai` | `openai-responses` | yes |
 | `grok-build` | `@xai-official/grok@0.2.112` | `xai` | `openai-responses`, `anthropic`, `openai-chat-completions` | yes |
 | `openclaw-cli` | `openclaw@2026.11.11`, Node.js 24.22.3 | `openai` | `openai-responses` | no |
 | `kimi-code` | `@moonshot-ai/kimi-code@2.3.2`, Node.js 24.15.0 | `moonshot` | `openai-chat-completions`, `anthropic`, `openai-responses` | no |

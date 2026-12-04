@@ -3,14 +3,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
 import re
 import shlex
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import ClassVar
 
@@ -42,7 +41,7 @@ from orbit.core.taskspec import (
 from orbit.core.trajectory import AtifMetrics, AtifTrajectory
 from orbit.run import guestd
 from orbit.run.cli.tasks import PRESET_DIR, _harness
-from orbit.run.harnesses._agent import agent_python, reported_version
+from orbit.run.harnesses._agent import reported_version
 from orbit.run.harnesses._install import ReleaseAsset, ReleaseAssets, release_identity
 from orbit.run.harnesses.antigravity_cli import AntigravityCliHarness
 from orbit.run.harnesses.base import (
@@ -55,7 +54,6 @@ from orbit.run.harnesses.base import (
 from orbit.run.harnesses.builtin import NopHarness, OracleHarness, ScriptedPolicyHarness
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.harnesses.codex_cli import CodexCliHarness
-from orbit.run.harnesses.codex_cli import _prune_trace as prune_trace
 from orbit.run.harnesses.computer_use import ComputerUseHarness
 from orbit.run.harnesses.droid import DroidHarness
 from orbit.run.harnesses.dsh import DshHarness
@@ -1421,6 +1419,41 @@ def test_codex_steps_keep_rollout_times_and_each_model_call_its_usage(tmp_path: 
     assert all(step.extra is None for step in trajectory.steps)
 
 
+def codex_payload(number: int) -> dict[str, object]:
+    """A rollout trace's reference to payload ``number``, which shard 1 holds."""
+    return {"raw_payload_id": f"raw_payload:{number}", "kind": {"type": "tool_result"}, "shard": 1}
+
+
+def write_codex_payloads(bundle: Path, payloads: dict[int, object]) -> None:
+    """Add each payload's JSON to shard 1 of ``bundle``, or replace it, as Codex keeps them:
+    one Zstandard stream of records, each a u16 ID length and u64 body length, then both."""
+    shard = bundle / "payloads/000001.zst"
+    records: dict[str, bytes] = {}
+    if shard.exists():
+        data = zstandard.ZstdDecompressor().stream_reader(shard.read_bytes()).read()
+        offset = 0
+        while offset < len(data):
+            id_length, body_length = struct.unpack_from("<HQ", data, offset)
+            start = offset + 10 + id_length
+            records[data[offset + 10 : start].decode()] = data[start : start + body_length]
+            offset = start + body_length
+    for number, value in payloads.items():
+        records[f"raw_payload:{number}"] = json.dumps(value).encode()
+    shard.parent.mkdir(parents=True, exist_ok=True)
+    shard.write_bytes(
+        zstandard.ZstdCompressor().compress(
+            b"".join(
+                struct.pack("<HQ", len(name), len(body)) + name.encode() + body
+                for name, body in records.items()
+            )
+        )
+    )
+
+
+#: How a finished recording ends.
+CODEX_TRACE_END = {"payload": {"type": "recording_completed"}}
+
+
 def codex_traced_responses(
     bundle: Path,
     responses: list[tuple[str, list[dict[str, str]], tuple[int, int, int] | None]],
@@ -1432,9 +1465,7 @@ def codex_traced_responses(
     events = []
     for n, (response_id, items, counts) in enumerate(responses, 1):
         usage = dict(zip(names, counts, strict=True)) if counts else None
-        payload = bundle / f"payloads/{n}.json"
-        payload.parent.mkdir(parents=True, exist_ok=True)
-        payload.write_text(json.dumps({"token_usage": usage, "output_items": items}))
+        write_codex_payloads(bundle, {n: {"token_usage": usage, "output_items": items}})
         events.append(
             {
                 "thread_id": thread,
@@ -1442,11 +1473,11 @@ def codex_traced_responses(
                     "type": "inference_completed",
                     "inference_call_id": f"{thread}-inference-{n}",
                     "response_id": response_id,
-                    "response_payload": {"path": f"payloads/{n}.json"},
+                    "response_payload": codex_payload(n),
                 },
             }
         )
-    write_jsonl(bundle / "trace.jsonl", events)
+    write_jsonl(bundle / "trace.jsonl", [*events, CODEX_TRACE_END])
 
 
 def test_codex_model_steps_name_the_traced_response_that_output_them(tmp_path: Path) -> None:
@@ -1637,11 +1668,12 @@ def test_codex_reports_trace_responses_it_cannot_read(tmp_path: Path) -> None:
     codex_traced_responses(
         bundle, [("resp-1", [{"id": "msg-1"}], (100, 0, 5)), ("resp-2", [], (200, 0, 6))]
     )
-    (bundle / "payloads/1.json").write_text(
-        json.dumps({"token_usage": {"input_tokens": "many"}, "output_items": [{"id": "msg-1"}]})
-    )
-    (bundle / "payloads/2.json").write_text(
-        json.dumps({"token_usage": None, "output_items": "msg-2"})
+    write_codex_payloads(
+        bundle,
+        {
+            1: {"token_usage": {"input_tokens": "many"}, "output_items": [{"id": "msg-1"}]},
+            2: {"token_usage": None, "output_items": "msg-2"},
+        },
     )
     trajectory = CodexCliHarness().parse_trajectory(context(tmp_path, "codex"))
 
@@ -2245,8 +2277,8 @@ def codex_code_mode_run(tmp_path: Path) -> TrajectoryParseContext:
     """Model calls ``exec-<n>``, each running a script that made call ``script-<n>``.
 
     The scripts ran a command, called the task MCP and applied a patch. The rollout keeps
-    only the ``exec`` calls; the trace records each script's call, with what it sent, what
-    its MCP server reported and what it got back in its bundle's payload files.
+    only the ``exec`` calls; the trace records each script's call: what it sent, the MCP
+    server it called and what it got back.
     """
     scripts = {
         "exec-1": "await tools.exec_command({cmd: 'cat nonce.txt'});",
@@ -2284,7 +2316,6 @@ def codex_code_mode_run(tmp_path: Path) -> TrajectoryParseContext:
             "tool_namespace": "mcp__task_proof",
             "payload": {"type": "function", "arguments": '{"nonce": "N1"}'},
         },
-        4: {"invocation": {"server": "task-proof"}},
         5: {"type": "code_mode_response", "value": {"content": [{"type": "text", "text": "F1"}]}},
         6: {
             "tool_name": "apply_patch",
@@ -2292,12 +2323,10 @@ def codex_code_mode_run(tmp_path: Path) -> TrajectoryParseContext:
         },
         7: {"type": "code_mode_response", "value": {}},
     }
-    (bundle / "payloads").mkdir(parents=True)
-    for number, payload in payloads.items():
-        (bundle / f"payloads/{number}.json").write_text(json.dumps(payload))
+    write_codex_payloads(bundle, payloads)
 
-    def traced(kind: str, **fields: object) -> dict[str, object]:
-        return {"thread_id": "session", "payload": {"type": kind, **fields}}
+    def traced(event: str, **fields: object) -> dict[str, object]:
+        return {"thread_id": "session", "payload": {"type": event, **fields}}
 
     def cell(number: int) -> dict[str, object]:
         return traced(
@@ -2309,7 +2338,7 @@ def codex_code_mode_run(tmp_path: Path) -> TrajectoryParseContext:
             "tool_call_started",
             tool_call_id=f"script-{number}",
             requester={"type": "code_cell", "runtime_cell_id": str(number)},
-            invocation_payload={"path": f"payloads/{payload}.json"},
+            invocation_payload=codex_payload(payload),
         )
 
     def ended(number: int, payload: int) -> dict[str, object]:
@@ -2317,7 +2346,7 @@ def codex_code_mode_run(tmp_path: Path) -> TrajectoryParseContext:
             "tool_call_ended",
             tool_call_id=f"script-{number}",
             status="completed",
-            result_payload={"path": f"payloads/{payload}.json"},
+            result_payload=codex_payload(payload),
         )
 
     write_jsonl(
@@ -2329,14 +2358,16 @@ def codex_code_mode_run(tmp_path: Path) -> TrajectoryParseContext:
             cell(2),
             started(2, 3),
             traced(
-                "tool_call_runtime_ended",
+                "tool_call_runtime_started",
                 tool_call_id="script-2",
-                runtime_payload={"path": "payloads/4.json"},
+                kind={"type": "mcp", "server": "task-proof", "tool": "derive_fragment"},
+                runtime_payload=codex_payload(4),
             ),
             ended(2, 5),
             cell(3),
             started(3, 6),
             ended(3, 7),
+            CODEX_TRACE_END,
         ],
     )
     return context(tmp_path, "codex")
@@ -2417,11 +2448,15 @@ def test_codex_script_call_after_a_later_model_call_follows_that_call(tmp_path: 
 
 def test_codex_code_mode_failed_script_calls_are_errors(tmp_path: Path) -> None:
     parse = codex_code_mode_run(tmp_path)
-    payloads = tmp_path / CODEX_TRACE / "payloads"
     # The MCP tool reported an error; the patch never ran.
     reply = {"content": [{"type": "text", "text": "unknown nonce"}], "isError": True}
-    (payloads / "5.json").write_text(json.dumps({"type": "code_mode_response", "value": reply}))
-    (payloads / "7.json").write_text(json.dumps({"type": "error", "error": "patch rejected"}))
+    write_codex_payloads(
+        tmp_path / CODEX_TRACE,
+        {
+            5: {"type": "code_mode_response", "value": reply},
+            7: {"type": "error", "error": "patch rejected"},
+        },
+    )
 
     trajectory = CodexCliHarness().parse_trajectory(parse)
     results = {
@@ -2447,17 +2482,15 @@ def test_codex_code_mode_without_its_trace_says_so(tmp_path: Path) -> None:
     assert trajectory.extra["orbit"]["parse_issues"] == [UNTRACED]
 
 
-def test_codex_trace_reads_only_its_own_payload_files(tmp_path: Path) -> None:
+def test_codex_trace_reads_payloads_only_from_its_own_shards(tmp_path: Path) -> None:
     parse = codex_code_mode_run(tmp_path)
-    outside = json.dumps({"type": "code_mode_response", "value": "outside"})
-    (tmp_path / "outside.json").write_text(outside)
     log = tmp_path / CODEX_TRACE / "trace.jsonl"
     events = [json.loads(line) for line in log.read_text().splitlines()]
     for event in events:
         if event["payload"].get("tool_call_id") == "script-1":
-            for ref in event["payload"].values():
-                if isinstance(ref, dict) and "path" in ref:
-                    ref["path"] = "../../../outside.json"
+            for field_name, shard in (("invocation_payload", "../outside"), ("result_payload", 2)):
+                if field_name in event["payload"]:
+                    event["payload"][field_name]["shard"] = shard
     write_jsonl(log, events)
 
     trajectory = CodexCliHarness().parse_trajectory(parse)
@@ -2469,261 +2502,106 @@ def test_codex_trace_reads_only_its_own_payload_files(tmp_path: Path) -> None:
 
     assert (step.tool_calls[0].arguments, step.observation) == ({}, None)
     # Neither the arguments nor the result were read.
-    source = f"{CODEX_TRACE}/../../../outside.json"
-    unavailable = {"reason": "trace_payload_unavailable", "source": source}
-    assert trajectory.extra["orbit"]["parse_issues"] == [unavailable, unavailable]
+    assert trajectory.extra["orbit"]["parse_issues"] == [
+        {
+            "reason": "trace_payload_unavailable",
+            "source": CODEX_TRACE,
+            "payload": f"raw_payload:{number}",
+            "detail": detail,
+        }
+        for number, detail in ((1, "no shard holds it"), (2, "payloads/000002.zst is missing"))
+    ]
 
 
-PRUNE_TRACE = Path(prune_trace.__file__)
-
-
-def prune_codex_trace(root: Path) -> None:
-    """One pass of the trace pruner, run as the Sandbox runs it, which then stops."""
-    stop = root.parent / "prune.stop"
-    stop.touch()
-    subprocess.run([sys.executable, "-I", PRUNE_TRACE, root, stop], check=True)
-
-
-def codex_trace_event(kind: str, **fields: object) -> dict[str, object]:
-    return {"thread_id": "session", "payload": {"type": kind, **fields}}
-
-
-def codex_payload_ref(number: int) -> dict[str, object]:
-    return {
-        "raw_payload_id": f"raw_payload:{number}",
-        "kind": {"type": "inference_request"},
-        "path": f"payloads/{number}.json",
-    }
-
-
-def test_codex_trace_pruning_empties_every_payload_the_parser_never_reads(
-    tmp_path: Path,
-) -> None:
+def test_codex_trace_payloads_put_their_parts_back_together(tmp_path: Path) -> None:
+    """A large body Codex split: its layout's fragments, each part's own body between them,
+    and a part it left out at its size limit, which reads as null."""
     parse = codex_code_mode_run(tmp_path)
     bundle = tmp_path / CODEX_TRACE
-    log = bundle / "trace.jsonl"
-    scripts = [json.loads(line) for line in log.read_text().splitlines()]
-    ref, traced = codex_payload_ref, codex_trace_event
-    # Payloads 1-7 are the script calls'; 8 is the one response the parser reads.
-    usage = {"input_tokens": 1200, "cached_input_tokens": 1024, "output_tokens": 40}
-    output = [{"type": "custom_tool_call", "call_id": "exec-1"}]
-    (bundle / "payloads/8.json").write_text(
-        json.dumps({"token_usage": usage, "output_items": output})
+    image = "data:image/png;base64," + base64.b64encode(b"\x89PNG pixels").decode()
+    # Payload 2, the first script's result, as a layout around a text and an image record,
+    # the image a layout of its own around a shared value.
+    write_codex_payloads(
+        bundle,
+        {
+            2: ['{"type": "code_mode_response", "value": {"output": ', ', "image": ', "}}"],
+            20: "N1\n",
+            21: ["", ""],
+            22: image,
+        },
     )
-    unread = range(9, 19)
-    for number in [*unread, 19]:
-        (bundle / f"payloads/{number}.json").write_text(json.dumps({"input": ["x" * 1000]}))
-    events = [
-        traced("thread_started", thread_id="session", metadata_payload=ref(9)),
-        traced("inference_started", inference_call_id="inference-1", request_payload=ref(10)),
-        traced(
-            "inference_completed",
-            inference_call_id="inference-1",
-            response_id="resp-1",
-            response_payload=ref(8),
-        ),
-        traced(
-            "tool_call_started",
-            tool_call_id="exec-1",
-            model_visible_call_id="exec-1",
-            requester={"type": "model"},
-            invocation_payload=ref(11),
-        ),
-        *scripts,
-        traced(
-            "tool_call_ended", tool_call_id="exec-1", status="completed", result_payload=ref(12)
-        ),
-        traced("code_cell_initial_response", runtime_cell_id="1", response_payload=ref(13)),
-        traced("code_cell_ended", runtime_cell_id="1", response_payload=ref(14)),
-        traced("compaction_request_started", request_payload=ref(15)),
-        traced(
-            "inference_failed", inference_call_id="inference-2", partial_response_payload=ref(16)
-        ),
-        traced("protocol_event_observed", event_payload=ref(17)),
-        traced("other", payloads=[ref(18)]),
-    ]
+    image_ref = {**codex_payload(21), "parts": [codex_payload(22)]}
+    log = bundle / "trace.jsonl"
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    for event in events:
+        if (
+            event["payload"].get("tool_call_id") == "script-1"
+            and "result_payload" in event["payload"]
+        ):
+            event["payload"]["result_payload"]["parts"] = [codex_payload(20), image_ref]
+        elif (
+            event["payload"].get("tool_call_id") == "script-2"
+            and "result_payload" in event["payload"]
+        ):
+            # Left out whole: the step keeps its call without a result.
+            event["payload"]["result_payload"] = {
+                **codex_payload(5),
+                "shard": None,
+                "capture": {"status": "omitted", "original_bytes": 900},
+            }
     write_jsonl(log, events)
-    # An event Codex is still writing: its payload is finished, but nothing names it yet.
-    with log.open("a") as stream:
-        stream.write(json.dumps(traced("inference_started", request_payload=ref(19)))[:-10])
-    kept = {path: path.read_bytes() for path in bundle.rglob("*") if path.is_file()}
-    before = CodexCliHarness().parse_trajectory(parse)
 
-    prune_codex_trace(tmp_path / ".codex-orbit/rollout-traces")
+    trajectory = CodexCliHarness().parse_trajectory(parse)
+    results = {
+        call.tool_call_id: step.observation
+        for step in trajectory.steps
+        if step.llm_call_count == 0
+        for call in step.tool_calls
+    }
 
-    emptied = {bundle / f"payloads/{number}.json" for number in unread}
-    assert {path for path in kept if path.read_bytes() != kept[path]} == emptied
-    assert all(path.stat().st_size == 0 for path in emptied)
-    after = CodexCliHarness().parse_trajectory(parse)
-    assert after == before
-    # The response the parser read named its step and gave it its usage.
-    assert after.steps[1].extra == {"orbit": {"native_event_ids": ["resp-1"]}}
-    assert after.steps[1].metrics.prompt_tokens == 1200
-    # Nothing is amiss but the line Codex was still writing.
-    assert [issue["reason"] for issue in after.extra["orbit"]["parse_issues"]] == ["malformed_json"]
-
-
-def test_codex_trace_pruning_reads_each_event_once_as_codex_appends_it(tmp_path: Path) -> None:
-    root = tmp_path / "rollout-traces"
-    bundle = root / "trace-1-session"
-    (bundle / "payloads").mkdir(parents=True)
-    for number in (1, 2, 3):
-        (bundle / f"payloads/{number}.json").write_text("{}")
-    log = bundle / "trace.jsonl"
-    started, request, ended = (
-        json.dumps(event) + "\n"
-        for event in (
-            codex_trace_event(
-                "tool_call_started",
-                tool_call_id="call",
-                requester={"type": "code_cell"},
-                invocation_payload=codex_payload_ref(1),
-            ),
-            codex_trace_event("inference_started", request_payload=codex_payload_ref(2)),
-            # Read only because its call is a script's, which an earlier pass saw start.
-            codex_trace_event(
-                "tool_call_ended", tool_call_id="call", result_payload=codex_payload_ref(3)
-            ),
-        )
-    )
-    # Codex is still writing the second line.
-    log.write_text(started + request[:40])
-    bundles: dict[str, prune_trace.Bundle] = {}
-
-    assert prune_trace.prune(str(root), bundles) == []
-    assert (bundle / "payloads/2.json").read_text() == "{}"
-    with log.open("a") as stream:
-        stream.write(request[40:] + ended)
-    assert prune_trace.prune(str(root), bundles) == []
-
-    assert [(bundle / f"payloads/{n}.json").read_text() for n in (1, 2, 3)] == ["{}", "", "{}"]
-    assert bundles[str(bundle)].offset == log.stat().st_size
-
-
-def test_codex_trace_pruning_touches_only_its_bundles_payload_files(tmp_path: Path) -> None:
-    bundle = tmp_path / CODEX_TRACE
-    (bundle / "payloads").mkdir(parents=True)
-    outside = tmp_path / "outside.json"
-    outside.write_text("the agent's")
-    (bundle / "payloads/1.json").symlink_to(outside)
-    (bundle / "payloads/2.json").write_text("{}")
-    # Another bundle whose payloads are a link to a directory elsewhere.
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    (elsewhere / "1.json").write_text("the agent's")
-    linked = tmp_path / ".codex-orbit/rollout-traces/trace-2-session"
-    linked.mkdir()
-    (linked / "payloads").symlink_to(elsewhere)
-    for directory in (bundle, linked):
-        write_jsonl(
-            directory / "trace.jsonl",
-            [
-                codex_trace_event("inference_started", request_payload={"path": path})
-                for path in ("payloads/1.json", "../../../outside.json", "payloads/2.json")
-            ],
-        )
-
-    prune_codex_trace(tmp_path / ".codex-orbit/rollout-traces")
-
-    assert outside.read_text() == "the agent's"
-    assert (elsewhere / "1.json").read_text() == "the agent's"
-    assert (bundle / "payloads/1.json").is_symlink()
-    assert (bundle / "payloads/2.json").read_text() == ""
-
-
-class LocalSandbox:
-    """The Host as the agent's Sandbox, for a Harness's own files and its search path."""
-
-    async def exec(self, argv, **kwargs):  # type: ignore[no-untyped-def]
-        assert list(argv) == ["sh", "-c", 'printf %s "$PATH"']
-        return ExecResult(exit_code=0, stdout=os.environ["PATH"])
-
-    async def write_file(self, path, data, **kwargs):  # type: ignore[no-untyped-def]
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        Path(path).write_bytes(data)
-
-
-FAKE_CODEX = """
-import json, os, sys, time
-
-bundle = os.path.join(os.environ["CODEX_ROLLOUT_TRACE_ROOT"], "trace-1-session")
-os.makedirs(os.path.join(bundle, "payloads"), exist_ok=True)
-
-
-def traced(number, kind, field):
-    with open(os.path.join(bundle, "payloads", f"{number}.json"), "w") as stream:
-        stream.write('{"input": "the conversation so far"}')
-    event = {"type": kind, field: {"path": f"payloads/{number}.json"}}
-    with open(os.path.join(bundle, "trace.jsonl"), "a") as stream:
-        stream.write(json.dumps({"payload": event}) + "\\n")
-
-
-traced(1, "inference_started", "request_payload")
-traced(2, "inference_completed", "response_payload")
-request = os.path.join(bundle, "payloads", "1.json")
-deadline = time.monotonic() + 30
-while os.path.getsize(request) and time.monotonic() < deadline:
-    time.sleep(0.05)
-print(json.dumps({"type": "pruned", "while_running": not os.path.getsize(request)}))
-traced(3, "inference_started", "request_payload")
-sys.exit(7)
-"""
-
-
-async def launch_codex(
-    home: Path, program: str, *, before: Callable[[], None] = lambda: None
-) -> subprocess.CompletedProcess[str]:
-    """Run codex-cli's launch script under ``sh`` on the Host, ``program`` as ``codex``."""
-    codex = home / ".local/bin/codex"
-    codex.parent.mkdir(parents=True)
-    codex.write_text(f"#!{sys.executable}\n{program}")
-    codex.chmod(0o755)
-    prompt = home / ".orbit-harness/prompt.md"
-    prompt.parent.mkdir()
-    prompt.write_text("Solve it.")
-    command = await CodexCliHarness().prepare_command(
-        str(prompt),
-        LocalSandbox(),  # type: ignore[arg-type]
-        session(home=str(home)),
-        native_session_id=None,
-    )
-    before()
-    # The framework's Python of a Sandbox is the Host's here.
-    script = command.script.replace(agent_python(OperatingSystem.LINUX), sys.executable)
-    return subprocess.run(
-        ["sh", "-c", script], cwd=home, env=command.env, capture_output=True, text=True, timeout=60
-    )
-
-
-async def test_codex_launch_prunes_its_trace_while_it_runs_and_keeps_its_status(
-    tmp_path: Path,
-) -> None:
-    home = tmp_path / "home"
-
-    done = await launch_codex(home, FAKE_CODEX)
-
-    assert done.returncode == 7, done.stderr
-    assert json.loads(done.stdout) == {"type": "pruned", "while_running": True}
-    payloads = home / ".codex-orbit/rollout-traces/trace-1-session/payloads"
-    # The last request was emptied after Codex exited; the response is kept.
-    assert [(payloads / f"{n}.json").stat().st_size == 0 for n in (1, 2, 3)] == [
-        True,
-        False,
-        True,
+    assert json.loads(results["script-1"].results[0].content) == {
+        "output": "N1\n",
+        "image": image,
+    }
+    assert results["script-2"] is None
+    assert trajectory.extra["orbit"]["parse_issues"] == [
+        {
+            "reason": "trace_payload_incomplete",
+            "source": CODEX_TRACE,
+            "payload": "raw_payload:5",
+            "detail": "raw_payload:5",
+        }
     ]
 
 
-async def test_codex_launch_keeps_its_status_when_the_pruner_cannot_be_stopped(
-    tmp_path: Path,
-) -> None:
-    home = tmp_path / "home"
-    stop = home / ".codex-orbit/orbit-prune-trace.stop"
+def test_codex_trace_reads_what_a_shard_still_being_written_holds(tmp_path: Path) -> None:
+    parse = codex_code_mode_run(tmp_path)
+    shard = tmp_path / CODEX_TRACE / "payloads/000001.zst"
+    # Flushed records but no end of frame: Codex is still writing the shard.
+    writer = zstandard.ZstdCompressor(write_checksum=True)
+    data = zstandard.ZstdDecompressor().stream_reader(shard.read_bytes()).read()
+    chunker = writer.chunker(chunk_size=1 << 16)
+    unfinished = b"".join(chunker.compress(data)) + b"".join(chunker.flush())
+    shard.write_bytes(unfinished)
 
-    # Nothing can write the stop file where a directory is.
-    done = await launch_codex(home, "import sys; sys.exit(7)", before=stop.mkdir)
+    trajectory = CodexCliHarness().parse_trajectory(parse)
 
-    assert done.returncode == 7, done.stderr
-    assert stop.is_dir()
+    assert len(script_steps(trajectory)) == 3
+    assert "parse_issues" not in (trajectory.extra or {}).get("orbit", {})
+
+
+def test_codex_trace_that_stopped_recording_says_so(tmp_path: Path) -> None:
+    parse = codex_code_mode_run(tmp_path)
+    log = tmp_path / CODEX_TRACE / "trace.jsonl"
+    # Codex ended, or reached its size limit, before it closed the recording.
+    log.write_text("".join(log.read_text().splitlines(keepends=True)[:-1]))
+
+    trajectory = CodexCliHarness().parse_trajectory(parse)
+
+    assert len(script_steps(trajectory)) == 3
+    assert trajectory.extra["orbit"]["parse_issues"] == [
+        {"reason": "rollout_trace_unfinished", "source": CODEX_TRACE}
+    ]
 
 
 def test_openclaw_nested_spawns_nest_their_trajectories(tmp_path: Path) -> None:
@@ -3173,9 +3051,6 @@ async def test_instruction_file_carries_full_utf8_prompt(harness) -> None:
         assert f"--prompt-file {prompt}" in command[2]
     elif isinstance(harness, OpenClawCliHarness):
         assert f"--message-file {prompt}" in command[2]
-    elif isinstance(harness, CodexCliHarness):
-        # Followed by the end of the script that prunes its trace.
-        assert re.search(rf"codex exec [^;]* - < {re.escape(prompt)}; ", command[2])
     else:
         assert command[2].split("; }")[0].endswith(f"< {prompt}")
 
