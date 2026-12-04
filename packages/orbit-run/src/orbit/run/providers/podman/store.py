@@ -200,7 +200,7 @@ class Store:
                     "[storage]",
                     'driver = "overlay"',
                     f"graphroot = {json.dumps(str(self.path / 'root'))}",
-                    f"runroot = {json.dumps(str(self.path / 'run'))}",
+                    f"runroot = {json.dumps(worker.runroot(str(self.path)))}",
                 ]
             ),
             "registries.conf": 'unqualified-search-registries = ["docker.io"]',

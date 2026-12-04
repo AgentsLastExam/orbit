@@ -46,6 +46,20 @@ once.
 below it, which the kernel releases when their holder dies, and no other Podman of the
 account shares them.
 
+## Podman's runroot is a short link to the store's
+
+**Problem.** Podman 4 refuses a `--runroot` longer than 50 characters (`the specified
+runroot is longer than 50 characters`; Podman 5 does not check), so on a compute node with
+Podman 4.9.3 no Sandbox of a 48-character store started, its `run` being 52.
+
+**Decision.** Podman is given `/tmp/orbit-run-<hash of the store's path>`, a symbolic link
+to the store's own `run` that every command makes again where it is gone
+(`cluster/worker.py`'s `runroot`), for a machine's store and a job's; a job removes it with
+its store. Podman's database records the runroot and compares it through links, so a store
+an earlier Orbit made keeps its Sandboxes. The state stays on the store's disk: `/tmp` is
+cleaned of old files and emptied at boot, and `$XDG_RUNTIME_DIR` differs between processes
+that share a store.
+
 ## Orbit brings Podman
 
 **Decision.** Where no Podman is configured or on `PATH`, Orbit downloads podman-static's

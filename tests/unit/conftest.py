@@ -21,6 +21,16 @@ def _cpu_lists(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
         yield
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _runroot_links(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """The short names of Podman stores' runtime state, made in the session's own directory
+    rather than the machine's /tmp."""
+    links = tmp_path_factory.mktemp("runroot-links")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("orbit.run.providers.cluster.worker.RUNROOT_LINKS", str(links))
+        yield
+
+
 @pytest.fixture
 def verifiers(monkeypatch: pytest.MonkeyPatch) -> Verifiers:
     """``validation/`` and ``tests/`` scored in every :class:`MemorySandbox`, as

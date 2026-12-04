@@ -756,6 +756,45 @@ def test_a_job_removes_only_the_stores_of_jobs_that_ended(tmp_path, monkeypatch)
     assert worker.stale_stores(tmp_path) == [tmp_path / f"{worker.STORE_PREFIX}ended"]
 
 
+def test_a_stores_runtime_state_stays_in_it_by_a_short_name_made_again_when_gone(
+    tmp_path, monkeypatch
+):
+    store = tmp_path / "store"
+    (store / "run").mkdir(parents=True)
+    (store / "run" / "storage.lock").touch()
+    # Podman's database records the runroot it was given and compares it through links: a
+    # store an earlier Orbit made, whose database names its run, keeps it.
+    link = Path(worker.runroot(str(store)))
+    assert link.resolve() == store / "run" and (link / "storage.lock").exists()
+    link.unlink()
+    assert Path(worker.runroot(str(store))).resolve() == store / "run"
+    # What a Podman command made at its name while the link was gone gives way to it.
+    link.unlink()
+    (link / "overlay-layers").mkdir(parents=True)
+    assert Path(worker.runroot(str(store))).resolve() == store / "run"
+    uid = os.getuid()
+    with monkeypatch.context() as other:
+        other.setattr(worker.os, "getuid", lambda: uid + 1)
+        with pytest.raises(RuntimeError, match="belongs to another account"):
+            worker.runroot(str(store))
+        worker.forget_runroot(str(store))
+        assert link.is_symlink()
+    worker.forget_runroot(str(store))
+    assert not os.path.lexists(link)
+
+
+def test_a_store_a_job_removes_takes_its_runtime_states_name_with_it(tmp_path, monkeypatch):
+    ended, ours = (tmp_path / f"{worker.STORE_PREFIX}{name}" for name in ("ended", "ours"))
+    for store in (ended, ours):
+        worker.runroot(str(store))
+    monkeypatch.setattr(worker.subprocess, "run", lambda argv, **_: None)
+    monkeypatch.setattr(worker, "stale_stores", lambda node_local_dir: [ended])
+    worker.hold_namespace(["podman"], tmp_path)
+    assert not os.path.lexists(worker.runroot_link(str(ended)))
+    worker.release(["podman"], str(ours))
+    assert not os.path.lexists(worker.runroot_link(str(ours)))
+
+
 @pytest.mark.parametrize(
     ("proxies", "flags"),
     [
