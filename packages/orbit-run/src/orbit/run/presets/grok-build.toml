@@ -10,6 +10,9 @@ mcp_servers = []
 max_turns = "unlimited"
 reasoning_effort = "high"
 disabled_tools = []
+context_window = "default"
+auto_compact_threshold = "default"
+max_output_tokens = "default"
 
 [gateway]
 provider = "xai"

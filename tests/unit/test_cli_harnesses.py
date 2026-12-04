@@ -17,6 +17,7 @@ from typing import ClassVar
 
 import pytest
 import zstandard
+from pydantic import ValidationError
 
 from orbit.core.config import load_run_config
 from orbit.core.errors import (
@@ -62,6 +63,7 @@ from orbit.run.harnesses.droid import DroidHarness
 from orbit.run.harnesses.dsh import DshHarness
 from orbit.run.harnesses.forgecode import ForgecodeHarness
 from orbit.run.harnesses.grok_build import GrokBuildHarness
+from orbit.run.harnesses.grok_build.settings import GrokBuildSettings
 from orbit.run.harnesses.hermes import HermesHarness
 from orbit.run.harnesses.kimi_code import KimiCodeHarness
 from orbit.run.harnesses.muse_code import MuseCodeHarness
@@ -694,6 +696,32 @@ async def test_codex_writes_its_context_window_and_compaction_threshold() -> Non
     assert rendered["model_context_window"] == 200000
     assert rendered["model_auto_compact_token_limit"] == 150000
     assert "model_context_window" not in tomllib.loads(unset.files[config].decode())
+
+
+async def test_grok_sets_the_models_window_compaction_and_output_ceiling() -> None:
+    config = "/home/agent/.grok-orbit/config.toml"
+    unset, declared = FakeSandbox(), FakeSandbox()
+    await GrokBuildHarness().install_resources(unset, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+    await GrokBuildHarness(
+        settings={
+            "context_window": 524288,
+            "auto_compact_threshold": 426216,
+            "max_output_tokens": 131072,
+        }
+    ).install_resources(declared, session(), EffectiveAgentResources())  # type: ignore[arg-type]
+
+    model = tomllib.loads(declared.files[config].decode())["model"]["test-model"]
+    assert model["context_window"] == 524288
+    assert model["auto_compact_threshold_percent"] == 81
+    assert model["max_completion_tokens"] == 131072
+    default = tomllib.loads(unset.files[config].decode())["model"]["test-model"]
+    assert not {"context_window", "auto_compact_threshold_percent"} & set(default)
+    for invalid in (
+        {"auto_compact_threshold": 1000},
+        {"context_window": 10, "auto_compact_threshold": 11},
+    ):
+        with pytest.raises(ValidationError):
+            GrokBuildSettings.model_validate(invalid)
 
 
 async def test_openclaw_declares_explicit_reasoning_support(tmp_path: Path) -> None:
