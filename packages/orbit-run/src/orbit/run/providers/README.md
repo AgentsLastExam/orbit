@@ -1025,6 +1025,25 @@ ORBIT_TEST_PBS_CONFIG=run.toml ORBIT_TEST_BATCH_GPUS=1 \
 Use four GPUs to exercise the whole-node queue. For LSF, set `ORBIT_TEST_LSF_CONFIG` to the
 site's Run TOML and select `-m needs_lsf`.
 
+A site whose compute nodes have no Podman, or that delegates no job's cgroup to the account,
+sets either or both in `[sandbox.pbs]` or `[sandbox.lsf]`:
+
+```toml
+podman_stand_in = true    # the worker's stand-in for Podman drives Orbit's runsc
+sandbox_cgroups = "job"   # every Sandbox in the job's own cgroup
+```
+
+- `podman_stand_in` runs `cluster/podman_stand_in.py` wherever the worker would run Podman.
+  A node needs `newuidmap` and `newgidmap` with a subordinate ID range for the account,
+  `crun`, `pasta`, `nsenter`, `ip` and `tar`. `node_local_dir` must be on a file system that
+  lets a user namespace give files to subordinate IDs, such as the job's local disk; Lustre
+  does not. A GPU Sandbox on a node with NUMA node IDs past 3, such as a GB200 node, also
+  needs the node's C compiler for a workaround of a gVisor bug ([GPUs on NUMA nodes past
+  3](cluster/AGENTS.md#gpus-on-numa-nodes-past-3)).
+- `sandbox_cgroups = "job"` pins each Sandbox to CPUs and GPUs of its own, but only the job's
+  limit holds the memory of every Sandbox it runs at once. The job must see only its own CPUs
+  and have a memory limit.
+
 ### Kubernetes
 
 Run Orbit with `providers = ["kubernetes"]` on a host whose `kubectl` reaches the cluster.

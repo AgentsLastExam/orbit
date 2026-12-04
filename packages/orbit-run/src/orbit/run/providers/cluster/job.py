@@ -116,7 +116,8 @@ def stage(
     cache(config).mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.mkdir(mode=0o700)
     (directory / "stop").touch()
-    for module in ("worker.py", *helpers):
+    stand_in = ("podman_stand_in.py",) if config.podman_stand_in else ()
+    for module in ("worker.py", *helpers, *stand_in):
         shutil.copyfile(Path(__file__).with_name(module), directory / module)
     if spec is not None:
         spec = {**spec, "node_local_dir": config.node_local_dir}

@@ -1,0 +1,148 @@
+"""The cluster worker's stand-in for Podman: what it reads of references, Dockerfiles, CDI
+specs and Podman's templates, and the NUMA workaround of a GPU Sandbox."""
+
+from pathlib import Path
+
+import pytest
+
+from orbit.core.taskspec import ContainerFeature
+from orbit.run.providers.cluster import podman_stand_in as stand_in
+from orbit.run.providers.cluster import worker
+from orbit.run.providers.docker import gvisor
+
+pytestmark = pytest.mark.unit
+
+
+def test_references_are_named_as_podman_names_them():
+    normalize = stand_in.Store.normalize
+    assert normalize("python:3.12-slim-bookworm") == "docker.io/library/python:3.12-slim-bookworm"
+    assert normalize("library/ubuntu") == "docker.io/library/ubuntu:latest"
+    assert (
+        normalize("ghcr.io/agentslastexam/orbit-gvisor:0.1.0")
+        == "ghcr.io/agentslastexam/orbit-gvisor:0.1.0"
+    )
+    assert normalize("localhost/orbit-snapshot:3") == "localhost/orbit-snapshot:3"
+    assert normalize("registry:5000/team/image") == "registry:5000/team/image:latest"
+
+
+def test_dockerfile_instructions_and_continuations():
+    dockerfile = (
+        "# a comment\nFROM python:3.12 AS base\n\n"
+        "RUN apt-get update \\\n    && apt-get install -y sudo\n"
+        'RUN --mount=type=bind,from=python,target=/tmp/python ["/bin/sh", "setup.sh"]\n'
+        "COPY --chmod=0755 tool /usr/local/bin/tool\nUSER researcher\n"
+    )
+    assert stand_in.instructions(dockerfile) == [
+        ("FROM", "python:3.12 AS base"),
+        ("RUN", "apt-get update      && apt-get install -y sudo"),
+        ("RUN", '--mount=type=bind,from=python,target=/tmp/python ["/bin/sh", "setup.sh"]'),
+        ("COPY", "--chmod=0755 tool /usr/local/bin/tool"),
+        ("USER", "researcher"),
+    ]
+
+
+def test_from_builds_on_the_image_it_pulls(tmp_path, monkeypatch):
+    store = stand_in.Store(
+        stand_in.Options(root=str(tmp_path / "root"), runroot=str(tmp_path / "run"))
+    )
+    pulled = {"layers": ["l1"], "config": {"User": "researcher"}, "os": "linux"}
+    monkeypatch.setattr(stand_in, "pull", lambda store, ref: store.add_image(dict(pulled), [ref]))
+    build = stand_in.Build(store, tmp_path, {}, proxies=False)
+    build.do_from("python:3.12 AS base")
+    assert build.layers == ["l1"] and build.config == {"User": "researcher"}
+
+
+def test_a_container_never_started_is_stopped_without_its_runtime(tmp_path, monkeypatch):
+    store = stand_in.Store(
+        stand_in.Options(root=str(tmp_path / "root"), runroot=str(tmp_path / "run"))
+    )
+    monkeypatch.setattr(stand_in, "run", lambda *argv, **kwargs: pytest.fail(f"ran {argv}"))
+    stand_in.stop_container(store, {"id": "c", "runtime": "runsc", "runtime_flags": []}, 1)
+
+
+def test_the_templates_the_worker_formats():
+    image = {
+        "Id": "ab" * 32, "RepoDigests": ["docker.io/library/python@sha256:00"], "Os": "linux",
+        "Architecture": "arm64", "Config": {"User": "", "Volumes": None},
+        "Labels": {"orbit.gvisor.build": "316575b30acc"},
+        "RootFS": {"Layers": ["a", "b", "c"]},
+    }  # fmt: skip
+    render = stand_in.render
+    assert render("{{.Id}}", image) == "ab" * 32
+    assert render("{{.Os}}/{{.Architecture}}", image) == "linux/arm64"
+    assert render("{{json .RepoDigests}}", image) == '["docker.io/library/python@sha256:00"]'
+    assert render('{{index .Labels "orbit.gvisor.build"}}', image) == "316575b30acc"
+    assert render("{{len .RootFS.Layers}}", image) == "3"
+    assert render("{{.Config.User}}", image) == ""
+    assert render("{{json .Config.Volumes}}", image) == "null"
+    container = {
+        "State": {"Pid": 42, "ConmonPid": 41},
+        "NetworkSettings": {"SandboxKey": "/run/netns/x"},
+    }
+    assert (
+        render("{{.State.ConmonPid}} {{.NetworkSettings.SandboxKey}}", container)
+        == "41 /run/netns/x"
+    )
+
+
+def test_the_containers_the_worker_creates_are_understood():
+    features = [ContainerFeature.MOUNT, ContainerFeature.NESTED_CONTAINERS]
+    argv = worker.creating(
+        ["podman"], {"runsc": "/opt/runsc", "directory": "/store"}, "sandbox-1", "d1",
+        environment=["--http-proxy=false", "--env-host=false", "--env=A=1"], shm_mb=1024,
+        runtime_args=gvisor.podman_runtime(features)[1], limit=Path("/sys/fs/cgroup/job"),
+    )  # fmt: skip
+    argv += [*worker.attaching(["GPU-a"]), "--volume=/store/v:/data", "--annotation=a=b", "image"]
+    found, rest = stand_in.parse(argv[2:], set(), stand_in.CREATE_OPTIONS)
+    assert rest == ["image"]
+    assert "SYS_ADMIN" in found["--cap-add"]
+    assert found["--device"] == ["nvidia.com/gpu=GPU-a"]
+    with pytest.raises(stand_in.Failure, match="unsupported option --privileged"):
+        stand_in.parse(["--privileged", "image"], set(), stand_in.CREATE_OPTIONS)
+
+
+def test_a_gpu_is_attached_by_the_nodes_cdi_spec(tmp_path, monkeypatch):
+    (tmp_path / "nvidia.yaml").write_text(
+        "kind: nvidia.com/gpu\n"
+        "devices:\n"
+        "- name: GPU-a\n"
+        "  containerEdits:\n"
+        "    deviceNodes: [{path: /dev/nvidia0}]\n"
+        "containerEdits:\n"
+        "  env: [NVIDIA_VISIBLE_DEVICES=void]\n"
+    )
+    monkeypatch.setattr(stand_in, "CDI_DIRS", (str(tmp_path), str(tmp_path / "absent")))
+    assert stand_in.cdi_edits(["nvidia.com/gpu=GPU-a"]) == [
+        {"env": ["NVIDIA_VISIBLE_DEVICES=void"]},
+        {"deviceNodes": [{"path": "/dev/nvidia0"}]},
+    ]
+    with pytest.raises(stand_in.Failure, match=r"no CDI device nvidia\.com/gpu=GPU-b"):
+        stand_in.cdi_edits(["nvidia.com/gpu=GPU-b"])
+
+
+def test_mems_allowed_is_printed_as_linux_prints_it():
+    assert stand_in.mems_allowed(0) == "00000000,00000001"
+    assert stand_in.mems_allowed(33) == "00000000,00000001"
+    assert stand_in.mems_allowed(64) == "00000000,00000000,00000001"
+
+
+def test_the_numa_fix_is_only_for_hosts_with_numa_nodes_past_3(tmp_path, monkeypatch):
+    store = stand_in.Store(
+        stand_in.Options(root=str(tmp_path / "root"), runroot=str(tmp_path / "run"))
+    )
+    monkeypatch.setattr(stand_in, "highest_numa_node", lambda: 3)
+    assert stand_in.numa_fix(store) is None
+
+
+def test_a_gpu_sandbox_preloads_the_numa_fix_ahead_of_its_own(tmp_path):
+    library = f"{stand_in.NUMA_FIX_DIR}/{stand_in.NUMA_FIX_LIBRARY}"
+    spec = {"process": {"env": ["PATH=/bin"]}, "mounts": [], "linux": {"devices": []}}
+    stand_in.apply_cdi(spec, tmp_path, [], tmp_path / "fix")
+    assert f"LD_PRELOAD={library}" in spec["process"]["env"]
+    assert spec["mounts"][-1]["destination"] == stand_in.NUMA_FIX_DIR
+    spec = {"process": {"env": ["LD_PRELOAD=/opt/own.so"]}, "mounts": [], "linux": {"devices": []}}
+    stand_in.apply_cdi(spec, tmp_path, [], tmp_path / "fix")
+    assert spec["process"]["env"] == [f"LD_PRELOAD={library} /opt/own.so"]
+    spec = {"process": {"env": []}, "mounts": [], "linux": {"devices": []}}
+    stand_in.apply_cdi(spec, tmp_path, [])
+    assert spec["process"]["env"] == [] and spec["mounts"] == []

@@ -165,6 +165,7 @@ class DelegatedJob(Job):
             "workload_manager": self.workload_manager,
             "job_variable": self.JOB_VARIABLE,
             "podman": self.config.podman,
+            "podman_stand_in": self.config.podman_stand_in,
             "cpus": held[0],
             "memory_mb": held[1],
             "gpus": held[2],
@@ -297,7 +298,7 @@ def delegate(group: Path, pid: int) -> Path:
 class DelegatedAllocation(Allocation):
     """The single-node job Orbit runs in, as its Sandboxes' allocation: the worker holds
     each Sandbox to its share of the job in a cgroup of its own below the worker's subtree of
-    the job's (:func:`delegate`)."""
+    the job's (:func:`delegate`), or, with ``sandbox_cgroups = "job"``, in the job's own."""
 
     helpers = (HELPER,)
 
@@ -315,12 +316,13 @@ class DelegatedAllocation(Allocation):
 
     async def open(self, spec: Mapping[str, object]) -> JobReady:
         # Before the worker starts: as Orbit's child, it starts in Orbit's leaf.
-        self.group = delegate(own_cgroup(), os.getpid())
+        if self.config.sandbox_cgroups == "delegated":
+            self.group = delegate(own_cgroup(), os.getpid())
         return await super().open(spec)
 
     def stage(self, spec: Mapping[str, object]) -> None:
         super().stage(spec)
-        assert self.group is not None
+        assert self.group is not None or self.config.sandbox_cgroups == "job"
         write(
             self.directory / SPEC,
             json.dumps(
@@ -328,10 +330,12 @@ class DelegatedAllocation(Allocation):
                     "workload_manager": self.workload_manager,
                     "job_variable": self.JOB_VARIABLE,
                     "podman": self.config.podman,
+                    "podman_stand_in": self.config.podman_stand_in,
+                    "sandbox_cgroups": self.config.sandbox_cgroups,
                     "cpus": self.current.cpus,
                     "memory_mb": self.current.memory_mb,
                     "gpus": self.current.gpus,
-                    "cgroup": str(self.group),
+                    "cgroup": str(self.group) if self.group is not None else None,
                 }
             ).encode(),
         )

@@ -1,6 +1,7 @@
 """The worker's helper where the workload manager delegates the job's cgroup rather than
 starting steps, as PBS Pro, LSF and a Kubernetes Job's Pod do, staged beside it: one node,
-whose Sandboxes it holds each to its share of the job in a cgroup of its own."""
+whose Sandboxes it holds each to its share of the job in a cgroup of its own, or, where the
+job's cgroup is not delegated (``sandbox_cgroups = "job"``), to CPUs of its own in the job's."""
 
 from __future__ import annotations
 
@@ -155,14 +156,7 @@ class Allocation:
         self.control.rmdir()
 
     def launch(self, index: str, request: dict, script: str, log):
-        if len(request["nodes"]) != 1:
-            raise RuntimeError("this batch allocation can start only a single-node Sandbox")
-        taken_cpus = {cpu for _, cpus, _ in self.steps.values() for cpu in cpus}
-        taken_gpus = {gpu for _, _, gpus in self.steps.values() for gpu in gpus}
-        cpus = [c for c in self.cpus if c not in taken_cpus][: request["cpus"]]
-        gpus = [g for g in self.gpus if g not in taken_gpus][: request["gpus"]]
-        if len(cpus) != request["cpus"] or len(gpus) != request["gpus"]:
-            raise RuntimeError("the allocation lacks free CPUs or GPUs for this Sandbox")
+        cpus, gpus = self.free(request)
         limit = self.group / f"orbit-step-{os.getpid()}-{index}"
         limit.mkdir()
         try:
@@ -173,22 +167,38 @@ class Allocation:
             (limit / "memory.max").write_text(str(request["memory_mb"] << 20))
             (limit / "memory.swap.max").write_text("0")
             # The child joins the group before it starts Podman, including its gofer and Sentry.
-            env = {
-                **os.environ,
-                "ORBIT_BATCH_STEP_CGROUP": str(limit),
-                "ORBIT_BATCH_STEP_GPUS": ",".join(gpus),
-                "ORBIT_BATCH_CPUS": cpu_list,
-            }
-            proc = subprocess.Popen(
-                [sys.executable, "-I", script, "start", index],
-                env=env,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
+            return self.step(index, script, log, limit, cpus, gpus)
         except BaseException:
             limit.rmdir()
             raise
-        self.steps[index] = (limit, set(cpus), set(gpus))
+
+    def free(self, request: dict) -> tuple[list[int], list[str]]:
+        """The CPUs and GPUs no running Sandbox holds, as many as ``request`` asks for."""
+        if len(request["nodes"]) != 1:
+            raise RuntimeError("this batch allocation can start only a single-node Sandbox")
+        taken_cpus = {cpu for _, cpus, _ in self.steps.values() for cpu in cpus}
+        taken_gpus = {gpu for _, _, gpus in self.steps.values() for gpu in gpus}
+        cpus = [c for c in self.cpus if c not in taken_cpus][: request["cpus"]]
+        gpus = [g for g in self.gpus if g not in taken_gpus][: request["gpus"]]
+        if len(cpus) != request["cpus"] or len(gpus) != request["gpus"]:
+            raise RuntimeError("the allocation lacks free CPUs or GPUs for this Sandbox")
+        return cpus, gpus
+
+    def step(self, index: str, script: str, log, group: Path, cpus: list[int], gpus: list[str]):
+        """Start the Sandbox ``index`` in ``group``, on ``cpus`` and ``gpus``."""
+        env = {
+            **os.environ,
+            "ORBIT_BATCH_STEP_CGROUP": str(group),
+            "ORBIT_BATCH_STEP_GPUS": ",".join(gpus),
+            "ORBIT_BATCH_CPUS": ",".join(str(c) for c in cpus) if self.pinned else "",
+        }
+        proc = subprocess.Popen(
+            [sys.executable, "-I", script, "start", index],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        self.steps[index] = (group, set(cpus), set(gpus))
         return proc
 
     def end(self, index: str, counters: Path) -> None:
@@ -206,6 +216,65 @@ class Allocation:
         group.rmdir()
 
 
+class SharedAllocation(Allocation):
+    """A job whose cgroup is not delegated (``sandbox_cgroups = "job"``): each Sandbox has
+    CPUs and GPUs of its own but runs in the job's cgroup, ``group``, whose memory limit alone
+    holds them all."""
+
+    def __init__(self, group: Path, gpu_ids: list[str]) -> None:
+        super().__init__(group, gpu_ids)
+        #: The job's OOM kills as each running Sandbox started.
+        self.oom_kills: dict[str, int] = {}
+
+    def open(self) -> None:
+        if not self.pinned:
+            raise RuntimeError(
+                'sandbox_cgroups = "job" needs a job that sees only its own CPUs, to pin '
+                "each Sandbox to its share of them"
+            )
+
+    def close(self) -> None:
+        pass
+
+    def launch(self, index: str, request: dict, script: str, log):
+        cpus, gpus = self.free(request)
+        self.oom_kills[index] = self.counted()
+        return self.step(index, script, log, self.group, cpus, gpus)
+
+    def end(self, index: str, counters: Path) -> None:
+        """The OOM kills the job counted while the Sandbox ran: any of its Sandboxes'."""
+        self.steps.pop(index)
+        started = self.oom_kills.pop(index)
+        if counters.parent.is_dir():
+            counters.write_text(f"oom_kill {self.counted() - started}\n")
+
+    def counted(self) -> int:
+        events = (self.group / "memory.events").read_text().split()
+        return int(events[events.index("oom_kill") + 1])
+
+
+def limiting_cgroup() -> Path:
+    """The nearest cgroup, this process's or one above it, that limits its memory, as a PBS or
+    LSF job's does."""
+    relative = next(
+        line[3:]
+        for line in Path("/proc/self/cgroup").read_text().splitlines()
+        if line.startswith("0::")
+    )
+    own = Path("/sys/fs/cgroup") / relative.lstrip("/")
+    for each in (own, *own.parents):
+        limit = each / "memory.max"
+        if limit.is_file() and limit.read_text().strip() != "max":
+            return each
+    raise RuntimeError(f'sandbox_cgroups = "job" needs a job whose cgroup limits memory: {own}')
+
+
+#: The worker's stand-in for Podman, staged beside it for ``podman_stand_in``.
+STAND_IN = "podman_stand_in.py"
+#: What the stand-in runs on a node; a Sandbox's network needs pasta and ip too.
+STAND_IN_TOOLS = ("newuidmap", "newgidmap", "nsenter", "mount", "crun", "tar")
+
+
 class Delegated:
     def __init__(self, config: dict):
         self.workload_manager = config["workload_manager"]
@@ -213,6 +282,8 @@ class Delegated:
         self.gpu_count = config["gpus"]
         self.cpu_count = config.get("cpus")
         self.podman = config.get("podman") or "podman"
+        self.stand_in = config.get("podman_stand_in", False)
+        self.sandbox_cgroups = config.get("sandbox_cgroups", "delegated")
         #: The subtree of the job's cgroup Orbit made for the worker, where it holds an
         #: allocation's Sandboxes; none for an image's preparation.
         self.cgroup = config.get("cgroup")
@@ -223,6 +294,8 @@ class Delegated:
     native = staticmethod(native)
 
     def podman_argv(self, directory: str) -> list[str]:
+        if self.stand_in:
+            return [sys.executable, "-I", str(Path(__file__).with_name(STAND_IN))]
         # Keep site runtime/storage choices while replacing just its injected container
         # environment. Podman applies CONTAINERS_CONF_OVERRIDE after any CLI modules.
         original = os.environ.setdefault(
@@ -232,10 +305,13 @@ class Delegated:
         return [self.podman, *(["--module", original] if original else [])]
 
     def open(self, visible: list[dict]) -> None:
-        if not self.cgroup:
+        gpus = [gpu["id"] for gpu in allocated(visible, self.gpu_count)]
+        if self.sandbox_cgroups == "job":
+            allocation = SharedAllocation(limiting_cgroup(), gpus)
+        elif self.cgroup:
+            allocation = Allocation(Path(self.cgroup), gpus)
+        else:
             raise RuntimeError("Orbit gave the worker no cgroup to hold Sandboxes in")
-        gpus = allocated(visible, self.gpu_count)
-        allocation = Allocation(Path(self.cgroup), [gpu["id"] for gpu in gpus])
         if self.cpu_count is not None:
             if len(allocation.cpus) < self.cpu_count:
                 raise RuntimeError(
@@ -276,6 +352,12 @@ class Delegated:
         return stale
 
     def runtime_available(self, command: list[str], *, sandbox: bool = True) -> None:
+        if self.stand_in:
+            for tool in (*STAND_IN_TOOLS, *(("pasta", "ip") if sandbox else ())):
+                if not shutil.which(tool):
+                    raise RuntimeError(f"{tool} is missing on compute node {self.node}")
+            subids(command)
+            return
         if not shutil.which(self.podman):
             raise RuntimeError(
                 f"rootless Podman executable {self.podman!r} is missing on {self.node}"
@@ -286,6 +368,8 @@ class Delegated:
         subids(command)
 
     def verify_process(self, pid: int, limit: Path) -> None:
+        if self.sandbox_cgroups == "job":
+            return  # No Sandbox has a cgroup of its own.
         path = next(
             (
                 line[3:]
@@ -299,6 +383,9 @@ class Delegated:
 
     def join(self) -> Path:
         limit = Path(os.environ["ORBIT_BATCH_STEP_CGROUP"])
+        if self.sandbox_cgroups == "job":
+            os.sched_setaffinity(0, {int(cpu) for cpu in os.environ["ORBIT_BATCH_CPUS"].split(",")})
+            return limit
         (limit / "cgroup.procs").write_text(str(os.getpid()))
         if pinned := os.environ["ORBIT_BATCH_CPUS"]:
             cpus = {int(cpu) for cpu in pinned.split(",")}

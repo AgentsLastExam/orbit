@@ -1597,6 +1597,13 @@ def supervise() -> None:
             for index, step in list(steps.items()):
                 if (code := step.poll()) is not None:
                     if delegated is not None:
+                        if delegated.sandbox_cgroups == "job":
+                            # No cgroup of its own to kill what a killed step left running.
+                            subprocess.run(
+                                [*command, "rm", "-f", "-t", "1", container(index)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
                         delegated.allocation.end(index, SANDBOXES / index / NODES / "0" / "memory")
                     write(SANDBOXES / index / "done", code)
                     del steps[index]
@@ -1750,7 +1757,13 @@ def start(index: str) -> None:
     limit = delegated.join() if delegated is not None else limit_cgroup()
     # A delegated job that pins no CPUs holds each Sandbox to its CPU quota alone.
     pinned = delegated is None or bool(os.environ["ORBIT_BATCH_CPUS"])
-    if (
+    if delegated is not None and delegated.sandbox_cgroups == "job":
+        # No cgroup of its own: its CPUs are pinned, and the job's limit alone holds its memory.
+        if len(os.sched_getaffinity(0)) != spec["cpus"]:
+            raise RuntimeError(
+                f"the Sandbox is not pinned to its {spec['cpus']} CPUs on {this_node()}"
+            )
+    elif (
         int((limit / "memory.max").read_text()) != spec["memory_mb"] << 20
         or (limit / "memory.swap.max").read_text().strip() != "0"
         or (pinned and len(os.sched_getaffinity(0)) != spec["cpus"])
@@ -1865,7 +1878,9 @@ def start(index: str) -> None:
                 raise RuntimeError(f"the sandbox image command exited on {this_node()}")
             time.sleep(1)
     finally:
-        (own / "memory").write_text((limit / "memory.events").read_text())
+        if delegated is None or delegated.sandbox_cgroups == "delegated":
+            # The job's own cgroup counts every Sandbox's: the allocation writes this one's.
+            (own / "memory").write_text((limit / "memory.events").read_text())
         subprocess.run(
             [*command, "rm", "-f", "-t", "1", name],
             stdout=subprocess.DEVNULL,

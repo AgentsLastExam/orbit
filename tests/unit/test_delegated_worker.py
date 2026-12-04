@@ -125,3 +125,81 @@ def test_compute_node_defaults_cannot_inject_scheduler_environment(tmp_path, mon
         ]
     finally:
         context.store_owner.close()
+
+
+def test_a_job_whose_cgroup_is_not_delegated_holds_sandboxes_in_its_own(tmp_path, monkeypatch):
+    """``sandbox_cgroups = "job"``: no cgroup is made or joined; each Sandbox is pinned to CPUs
+    and GPUs of its own, and counts the OOM kills the job counted while it ran."""
+    monkeypatch.setenv("PBS_JOBID", "5.server")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    (tmp_path / "memory.events").write_text("oom 1\noom_kill 1\n")
+    monkeypatch.setattr(worker, "limiting_cgroup", lambda: tmp_path)
+    monkeypatch.setattr(worker.os, "sched_getaffinity", lambda pid: {0, 1, 2, 3})
+    started = []
+
+    class Started:
+        def __init__(self, argv, env, **kwargs):
+            started.append(env)
+
+    monkeypatch.setattr(worker.subprocess, "Popen", Started)
+    delegated = worker.Delegated(
+        {"workload_manager": "pbs", "job_variable": "PBS_JOBID", "gpus": 2, "cpus": 4,
+         "sandbox_cgroups": "job"}
+    )  # fmt: skip
+    delegated.open([{"id": "GPU-a"}, {"id": "GPU-b"}])
+    allocation = delegated.allocation
+    assert isinstance(allocation, worker.SharedAllocation) and allocation.group == tmp_path
+    assert not list(tmp_path.glob("orbit-*"))
+    request = {"nodes": [{}], "cpus": 2, "gpus": 1, "memory_mb": 1024}
+    allocation.launch("1", request, "worker.py", None)
+    allocation.launch("2", request, "worker.py", None)
+    assert [(e["ORBIT_BATCH_CPUS"], e["ORBIT_BATCH_STEP_GPUS"]) for e in started] == [
+        ("0,1", "GPU-a"),
+        ("2,3", "GPU-b"),
+    ]
+    with pytest.raises(RuntimeError, match="lacks free CPUs or GPUs"):
+        allocation.launch("3", request, "worker.py", None)
+    (tmp_path / "memory.events").write_text("oom 3\noom_kill 3\n")
+    box = tmp_path / "box"
+    box.mkdir()
+    allocation.end("1", box / "memory")
+    assert (box / "memory").read_text() == "oom_kill 2\n"
+    pinned = []
+    monkeypatch.setattr(worker.os, "sched_setaffinity", lambda pid, cpus: pinned.append(cpus))
+    monkeypatch.setenv("ORBIT_BATCH_STEP_CGROUP", str(tmp_path))
+    monkeypatch.setenv("ORBIT_BATCH_CPUS", "2,3")
+    assert delegated.join() == tmp_path and pinned == [{2, 3}]
+    delegated.verify_process(1, tmp_path / "elsewhere")  # Not its cgroup: no cgroup is checked.
+
+
+def test_a_job_whose_cgroup_is_not_delegated_must_pin_and_limit(tmp_path, monkeypatch):
+    monkeypatch.setenv("PBS_JOBID", "5.server")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(worker, "limiting_cgroup", lambda: tmp_path)
+    monkeypatch.setattr(worker.os, "sched_getaffinity", lambda pid: set(range(8)))
+    delegated = worker.Delegated(
+        {"workload_manager": "pbs", "job_variable": "PBS_JOBID", "gpus": 0, "cpus": 4,
+         "sandbox_cgroups": "job"}
+    )  # fmt: skip
+    with pytest.raises(RuntimeError, match="sees only its own CPUs"):
+        delegated.open([])
+
+
+def test_the_stand_in_runs_in_place_of_podman(tmp_path, monkeypatch):
+    monkeypatch.setenv("PBS_JOBID", "5.server")
+    delegated = worker.Delegated(
+        {"workload_manager": "pbs", "job_variable": "PBS_JOBID", "gpus": 0, "podman_stand_in": True}
+    )
+    argv = delegated.podman_argv(str(tmp_path))
+    assert argv[:2] == [worker.sys.executable, "-I"]
+    assert Path(argv[2]) == Path(worker.__file__).with_name("podman_stand_in.py")
+    assert Path(argv[2]).is_file()
+    monkeypatch.setattr(
+        worker.shutil, "which", lambda tool: None if tool == "pasta" else "/bin/" + tool
+    )
+    with pytest.raises(RuntimeError, match="pasta is missing"):
+        delegated.runtime_available(["podman"])
+    checked = []
+    monkeypatch.setattr(worker, "subids", lambda command: checked.append(command))
+    delegated.runtime_available(["podman"], sandbox=False)
+    assert checked == [["podman"]]
