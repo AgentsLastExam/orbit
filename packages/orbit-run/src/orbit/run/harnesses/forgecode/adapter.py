@@ -83,6 +83,8 @@ class ForgecodeHarness(CliHarness):
     settings_type = ForgecodeSettings
     settings: ForgecodeSettings
     logs = (LOG_ROOT, trajectory.DUMPS, trajectory.MCP_CONFIG)
+    # Its logs hold an export of the session; the session itself stays in its database.
+    session_in_logs = False
     credentials = (f"{STATE}/.credentials.json",)
 
     def __init__(

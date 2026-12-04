@@ -29,6 +29,7 @@ uv run orbit run TASK --agent claude-code
 uv run orbit run NEXT_TASK --agent claude-code --continue-from runs/RUN/EPISODE
 uv run orbit run TASK --agent claude-code --continue-from runs/RUN/EPISODE --message TEXT
 uv run orbit run TASK --agent claude-code --continue-from runs/RUN/EPISODE --message-file FILE
+uv run orbit run TASK --agent claude-code --continue-from runs/RUN/EPISODE --restore-native-logs
 uv run orbit run TASK --agent claude-code --skip-verification
 uv run orbit calibrate TASK
 uv run orbit lint TASK

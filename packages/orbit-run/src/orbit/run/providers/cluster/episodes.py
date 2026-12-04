@@ -81,6 +81,8 @@ class EpisodeJobSpec(BaseModel):
     message: str | None = None
     """What the continued agent is told in place of the Task's instruction, where the Run
     gave it a message."""
+    restore_native_logs: bool = False
+    """Whether this episode continues in a new solver given the earlier one's native logs."""
 
 
 class Outcome(BaseModel):

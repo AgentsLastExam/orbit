@@ -68,6 +68,8 @@ class HermesHarness(CliHarness):
     settings_type = HermesSettings
     settings: HermesSettings
     logs = (LOG_ROOT, trajectory.EXPORTS, trajectory.CONFIG, trajectory.IMAGES)
+    # Its logs hold an export of the session; the session itself stays in its database.
+    session_in_logs = False
     credentials = (TOKEN,)
 
     def __init__(

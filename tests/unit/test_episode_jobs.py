@@ -144,15 +144,22 @@ async def test_each_hand_off_continues_in_a_new_job_from_the_last_continuation(t
         _finishes("result", result=True),
     ]
     earlier = str(tmp_path / "runs" / "r0" / "earlier")
-    spec = _spec(tmp_path, continue_from=earlier, message="Now add tests.")
+    spec = _spec(
+        tmp_path, continue_from=earlier, message="Now add tests.", restore_native_logs=True
+    )
     await dispatcher.attempt(spec, size, "")
     first, second, third = FakeJob.made
     assert episodes.read_spec(first.directory).continuation is None
     assert first.received is None
-    # Every job goes on continuing the same earlier episode, with the same message.
+    # Every job goes on continuing the same earlier episode, with the same message, from
+    # the same state.
     for job in FakeJob.made:
         read = episodes.read_spec(job.directory)
-        assert (read.continue_from, read.message) == (earlier, "Now add tests.")
+        assert (read.continue_from, read.message, read.restore_native_logs) == (
+            earlier,
+            "Now add tests.",
+            True,
+        )
     for job, cut in ((second, 1), (third, 2)):
         assert episodes.read_spec(job.directory).continuation == episodes.CONTINUATION
         assert job.received == {"cut": cut}

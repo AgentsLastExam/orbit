@@ -232,6 +232,11 @@ class Harness(ABC):
     from the reward alone.
     """
 
+    session_in_logs: bool = True
+    """Whether the native session a resume reopens is whole in ``logs``, so their copies
+    continue it in a new Sandbox; false where the program keeps it elsewhere, as in a
+    database the logs hold only an export of."""
+
     credentials: tuple[str, ...] = ()
     """Files under the agent's home, relative to it, in which this harness leaves a
     credential: the episode token, or a subscription's. Orbit removes them before the

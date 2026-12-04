@@ -449,16 +449,19 @@ def _powershell_list(values: Sequence[str]) -> str:
 
 @dataclass(frozen=True)
 class Resume:
-    """Continue an earlier episode in its retained solver instead of launching anew.
+    """Continue an earlier episode's native session instead of launching anew.
 
     ``trajectory`` is the earlier episode's, which tells where this episode's part of the
     native session begins. A kept solver is reconnected for this episode's request by
-    ``attach``; a snapshot, named by ``source.handle``, boots a new solver.
+    ``attach``; a snapshot, named by ``source.handle``, boots a new solver; ``native_logs``,
+    the earlier episode's copies of the Harness's logs, are restored into a new solver of
+    the Task's image, where nothing else of the earlier one is.
     """
 
     source: ResumedFrom
     trajectory: AtifTrajectory | None
     attach: Callable[[SandboxRequest], Awaitable[Sandbox]] | None = None
+    native_logs: Path | None = None
 
 
 @dataclass
@@ -978,6 +981,9 @@ class EpisodeProtocol:
         resume = self.resume
         if resume is None:
             sandbox = await ctx.sandboxes.acquire(request)
+        elif resume.native_logs is not None:
+            sandbox = await ctx.sandboxes.acquire(request)
+            await _restore_native_logs(sandbox, spec.os, resume.native_logs, self.harness.logs)
         elif resume.attach is None:
             sandbox = await ctx.sandboxes.acquire(
                 request.model_copy(update={"snapshot": resume.source.handle})
@@ -3706,6 +3712,29 @@ async def _require_snapshot_episode(
             + (f"episode {holder}'s" if holder else "no recorded episode's")
             + f" agent state, not {episode_id}'s"
         )
+
+
+async def _restore_native_logs(
+    sandbox: Sandbox, operating_system: OperatingSystem, copies: Path, declared: tuple[str, ...]
+) -> None:
+    """Write an earlier episode's copies of the Harness's logs back where its agent left
+    them, as the agent, file by file, so every directory made for them is the agent's."""
+    path_type = PureWindowsPath if operating_system is OperatingSystem.WINDOWS else PurePosixPath
+    home = path_type(sandbox.agent_home)
+    for root in declared:
+        source = copies.joinpath(*PurePosixPath(root).parts)
+        files = (
+            [source]
+            if source.is_file()
+            else sorted(path for path in source.rglob("*") if path.is_file())
+        )
+        for file in files:
+            if file.is_symlink():
+                continue
+            relative = file.relative_to(source).parts
+            await sandbox.upload_file(
+                str(file), str(home.joinpath(root, *relative)), identity=Identity.AGENT
+            )
 
 
 def validation_rounds(
