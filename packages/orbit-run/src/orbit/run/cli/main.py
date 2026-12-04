@@ -172,6 +172,16 @@ def run(
             help="A UTF-8 file whose text is the message, kept off the command line",
         ),
     ] = None,
+    restore_native_logs: Annotated[
+        bool,
+        typer.Option(
+            "--restore-native-logs",
+            help=(
+                "Continue in a new Sandbox given only the native logs the earlier episode "
+                "recorded, where its solver is gone"
+            ),
+        ),
+    ] = False,
     skip_verification: Annotated[
         bool,
         typer.Option(
@@ -187,6 +197,8 @@ def run(
     instead gives the Task's instruction, or ``--message`` in its place, to the agent of an
     earlier episode whose solver was kept, in that Sandbox and native session.
     ``--message-file`` reads the message from a file, which keeps it off the command line.
+    ``--restore-native-logs`` continues the session in a new Sandbox of the Task's image,
+    given the native logs the earlier episode recorded; nothing else of its solver is there.
     """
     if message is not None and message_file is not None:
         raise typer.BadParameter("not with --message-file", param_hint="'--message'")
@@ -198,6 +210,8 @@ def run(
     if message is not None and continue_from is None:
         hint = "'--message'" if message_file is None else "'--message-file'"
         raise typer.BadParameter("needs --continue-from", param_hint=hint)
+    if restore_native_logs and continue_from is None:
+        raise typer.BadParameter("needs --continue-from", param_hint="'--restore-native-logs'")
     flags = [*(overrides or []), f"episodes={episodes}", f"concurrency={concurrency}"]
     if episode_retries is not None:
         flags.append(f"episode_retries={episode_retries}")
@@ -213,7 +227,16 @@ def run(
         flags.append(f"gateway.api_key_env={api_key_env}")
     settings = _config(config, flags, agent=agent, model=model)
     exit_code = run_async(
-        _run_one(reference, settings, runs_dir, run_id, require_reportable, continue_from, message)
+        _run_one(
+            reference,
+            settings,
+            runs_dir,
+            run_id,
+            require_reportable,
+            continue_from,
+            message,
+            restore_native_logs,
+        )
     )
     raise typer.Exit(exit_code)
 

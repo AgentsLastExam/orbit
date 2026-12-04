@@ -38,7 +38,13 @@ from orbit.core.config import (
     select_agent_name,
 )
 from orbit.core.episode import EpisodeContinuation, Phase
-from orbit.core.errors import ConfigError, OrbitError, ProviderCapabilityError, TaskDefinitionError
+from orbit.core.errors import (
+    AgentUnsupportedError,
+    ConfigError,
+    OrbitError,
+    ProviderCapabilityError,
+    TaskDefinitionError,
+)
 from orbit.core.fleet import RunPlan
 from orbit.core.harness import EffectiveAgentResources, Harness
 from orbit.core.ids import content_hash, task_component
@@ -317,6 +323,7 @@ async def _run_one(
     require_reportable: bool = False,
     continue_from: Path | None = None,
     message: str | None = None,
+    restore_native_logs: bool = False,
 ) -> int:
     try:
         authentication = resolve_authentication(settings.agent)
@@ -352,7 +359,9 @@ async def _run_one(
         if not settings.verification.skip:
             await preflight_judges(_verify_dirs(tasks), settings.verification)
         continued = (
-            _continued(continue_from, tasks, settings) if continue_from is not None else None
+            _continued(continue_from, tasks, settings, restore_native_logs=restore_native_logs)
+            if continue_from is not None
+            else None
         )
         await _prepare_images(tasks, providers, continued)
         resume = (
@@ -400,6 +409,7 @@ async def _run_one(
         resume=resume,
         continue_from=continue_from,
         message=message,
+        restore_native_logs=restore_native_logs,
     )
 
     # Episodes of one task are independent by construction — separate sandbox, separate
@@ -900,9 +910,11 @@ class _Continued:
     result: ResultRecord
     lock: RunLock
     trajectory: AtifTrajectory | None
-    retained: SandboxOutcome
-    """The solver it kept, or the snapshot of it."""
-    handle: str
+    retained: SandboxOutcome | None
+    """The solver it kept, or the snapshot of it; none where its native logs are restored."""
+    handle: str | None
+    native_logs: Path | None = None
+    """Its copies of the Harness's logs, which a new solver is given in place of its own."""
 
     def require(self, name: str, recorded: object, current: object) -> None:
         if recorded != current:
@@ -912,7 +924,9 @@ class _Continued:
 
     def require_keeper(self, task: ManifestTask) -> None:
         """Refuse a selection that gives the solver another Provider than the one that kept
-        it, which alone holds its Sandbox or snapshot."""
+        it, which alone holds its Sandbox or snapshot; restored native logs need none."""
+        if self.retained is None:
+            return
         resources = self.lock.resources
         kept = resources.effective.provider if resources else None
         if kept != task.provider:
@@ -923,9 +937,16 @@ class _Continued:
             )
 
 
-def _continued(episode_dir: Path, tasks: list[ManifestTask], settings: RunConfig) -> _Continued:
-    """The retained solver and native session an earlier episode left, read before anything
-    is selected or prepared for the Run that continues it."""
+def _continued(
+    episode_dir: Path,
+    tasks: list[ManifestTask],
+    settings: RunConfig,
+    *,
+    restore_native_logs: bool = False,
+) -> _Continued:
+    """The native session an earlier episode left, with the solver it retained or, to
+    ``restore_native_logs``, its copies of the Harness's logs, read before anything is
+    selected or prepared for the Run that continues it."""
     if len(tasks) != 1 or settings.episodes != 1:
         raise ConfigError("--continue-from continues one episode of one Task")
     episode_dir = episode_dir.expanduser().resolve()
@@ -940,6 +961,17 @@ def _continued(episode_dir: Path, tasks: list[ManifestTask], settings: RunConfig
         )
     except (OSError, ValueError) as exc:
         raise TaskDefinitionError(f"{episode_dir} holds no complete episode: {exc}") from exc
+    if restore_native_logs:
+        if result.continuation is None:
+            raise TaskDefinitionError(f"episode {result.episode_id} left no native session")
+        # The episode's copies are its Harness's logs as its last sync found them.
+        copies = episode_dir / "logs" / result.continuation.harness
+        if not any(path.is_file() for path in copies.rglob("*")):
+            raise TaskDefinitionError(
+                f"episode {result.episode_id} kept no native logs to restore; a Run keeps "
+                "them with logging.native_logs = 'debug'"
+            )
+        return _Continued(result, lock, trajectory, None, None, copies)
     retained = next(
         (
             sandbox
@@ -991,10 +1023,15 @@ def _continuation(
         continued.handle,
     )
     assert result.continuation is not None
-    kept = retained.outcome == "retained"
-    # The native session is read by the same program, and the Sandbox is the Task's image
-    # as the earlier agent left it. A running Sandbox also keeps its resources, its role
-    # and its desktop's resolution; one booted from a snapshot takes this Task's and Run's.
+    if continued.native_logs is not None and not harness.session_in_logs:
+        raise AgentUnsupportedError(
+            f"{harness.name} keeps its native session outside its logs, which alone cannot "
+            "continue it"
+        )
+    kept = retained is not None and retained.outcome == "retained"
+    # The native session is read by the same program, in the Task's image as the earlier
+    # agent left it or as the image is. A running Sandbox also keeps its resources, its
+    # role and its desktop's resolution; a new one takes this Task's and Run's.
     recorded_and_current: dict[str, tuple[object, object]] = {
         "harness": (result.continuation.harness, harness.name),
         "CLI version": (lock.agent.version, harness.version()),
@@ -1025,15 +1062,18 @@ def _continuation(
     return Resume(
         source=ResumedFrom(
             episode_id=result.episode_id,
-            retention="keep" if kept else "snapshot",
+            retention=("native-logs" if retained is None else "keep" if kept else "snapshot"),
             handle=handle,
             continuation=result.continuation,
             message=message,
         ),
         trajectory=continued.trajectory,
         attach=(
-            partial(_attach_retained, handle, lock=lock, providers=providers) if kept else None
+            partial(_attach_retained, handle, lock=lock, providers=providers)
+            if kept and handle is not None
+            else None
         ),
+        native_logs=continued.native_logs,
     )
 
 
@@ -1590,6 +1630,8 @@ class _Episodes:
     continue_from: Path | None = None
     """The earlier episode's directory whose kept solver and session ``resume`` continues."""
     message: str | None = None
+    restore_native_logs: bool = False
+    """Whether ``resume`` gives a new solver the earlier episode's native logs."""
 
     async def run(
         self,
@@ -1620,6 +1662,7 @@ class _Episodes:
                     secrets=services.secrets,
                     continue_from=self.continue_from,
                     message=self.message,
+                    restore_native_logs=self.restore_native_logs,
                     case=case,
                     reverifies=reverifies.directory if reverifies is not None else None,
                 )
@@ -1681,6 +1724,7 @@ async def _dispatched(
     secrets: str,
     continue_from: Path | None,
     message: str | None,
+    restore_native_logs: bool,
     case: str | None,
     reverifies: Path | None,
 ) -> EpisodeResult:
@@ -1735,6 +1779,7 @@ async def _dispatched(
         walltime_minutes=dispatcher.config.walltime_minutes,
         continue_from=str(continue_from.expanduser().resolve()) if continue_from else None,
         message=message,
+        restore_native_logs=restore_native_logs,
     )
     await dispatcher.attempt(spec, size, secrets)
     return _recorded(run_dir / episode_id)
@@ -1855,7 +1900,12 @@ async def episode_job(directory: Path) -> int:
         registry = ProviderRegistry(settings, {site.workload_manager: provider})
         resume = (
             _continuation(
-                _continued(Path(spec.continue_from), [task], settings),
+                _continued(
+                    Path(spec.continue_from),
+                    [task],
+                    settings,
+                    restore_native_logs=spec.restore_native_logs,
+                ),
                 task,
                 settings,
                 harness,
@@ -2011,7 +2061,11 @@ async def _prepare_images(
         await providers.select(
             tasks,
             snapshots=providers.settings.sandbox_retention.solver == "snapshot"
-            or (continued is not None and continued.retained.outcome == "snapshotted"),
+            or (
+                continued is not None
+                and continued.retained is not None
+                and continued.retained.outcome == "snapshotted"
+            ),
         )
     )
     if continued is not None:

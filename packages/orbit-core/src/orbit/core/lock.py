@@ -173,14 +173,17 @@ class ResourceProvenance(BaseModel):
 
 
 class ResumedFrom(BaseModel):
-    """The earlier episode whose retained solver and native session this episode continued."""
+    """The earlier episode whose native session, and retained solver where it had one, this
+    episode continued."""
 
     model_config = _FROZEN
 
     episode_id: str
-    retention: Literal["keep", "snapshot"]
-    """Whether the episode adopted the kept solver or booted one from its snapshot."""
-    handle: str
+    retention: Literal["keep", "snapshot", "native-logs"]
+    """Whether the episode adopted the kept solver, booted one from its snapshot, or began a
+    new one holding only the native logs the earlier episode recorded."""
+    handle: str | None
+    """The kept solver's or the snapshot's; none where only native logs were restored."""
     continuation: NativeContinuation
     message: str | None = None
     """What the agent was told in place of the Task's instruction, where the Run gave it a

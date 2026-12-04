@@ -183,6 +183,8 @@ class OpenCodeHarness(CliHarness):
     settings_type = OpenCodeSettings
     settings: OpenCodeSettings
     logs = (LOG_ROOT, trajectory.EXPORTS, trajectory.CONFIG)
+    # Its logs hold an export of the session; the session itself stays in its database.
+    session_in_logs = False
 
     def __init__(
         self,

@@ -345,6 +345,16 @@ Harness is given this episode's Gateway session at the address the agent already
 it resumes the native session with the instruction or the message. A continuation of a
 kept solver is not retried, since its attempt already changed the solver.
 
+`--restore-native-logs` continues an episode whose solver is gone, as when a kept Sandbox
+stopped before it was saved. The episode begins a new solver of the same prepared image and
+writes back, as the agent, the copies of the Harness's logs the earlier episode recorded,
+which a Run keeps with `logging.native_logs = "debug"`; `resumed_from` records the retention
+`native-logs`. Only the native session carries over: every file the earlier agent wrote
+elsewhere is lost, so a caller that needs them gives them back itself, as through the Task's
+setup. A Harness whose logs hold only an export of its session, which it keeps in a
+database, is refused. The new solver takes this Task's resources and verification mode, as
+one booted from a snapshot does, and the episode is retried like any other.
+
 ## Calibration
 
 `orbit calibrate` runs every [calibration case](task-authoring.md#calibration) of a Task

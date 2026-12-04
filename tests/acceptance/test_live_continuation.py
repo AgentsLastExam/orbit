@@ -1,11 +1,13 @@
 """Each shipped CLI continues its own native session in the solver an earlier episode kept,
-or in two Sandboxes booted at once from its snapshot.
+in two Sandboxes booted at once from its snapshot, or in a new Sandbox given only the
+native logs the earlier episode recorded.
 
 The Tasks share one image. The first gives the agent a code word to remember and has it
 start a log; the second, run with ``--continue-from``, asks for the word and another log
 line. Only the agent's session holds the word and only the retained solver holds the log,
-so the second score shows that both carried over. Real models through the real Gateway,
-each run serving its own, as an operator's runs would.
+so the second score shows that both carried over; from native logs alone, only the word
+does. Real models through the real Gateway, each run serving its own, as an operator's
+runs would.
 """
 
 from __future__ import annotations
@@ -58,6 +60,8 @@ AGENTS: dict[str, tuple[str | None, tuple[str, ...]]] = {
     "qwen-code": (GPT, ('gateway.provider="openai"',)),
     "zcode": (None, ()),
 }
+#: The CLIs whose logs hold only an export of the session, which its logs cannot continue.
+EXPORTED_SESSIONS = {"forgecode", "hermes", "opencode"}
 FIRST = (
     "Remember this code word: {word}. Keep it in mind only; a later request will ask you to "
     "write it to a file.\n"
@@ -86,6 +90,14 @@ said = word.read_text().strip() if word.is_file() else ""
 scores = {{"log": float(lines == ["first", "second"]), "word": float(said == {word!r})}}
 write({{"reward": sum(scores.values()) / 2, **scores}})
 """
+#: From native logs alone the log is lost, and an agent that remembers it may write it again.
+VERIFY_WORD = """\
+from pathlib import Path
+from orbit_verify import write
+word = Path("/home/user/output/word.txt")
+said = word.read_text().strip() if word.is_file() else ""
+write({{"reward": float(said == {word!r})}})
+"""
 
 
 def _task(root: Path, instruction: str, verify: str) -> Path:
@@ -109,20 +121,24 @@ async def _destroy_kept(runs: Path) -> None:
                 await provider.destroy_retained(item["handle"])
 
 
-@pytest.mark.parametrize("retention", ["keep", "snapshot"])
+@pytest.mark.parametrize("retention", ["keep", "snapshot", "native-logs"])
 @pytest.mark.parametrize("agent", sorted(AGENTS))
-def test_a_cli_continues_its_session_from_its_retained_solver(
+def test_a_cli_continues_its_native_session_in_a_later_episode(
     tmp_path: Path, agent: str, retention: str
 ) -> None:
     model, gateway = AGENTS[agent]
+    restored = retention == "native-logs"
+    if restored and agent in EXPORTED_SESSIONS:
+        pytest.skip(f"{agent} keeps its session outside its logs, so they cannot continue it")
+    # From native logs, the first solver is destroyed; only its recorded logs remain.
+    kept = f'sandbox_retention.solver="{"destroy" if restored else retention}"'
+    continuing = ("--restore-native-logs",) if restored else ()
     word = f"heron-{secrets.token_hex(3)}"
     first_task = _task(tmp_path / "codeword-first", FIRST.format(word=word), VERIFY_FIRST)
-    # A kept solver is continued once; a snapshot by two forks at once.
-    forks = range(1 if retention == "keep" else 2)
-    second_tasks = [
-        _task(tmp_path / f"codeword-second-{fork}", SECOND, VERIFY_SECOND.format(word=word))
-        for fork in forks
-    ]
+    # A snapshot is continued by two forks at once; anything else once.
+    forks = range(2 if retention == "snapshot" else 1)
+    verify = (VERIFY_WORD if restored else VERIFY_SECOND).format(word=word)
+    second_tasks = [_task(tmp_path / f"codeword-second-{fork}", SECOND, verify) for fork in forks]
     runs = tmp_path / "runs"
 
     def second(fork: int) -> Path:
@@ -133,7 +149,7 @@ def test_a_cli_continues_its_session_from_its_retained_solver(
             agent=agent,
             model=model,
             settings=gateway,
-            options=("--continue-from", str(first)),
+            options=("--continue-from", str(first), *continuing),
             timeout=1800,
         )
 
@@ -144,7 +160,7 @@ def test_a_cli_continues_its_session_from_its_retained_solver(
             run_id="first",
             agent=agent,
             model=model,
-            settings=(*gateway, f'sandbox_retention.solver="{retention}"'),
+            settings=(*gateway, kept),
             timeout=1800,
         )
         started = _read(first, "result.json")

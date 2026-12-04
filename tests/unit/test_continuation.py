@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 
 from orbit.core.config import RunConfig, SandboxRetentionConfig
 from orbit.core.errors import (
+    AgentUnsupportedError,
     ConfigError,
     GuestUnreachableError,
     ProviderCapabilityError,
@@ -27,6 +28,7 @@ from orbit.core.result import ResultRecord, SandboxOutcome
 from orbit.core.sandbox import (
     DesktopResolution,
     ExecResult,
+    Identity,
     PreparedTaskImage,
     RetainedSandbox,
     SandboxRequest,
@@ -52,6 +54,9 @@ from orbit.run.cli.tasks import (
 )
 from orbit.run.episode import _Lease
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
+from orbit.run.harnesses.forgecode import ForgecodeHarness
+from orbit.run.harnesses.hermes import HermesHarness
+from orbit.run.harnesses.opencode import OpenCodeHarness
 from orbit.run.protocol.episode_protocol import (
     EpisodeProtocol,
     Resume,
@@ -308,6 +313,73 @@ async def test_a_snapshot_continuation_boots_a_new_solver_and_claims_it(tmp_path
     # Another episode's state is refused; the lease reaps the new solver.
     with pytest.raises(ProviderCapabilityError, match="holds episode later's agent state"):
         await protocol._provision(ctx)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_native_logs_are_restored_as_the_agent_into_a_new_solver(tmp_path: Path) -> None:
+    copies = tmp_path / "earlier" / "logs" / "claude-code"
+    session = copies / ".claude-config/projects/-home-user-work/session.jsonl"
+    session.parent.mkdir(parents=True)
+    session.write_text('{"type": "user"}\n')
+    (copies / ".orbit-harness").mkdir()
+    (copies / ".orbit-harness/stdout.log").write_text("earlier\n")
+    (copies / ".orbit-harness/elsewhere.log").symlink_to(tmp_path)
+    held: dict[str, bytes] = {}
+    uploaded: list[tuple[str, str, object]] = []
+
+    async def write_file(path: str, data: bytes, **_: object) -> None:
+        held[path] = data
+
+    async def upload_file(local: str, remote: str, *, identity: object) -> None:
+        uploaded.append((local, remote, identity))
+
+    sandbox = SimpleNamespace(
+        write_file=write_file,
+        upload_file=upload_file,
+        request=_request(),
+        resolved_image=None,
+        allocation=None,
+        agent_user="user",
+        agent_home="/home/user",
+    )
+    acquired: list[SandboxRequest] = []
+
+    async def acquire(request: SandboxRequest) -> Any:
+        acquired.append(request)
+        return sandbox
+
+    ctx = SimpleNamespace(
+        spec=load_tasks(scaffold_task(tmp_path / "continued"))[0].spec,
+        proxy_url="",
+        allowed_hosts=frozenset(),
+        episode_id="later",
+        prepared_image=_request().prepared_image,
+        session=SimpleNamespace(gateway_url="", token=""),
+        sandboxes=SimpleNamespace(acquire=acquire),
+    )
+    source = ResumedFrom(
+        episode_id="earlier", retention="native-logs", handle=None, continuation=CONTINUATION
+    )
+    resume = Resume(source=source, trajectory=None, native_logs=copies)
+    protocol = EpisodeProtocol(ClaudeCodeHarness(), resume=resume)
+    assert await protocol._provision(ctx) is sandbox  # type: ignore[arg-type]
+    # A new solver of the Task's image, claimed for this episode.
+    assert acquired[0].snapshot is None
+    assert held == {"/opt/orbit/agent-episode": b"later"}
+    assert ctx.resumed_from == source
+    # Every copy goes back where the agent left it, and nothing a link leads to.
+    assert uploaded == [
+        (
+            str(copies / ".orbit-harness/stdout.log"),
+            "/home/user/.orbit-harness/stdout.log",
+            Identity.AGENT,
+        ),
+        (
+            str(session),
+            "/home/user/.claude-config/projects/-home-user-work/session.jsonl",
+            Identity.AGENT,
+        ),
+    ]
 
 
 def _retention_context(
@@ -925,6 +997,87 @@ async def test_a_continued_solver_is_selected_to_its_keeper_before_anything_is_p
     assert prepared == ["docker:runc"]
 
 
+def _recorded_logs(episode: Path) -> Path:
+    copies = episode / "logs" / "claude-code"
+    session = copies / ".claude-config/projects/-home-user-work/session.jsonl"
+    session.parent.mkdir(parents=True)
+    session.write_text('{"type": "user"}\n')
+    return copies
+
+
+def test_a_lost_solvers_session_continues_from_its_native_logs_anywhere(tmp_path: Path) -> None:
+    # Its solver is gone, so neither its Provider nor its resources bind the new one.
+    resources = make_lock().resources.model_copy(update={"requested": Resources(cpus=4)})
+    episode, task = _source(tmp_path, lock={"resources": resources})
+    task.provider = "podman"
+    copies = _recorded_logs(episode)
+    harness = SimpleNamespace(name="claude-code", version=lambda: "2.1.170", session_in_logs=True)
+    continued = _continued(episode, [task], RunConfig(), restore_native_logs=True)
+    continued.require_keeper(task)
+    resume = _continuation(continued, task, RunConfig(), harness, PROVIDERS, "Go on.")
+    assert resume.source == ResumedFrom(
+        episode_id="earlier",
+        retention="native-logs",
+        handle=None,
+        continuation=CONTINUATION,
+        message="Go on.",
+    )
+    assert (resume.attach, resume.native_logs) == (None, copies)
+
+    # The session is still read by the same program at the same version.
+    newer = SimpleNamespace(name="claude-code", version=lambda: "2.2.0", session_in_logs=True)
+    with pytest.raises(TaskDefinitionError, match="its CLI version differs"):
+        _continuation(continued, task, RunConfig(), newer, PROVIDERS)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("harness", [ForgecodeHarness, HermesHarness, OpenCodeHarness])
+def test_a_session_kept_outside_its_logs_is_not_continued_from_them(
+    tmp_path: Path, harness: type[Any]
+) -> None:
+    episode, task = _source(tmp_path)
+    _recorded_logs(episode)
+    continued = _continued(episode, [task], RunConfig(), restore_native_logs=True)
+    with pytest.raises(AgentUnsupportedError, match="keeps its native session outside its logs"):
+        _continuation(continued, task, RunConfig(), harness(), PROVIDERS)
+
+
+def test_native_logs_are_restored_only_where_the_episode_kept_them(tmp_path: Path) -> None:
+    episode, task = _source(tmp_path)
+    # A Run with logging.native_logs = "minimal" deleted them after converting them.
+    (episode / "logs" / "claude-code" / ".orbit-harness").mkdir(parents=True)
+    with pytest.raises(TaskDefinitionError, match="kept no native logs to restore"):
+        _continued(episode, [task], RunConfig(), restore_native_logs=True)
+    _recorded_logs(episode)
+    (episode / "result.json").write_text(
+        ResultRecord.model_validate_json((episode / "result.json").read_text())
+        .model_copy(update={"continuation": None})
+        .model_dump_json()
+    )
+    with pytest.raises(TaskDefinitionError, match="left no native session"):
+        _continued(episode, [task], RunConfig(), restore_native_logs=True)
+
+
+def test_native_logs_are_restored_only_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = import_module("orbit.run.cli.main")
+    given: list[tuple[object, ...]] = []
+
+    async def run_one(*args: object) -> int:
+        given.append(args[5:])
+        return 0
+
+    monkeypatch.setattr(cli, "_run_one", run_one)
+    alone = CliRunner().invoke(cli.app, ["run", "task", "--restore-native-logs"])
+    assert alone.exit_code == 2 and "needs --continue-from" in alone.output
+    for options in ([], ["--restore-native-logs"]):
+        ran = CliRunner().invoke(
+            cli.app, ["run", "task", "--continue-from", str(tmp_path), *options]
+        )
+        assert ran.exit_code == 0, ran.output
+    assert given == [(tmp_path, None, False), (tmp_path, None, True)]
+
+
 def test_only_one_episode_of_one_task_continues(tmp_path: Path) -> None:
     episode, task = _source(tmp_path)
     harness = SimpleNamespace(name="claude-code", version=lambda: "2.1.170")
@@ -984,7 +1137,7 @@ def test_a_message_is_told_only_to_a_continued_agent(
     given: list[tuple[object, ...]] = []
 
     async def run_one(*args: object) -> int:
-        given.append(args[-2:])
+        given.append(args[5:7])
         return 0
 
     monkeypatch.setattr(cli, "_run_one", run_one)
@@ -1108,7 +1261,7 @@ def test_a_message_file_is_read_verbatim(tmp_path: Path, monkeypatch: pytest.Mon
     given: list[tuple[object, ...]] = []
 
     async def run_one(*args: object) -> int:
-        given.append(args[-2:])
+        given.append(args[5:7])
         return 0
 
     monkeypatch.setattr(cli, "_run_one", run_one)
