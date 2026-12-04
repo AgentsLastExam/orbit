@@ -41,6 +41,7 @@ __all__ = [
     "Store",
     "cdi_devices",
     "check_machine",
+    "shared_path",
     "store",
     "store_path",
 ]
@@ -272,6 +273,12 @@ def store_path(config: PodmanProviderConfig) -> Path:
     does."""
     named = os.path.expanduser(os.path.expandvars(config.store_dir))
     return (Path(named) if named else cache_root() / "podman").resolve()
+
+
+def shared_path(config: PodmanProviderConfig) -> Path | None:
+    """The directory on a shared file system ``config`` names, if any."""
+    named = os.path.expanduser(os.path.expandvars(config.shared_fs_dir))
+    return Path(named).resolve() if named else None
 
 
 def cdi_devices(directories: tuple[str, ...] = CDI_SPEC_DIRS) -> set[str]:

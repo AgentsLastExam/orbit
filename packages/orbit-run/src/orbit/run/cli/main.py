@@ -481,9 +481,10 @@ def _sandbox_settings(config: Path | None) -> SandboxConfig | None:
 
 @sandbox_app.command("list")
 def sandbox_list(config: Annotated[Path | None, _RETAINED_CONFIG] = None) -> None:
-    """List Orbit-managed sandboxes and snapshots requested for retention."""
+    """List Orbit-managed sandboxes and snapshots requested for retention; a Provider that
+    cannot list its own is reported after the others' and the command exits non-zero."""
     try:
-        records = run_async(_list_retained_sandboxes(_sandbox_settings(config)))
+        records, failures = run_async(_list_retained_sandboxes(_sandbox_settings(config)))
     except OrbitError as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(EXIT_PROVIDER) from error
@@ -492,6 +493,10 @@ def sandbox_list(config: Annotated[Path | None, _RETAINED_CONFIG] = None) -> Non
             f"{record['handle']} episode={record['episode']} role={record['role']} "
             f"gpus={','.join(record['gpus']) or '-'} cleanup={record['cleanup_command']}"
         )
+    for failure in failures:
+        typer.echo(failure, err=True)
+    if failures:
+        raise typer.Exit(EXIT_PROVIDER)
 
 
 @sandbox_app.command("destroy")
@@ -525,8 +530,12 @@ def sandbox_save(
 
 async def _list_retained_sandboxes(
     settings: SandboxConfig | None = None,
-) -> list[dict[str, object]]:
+) -> tuple[list[dict[str, object]], list[str]]:
+    """Every Provider's retained Sandboxes and snapshots, and why any Provider could not list
+    its own: one that cannot, as Docker where ``docker`` is another engine's emulation, hides
+    none of the others'."""
     records: list[dict[str, object]] = []
+    failures: list[str] = []
     for name in RETAINING_PROVIDERS:
         if name == "fleet" and not os.environ.get("ORBIT_FLEET_URL"):
             continue  # no Fleet named here
@@ -535,9 +544,11 @@ async def _list_retained_sandboxes(
         provider = provider_named(name, settings)
         try:
             records.extend(await provider.list_retained())
+        except OrbitError as error:
+            failures.append(f"{name}: {error}")
         finally:
             await _close(provider)
-    return sorted(records, key=lambda item: str(item["handle"]))
+    return sorted(records, key=lambda item: str(item["handle"])), failures
 
 
 async def _destroy_retained_sandbox(handle: str, settings: SandboxConfig | None = None) -> None:

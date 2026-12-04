@@ -841,6 +841,39 @@ async def test_a_sandbox_without_a_selected_provider_is_refused_at_admission() -
         await lease.acquire(_request(ImageKind.CONTAINER, role="verifier"))
 
 
+def test_a_provider_that_cannot_list_hides_none_of_the_others(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cli = importlib.import_module("orbit.run.cli.main")
+
+    class Retaining:
+        def __init__(self, name: str, slurm: object = None) -> None:
+            self.name = name
+
+        async def list_retained(self) -> list[dict[str, object]]:
+            if self.name == "docker":  # as where ``docker`` is another engine's emulation
+                raise ProviderStartError("could not list Orbit sandboxes: not Docker")
+            if self.name != "podman":
+                return []
+            return [
+                {
+                    "handle": "podman:snapshot:0a1b2c",
+                    "episode": "e1",
+                    "role": "solver",
+                    "gpus": [],
+                    "cleanup_command": "orbit sandbox destroy podman:snapshot:0a1b2c",
+                }
+            ]
+
+    monkeypatch.setattr(cli, "provider_named", Retaining)
+
+    result = CliRunner().invoke(app, ["sandbox", "list"])
+
+    assert result.exit_code == cli.EXIT_PROVIDER
+    assert result.stdout.startswith("podman:snapshot:0a1b2c episode=e1 role=solver gpus=-")
+    assert result.stderr == "docker: could not list Orbit sandboxes: not Docker\n"
+
+
 @pytest.mark.asyncio
 async def test_retained_sandbox_commands_route_by_the_provider_named_in_the_handle(
     monkeypatch: pytest.MonkeyPatch,
@@ -861,7 +894,9 @@ async def test_retained_sandbox_commands_route_by_the_provider_named_in_the_hand
 
     monkeypatch.setattr(cli, "provider_named", Retaining)
 
-    assert [item["handle"] for item in await _list_retained_sandboxes()] == [
+    records, failures = await _list_retained_sandboxes()
+    assert failures == []
+    assert [item["handle"] for item in records] == [
         "daytona:a",
         "daytona:z",
         "docker:a",

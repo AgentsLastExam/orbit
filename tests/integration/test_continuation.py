@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
+import shutil
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -37,7 +39,10 @@ from orbit.run.protocol.episode_protocol import EpisodeProtocol, Resume
 from orbit.run.provenance import ProvenanceInputs, agent_provenance, gateway_provenance
 from orbit.run.providers import ProviderRegistry
 from orbit.run.providers.docker import DockerProvider
+from orbit.run.providers.podman import PodmanProvider
+from orbit.run.providers.podman.store import store_path
 from orbit.run.scaffold import scaffold_task
+from orbit.run.task_images import prepare_task_image
 from orbit.run.tasksets.manifest import ManifestTask, load_tasks
 from tests.integration.scripted_model import ScriptedModel
 from tests.support import (
@@ -208,6 +213,7 @@ async def _chain(
     tmp_path: Path,
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
+    podman: Provider | None = None,
 ) -> AsyncIterator[_Chain]:
     if kind == "vm":
         request.getfixturevalue("docker_buildx")
@@ -217,7 +223,7 @@ async def _chain(
     provider: Provider = DockerProvider()
     image = ""
     if backend == "podman":
-        provider = podman_provider()
+        provider = podman or podman_provider()
         registry = provider_registry(provider)
     elif backend is not None:
         provider, image = vm_provider(backend, tmp_path, windows=kind == "windows")
@@ -422,3 +428,65 @@ async def test_a_kept_solver_saved_later_is_continued_from_its_snapshot(
         assert (lock.resumed_from.retention, lock.resumed_from.handle) == ("snapshot", handle)
     segments = [_trajectory(result) for result in (first, second)]
     assert len({segment.session_id for segment in segments}) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.needs_podman
+async def test_a_snapshot_saved_on_one_machine_continues_on_another(
+    tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two machines' Podman stores that share a directory: a kept solver saved through one
+    continues through the other, which loads the snapshot and the Task's image from there,
+    as the same image, and destroys it there."""
+    base = podman_provider()
+    assert isinstance(base, PodmanProvider)
+    store = store_path(base.config)
+    # Beside the store, on the machine's disk: a test's temporary directory may be in memory.
+    shared = store.parent / f"shared-{secrets.token_hex(4)}"
+    config = base.config.model_copy(update={"shared_fs_dir": str(shared)})
+    here = PodmanProvider(config)
+    there = PodmanProvider(config.model_copy(update={"store_dir": f"{store}-other"}))
+    try:
+        async with _chain("container", "podman", tmp_path, request, monkeypatch, here) as chain:
+            first = await chain.episode("first", resume=None, retention="keep")
+            assert first.verdict.status is Status.COMPLETED, first.verdict.failure
+            handle = await save_kept_solver(first.run_dir, chain.registry.settings.sandbox)
+            chain.retained.append(handle)
+            identity = handle.removeprefix("podman:snapshot:")
+            assert (shared / "snapshots" / f"{identity}.json").is_file()
+            assert handle in {item["handle"] for item in await there.list_retained()}
+
+            # The other machine's Run, its Task's image prepared there first, as a Run's is.
+            registry = provider_registry(there)
+            task = load_tasks(tmp_path / "continued")[0]
+            await registry.select([task], snapshots=False)
+            task.prepared_image = await prepare_task_image(task, there)
+            assert chain.task.prepared_image is not None
+            assert task.prepared_image.prepared_identity == (
+                chain.task.prepared_image.prepared_identity
+            )
+            other = _Chain(chain.kind, tmp_path, there, registry, task, chain.model, chain.upstream)
+            resume = other.continuing(first)
+            second = await other.episode("second", resume=resume, retention="keep")
+            try:
+                assert second.verdict.status is Status.COMPLETED, second.verdict.failure
+                assert second.verdict.rewards == {"reward": 0.5}
+                lock = RunLock.model_validate_json((second.run_dir / "lock.json").read_text())
+                assert lock.resumed_from is not None and lock.resumed_from.handle == handle
+                loaded = Path(f"{store}-other") / "snapshots" / f"{identity}.json"
+                assert json.loads(loaded.read_text())["written_out"] is True
+            finally:
+                for kept in reversed(other.retained):
+                    if kept != handle:
+                        await there.destroy_retained(kept)
+            await there.destroy_retained(handle)
+            assert not (shared / "snapshots" / f"{identity}.json").exists()
+            for leaf in (here, there):
+                assert handle not in {item["handle"] for item in await leaf.list_retained()}
+            # The machine that saved it drops its copy when it next collects.
+            await here._collect()
+            assert not (store / "snapshots" / f"{identity}.json").exists()
+        segments = [_trajectory(result) for result in (first, second)]
+        assert len({segment.session_id for segment in segments}) == 1
+    finally:
+        shutil.rmtree(shared, ignore_errors=True)

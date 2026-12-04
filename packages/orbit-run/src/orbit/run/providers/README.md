@@ -124,7 +124,7 @@ check, which goes over plain HTTP the proxy does not carry, unless it runs with
 | GCE | The guest shuts down and its boot disk is kept, labelled `orbit-run-retention=snapshot`; `gce/snapshots/<zone>/<disk>.json` in the Orbit cache records it, and its handle is `gce:snapshot:<zone>/<disk>`. A VM boots from a clone of the disk in its zone, GCE making one clone of a disk every 30 s, or elsewhere from a standard snapshot of it made on first need |
 | Firecracker | The guest's init stops every process and remounts the writable disk read-only, which then becomes one more read-only layer in `firecracker-snapshots/<sandbox id>/` in the Orbit cache; a microVM stacks eight at most |
 | Daytona | None: snapshots count against an organization quota shared with other tools |
-| Podman | The container committed as a cluster node's is, to `localhost/orbit-snapshot:<sandbox id>` in the store, its volumes as layers there; a record in the store keeps what it holds. Destroying it fails while a Sandbox booted from it runs |
+| Podman | The container committed as a cluster node's is, to `localhost/orbit-snapshot:<sandbox id>` in the store, its volumes as layers there; a record in the store keeps what it holds. Destroying it fails while a Sandbox booted from it runs. With `shared_fs_dir`, one a Run may keep is also written out there for other machines ([Podman](#podman)) |
 | Slurm, PBS, LSF | Each node's container committed to `localhost/orbit-snapshot:<index>` in the job's store on its node, its volumes as layers there; written out with `podman save` to `snapshots` in the cache for the episode's next job or a Run that keeps it ([Clusters](#clusters)) |
 | Orchard | The guest shuts down and `tart clone` keeps its disk as the local image `orbit-snapshot-<id>`, which copies no data on APFS |
 | Fleet | Saved by the Node's leaf, and the Sandboxes that boot from it are placed on that leaf ([Placement](../../../../../../docs/specs/fleet.md#placement)); its handle is `fleet:snapshot:<sandbox>`, destroyed at the Node's next heartbeat |
@@ -721,6 +721,15 @@ cluster's node runs for one ([Clusters](#clusters)), by the worker's own operati
   the cgroup of the process that made it, so a Slurm job step or a systemd service that
   ends takes it with it. A snapshot, `podman:snapshot:<id>`, is an image of the store and
   its volumes' layers there.
+- **A shared file system.** `[sandbox.podman].shared_fs_dir`, unset by default, names a
+  directory that other machines share, as a cluster's nodes share a home. Each image the
+  store prepares, and each snapshot a Run may keep, which a validation round's is not, is
+  written out there as a cluster's job writes one, its volume layers beside it; another
+  machine of the setting loads it into its own store when it first uses it. A snapshot
+  saved on one machine thus continues on another, every machine uses the one image the
+  directory records for a Task, as a continuation requires, and `orbit sandbox list` and
+  `destroy` on any of them see every snapshot there. A machine drops its copy of a snapshot
+  destroyed elsewhere when it next collects its layers.
 
 ```toml
 [sandbox]
@@ -728,6 +737,7 @@ providers = ["podman:gvisor"]
 
 [sandbox.podman]
 store_dir = "/local/me/orbit"  # on this machine's own disk; Orbit's cache by default
+shared_fs_dir = "~/orbit"      # shared with other machines, as an NFS home; none by default
 podman = "/usr/bin/podman"     # by default the first on PATH, else Orbit's static build
 gpus = [0, 1]                  # the GPU indices it may lease; default all
 gpu_memory_margin_mb = 4096    # free beyond a shared Sandbox's gpu_memory_mb; default 4096
