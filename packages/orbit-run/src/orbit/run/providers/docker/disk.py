@@ -34,7 +34,7 @@ from orbit.core.errors import ProviderCapabilityError, ProviderStartError
 from orbit.run import HELPER_RUNTIME
 from orbit.run.process import run
 from orbit.run.providers import storage
-from orbit.run.providers.docker.volumes import VOLUME_LABEL
+from orbit.run.providers.docker.volumes import VOLUME_LABEL, bind_mount
 
 __all__ = ["DISK_PREFIX", "Disk", "FuseDisk", "Store", "store"]
 
@@ -43,6 +43,47 @@ DISK_PREFIX = "orbit-disk-"
 #: The label a disk's volume carries, its Sandbox's id: volumes of a Sandbox's own
 #: (``orbit.volume``) are another kind, which a snapshot may keep.
 DISK_LABEL = "orbit.disk"
+
+#: Check the filesystem that will receive loop I/O in the daemon's mount namespace. A bind
+#: mount can have a misleading source name: findmnt's device number identifies the actual
+#: superblock. Follow partitions and stacked devices to every leaf in sysfs. A loop, zvol
+#: or an unrecognised virtual device must not qualify a filesystem as block-backed.
+_CHECK_BACKING = r"""
+block_backed() (
+  device=$(readlink -e "$1") || return 1
+  if [ -f "$device/partition" ]; then device=${device%/*}; fi
+  if [ -d "$device/dm" ] || [ -d "$device/md" ]; then
+    set -- "$device"/slaves/*
+    [ -e "$1" ] || return 1
+    for slave do block_backed "$slave" || return 1; done
+  else
+    case "$device" in */virtual/*) return 1 ;; esac
+    [ -d "$device/device" ] || return 1
+  fi
+)
+check_backing() (
+  actual=$(realpath -e -- "$1") && mount=$(findmnt -rn -o FSTYPE,MAJ:MIN -T "$actual") || mount=
+  fs=${mount% *} number=${mount#* }
+  case "$fs" in
+    ext4|xfs) if block_backed "/sys/dev/block/$number"; then return 0; fi ;;
+  esac
+  printf 'Unsafe Docker loop disk backing at %s (filesystem %s, device %s). %s\n' \
+    "${2:-$1}" "${fs:-unknown}" "${number:-unknown}" \
+    'Set [sandbox.docker] disk_dir to a directory on block-backed ext4 or XFS.' >&2
+  return 65
+)
+check_disk_image() {
+  [ -f "$1" ] || { echo "Missing or invalid Docker disk image: $1" >&2; return 65; }
+  check_backing "$1"
+}
+check_new_image() {
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    check_disk_image "$1"
+  else
+    check_backing "$(dirname -- "$1")"
+  fi
+}
+"""
 
 #: Make the disk and lay it over the container's writable layer, once Docker made the container
 #: and before it starts. It refuses a Host whose filesystem has less free than Orbit keeps, and
@@ -58,11 +99,23 @@ DISK_LABEL = "orbit.disk"
 #: records what the disk holds then. It prints the disk's
 #: size and free space and the cgroup the script ran in. The image's layers are mounted by
 #: ``mount(2)``, as Docker mounts them: util-linux 2.41's fd-based mount refuses them.
-_LAY = r"""
+_LAY = (
+    _CHECK_BACKING
+    + r"""
 set -eu
 root=$1 base=$2 share=$3 keep=$4 layer=$5 address=$6 namespace=$7 snapshotter=$8
 container=$9 read=${10} make=${11} options=${12}
+image=$root/disk.img
 shift 12
+if [ "$make" = loop ]; then
+  check_new_image "$image"
+  parents=$read
+  while [ -n "$parents" ]; do
+    other=${parents%%:*}
+    parents=${parents#"$other"}; parents=${parents#:}
+    check_disk_image "$other/disk.img"
+  done
+fi
 cd "$root"
 host=$(df -B1M --output=avail . | tail -n 1)
 if [ "$host" -lt "$keep" ]; then
@@ -144,6 +197,7 @@ df -B1M --output=used mnt | tail -n 1 > laid
 if [ -e layer ]; then mount --bind mnt/layer "$layer"; fi
 echo "$(df -B1M --output=size,avail mnt | tail -n 1) cgroup=$(sed -n 's/^0:://p' /proc/self/cgroup)"
 """
+)
 
 #: What it holds over what it held as it was laid, in MiB.
 _WRITTEN = r"""
@@ -365,6 +419,8 @@ class Disk:
         return self._ran(code, out, stderr)
 
     def _ran(self, code: int, out: str, stderr: str) -> str:
+        if code == 65:
+            raise ProviderCapabilityError(stderr.strip() or out.strip())
         if code == 28:
             raise storage.host_full(self.store.root, (stderr.split() or ["?"])[-1])
         if code != 0:
@@ -387,6 +443,28 @@ class Disk:
         if code == 0:
             self._root = root.strip()
         return code == 0
+
+    async def preflight(self) -> None:
+        """Check the daemon's disk directory without making a volume or attaching a loop."""
+        if self._root is not None:
+            await self._run(_CHECK_BACKING + 'check_disk_image "$1"', f"{self.root}/disk.img")
+            return
+        directory = f"{self.store.root}/volumes"
+        code, out, stderr = await _docker(
+            "run", "--rm", *HELPER_RUNTIME, "--network", "none", "--read-only",
+            "--cap-drop", "ALL", "--mount", bind_mount(directory, "/orbit-backing"),
+            "--entrypoint", "sh", self._helper, "-c",
+            _CHECK_BACKING + """
+if [ ! -d /orbit-backing ]; then echo "Not a disk backing directory: $1" >&2; exit 65; fi
+check_backing /orbit-backing "$1"
+""", "sh", directory, timeout=60,
+        )  # fmt: skip
+        if code and code != 65:
+            raise ProviderStartError(
+                f"could not inspect Docker disk backing at {directory}: "
+                f"{stderr.strip() or out.strip()}"
+            )
+        self._ran(code, out, stderr)
 
     async def create(self) -> None:
         """Make its volume, which :meth:`lay` fills."""
@@ -517,6 +595,9 @@ class FuseDisk(Disk):
         if scoped:
             argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", *argv]
         return self._ran(*await run(*argv, "sh", *args, timeout=timeout))
+
+    async def preflight(self) -> None:
+        """ptq serves a directory. Its block map was checked when the store was found."""
 
     def _make(self) -> tuple[str, str]:
         # A rootless daemon marks its layers' opaque directories in the user namespace

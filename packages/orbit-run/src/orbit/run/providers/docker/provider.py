@@ -29,9 +29,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-import csv
 import functools
-import io
 import json
 import logging
 import os
@@ -1837,7 +1835,10 @@ class DockerProvider(Provider):
             raise ProviderStartError(f"docker daemon unreachable: {stderr.strip()}")
         if why := await self._diskless():
             raise ProviderCapabilityError(f"{self.id} {why}")
-        await self._store()  # a rootful daemon must keep layers a disk can be laid over
+        if await self._rootless():
+            await self._store()  # ptq needs a block map for the daemon's volumes
+        else:
+            await (await self._disk("preflight")).preflight()
         known: dict[str, dict[str, object]] = json.loads(raw)
         runtime = RUNTIMES[self.runtime]
         names = runtime.names(needs)
@@ -1955,6 +1956,9 @@ class DockerProvider(Provider):
         await self.accepts(request)  # rootless runc's refusal among its reasons
         runtime = RUNTIMES[self.runtime]
         resources = request.resources
+        sandbox_id = f"{request.episode_id}-{uuid.uuid4().hex[:6]}"
+        sandbox_disk = await self._disk(sandbox_id)
+        await sandbox_disk.preflight()
         candidates: tuple[str, ...] = ()
         if resources.gpus:
             candidates = gpu_sharing.eligible(
@@ -1975,7 +1979,6 @@ class DockerProvider(Provider):
                 )
             resolved_image = await self._framed(resolved_image, request)
 
-        sandbox_id = f"{request.episode_id}-{uuid.uuid4().hex[:6]}"
         container = f"orbit-{sandbox_id}"
         isolated = request.network.mode is not NetworkMode.OPEN
         # Named even for runc: a Host whose default runtime is another would run it there.
@@ -2002,7 +2005,6 @@ class DockerProvider(Provider):
         room = max(0, resources.storage_mb - snapshot_mb)
         # A disk of its own, which its root and volumes share. A rootless daemon's gVisor
         # Sandbox's root and volumes are gVisor's own overlays, whose file stores are on its disk.
-        sandbox_disk = await self._disk(sandbox_id)
         overlaid = isinstance(sandbox_disk, disk.FuseDisk)
         engines = grant.volumes
         # A VOLUME the image declares would be an anonymous volume, which no snapshot keeps:
@@ -2062,11 +2064,11 @@ class DockerProvider(Provider):
         if (shown := request.shown) is not None:
             # The Task's own folder, read-only from the start: not even the agent's sudo writes
             # to it, and its assets, however large, are never copied.
-            argv += ["--mount", _bind_mount(shown.source, shown.target)]
+            argv += ["--mount", volumes.bind_mount(shown.source, shown.target)]
             argv += ["--label", f"{SHOWN_LABEL}=true"]
         argv += cpus.variables(resources.cpus)
         if runtime.host_cpus:
-            argv += ["--mount", _bind_mount(str(cpus.online(resources.cpus)), cpus.ONLINE)]
+            argv += ["--mount", volumes.bind_mount(str(cpus.online(resources.cpus)), cpus.ONLINE)]
         for key, value in request.env.items():
             argv += ["-e", f"{key}={value}"]
         argv += ["-e", f"{CONTAINER_VARIABLE}={request.desktop_resolution}"]
@@ -2729,6 +2731,9 @@ class DockerProvider(Provider):
         runtime = _runtime_named(str(record.get("HostConfig", {}).get("Runtime")))
         confinement = await runtime.confinement.found(networks, self._networks, labels)
         agent_user = request.user
+        sandbox_disk = await self._disk(container.removeprefix("orbit-"))
+        if await sandbox_disk.found():
+            await sandbox_disk.preflight()
         watcher = await _watcher(container, runtime)
         memory_mb = allocation.memory_mb
         session: _Session | None = None
@@ -2736,9 +2741,6 @@ class DockerProvider(Provider):
             await self._host_ports.hold(container, _ports_on_host(request))
             await confinement.wire(container, request, reattached=True)
             sealed = isolated and await confinement.sealed(container, attached)
-            sandbox_disk = await self._disk(container.removeprefix("orbit-"))
-            # Found as its creator found it, so that a snapshot of it measures what it holds.
-            await sandbox_disk.found()
             session = await self._connect(container, agent_user, memory_mb, watcher)
             agent_home, _ = await self._guest_contract(session.client)
             file_session = await self._connect(container, agent_user, memory_mb, watcher)
@@ -2840,14 +2842,6 @@ def _url_port(url: str | None) -> str:
 #: The hosts of a URL this Host serves, which a container reaches at the Host's address on
 #: its network.
 _ON_HOST = frozenset({"0.0.0.0", "127.0.0.1", "localhost", "::"})
-
-
-def _bind_mount(source: str, target: str) -> str:
-    """``docker run --mount`` of the Host's ``source`` at ``target``, read-only, in Docker's
-    CSV form, so that a path holding a comma or a quote stays one field."""
-    line = io.StringIO()
-    csv.writer(line).writerow(["type=bind", f"src={source}", f"dst={target}", "readonly"])
-    return line.getvalue().rstrip("\r\n")
 
 
 def _ports_on_host(request: SandboxRequest) -> list[int]:

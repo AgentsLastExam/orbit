@@ -88,6 +88,9 @@ class _UnitDisk:
     def reads(self, *directories: str) -> None:
         pass
 
+    async def preflight(self) -> None:
+        pass
+
     async def found(self) -> bool:
         return False
 
