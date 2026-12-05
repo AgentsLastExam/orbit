@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import secrets
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -28,6 +29,7 @@ __all__ = [
     "CallUsage",
     "GatewayReservation",
     "GatewaySession",
+    "InflightCall",
     "LimitReached",
     "Limits",
     "SessionRegistry",
@@ -47,6 +49,23 @@ class Upstream:
     dialect: str
     endpoint: str
     api_key: str = field(repr=False)
+
+
+@dataclass
+class InflightCall:
+    """A call on its way upstream, whose retries wait on ``future`` for its answer.
+
+    A retry that finds the provider has not answered and the call's own client gone takes
+    it over: nothing would come of the wait but the stall it is already in.
+    """
+
+    future: asyncio.Future[Any]
+    #: The task forwarding it.
+    owner: asyncio.Task[Any] | None
+    #: Whether its client still waits for it.
+    waited: Callable[[], bool]
+    #: Whether the provider has answered it, with its status and headers.
+    answered: bool = False
 
 
 @dataclass(frozen=True)
@@ -179,7 +198,7 @@ class GatewaySession:
         return self.policy.admits(name)
 
     _replay: dict[str, Any] = field(default_factory=dict, repr=False)
-    _inflight: dict[str, asyncio.Future[Any]] = field(default_factory=dict, repr=False)
+    _inflight: dict[str, InflightCall] = field(default_factory=dict, repr=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _reserved_calls: int = field(default=0, repr=False)
 
@@ -277,13 +296,32 @@ class GatewaySession:
     def cache(self, key: str, response: Any) -> None:
         self._replay[key] = response
 
-    def inflight(self, key: str) -> asyncio.Future[Any] | None:
+    def inflight(self, key: str) -> InflightCall | None:
         return self._inflight.get(key)
 
-    def begin(self, key: str) -> asyncio.Future[Any]:
-        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
-        self._inflight[key] = future
-        return future
+    def begin(self, key: str, waited: Callable[[], bool]) -> InflightCall:
+        """Forward a call from the current task; ``waited`` says whether its client still
+        waits for it."""
+        call = InflightCall(
+            asyncio.get_running_loop().create_future(), asyncio.current_task(), waited
+        )
+        self._inflight[key] = call
+        return call
+
+    def take_over(self, key: str, waited: Callable[[], bool]) -> None:
+        """Forward an in-flight call again from the current task, cancelling the task that
+        forwarded it; whoever waits on it gets the new answer."""
+        call = self._inflight[key]
+        stalled = call.owner
+        call.owner, call.waited, call.answered = asyncio.current_task(), waited, False
+        if stalled is not None and not stalled.done():
+            stalled.cancel()
+
+    def answered(self, key: str) -> None:
+        """The provider answered the current task's call: its status and headers arrived."""
+        call = self._inflight.get(key)
+        if call is not None and call.owner is asyncio.current_task():
+            call.answered = True
 
     def finish(
         self,
@@ -299,12 +337,15 @@ class GatewaySession:
         ``replayable`` (a provider error) is not kept, so the client's next retry of the
         same request is forwarded instead of being answered with the old failure.
         """
-        future = self._inflight.pop(key, None)
-        if future is not None and not future.done():
+        call = self._inflight.get(key)
+        if call is not None and call.owner not in (None, asyncio.current_task()):
+            return  # taken over by a retry, which settles it
+        self._inflight.pop(key, None)
+        if call is not None and not call.future.done():
             if error is not None:
-                future.set_exception(error)
+                call.future.set_exception(error)
             else:
-                future.set_result(response)
+                call.future.set_result(response)
         if error is None and replayable:
             self.cache(key, response)
 

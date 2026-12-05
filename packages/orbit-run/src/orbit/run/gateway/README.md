@@ -27,10 +27,14 @@ dialect meets them.
   which holds each body whole, is never the tighter limit.
 - A stream that ends without its terminal event, or with an in-band error, is recorded
   `failed` and not kept for replay, so the client's retry is forwarded.
-- After 15 s of upstream silence the Gateway writes an SSE comment line to a streaming
-  client, which event-stream parsers ignore; the recorded body, the usage and any replay
-  stay the provider's bytes. A `gemini` stream gets none: Antigravity CLI rejects a
-  comment line as an invalid chunk and fails the turn.
+- A retry that arrives while its call is in flight waits for that call's answer. If the
+  provider has not answered the call and its client has gone, as when a client's idle
+  timer gave up on a provider that stalled, the retry is forwarded in its place and the
+  stalled call is cancelled and recorded `failed`.
+- Once a provider's stream has begun, after 15 s of upstream silence the Gateway writes an
+  SSE comment line to a streaming client, which event-stream parsers ignore; the recorded
+  body, the usage and any replay stay the provider's bytes. A `gemini` stream gets none:
+  Antigravity CLI rejects a comment line as an invalid chunk and fails the turn.
 
 Beyond imposing the model, the Gateway changes a request only where its dialect needs it.
 It replaces the authentication and hop-by-hop headers and forwards the client's others.
