@@ -585,13 +585,22 @@ where they would have applied.
 Docker gives a container no writable storage of a fixed size under its containerd image
 store, a fresh Docker 29's default, nor under rootless Docker; only the classic `overlay2`
 driver on xfs with `pquota`, rootful, enforces one. So under a rootful daemon each Sandbox
-gets a disk of its own ([`docker/disk.py`](docker/disk.py)): a sparse ext4 image in the
-volume `orbit-disk-<sandbox id>`, mounted through a loop device, sized for the Sandbox's
-room and what its image holds at its `VOLUME` paths, and bound over the container's writable
+gets a disk of its own ([`docker/disk.py`](docker/disk.py)). By default its sparse ext4 image
+lives in the volume `orbit-disk-<sandbox id>`. The disk is mounted through a loop device,
+sized for the Sandbox's room and what its image holds at its `VOLUME` paths, and bound over
+the container's writable
 layer by a privileged helper between `docker create` and `docker start`. The daemon must
 keep layers as the kernel's overlay (`overlay2`, or containerd's `overlayfs` snapshotter,
 for which the Docker CLI must be as new as the daemon). No container names a disk's volume,
 so `docker volume prune -a` would remove a running Sandbox's files.
+
+The backing file must be on local block-backed ext4 or XFS. Orbit checks the actual mount on
+the Docker daemon's Host and refuses file-backed loop devices, including those beneath another
+block device. On a Host where Docker keeps volumes on ZFS, set `[sandbox.docker].disk_dir`
+to an existing, administrator-controlled directory on a supported mount. Use the absolute path
+as seen by the daemon. Both locations need the Host's free-space reserve. Each volume records its backing file so a change to `disk_dir` applies
+to new disks. A snapshot still needs its original directory. Restoring one on unsupported
+storage requires rebuilding it on supported storage.
 
 A rootless daemon can mount no loop device, so there a `docker:gvisor` Sandbox's disk is a
 directory of that volume served by ptq, Orbit's quota FUSE server

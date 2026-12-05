@@ -19,6 +19,7 @@ from orbit.run.framework import framework_identity
 from orbit.run.providers import missing_features
 from orbit.run.providers.docker import gvisor
 from orbit.run.providers.docker.provider import (
+    NETFILTER_IMAGE,
     DockerProvider,
     DockerSandbox,
     _bridge_host_ip,
@@ -86,6 +87,49 @@ async def test_runc_under_a_rootless_daemon_refuses_every_sandbox_for_want_of_a_
     )
     with pytest.raises(ProviderCapabilityError, match=r"rootless.*docker:gvisor"):
         await provider.create(request)
+
+
+@pytest.mark.asyncio
+async def test_rootful_snapshot_reopens_its_disk_after_the_disk_directory_changes() -> None:
+    """An offline snapshot keeps its volume data and the daemon directory that owns it."""
+    default = docker_leaf()
+    code, name, err = await _docker("volume", "create")
+    assert code == 0, err
+    pool = name.strip()
+    try:
+        code, path, err = await _docker("volume", "inspect", "--format", "{{.Mountpoint}}", pool)
+        assert code == 0, err
+        first = DockerProvider(disk_dir=path.strip())
+        request = await _plain_request(first, "snapshot-disk-dir")
+        async with await first.create(
+            request.model_copy(update={"volumes": ("/srv",), "retention": "snapshot"})
+        ) as sandbox:
+            assert sandbox.disk.image.startswith(path.strip() + "/")
+            await sandbox.write_file("/srv/kept", b"on the external disk")
+            kept = await sandbox.snapshot(roles=("solver",), reason="conformance")
+        try:
+            # A reboot also leaves the snapshot's backing file without its mount.
+            await sandbox.disk._run('umount -- "$1/mnt"', sandbox.disk.root)
+            async with await default.create(
+                request.model_copy(update={"snapshot": kept.handle, "volumes": ("/srv",)})
+            ) as restored:
+                assert await restored.read_file("/srv/kept") == b"on the external disk"
+                flags = await restored.disk._run(
+                    'losetup -n -O DIO,AUTOCLEAR "$(findmnt -n -o SOURCE -M "$1/mnt")"',
+                    sandbox.disk.root,
+                )
+                assert flags.split() == ["1", "1"]
+        finally:
+            await default.destroy_retained(kept.handle)
+    finally:
+        code, files, err = await _docker(
+            "run", "--rm", "--network", "none", "--mount", f"source={pool},target=/pool,readonly",
+            "--entrypoint", "find", NETFILTER_IMAGE, "/pool", "-type", "f", "-print",
+        )  # fmt: skip
+        assert code == 0, err
+        assert not files.strip(), f"{pool} still holds {files}"
+        code, _, err = await _docker("volume", "rm", pool)
+        assert code == 0, err
 
 
 #: Allocates and touches memory 8 MiB at a time until the kernel kills it, printing the
