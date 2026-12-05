@@ -25,6 +25,8 @@ image disk again where a reboot unmounted it.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import re
 import uuid
@@ -101,6 +103,68 @@ check_images() (
 )
 """
 
+#: Called under the disk directory's lock. The loop stays open until its ext4 mount
+#: takes a reference, so autoclear also releases it if the mount fails.
+_LOOP_DISK = r"""
+fail_disk() { echo "$*" >&2; exit 1; }
+associated() { losetup --list --noheadings --raw --output "$2" --associated "$1"; }
+check_source() {
+  disk_id=$(associated "$1" MAJ:MIN) || exit 1
+  mount_id=$(findmnt -rn -o MAJ:MIN,FSROOT,FSTYPE --mountpoint "$2") || exit 1
+  [ -n "$disk_id" ] && [ "$mount_id" = "$disk_id $3 ext4" ] ||
+    fail_disk "$2 is not the expected ext4 mount of $1"
+}
+check_mount() {
+  check_source "$1" "$2" /
+  [ "$(associated "$1" DIO,AUTOCLEAR)" = "1 1" ] ||
+    fail_disk "$2 is not a direct-I/O autoclear mount of $1"
+}
+release_image() (
+  backing=$1
+  devices=$(associated "$backing" NAME)
+  if [ -z "$devices" ]; then exit 0; fi
+  # A helper killed between allocation and arming autoclear can leave a device of
+  # its own. Pin the current association before inspecting or detaching the device.
+  for device in $devices; do
+    exec 7<"$device"
+    current=$(associated "$backing" NAME,AUTOCLEAR)
+    if printf '%s\n' "$current" | grep -Fxq "$device 0"; then losetup --detach "$device"; fi
+    exec 7<&-
+  done
+  for delay in 0 0.1 0.2 0.5; do
+    sleep "$delay"
+    devices=$(associated "$backing" NAME)
+    if [ -z "$devices" ]; then exit 0; fi
+  done
+  fail_disk "$backing is still attached to $devices; retry cleanup"
+)
+check_image_identity() {
+  [ -f "$2" ] && [ ! -L "$2" ] || fail_disk "missing or invalid disk image: $2"
+  if [ "$2" != "$1/disk.img" ]; then
+    inode=$(stat -c %i -- "$2") || exit 1
+    [ "$inode" = "$(cat "$1/image-inode")" ] || fail_disk "unowned external disk image: $2"
+  fi
+}
+mount_disk() (
+  backing=$1 target=$2
+  if mountpoint -q "$target"; then
+    check_mount "$backing" "$target"
+    exit
+  fi
+  # Serialize Orbit's free-device searches, including those for different Sandboxes.
+  exec 8</dev/loop-control
+  flock 8
+  device=$(losetup --find --show --nooverlap --direct-io=on "$backing")
+  exec 7<"$device"
+  [ "$(associated "$backing" NAME)" = "$device" ] || fail_disk "ambiguous loop for $backing"
+  losetup --detach "$device"
+  [ "$(associated "$backing" NAME,DIO,AUTOCLEAR,OFFSET,SIZELIMIT,RO)" = "$device 1 1 0 0 0" ] ||
+    fail_disk "$device cannot serve $backing with direct I/O and autoclear"
+  exec 8<&-
+  mount -t ext4 -o discard "$device" "$target"
+)
+"""
+
 #: Make the disk and lay it over the container's writable layer, once Docker made the container
 #: and before it starts. It refuses a Host whose filesystem has less free than Orbit keeps, and
 #: mounts again each image disk whose layers the Sandbox reads that is not mounted. It mounts
@@ -117,6 +181,7 @@ check_images() (
 #: ``mount(2)``, as Docker mounts them: util-linux 2.41's fd-based mount refuses them.
 _LAY = (
     _CHECK_BACKING
+    + _LOOP_DISK
     + r"""
 set -eu
 root=$1 base=$2 share=$3 keep=$4 layer=$5 address=$6 namespace=$7 snapshotter=$8
@@ -124,6 +189,12 @@ container=$9 read=${10} make=${11} options=${12} image=${13}
 shift 13
 if [ "$make" = loop ]; then check_images "$image" "$read" "$@"; fi
 cd "$root"
+if [ "$make" = loop ]; then
+  exec 9<.
+  flock 9
+  [ . -ef "$root" ] || fail_disk "$root disappeared before setup"
+  [ ! -e retiring ] || fail_disk "$root is being removed"
+fi
 host=$(df -B1M --output=avail "$(dirname "$image")" | tail -n 1)
 if [ "$host" -lt "$keep" ]; then
   echo "$host" >&2
@@ -131,9 +202,14 @@ if [ "$host" -lt "$keep" ]; then
 fi
 while [ "$read" -gt 0 ]; do
   other=$1 source_image=$2
-  flock "$source_image" sh -c 'mountpoint -q "$1/mnt" || { mount -o loop,discard \
-    "$2" "$1/mnt" && losetup --direct-io=on "$(findmnt -n -o SOURCE "$1/mnt")"; }' \
-    sh "$other" "$source_image"
+  (
+    exec 6<"$other"
+    flock 6
+    [ /proc/self/fd/6 -ef "$other" ] || fail_disk "$other disappeared before remount"
+    [ ! -e "$other/retiring" ] || fail_disk "$other is being removed"
+    check_image_identity "$other" "$source_image"
+    mount_disk "$source_image" "$other/mnt"
+  )
   read=$((read - 1))
   shift 2
 done
@@ -183,8 +259,7 @@ if [ "$make" = loop ]; then
   if [ "$image" != "$root/disk.img" ]; then stat -c %i "$image" > image-inode; fi
   truncate -s "${size}M" "$image"
   mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 "$image"
-  mount -o loop,discard "$image" mnt
-  losetup --direct-io=on "$(findmnt -n -o SOURCE mnt)"
+  mount_disk "$image" "$root/mnt"
   mkdir -p mnt/layer
 else
   mkdir -p src
@@ -225,34 +300,59 @@ echo $(( $(df -B1M --output=used "$1/mnt" | tail -n 1) - $(cat "$1/laid") ))
 #: given the volumes that still bind directories of it,
 #: delete all else it holds instead, which a FUSE disk then keeps where its mount was. A dead
 #: FUSE mount fails a ``stat``, so its mount table says what is mounted.
-_UNMOUNT = r"""
-set -u
+_UNMOUNT = (
+    _LOOP_DISK
+    + r"""
+set -eu
 root=$1 kind=$2 image=$3
 shift 3
-mounted() { grep -qs " $1 " /proc/self/mountinfo; }
-layer=$(cat "$root/layer" 2>/dev/null || true)
-for path in "$layer" "$root/image"; do
-  if [ -n "$path" ] && mounted "$path"; then umount "$path" || umount -l "$path"; fi
-done
+# A dead FUSE mount cannot be stat'ed. findmnt reads the namespace's mount table.
+mounted() { findmnt -rn --nocanonicalize --mountpoint "$1" >/dev/null; }
+unmount() {
+  if mounted "$1"; then
+    if [ "$kind" = fuse ]; then umount "$1" || umount -l "$1"; else umount "$1"; fi
+    if mounted "$1"; then fail_disk "$1 is still mounted"; fi
+  fi
+}
+if [ "$kind" = loop ]; then
+  exec 9<"$root"
+  flock -n 9 || fail_disk "$root has an active disk helper; retry cleanup"
+  if [ -e "$image" ] || [ -L "$image" ]; then check_image_identity "$root" "$image"; fi
+  if [ $# -eq 0 ]; then : > "$root/retiring"; fi
+fi
+layer=
+if [ -e "$root/layer" ]; then layer=$(cat "$root/layer"); fi
+if [ -n "$layer" ] && mounted "$layer"; then
+  if [ "$kind" = loop ]; then check_source "$image" "$layer" /layer; fi
+  unmount "$layer"
+fi
+unmount "$root/image"
 files=$root/mnt
 if [ "$kind" = fuse ]; then
-  if mounted "$root/mnt"; then umount "$root/mnt" || umount -l "$root/mnt"; fi
+  unmount "$root/mnt"
   files=$root/src
-elif mounted "$root/mnt" && [ $# -eq 0 ]; then
-  umount "$root/mnt" || umount -l "$root/mnt"
-fi
-if [ $# -eq 0 ] && [ "$kind" = loop ] && [ "$image" != "$root/disk.img" ]; then
-  if [ -e "$image" ] || [ -L "$image" ]; then
-    if [ ! -f "$image" ] || [ -L "$image" ] ||
-        [ "$(cat "$root/image-inode" 2>/dev/null)" != "$(stat -c %i "$image")" ]; then
-      echo "refusing to remove an unowned external disk image: $image" >&2; exit 1
-    fi
-    rm -- "$image" || exit 1
+elif [ $# -eq 0 ]; then
+  if mounted "$root/mnt"; then check_source "$image" "$root/mnt" /; fi
+  unmount "$root/mnt"
+  if [ -e "$image" ]; then
+    # Autoclear can outlive the mount (e.g. another namespace still holds it). A
+    # recycled loop number proves nothing; query the backing file's device and inode.
+    release_image "$image"
+  elif [ ! -e "$root/detached" ] && { [ -e "$root/laid" ] || [ -e "$root/layer" ]; }; then
+    fail_disk "missing $image; cannot verify loop detachment"
   fi
-fi
-if [ $# -eq 0 ] || [ ! -d "$files/volumes" ]; then
+  : > "$root/detached"
+  if [ "$image" != "$root/disk.img" ]; then rm -f -- "$image"; fi
+elif mounted "$root/mnt"; then
+  check_mount "$image" "$root/mnt"
+else
+  # A reboot unmounts a retained disk; its layers still live in the image.
   exit 0
 fi
+if [ $# -eq 0 ]; then
+  exit 0
+fi
+if [ ! -d "$files/volumes" ]; then exit 0; fi
 rm -rf "$files/layer"
 for directory in "$files"/volumes/*; do
   held=
@@ -265,6 +365,7 @@ if [ "$kind" = fuse ]; then
   rmdir "$root/mnt" && mv "$root/src" "$root/mnt"
 fi
 """
+)
 
 #: Upper bound on unmounting a disk: Linux 6.12's ``inode_switch_wbs`` worker can hold every
 #: unmount on the Host for minutes (AGENTS.md).
@@ -466,12 +567,20 @@ class Disk:
             # --mount fails for a missing source on a remote daemon; -v silently creates it.
             source = _parent(image).replace('"', '""')
             volumes.extend(("--mount", f'type=bind,"src={source}",dst={target}'))
-        code, out, stderr = await _docker(
-            "run", "--rm", *HELPER_RUNTIME, "--privileged", "--network", "none",
-            "--label", "orbit.managed=true", "--label", f"{DISK_LABEL}={self.owner}",
-            *volumes, "--entrypoint", "sh", self._helper, "-c", script, "sh", *args,
-            timeout=timeout,
-        )  # fmt: skip
+        helper = f"orbit-disk-helper-{uuid.uuid4().hex}"
+        try:
+            code, out, stderr = await _docker(
+                "run", "--rm", "--name", helper, *HELPER_RUNTIME, "--privileged",
+                "--network", "none", "--label", "orbit.managed=true",
+                "--label", f"{DISK_LABEL}={self.owner}",
+                *volumes, "--entrypoint", "sh", self._helper, "-c", script, "sh", *args,
+                timeout=timeout,
+            )  # fmt: skip
+        except (ProviderStartError, asyncio.CancelledError):
+            # Killing the Docker CLI does not stop the helper in the daemon.
+            with contextlib.suppress(ProviderStartError):
+                await asyncio.shield(_docker("rm", "-f", helper, timeout=30))
+            raise
         return self._ran(code, out, stderr)
 
     def _ran(self, code: int, out: str, stderr: str) -> str:
@@ -506,7 +615,18 @@ class Disk:
         """Check the daemon's disk directory without making a volume or attaching a loop."""
         if self._root is not None:
             await self._run(
-                _CHECK_BACKING + 'check_disk_image "$1"',
+                _CHECK_BACKING
+                + _LOOP_DISK
+                + r"""
+set -eu
+exec 9<"$1"
+flock -s 9
+[ ! -e "$1/retiring" ] || fail_disk "$1 is being removed"
+check_disk_image "$2"
+check_image_identity "$1" "$2"
+check_mount "$2" "$1/mnt"
+""",
+                self.root,
                 self._helper_image(self._external, self.root),
             )
             return
@@ -618,8 +738,8 @@ check_backing /orbit-backing "$1"
     async def remove(self) -> None:
         """Unmount it from its writable layer, and from the Host and remove its volume; or,
         while a volume a snapshot keeps binds a directory of it, delete all else it holds.
-        Idempotent: a disk already gone is left alone, and one this process made but never set
-        out to mount holds nothing mounted."""
+        An existing rootful volume may have a mount from an earlier process, even when
+        Docker just returned its name from volume create."""
         if not await self.found():
             return
         code, owned, stderr = await _docker(
@@ -638,7 +758,7 @@ check_backing /orbit-backing "$1"
             for name, _, device in (line.partition(" ") for line in owned.splitlines())
             if device.startswith(f"{self.root}{_VOLUMES}")
         ]
-        if self._mounted is not False:
+        if self.kind == "loop" or self._mounted is not False:
             await self._run(
                 _UNMOUNT,
                 self.root,

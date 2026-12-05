@@ -3,9 +3,12 @@ refuses, and what it leaves behind."""
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import json
+import os
 import subprocess
+import sys
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -18,6 +21,8 @@ from orbit.run.providers import storage
 from orbit.run.providers.docker import disk
 
 pytestmark = pytest.mark.unit
+
+linux_shell = pytest.mark.skipif(sys.platform != "linux", reason="Linux disk helper")
 
 HELPER = "helper:1"
 CLASSIC = disk.Store(root="/var/lib/docker", layers="/var/lib/docker")
@@ -127,15 +132,15 @@ async def test_a_disk_already_gone_is_left_alone(
 
 
 @pytest.mark.asyncio
-async def test_a_disk_never_laid_is_removed_without_its_helper(daemon: Daemon) -> None:
-    """A Sandbox that failed before its disk was laid leaves no volume, even where the helper
-    cannot run, as when its image is missing: nothing of it can be mounted."""
+async def test_an_uninspected_rootful_disk_is_preserved(daemon: Daemon) -> None:
+    """Docker can return an existing volume from create, including one a previous
+    process left mounted. Removing it requires proof from the daemon-side helper."""
     daemon.stderr = "Unable to find image 'helper:1' locally"
     held = disk.Disk("e1-abc", CLASSIC, HELPER)
     await held.create()
-    await held.remove()
-    assert not daemon.helpers()
-    assert daemon.calls[-1][:2] == ("volume", "rm")
+    with pytest.raises(ProviderStartError, match="Unable to find image"):
+        await held.remove()
+    assert not any(call[:2] == ("volume", "rm") for call in daemon.calls)
 
 
 @pytest.mark.asyncio
@@ -360,3 +365,142 @@ async def test_external_image_capacity_is_reported_on_its_own_filesystem(daemon:
 def test_docker_disk_dir_is_an_absolute_path_on_the_daemon(value: str) -> None:
     with pytest.raises(ValueError, match="absolute directory on the Docker daemon"):
         DockerProviderConfig(disk_dir=value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ProviderStartError("timed out"), asyncio.CancelledError()])
+async def test_interrupted_disk_helper_is_stopped_by_its_own_name(
+    daemon: Daemon, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    async def interrupted(*args: str, timeout: float = 120) -> tuple[int, str, str]:
+        if args[0] == "run":
+            daemon.calls.append(args)
+            raise error
+        return await daemon(*args, timeout=timeout)
+
+    monkeypatch.setattr(disk, "_docker", interrupted)
+    with pytest.raises(type(error)):
+        await disk.Disk("e1", CLASSIC, HELPER).remove()
+    helper = next(call for call in daemon.calls if call[0] == "run")
+    assert daemon.calls[-1] == ("rm", "-f", helper[helper.index("--name") + 1])
+    assert not any(call[:2] == ("volume", "rm") for call in daemon.calls)
+
+
+def _cleanup(root: Path, commands: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["sh", "-c", commands + disk._UNMOUNT, "sh", str(root), "loop", str(root / "disk.img")],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+
+
+@linux_shell
+@pytest.mark.parametrize(
+    "state", ["busy", "unmount_failed", "recycled", "orphaned", "wrong_mount", "io_error"]
+)
+def test_cleanup_checks_the_backing_file_after_unmount_and_on_retry(
+    tmp_path: Path, state: str
+) -> None:
+    # Shell-level substitutes for mountinfo and loop ioctls. Nothing is mounted.
+    (tmp_path / "disk.img").touch()
+    (tmp_path / "loop").touch()
+    commands = r"""
+sleep() { :; }
+findmnt() {
+  for last do :; done
+  case "$last:$state" in */mnt:unmount_failed|*/mnt:wrong_mount) ;; *) return 1;; esac
+  case "$*" in *FSROOT*) echo '7:4 / ext4';; esac
+}
+umount() { echo "umount $*" >> calls; return 1; }
+losetup() {
+  echo "losetup $*" >> calls
+  if [ "$1" = "--detach" ]; then
+    [ /proc/self/fd/7 -ef "$PWD/loop" ] && touch released
+    return
+  fi
+  case "$state:$5" in
+    unmount_failed:MAJ:MIN) echo '7:4';;
+    wrong_mount:MAJ:MIN) echo '7:14';;
+    orphaned:NAME) if [ ! -e released ]; then echo "$PWD/loop"; fi;;
+    orphaned:NAME,AUTOCLEAR) echo "$PWD/loop 0";;
+    busy:NAME) echo "$PWD/loop";;
+    busy:NAME,AUTOCLEAR) echo "$PWD/loop 1";;
+    recycled:NAME)
+      if [ ! -e checked ]; then touch checked; echo "$PWD/loop"; fi;;
+    io_error:*) return 1;;
+  esac
+}
+"""
+    result = _cleanup(tmp_path, f"state={state}\n" + commands)
+    assert (tmp_path / "retiring").exists()
+    released = state in {"recycled", "orphaned"}
+    assert (tmp_path / "detached").exists() == released
+    assert (result.returncode == 0) == released, result.stderr
+    calls = (tmp_path / "calls").read_text()
+    assert ("--detach" in calls) == (state == "orphaned")
+    assert "umount -l" not in calls
+    if state == "wrong_mount":
+        assert "umount " not in calls
+    assert (tmp_path / "disk.img").exists()
+    if not released:
+        assert _cleanup(tmp_path, "findmnt() { return 1; }; losetup() { :; }; ").returncode == 0
+        assert (tmp_path / "detached").exists()
+
+
+@linux_shell
+def test_an_active_helper_excludes_cleanup(tmp_path: Path) -> None:
+    import fcntl
+
+    fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        result = _cleanup(tmp_path, "")
+        assert result.returncode != 0 and "active disk helper" in result.stderr
+        assert not (tmp_path / "retiring").exists()
+    finally:
+        os.close(fd)
+
+
+@linux_shell
+@pytest.mark.parametrize("direct", [True, False])
+def test_loop_is_configured_before_mount_and_armed_to_autoclear(
+    tmp_path: Path, direct: bool
+) -> None:
+    # The two real open file descriptors point at ordinary test files.
+    (tmp_path / "control").touch()
+    (tmp_path / "loop").touch()
+    commands = r"""
+mountpoint() { return 32; }
+losetup() {
+  echo "$*" >> calls
+  case "$1" in
+    --find) echo "$PWD/loop";;
+    --detach) [ /proc/self/fd/7 -ef "$PWD/loop" ];;
+    --list) case "$5" in NAME) echo "$PWD/loop";; *) echo "$PWD/loop $dio 1 0 0 0";; esac;;
+  esac
+}
+mount() { echo "mount $*" >> calls; }
+"""
+    result = subprocess.run(
+        [
+            "sh",
+            "-c",
+            f"set -eu\ndio={int(direct)}\n"
+            + commands
+            + disk._LOOP_DISK.replace("/dev/loop-control", "control")
+            + "mount_disk image mnt",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert (result.returncode == 0) == direct, result.stderr
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert calls[0] == "--find --show --nooverlap --direct-io=on image"
+    assert f"--detach {tmp_path}/loop" in calls
+    assert any(line.startswith("mount ") for line in calls) == direct
+    if direct:
+        assert calls[-1] == f"mount -t ext4 -o discard {tmp_path}/loop mnt"
