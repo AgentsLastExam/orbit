@@ -51,7 +51,9 @@ CLOSE_TIMEOUT_SEC = 900
 
 def cache(config: ClusterProviderConfig) -> Path:
     """Orbit's directory on the cluster's shared file system."""
-    return Path(os.path.expandvars(config.shared_fs_dir)).expanduser()
+    root = Path(os.path.expandvars(config.shared_fs_dir)).expanduser()
+    # Prepared images and saved snapshots both carry archives specific to their engine.
+    return root / "podman-stand-in-v1" if config.podman_stand_in else root
 
 
 def without_credentials() -> dict[str, str]:
@@ -116,7 +118,8 @@ def stage(
     cache(config).mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.mkdir(mode=0o700)
     (directory / "stop").touch()
-    for module in ("worker.py", *helpers):
+    stand_in = ("podman_stand_in.py",) if config.podman_stand_in else ()
+    for module in ("worker.py", *helpers, *stand_in):
         shutil.copyfile(Path(__file__).with_name(module), directory / module)
     if spec is not None:
         spec = {**spec, "node_local_dir": config.node_local_dir}
@@ -364,6 +367,11 @@ class Allocation:
         return self.current.nodes
 
     @property
+    def sandbox_memory_limited(self) -> bool:
+        """Whether each Sandbox has a memory limit and host OOM counters of its own."""
+        return self.config.sandbox_cgroups != "job"
+
+    @property
     def running(self) -> bool:
         """Whether the worker runs, and with it every node's store."""
         return self._worker is not None and self._worker.returncode is None
@@ -580,6 +588,8 @@ class JobTransport(StdioTransport):
         for watcher in self.watchers:
             if counted := watcher.oom_killed():
                 return MemoryExhaustedError(f"{job.job_label}: {counted} ({error})")
+        if not job.sandbox_memory_limited:
+            return error
         counters = [box / "nodes" / str(rank) / "memory" for rank in range(len(self.watchers))]
         for _ in range(5):
             if all(exists(each) for each in counters):
