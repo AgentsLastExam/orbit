@@ -263,7 +263,9 @@ NODES_NOTE = (
 #: are a better guarantee than a schedule.
 #:
 #: It also leaves exactly two roots in a sandbox: this one, which belongs to the framework
-#: and which the agent cannot read, and the agent's home, which is entirely its own.
+#: and which the agent cannot read, and the agent's home, which is entirely its own. The
+#: Sandbox names it (:attr:`~orbit.core.sandbox.Sandbox.stage_root`), since Sandboxes that
+#: share a machine each have their own.
 @dataclass(frozen=True)
 class _StageLayout:
     root: PurePath
@@ -272,13 +274,9 @@ class _StageLayout:
         return self.root.joinpath(*parts)
 
 
-def _layout(operating_system: OperatingSystem) -> _StageLayout:
-    root: PurePath = (
-        PureWindowsPath("C:/ProgramData/Orbit")
-        if operating_system is OperatingSystem.WINDOWS
-        else PurePosixPath("/opt/orbit")
-    )
-    return _StageLayout(root)
+def _layout(sandbox: Sandbox) -> _StageLayout:
+    path_type = PureWindowsPath if sandbox.request.os is OperatingSystem.WINDOWS else PurePosixPath
+    return _StageLayout(path_type(sandbox.stage_root))
 
 
 def _visible_dir(operating_system: OperatingSystem) -> PurePath:
@@ -719,6 +717,8 @@ class EpisodeProtocol:
     #: The Sandbox and records of a verifier stage held as it failed, whose logs are copied
     #: once its time is no longer running.
     _failed_stage: tuple[Sandbox, Path] | None = None
+    #: The verification slot a failed stage holds until its logs are copied.
+    _failed_slot: contextlib.AsyncExitStack | None = None
 
     def __init__(
         self,
@@ -887,7 +887,9 @@ class EpisodeProtocol:
                         ctx, snapshot=None if separate else handle, image=solver.image
                     )
                 if separate:
-                    await ctx.artifacts.restore(verifier)
+                    await ctx.artifacts.restore(
+                        verifier, ctx.spec.start_directory(verifier.agent_home)
+                    )
                     await self._prune_views(ctx, verifier, views)
                 return await self._verify(task, ctx, verifier, trajectory=scored_trajectory)
 
@@ -988,23 +990,21 @@ class EpisodeProtocol:
             sandbox = await ctx.sandboxes.acquire(
                 request.model_copy(update={"snapshot": resume.source.handle})
             )
-            await _require_snapshot_episode(
-                sandbox, spec.os, resume.source.handle, resume.source.episode_id
-            )
+            await _require_snapshot_episode(sandbox, resume.source.handle, resume.source.episode_id)
         else:
             attach_retained = resume.attach
 
             async def attach(request: SandboxRequest) -> Sandbox:
                 # Checked before the lease owns it: a refused Sandbox is not ours to destroy.
                 attached = await attach_retained(request)
-                await _require_agent_episode(attached, spec.os, resume.source.episode_id)
+                await _require_agent_episode(attached, resume.source.episode_id)
                 return attached
 
             sandbox = await ctx.sandboxes.adopt(request, attach)
         if resume is not None:
             # Claimed before anything changes it, so the earlier episode's records no
             # longer lead to this Sandbox, whatever happens to this episode.
-            await _write_agent_episode(sandbox, spec.os, ctx.episode_id)
+            await _write_agent_episode(sandbox, ctx.episode_id)
             ctx.resumed_from = resume.source
         # The image the Sandbox runs: the request's, or one a Fleet Node prepared for it,
         # which the RunLock records; later requests name the Run's own.
@@ -1270,7 +1270,7 @@ class EpisodeProtocol:
 
         folder = getattr(task, "folder", None)
         if folder is not None and (setup_dir := folder.stage_dir(Stage.SETUP)):
-            target = _layout(ctx.spec.os).path(Stage.SETUP)
+            target = _layout(sandbox).path(Stage.SETUP)
             await sandbox.upload_dir(str(setup_dir), str(target))
             if folder.stage_entry(Stage.SETUP, ctx.spec.os):
                 await self._run_stage(ctx, sandbox, target, Phase.SETUP, stage=Stage.SETUP)
@@ -2179,7 +2179,7 @@ class EpisodeProtocol:
             else:
                 verifier = await self._provision_validation_verifier(ctx, handle, image, ())
             if artifacts is not None:
-                await artifacts.restore(verifier)
+                await artifacts.restore(verifier, ctx.spec.start_directory(verifier.agent_home))
                 await self._prune_views(ctx, verifier, views)
             try:
                 return await self._score(
@@ -2516,13 +2516,48 @@ class EpisodeProtocol:
         ``trajectory``, if there is one, and return its reward and the feedback text the
         agent receives, recording its result and Judge logs in ``records``: in ``phase``
         verify, ``tests/`` scoring the final state, or in a validation round's, the stage
-        that validates."""
+        that validates.
+
+        It holds the Sandbox's verification slot throughout, since the verifier directory
+        may be a machine's that other Sandboxes verify in too, and past its own end when the
+        stage failed, until that stage's logs are copied (:meth:`_copy_failed_stage_logs`).
+        """
+        await self._release_failed_slot()
+        async with contextlib.AsyncExitStack() as slot:
+            await slot.enter_async_context(sandbox.verification_slot())
+            try:
+                return await self._score_in_slot(
+                    task, ctx, sandbox, stage, records, phase=phase, trajectory=trajectory
+                )
+            except PhaseTimeoutError:
+                raise
+            except Exception:
+                # Its caller keeps the failed stage, whose logs are copied past its limit.
+                self._failed_slot = slot.pop_all()
+                raise
+
+    async def _release_failed_slot(self) -> None:
+        slot, self._failed_slot = self._failed_slot, None
+        if slot is not None:
+            await slot.aclose()
+
+    async def _score_in_slot(
+        self,
+        task: Task,
+        ctx: EpisodeContext,
+        sandbox: Sandbox,
+        stage: Stage,
+        records: Path,
+        *,
+        phase: Phase,
+        trajectory: Path | None,
+    ) -> tuple[float, str | None]:
         folder = getattr(task, "folder", None)
         stage_dir = folder.stage_dir(stage) if folder else None
         if stage_dir is None:
             raise TaskError(f"task has no {stage} stage")
 
-        layout = _layout(ctx.spec.os)
+        layout = _layout(sandbox)
         root = layout.path(stage)
         removed = await self._clear_stages(ctx, sandbox, (stage,))
         if not removed.ok:
@@ -2654,7 +2689,13 @@ class EpisodeProtocol:
 
     async def _copy_failed_stage_logs(self, ctx: EpisodeContext) -> None:
         """Copy the end of each file a held stage left in the verifier directory into its
-        records, under ``logs/verifier``."""
+        records, under ``logs/verifier``, then give up the verification slot it held."""
+        try:
+            await self._copy_held_stage_logs(ctx)
+        finally:
+            await self._release_failed_slot()
+
+    async def _copy_held_stage_logs(self, ctx: EpisodeContext) -> None:
         if self._failed_stage is None:
             return
         sandbox, records = self._failed_stage
@@ -2716,7 +2757,7 @@ class EpisodeProtocol:
                     sandbox,
                     agent["adapter"],
                     agent["version"],
-                    _layout(ctx.spec.os).path("judge").as_posix(),
+                    _layout(sandbox).path("judge").as_posix(),
                     fetch=fetch,
                 )
             except (AgentError, AgentUnsupportedError) as error:
@@ -2725,7 +2766,7 @@ class EpisodeProtocol:
                     f"{agent['version']}: {error}"
                 ) from error
         await sandbox.write_file(
-            str(_layout(ctx.spec.os).path(stage, "config.json")),
+            str(_layout(sandbox).path(stage, "config.json")),
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
         )
         ctx.verification_command_env = command_env
@@ -2739,7 +2780,7 @@ class EpisodeProtocol:
         invocations = []
         for name in ("llm-judge.jsonl", "agent-judge.jsonl"):
             try:
-                raw = await sandbox.read_file(str(_layout(ctx.spec.os).path(stage, name)))
+                raw = await sandbox.read_file(str(_layout(sandbox).path(stage, name)))
             except Exception:
                 continue
             text = redactor(raw.decode("utf-8", errors="replace"))
@@ -2943,22 +2984,18 @@ class EpisodeProtocol:
         when it collects."""
         if not sink.enabled:
             return
-        path_type = PureWindowsPath if ctx.spec.os is OperatingSystem.WINDOWS else PurePosixPath
-        for index, artifact in enumerate(ctx.spec.artifacts):
+        start = ctx.spec.start_directory(ctx.home)
+        for artifact in ctx.spec.artifacts:
             if only is not None and artifact.source not in only:
                 continue
             view = artifact.source in viewed
             if view and not sink.retained:
                 # A separate verifier mounts a view of it: only a copy the Run keeps is made.
                 continue
-            path = ctx.spec.artifact_path(artifact, ctx.home)
-            name = path_type(path).name or f"artifact-{index}"
-            await sink.collect(
-                sandbox, path, name, artifact.exclude, artifact.destination, restored=not view
-            )
+            await sink.collect(sandbox, artifact, start, restored=not view)
             logging.getLogger("orbit.execution").info(
                 "artifact collection attempted",
-                extra={"orbit_data": {"source": path, "name": name}},
+                extra={"orbit_data": {"source": artifact.source, "start": start}},
             )
 
     async def _shielded_teardown(self, ctx: EpisodeContext, teardown: Awaitable[None]) -> None:
@@ -3030,16 +3067,17 @@ class EpisodeProtocol:
             ctx.sandboxes.mark_sanitized(sandbox, succeeded=True)
             return True
         # A retained solver may be handed to another agent, so no stage or result of this
-        # Task stays behind, only the agent's own state.
+        # Task stays behind, only the agent's own state, in its own account's home.
+        home = sandbox.agent_home
         result = await self._clear_stages(ctx, sandbox, (Stage.SETUP, Stage.TESTS))
         if result.ok:
             result = await self._remove_paths(
                 ctx,
                 sandbox,
                 (
-                    str(solution_dir(ctx.home, ctx.spec.os)),
+                    str(solution_dir(home, ctx.spec.os)),
                     *(
-                        _sandbox_path(ctx.spec.os, ctx.home, *path.split("/"))
+                        _sandbox_path(ctx.spec.os, home, *path.split("/"))
                         # A reverification has no Harness of its own.
                         for path in sorted(
                             {*credential_files(), *getattr(self.harness, "credentials", ())}
@@ -3048,12 +3086,13 @@ class EpisodeProtocol:
                 ),
             )
         if result.ok:
-            result = await sandbox.exec(_verifier_dir_command(ctx.spec.os, remove=True))
+            async with sandbox.verification_slot():
+                result = await sandbox.exec(_verifier_dir_command(ctx.spec.os, remove=True))
         reason = None if result.ok else result.stderr.strip() or "retention sanitation failed"
         solver = sandbox.request.role is not SandboxRole.VERIFIER
         if reason is None and self.agent_enabled and solver:
             try:
-                await _write_agent_episode(sandbox, ctx.spec.os, ctx.episode_id)
+                await _write_agent_episode(sandbox, ctx.episode_id)
             except Exception as exc:
                 reason = f"could not record the agent's episode: {exc}"
         ctx.sandboxes.mark_sanitized(sandbox, succeeded=reason is None, reason=reason)
@@ -3070,7 +3109,7 @@ class EpisodeProtocol:
         A Windows base creates each one with its own ACL under the protected Orbit root, so
         there only its contents go.
         """
-        paths = [str(_layout(ctx.spec.os).path(name)) for name in names]
+        paths = [str(_layout(sandbox).path(name)) for name in names]
         if ctx.spec.os is not OperatingSystem.WINDOWS:
             return await self._remove_paths(ctx, sandbox, paths)
         return await sandbox.exec(
@@ -3243,7 +3282,7 @@ class EpisodeProtocol:
         verify_python: str | None = None,
         trajectory: bool = False,
     ) -> int:
-        layout = _layout(ctx.spec.os)
+        layout = _layout(sandbox)
         entry = directory / stage.entry(ctx.spec.os)
         variables = ctx.variables.values
         placed = ctx.spec.validation_spec if phase is Phase.VALIDATE else ctx.spec.verify
@@ -3256,7 +3295,9 @@ class EpisodeProtocol:
                 )
             ),
             "ORBIT_STAGE_DIR": str(directory),
-            "ORBIT_HOME": ctx.home,
+            # The home of the agent account of the Sandbox the stage runs in, a separate
+            # verifier's own: its start directory there holds the artifacts declared relative.
+            "ORBIT_HOME": sandbox.agent_home,
         }
         if phase is not Phase.SETUP:
             env.update(
@@ -3285,7 +3326,7 @@ class EpisodeProtocol:
         # directory for its verifier; its entry is then named by its full path.
         workdir = None if phase is Phase.SETUP else placed.workdir
         home = PureWindowsPath if ctx.spec.os is OperatingSystem.WINDOWS else PurePosixPath
-        cwd = str(directory) if workdir is None else str(home(ctx.home) / workdir)
+        cwd = str(directory) if workdir is None else str(home(sandbox.agent_home) / workdir)
         script = entry.name if workdir is None else str(entry)
         argv = (
             [
@@ -3557,7 +3598,7 @@ class ReverificationProtocol(EpisodeProtocol):
         solver = await self.solver.attach(
             self.solver.request.model_copy(update=_network(ctx, self.solver.request.network))
         )
-        await _require_agent_episode(solver, ctx.spec.os, solver.request.episode_id)
+        await _require_agent_episode(solver, solver.request.episode_id)
         ctx.started_image = solver.request.prepared_image
         ctx.resolved_image = solver.resolved_image
         ctx.resource_allocation = solver.allocation
@@ -3599,7 +3640,7 @@ class ReverificationProtocol(EpisodeProtocol):
         async def verify() -> dict[str, float]:
             nonlocal verifier
             verifier = await self._provision_verifier(ctx)
-            await ctx.artifacts.restore(verifier)
+            await ctx.artifacts.restore(verifier, ctx.spec.start_directory(verifier.agent_home))
             return await self._verify(task, ctx, verifier)
 
         ctx.verified_rewards = await self._verify_then_release(ctx, verify, lambda: verifier)
@@ -3624,11 +3665,11 @@ class ReverificationProtocol(EpisodeProtocol):
                 verifier = await self._provision_verifier(
                     ctx, volumes_from=source.handle if viewed else None
                 )
-                await ctx.artifacts.restore(verifier)
+                await ctx.artifacts.restore(verifier, ctx.spec.start_directory(verifier.agent_home))
                 await self._prune_views(ctx, verifier, viewed)
                 return await self._verify(task, ctx, verifier)
             verifier = await self._provision_verifier(ctx, snapshot=source.handle)
-            await _require_snapshot_episode(verifier, ctx.spec.os, source.handle, source.episode_id)
+            await _require_snapshot_episode(verifier, source.handle, source.episode_id)
             ctx.home = verifier.agent_home
             # The agent's output as the snapshot holds it, before tests/ arrive.
             await self._capture_solver_evidence(ctx, verifier)
@@ -3644,7 +3685,7 @@ class ReverificationProtocol(EpisodeProtocol):
         # Not the verifier: the RunLock records the one of the verifier's image.
         reader = await ctx.sandboxes.acquire(self._verifier_request(ctx, snapshot=source.handle))
         try:
-            await _require_snapshot_episode(reader, ctx.spec.os, source.handle, source.episode_id)
+            await _require_snapshot_episode(reader, source.handle, source.episode_id)
             ctx.home = reader.agent_home
             viewed = (
                 reader.volumes
@@ -3662,34 +3703,30 @@ class ReverificationProtocol(EpisodeProtocol):
         return viewed
 
 
-def _agent_episode_path(operating_system: OperatingSystem) -> str:
+def _agent_episode_path(sandbox: Sandbox) -> str:
     """Names the episode whose agent last ran in a solver Sandbox."""
-    return str(_layout(operating_system).path("agent-episode"))
+    return str(_layout(sandbox).path("agent-episode"))
 
 
-async def _write_agent_episode(
-    sandbox: Sandbox, operating_system: OperatingSystem, episode_id: str
-) -> None:
-    await sandbox.write_file(_agent_episode_path(operating_system), episode_id.encode())
+async def _write_agent_episode(sandbox: Sandbox, episode_id: str) -> None:
+    await sandbox.write_file(_agent_episode_path(sandbox), episode_id.encode())
 
 
-async def agent_episode(sandbox: Sandbox, operating_system: OperatingSystem) -> str | None:
+async def agent_episode(sandbox: Sandbox) -> str | None:
     """The episode whose agent last ran in a solver Sandbox, as it records it."""
     try:
-        return (await sandbox.read_file(_agent_episode_path(operating_system))).decode()
+        return (await sandbox.read_file(_agent_episode_path(sandbox))).decode()
     except Exception:
         return None
 
 
-async def _require_agent_episode(
-    sandbox: Sandbox, operating_system: OperatingSystem, episode_id: str
-) -> None:
+async def _require_agent_episode(sandbox: Sandbox, episode_id: str) -> None:
     """A retained solver serves only the episode whose agent state it still holds.
 
     Once a later episode continued it, the earlier episode's handle no longer describes it.
     A refused Sandbox is left retained as it was, only disconnected.
     """
-    holder = await agent_episode(sandbox, operating_system)
+    holder = await agent_episode(sandbox)
     if holder == episode_id:
         return
     await sandbox.retain(roles=("solver",), reason="refused: it holds another episode's state")
@@ -3700,12 +3737,10 @@ async def _require_agent_episode(
     )
 
 
-async def _require_snapshot_episode(
-    sandbox: Sandbox, operating_system: OperatingSystem, handle: str, episode_id: str
-) -> None:
+async def _require_snapshot_episode(sandbox: Sandbox, handle: str, episode_id: str) -> None:
     """A Sandbox booted from a snapshot serves only the episode whose agent state the
     snapshot holds; the lease destroys a refused one."""
-    holder = await agent_episode(sandbox, operating_system)
+    holder = await agent_episode(sandbox)
     if holder != episode_id:
         raise ProviderCapabilityError(
             f"snapshot {handle} holds "

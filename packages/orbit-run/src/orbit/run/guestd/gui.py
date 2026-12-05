@@ -1,4 +1,6 @@
-"""Cross-platform desktop capture and input through Cua Driver."""
+"""Cross-platform desktop capture and input through Cua Driver, or, for a Mac account whose
+login session is one of several on the Mac, through that account's screen relay
+(``screen.py``), which reaches its session alone over Screen Sharing."""
 
 from __future__ import annotations
 
@@ -7,17 +9,35 @@ import contextlib
 import json
 import os
 import shutil
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
 from typing import Any
 
 COORDINATE_SPACE = 1000
-#: Where guestd's Cua Driver server listens on Linux.
+#: Where guestd's Cua Driver server listens on Linux, and writes what it prints, unless its
+#: environment names a socket (``ORBIT_CUA_DRIVER_SOCKET``) and a log
+#: (``ORBIT_CUA_DRIVER_LOG``) of the machine's own.
 _LINUX_SOCKET = "/tmp/orbit-cua-driver.sock"
+_LINUX_LOG = "/tmp/orbit-cua-driver.log"
+#: Where a Linux account whose desktop is one of several on a machine has its own Driver
+#: listen, below its home: an agent's ``cua-desktop`` tools find it there, since its CLI
+#: may hand them only ``HOME`` and ``PATH`` of the variables that name the account's.
+ACCOUNT_SOCKET = ".orbit/run/cua-driver.sock"
+#: Where a Mac account whose login session is one of several on the Mac reaches the screen
+#: relay that serves that session (``screen.py``), below its home: a link there to the
+#: relay's socket, which its ``cua-desktop`` tools find, while guestd, root, is told it by
+#: ``ORBIT_SCREEN_SOCKET``.
+SCREEN_SOCKET = ".orbit/run/screen.sock"
 #: The pipe the Windows boot service (``service.py``) has Cua Driver serve on.
 _WINDOWS_PIPE = r"\\.\pipe\orbit-cua-driver"
+#: Where a Windows account whose desktop is one of several on a machine names its own
+#: Driver's pipe, below its profile, which only it and the system write: pipe names are the
+#: machine's, so each such Driver serves on one of its own.
+ACCOUNT_PIPE = ".orbit/run/cua-driver.pipe"
 #: Where the framework installs Cua Driver on Windows; a Linux image has it on PATH.
 _WINDOWS_DRIVER = os.path.join(
     os.environ.get("PROGRAMDATA", r"C:\ProgramData"), "Orbit", "cua-driver", "cua-driver.exe"
@@ -43,11 +63,13 @@ _server: subprocess.Popen[bytes] | None = None
 
 
 class GuiUnavailable(RuntimeError):
-    """The image has no reachable Cua Driver desktop service."""
+    """The desktop cannot be reached: no Cua Driver service answers, or no screen relay where
+    one serves the account."""
 
 
 class ActionFailed(GuiUnavailable):
-    """Cua Driver ran the tool and reported that it failed."""
+    """Cua Driver, or the account's screen relay, ran the action and reported that it
+    failed."""
 
 
 class DesktopIdentityError(GuiUnavailable):
@@ -111,11 +133,14 @@ def has_desktop() -> bool:
     drive once the framework has installed Cua Driver, as in every Task image; the bare
     base, booted only to build a Task image, has none to wait for. On macOS the Provider
     declares one by naming the Driver's socket (``ORBIT_CUA_DRIVER_SOCKET``) in every
-    sandbox the agent works in; a verifier or ``build.sh`` VM has none.
+    sandbox the agent works in, or the account's screen relay (``ORBIT_SCREEN_SOCKET``); a
+    verifier or ``build.sh`` VM has none.
     """
     if os.name == "nt":
         return os.path.isfile(_WINDOWS_DRIVER)
     if sys.platform == "darwin":
+        if os.environ.get("ORBIT_SCREEN_SOCKET"):
+            return True
         # The Provider starts the framework's Driver in the agent's login session, which the
         # image signs in at boot. Declaring it does not attest capture; readiness probes it.
         if not os.environ.get("ORBIT_CUA_DRIVER_SOCKET"):
@@ -178,10 +203,18 @@ def _invoke(tool: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
         },
     ]
     client = _as_daemon_owner(socket)
+    stdin = "".join(json.dumps(message) + "\n" for message in messages)
+    if os.name == "nt" and served_account():
+        # Cua Driver answers only the account it serves, which this guestd is not: the
+        # client runs as that account, with its own environment and token (``windows.py``).
+        launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)), "windows.py")
+        request = {"argv": command, "env": dict(DRIVER_ENVIRONMENT), "account": True, "stdin": True}
+        stdin = json.dumps(request) + "\n" + stdin
+        command = [sys.executable, "-I", "-S", launcher]
     try:
         result = subprocess.run(
             command,
-            input="".join(json.dumps(message) + "\n" for message in messages),
+            input=stdin,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -243,7 +276,54 @@ def _replies(output: str) -> list[dict[str, Any]]:
 
 def _socket() -> str | None:
     configured = os.environ.get("ORBIT_CUA_DRIVER_SOCKET")
-    return configured or (_WINDOWS_PIPE if os.name == "nt" else _LINUX_SOCKET)
+    if configured:
+        return configured
+    if os.name == "nt":
+        return _account_pipe() or _WINDOWS_PIPE
+    return _account_socket() or _LINUX_SOCKET
+
+
+def served_account() -> str | None:
+    """On Windows, the agent's account where this process serves it as another account, as
+    SYSTEM serves a Lane of a machine of several desktops: ``ORBIT_AGENT_USER`` names one
+    other than the account of this process's own token. None where it is that account."""
+    named = os.environ.get("ORBIT_AGENT_USER", "")
+    if os.name != "nt" or not named:
+        return None
+    import ctypes
+
+    size = ctypes.c_ulong(257)
+    buffer = ctypes.create_unicode_buffer(size.value)
+    if not ctypes.WinDLL("advapi32").GetUserNameW(buffer, ctypes.byref(size)):
+        return None
+    return named if buffer.value.casefold() != named.casefold() else None
+
+
+def _account_pipe() -> str | None:
+    """The Driver pipe this account's profile names, where it has one of its own on Windows:
+    a regular file in its own profile, never a link."""
+    path = os.path.join(os.environ.get("USERPROFILE") or os.path.expanduser("~"), ACCOUNT_PIPE)
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        with open(path, encoding="utf-8") as handle:
+            named = handle.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return named if named.startswith(_WINDOWS_PIPE + "-") else None
+
+
+def _account_socket() -> str | None:
+    """The Driver socket of the account this runs as, where it has one of its own on Linux:
+    a socket in its own home that it owns, never one another account could have left."""
+    if sys.platform == "darwin" or os.geteuid() == 0:
+        return None
+    path = os.path.join(os.path.expanduser("~"), ACCOUNT_SOCKET)
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return path if stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid() else None
 
 
 def _start_server() -> bool:
@@ -251,42 +331,55 @@ def _start_server() -> bool:
 
     The image only has to run a desktop: the engine installed Cua Driver, and guestd
     starts it as the agent account with the environment of that account's session, so
-    capture and input reach the screen the agent sees. Windows starts it with the session,
-    and on macOS the Orchard Provider starts it as each sandbox boots.
+    capture and input reach the screen the agent sees, at the socket and log its
+    environment names or at Orbit's own. Windows starts it with the session, and on macOS
+    the Orchard Provider starts it as each sandbox boots.
     """
     global _server
-    if os.name == "nt" or sys.platform == "darwin" or os.environ.get("ORBIT_CUA_DRIVER_SOCKET"):
+    if os.name == "nt" or sys.platform == "darwin":
         return False
     if _server is not None and _server.poll() is None:
         return False
     account, env = session()
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(_LINUX_SOCKET)
+    socket = os.environ.get("ORBIT_CUA_DRIVER_SOCKET") or _LINUX_SOCKET
+    log = os.environ.get("ORBIT_CUA_DRIVER_LOG") or _LINUX_LOG
+    demote = _demote(account)
+
+    def start() -> None:
+        # As the account: a stale socket and the log are below a directory it may own, so
+        # neither is unlinked or opened by root, which would follow a link it put there.
+        demote()
+        with contextlib.suppress(OSError):
+            os.unlink(socket)
+        with contextlib.suppress(OSError):
+            output = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            os.dup2(output, 1)
+            os.dup2(output, 2)
+            os.close(output)
+
     try:
-        log = open("/tmp/orbit-cua-driver.log", "ab")  # noqa: SIM115 - handed to the child
         _server = subprocess.Popen(
             [
                 _binary(),
                 "serve",
                 "--socket",
-                _LINUX_SOCKET,
+                socket,
                 "--permission-mode",
                 "unrestricted",
                 "--dangerously-bypass-approvals",
             ],
             env=env | DRIVER_ENVIRONMENT,
             stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=log,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             start_new_session=True,
-            preexec_fn=_demote(account),
+            preexec_fn=start,
         )
-        log.close()
     except (OSError, subprocess.SubprocessError) as exc:
         raise GuiUnavailable(f"cua-driver could not be started: {exc}") from exc
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline and _server.poll() is None:
-        if os.path.exists(_LINUX_SOCKET):
+        if os.path.exists(socket):
             return True
         time.sleep(0.2)
     raise GuiUnavailable("cua-driver did not start in the desktop session")
@@ -371,12 +464,16 @@ def session() -> tuple[Any, dict[str, str]]:
         PATH=found.get("PATH") or "/usr/local/bin:/usr/bin:/bin",
     )
     if "DBUS_SESSION_BUS_ADDRESS" not in env:
-        try:
-            with open("/tmp/dbus-session-bus-address") as handle:
-                if address := handle.read().strip():
-                    env["DBUS_SESSION_BUS_ADDRESS"] = address
-        except OSError:
-            pass
+        if given := os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+            # Named by the machine's own environment: a file in /tmp is anyone's to write.
+            env["DBUS_SESSION_BUS_ADDRESS"] = given
+        else:
+            try:
+                with open("/tmp/dbus-session-bus-address") as handle:
+                    if address := handle.read().strip():
+                        env["DBUS_SESSION_BUS_ADDRESS"] = address
+            except OSError:
+                pass
     return account, env
 
 
@@ -424,6 +521,9 @@ def available() -> bool:
 
 
 def screen_size() -> tuple[int, int]:
+    if _screen_socket():
+        size = _screen({"op": "size"})
+        return int(size["width"]), int(size["height"])
     payload = _call("get_screen_size")
     try:
         return int(payload["width"]), int(payload["height"])
@@ -449,6 +549,13 @@ def _to_pixels(coordinate: list[int] | tuple[int, int]) -> tuple[int, int]:
 
 
 def cursor_position() -> tuple[int, int]:
+    if _screen_socket():
+        width, height = screen_size()
+        at = _screen({"op": "cursor"})
+        return (
+            round(int(at["x"]) * COORDINATE_SPACE / width),
+            round(int(at["y"]) * COORDINATE_SPACE / height),
+        )
     payload = _call("get_cursor_position")
     width, height = screen_size()
     try:
@@ -467,6 +574,12 @@ def capture_screen(max_dimension: int | None = None) -> bytes:
     but only within the MCP connection that took it; each call here opens its own, so input
     keeps the screen's own coordinates.
     """
+    if _screen_socket():
+        captured = _screen({"op": "capture", "max_dimension": max_dimension})
+        try:
+            return base64.b64decode(str(captured["png"]), validate=True)
+        except (KeyError, ValueError) as exc:
+            raise GuiUnavailable("the screen relay returned an invalid screenshot") from exc
     arguments = {"max_image_dimension": max_dimension} if max_dimension else None
     for part in _result("get_desktop_state", arguments).get("content") or []:
         if isinstance(part, dict) and part.get("type") == "image":
@@ -499,6 +612,8 @@ def _pointer(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def dispatch_actions(actions: list[dict[str, Any]]) -> int:
+    if _screen_socket():
+        return _dispatch_to_screen(actions)
     applied = 0
     for action in actions:
         kind = action.get("type")
@@ -565,3 +680,84 @@ def dispatch_actions(actions: list[dict[str, Any]]) -> int:
             continue
         applied += 1
     return applied
+
+
+# --- a Mac account's own session, through its screen relay ------------------------------
+
+
+def _screen_socket() -> str | None:
+    """The screen relay of the account whose desktop this is, on a Mac where that account's
+    login session is one of several: the one guestd's environment names, or the one in the
+    account's own home. Its desktop is then never Cua Driver's, whose input posted from such
+    a session reaches the console's."""
+    if sys.platform != "darwin":
+        return None
+    configured = os.environ.get("ORBIT_SCREEN_SOCKET")
+    if configured:
+        return configured
+    if os.geteuid() == 0:
+        return None
+    # The link to the relay's socket that the Station makes in the account's home.
+    path = os.path.join(os.path.expanduser("~"), SCREEN_SOCKET)
+    return path if os.path.islink(path) and os.path.exists(path) else None
+
+
+def peer_uid(connection: socket.socket) -> int:
+    """The uid of the process at the other end of a Unix socket on macOS
+    (``LOCAL_PEERCRED``, a ``struct xucred``)."""
+    raw = connection.getsockopt(0, 0x001, 76)
+    return struct.unpack_from("=I", raw, 4)[0]
+
+
+def _screen(payload: dict[str, Any]) -> dict[str, Any]:
+    """One request to the account's screen relay, which runs as root and serves that
+    account's session alone; its reply."""
+    path = _screen_socket()
+    assert path is not None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(120)
+            client.connect(path)
+            if peer_uid(client) != 0:
+                raise GuiUnavailable(f"{path} is not served by the account's screen relay")
+            stream = client.makefile("rwb")
+            stream.write(json.dumps(payload).encode() + b"\n")
+            stream.flush()
+            reply = json.loads(stream.readline() or b"null")
+    except (OSError, ValueError) as exc:
+        raise GuiUnavailable(f"the screen relay did not answer: {exc}") from exc
+    if not isinstance(reply, dict):
+        raise GuiUnavailable("the screen relay did not answer")
+    if not reply.get("ok"):
+        raise ActionFailed(f"the screen relay refused: {reply.get('error')}")
+    return reply
+
+
+def _dispatch_to_screen(actions: list[dict[str, Any]]) -> int:
+    """The actions, their points in the screen's pixels, through the screen relay, which
+    holds pressed keys and buttons between calls as a keyboard and a mouse do."""
+    width, height = screen_size()
+
+    def pixels(coordinate: Any, key: str) -> tuple[int, int]:
+        if not isinstance(coordinate, (list, tuple)) or len(coordinate) != 2:
+            raise GuiUnavailable(f"desktop action requires a two-value {key}")
+        x, y = coordinate
+        return round(x * width / COORDINATE_SPACE), round(y * height / COORDINATE_SPACE)
+
+    forwarded = []
+    for action in actions:
+        kind = action.get("type")
+        item = {key: value for key, value in action.items() if key not in {"coordinate", "to"}}
+        if kind == "drag":
+            item["to_x"], item["to_y"] = pixels(action.get("to"), "to")
+        elif kind not in {
+            "click", "double_click", "right_click", "move", "scroll", "mouse_down",
+            "mouse_up", "type", "key", "key_down", "key_up", "wait",
+        }:  # fmt: skip
+            continue
+        if action.get("coordinate") is not None:
+            item["x"], item["y"] = pixels(action["coordinate"], "coordinate")
+        forwarded.append(item)
+    if forwarded:
+        _screen({"op": "input", "actions": forwarded})
+    return len(forwarded)

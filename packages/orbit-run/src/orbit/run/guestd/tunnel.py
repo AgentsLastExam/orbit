@@ -265,8 +265,10 @@ class ListenerError(Exception):
     """A loopback port the sandbox end could not listen on."""
 
 
-async def open_listeners(mux: Mux, listeners: Sequence[tuple[int, int]]) -> list[asyncio.Server]:
-    """Listen on each loopback port for the Host target it names.
+async def open_listeners(
+    mux: Mux, listeners: Sequence[tuple[int, int]], host: str = "127.0.0.1"
+) -> list[asyncio.Server]:
+    """Listen on each port of the loopback address ``host`` for the Host target it names.
 
     Raises :class:`ListenerError` for the first port that cannot be had, with none of the
     others left listening.
@@ -275,7 +277,7 @@ async def open_listeners(mux: Mux, listeners: Sequence[tuple[int, int]]) -> list
     try:
         for port, target in listeners:
             try:
-                servers.append(await mux.listen(port, target))
+                servers.append(await mux.listen(port, target, host))
             except OSError as exc:
                 raise ListenerError(f"cannot listen on port {port}: {exc}") from exc
     except BaseException:
@@ -305,11 +307,11 @@ async def _stdio() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     return reader, asyncio.StreamWriter(transport, protocol, reader, loop)
 
 
-async def _serve(listeners: list[tuple[int, int]]) -> int:
+async def _serve(listeners: list[tuple[int, int]], host: str) -> int:
     reader, writer = await _stdio()
     mux = Mux(reader, writer)
     try:
-        servers = await open_listeners(mux, listeners)
+        servers = await open_listeners(mux, listeners, host)
     except ListenerError as exc:
         print(f"tunnel: {exc}", file=sys.stderr, flush=True)
         return 1
@@ -326,12 +328,18 @@ def main(argv: list[str] | None = None) -> int:
         metavar="PORT:TARGET",
         help="accept loopback connections on PORT and send them to the Host's TARGET",
     )
+    parser.add_argument(
+        "--bind",
+        default="127.0.0.1",
+        metavar="ADDRESS",
+        help="the loopback address to listen on: one of a machine's Sandboxes' own",
+    )
     args = parser.parse_args(argv)
     listeners = []
     for spec in args.listen:
         port, _, target = spec.partition(":")
         listeners.append((int(port), int(target)))
-    return asyncio.run(_serve(listeners))
+    return asyncio.run(_serve(listeners, args.bind))
 
 
 if __name__ == "__main__":

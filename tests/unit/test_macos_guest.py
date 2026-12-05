@@ -127,3 +127,17 @@ def test_macos_agent_demotion_sets_account_and_resets_groups(
     assert env["USER"] == env["LOGNAME"] == "agent"
     assert env["PATH"].startswith("/Users/agent/.local/bin:/opt/homebrew/bin:/usr/local/bin:")
     assert "XDG_RUNTIME_DIR" not in env
+
+
+def test_a_macos_agent_never_searches_what_only_the_framework_is_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Mac Lane's framework commands find its own Python first, the agent's never do."""
+    account = pwd.struct_passwd(("agent", "*", 600, 600, "", "/Users/agent", "/bin/zsh"))
+    monkeypatch.setattr(main.sys, "platform", "darwin")
+    monkeypatch.setattr(main.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(pwd, "getpwnam", lambda _: account)
+    monkeypatch.setenv("ORBIT_FRAMEWORK_PATH", "/opt/orbit-station/lanes/x/bin")
+    env = {"PATH": "/opt/orbit-station/lanes/x/bin:/usr/bin:/bin"}
+    main._drop_to("agent", env)
+    assert env["PATH"] == "/Users/agent/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"

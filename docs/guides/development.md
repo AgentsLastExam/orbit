@@ -102,6 +102,7 @@ it or in its place
 | `orchard` | macOS VMs on this Mac's local Orchard |
 | `daytona` | Linux containers on Daytona's cloud; see [Daytona](daytona.md) |
 | `fleet` | any Sandbox, on the Nodes of a Fleet; see [Fleet](fleet.md) |
+| `station` | a Task's solver in a Lane of a machine reached over SSH; see [Station](station.md) |
 
 What each one gives, [container features](../specs/task-authoring.md#container-features)
 included, is in
