@@ -39,6 +39,7 @@ class Disks:
     def __init__(self) -> None:
         self.calls: list[tuple[str, ...]] = []
         self.volumes: set[str] = set()
+        self.allocations: dict[str, str] = {}
         self.size = self.avail = 0
         self.failure = ""
 
@@ -50,11 +51,18 @@ class Disks:
         self.calls.append(args)
         if args[:2] == ("volume", "create"):
             self.volumes.add(args[-1])
+            self.allocations[args[-1]] = next(
+                a.split("=", 1)[1] for a in args if a.startswith("orbit.disk-allocation=")
+            )
             return 0, args[-1] + "\n", ""
         if args[:2] == ("volume", "inspect"):
             if args[-1] not in self.volumes:
                 return 1, "", f"Error response from daemon: get {args[-1]}: no such volume"
-            return 0, f"/var/lib/docker/volumes/{args[-1]}/_data\n", ""
+            name = args[-1]
+            owner = name.removeprefix(disk.DISK_PREFIX)
+            allocation = self.allocations.get(name, "")
+            location = f"/var/lib/docker/volumes/{name}/_data\t\t{allocation}\t{owner}\n"
+            return 0, location, ""
         if args[:2] == ("volume", "rm"):
             self.volumes.discard(args[-1])
             return 0, "", ""

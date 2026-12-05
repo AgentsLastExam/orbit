@@ -38,12 +38,17 @@ class Daemon:
         self.stderr = ""
         self.code = 1
         self.images: dict[str, str] = {}
+        self.allocations: dict[str, str] = {}
 
     async def __call__(self, *args: str, timeout: float = 120) -> tuple[int, str, str]:
         self.calls.append(args)
         if args[:2] == ("info", "--format"):
             return 0, json.dumps(self.info), ""
         if args[:2] == ("volume", "create"):
+            self.allocations.setdefault(
+                args[-1],
+                next(a.split("=", 1)[1] for a in args if a.startswith("orbit.disk-allocation=")),
+            )
             self.images.setdefault(
                 args[-1],
                 next(
@@ -52,7 +57,9 @@ class Daemon:
             )
         if args[:2] == ("volume", "inspect"):
             rows = (
-                f"/var/lib/docker/volumes/{v}/_data\t{self.images.get(v, '')}\n" for v in args[4:]
+                f"/var/lib/docker/volumes/{v}/_data\t{self.images.get(v, '')}"
+                f"\t{self.allocations.get(v, '')}\t{v.removeprefix(disk.DISK_PREFIX)}\n"
+                for v in args[4:]
             )
             return 0, "".join(rows), ""
         if args[:2] == ("container", "inspect"):
@@ -343,7 +350,7 @@ async def test_a_reused_disk_name_cannot_claim_or_remove_another_external_image(
 ) -> None:
     original = disk.Disk("e1", CLASSIC, HELPER, disk_dir="/one")
     await original.create()
-    with pytest.raises(ProviderStartError, match="claim the disk volume"):
+    with pytest.raises(ProviderStartError, match="reused the name of disk volume"):
         await disk.Disk("e1", CLASSIC, HELPER, disk_dir="/two").create()
     daemon.images[original.volume] = f"/two/{PurePosixPath(original.image).name}"
     with pytest.raises(ProviderStartError, match="replaced the disk volume"):
@@ -504,3 +511,26 @@ mount() { echo "mount $*" >> calls; }
     assert any(line.startswith("mount ") for line in calls) == direct
     if direct:
         assert calls[-1] == f"mount -t ext4 -o discard {tmp_path}/loop mnt"
+
+
+@pytest.mark.asyncio
+async def test_a_default_volume_name_collision_preserves_the_old_unlabeled_allocation(
+    daemon: Daemon,
+) -> None:
+    volume = disk.Disk("legacy", CLASSIC, HELPER)
+    # Volumes predating allocation IDs have the owner label only.
+    daemon.allocations[volume.volume] = ""
+    with pytest.raises(ProviderStartError, match="reused the name of disk volume"):
+        await volume.create()
+    assert not daemon.helpers()
+    assert all(call[:2] != ("volume", "rm") for call in daemon.calls)
+
+
+@pytest.mark.asyncio
+async def test_external_disk_keeps_the_reserve_for_docker_itself(daemon: Daemon) -> None:
+    held = disk.Disk("e1", CLASSIC, HELPER, disk_dir="/local/images")
+    await held.create()
+    daemon.stderr, daemon.code = "99\n", 27
+    with pytest.raises(ProviderStartError) as raised:
+        await held.lay("orbit-e1", 1024)
+    assert str(raised.value) == str(storage.host_full(CLASSIC.root, 99))

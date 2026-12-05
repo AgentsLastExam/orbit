@@ -48,7 +48,12 @@ DISK_PREFIX = "orbit-disk-"
 DISK_LABEL = "orbit.disk"
 #: The absolute path of an external disk image on the daemon Host, fixed at volume creation.
 IMAGE_LABEL = "orbit.disk-image"
-_DISK_LOCATION = '{{.Mountpoint}}\t{{with index .Labels "orbit.disk-image"}}{{.}}{{end}}'
+_DISK_ALLOCATION = "orbit.disk-allocation"
+_DISK_LOCATION = (
+    '{{.Mountpoint}}\t{{with index .Labels "orbit.disk-image"}}{{.}}{{end}}'
+    '\t{{with index .Labels "orbit.disk-allocation"}}{{.}}{{end}}'
+    '\t{{with index .Labels "orbit.disk"}}{{.}}{{end}}'
+)
 _IMAGE_NAME = re.compile(r"orbit-disk-[0-9a-f]{32}\.img")
 
 
@@ -195,11 +200,16 @@ if [ "$make" = loop ]; then
   [ . -ef "$root" ] || fail_disk "$root disappeared before setup"
   [ ! -e retiring ] || fail_disk "$root is being removed"
 fi
-host=$(df -B1M --output=avail "$(dirname "$image")" | tail -n 1)
-if [ "$host" -lt "$keep" ]; then
-  echo "$host" >&2
-  exit 28
-fi
+check_room() {
+  available=$(df -B1M --output=avail "$1")
+  host=$(printf '%s\n' "$available" | tail -n 1)
+  if [ "$host" -lt "$keep" ]; then
+    echo "$host" >&2
+    exit "$2"
+  fi
+}
+check_room "$(dirname "$image")" 28
+if [ "$image" != "$root/disk.img" ]; then check_room "$root" 27; fi
 while [ "$read" -gt 0 ]; do
   other=$1 source_image=$2
   (
@@ -476,6 +486,7 @@ class Disk:
         self._helper = helper
         self._disk_dir = disk_dir
         self._external = ""
+        self._allocation: str | None = None
         self._source_images: dict[str, str] = {}
         self._root: str | None = None
         #: The directories its volumes take on it, each with the directory it copies or the
@@ -586,9 +597,9 @@ class Disk:
     def _ran(self, code: int, out: str, stderr: str) -> str:
         if code == 65:
             raise ProviderCapabilityError(stderr.strip() or out.strip())
-        if code == 28:
+        if code in {27, 28}:
             raise storage.host_full(
-                _parent(self._external) if self._external else self.store.root,
+                _parent(self._external) if code == 28 and self._external else self.store.root,
                 (stderr.split() or ["?"])[-1],
             )
         if code != 0:
@@ -604,10 +615,14 @@ class Disk:
             if "no such volume" in stderr.lower():
                 return False
             raise ProviderStartError(f"could not inspect {self.volume}: {stderr.strip()}")
-        root, _, external = out.rstrip("\n").partition("\t")
+        root, external, allocation, owner = out.rstrip("\n").split("\t")
+        if owner != self.owner:
+            raise ProviderStartError(f"{self.volume} is not a disk owned by {self.owner}")
+        if self._allocation is not None and self._allocation != allocation:
+            raise ProviderStartError(f"Docker reused the name of disk volume {self.volume}")
         if self._root is not None and (root != self._root or external != self._external):
             raise ProviderStartError(f"Docker replaced the disk volume {self.volume}")
-        self._root, self._external = root, external
+        self._root, self._external, self._allocation = root, external, allocation
         self._helper_image(self._external, self.root)
         return True
 
@@ -649,14 +664,18 @@ check_backing /orbit-backing "$1"
 
     async def create(self) -> None:
         """Make its volume, which :meth:`lay` fills. Its immutable labels record the placement."""
+        # Docker returns success for an existing volume with the same name. Its original
+        # allocation label then differs, so a colliding create cannot take over that disk.
+        self._allocation = uuid.uuid4().hex
         image = ""
         labels: tuple[str, ...] = ()
         if self._disk_dir:
-            image = str(Path(self._disk_dir) / f"{DISK_PREFIX}{uuid.uuid4().hex}.img")
+            image = str(Path(self._disk_dir) / f"{DISK_PREFIX}{self._allocation}.img")
             labels = ("--label", f"{IMAGE_LABEL}={image}")
         code, _, stderr = await _docker(
             "volume", "create", "--label", "orbit.managed=true",
-            "--label", f"{DISK_LABEL}={self.owner}", *labels, self.volume, timeout=60,
+            "--label", f"{DISK_LABEL}={self.owner}",
+            "--label", f"{_DISK_ALLOCATION}={self._allocation}", *labels, self.volume, timeout=60,
         )  # fmt: skip
         if code != 0:
             raise ProviderStartError(f"could not create {self.volume}: {stderr.strip()}")
@@ -676,7 +695,9 @@ check_backing /orbit-backing "$1"
             raise ProviderStartError(f"could not locate retained disk images: {stderr.strip()}")
         self._source_images = {}
         for line in out.splitlines():
-            root, _, external = line.partition("\t")
+            root, external, _, owner = line.split("\t")
+            if Path(root).parent.name != f"{DISK_PREFIX}{owner}":
+                raise ProviderStartError(f"retained disk at {root} is missing its owner label")
             self._source_images[root] = external
         if self._source_images.keys() != self._read:
             raise ProviderStartError(
