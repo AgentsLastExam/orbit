@@ -417,6 +417,7 @@ def test_cleanup_checks_the_backing_file_after_unmount_and_on_retry(
 sleep() { :; }
 findmnt() {
   for last do :; done
+  if [ "$last" = / ]; then return 0; fi
   case "$last:$state" in */mnt:unmount_failed|*/mnt:wrong_mount) ;; *) return 1;; esac
   case "$*" in *FSROOT*) echo '7:4 / ext4';; esac
 }
@@ -452,8 +453,22 @@ losetup() {
         assert "umount " not in calls
     assert (tmp_path / "disk.img").exists()
     if not released:
-        assert _cleanup(tmp_path, "findmnt() { return 1; }; losetup() { :; }; ").returncode == 0
+        assert (
+            _cleanup(
+                tmp_path, 'findmnt() { for path do :; done; [ "$path" = / ]; }; losetup() { :; }; '
+            ).returncode
+            == 0
+        )
         assert (tmp_path / "detached").exists()
+
+
+@linux_shell
+def test_unreadable_mount_table_preserves_the_disk(tmp_path: Path) -> None:
+    (tmp_path / "disk.img").touch()
+    result = _cleanup(tmp_path, "findmnt() { return 1; }; losetup() { touch inspected; }; ")
+    assert result.returncode != 0 and "cannot read" in result.stderr
+    assert not (tmp_path / "inspected").exists()
+    assert not (tmp_path / "detached").exists()
 
 
 @linux_shell

@@ -318,6 +318,7 @@ root=$1 kind=$2 image=$3
 shift 3
 # A dead FUSE mount cannot be stat'ed. findmnt reads the namespace's mount table.
 mounted() { findmnt -rn --nocanonicalize --mountpoint "$1" >/dev/null; }
+mounted / || fail_disk "cannot read the disk helper's mount table; retry cleanup"
 unmount() {
   if mounted "$1"; then
     if [ "$kind" = fuse ]; then umount "$1" || umount -l "$1"; else umount "$1"; fi
