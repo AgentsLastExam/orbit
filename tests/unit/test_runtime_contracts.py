@@ -613,3 +613,28 @@ def test_a_task_source_records_no_credentials_and_needs_no_git(
 
     monkeypatch.setattr(sources.subprocess, "run", no_git)
     assert resolve(str(task)).source.kind == "local"
+
+
+def test_a_cache_entry_another_machine_made_meanwhile_is_kept(tmp_path: Path) -> None:
+    from orbit.run.sources import cached
+
+    root = tmp_path / "downloads" / "sha512-abc"
+
+    # As on NFS: the entry appears while this process, which saw none, fills its own.
+    def fill(into: Path) -> None:
+        (into / "archive").write_text("mine")
+        theirs = root.with_name(".theirs")
+        theirs.mkdir()
+        (theirs / "archive").write_text("theirs")
+        theirs.rename(root)
+
+    assert cached(root, fill) == root
+    assert (root / "archive").read_text() == "theirs"
+    assert {path.name for path in root.parent.iterdir()} == {"sha512-abc", ".sha512-abc.lock"}
+
+    # Any other failure to take the name still fails, and leaves no partial entry.
+    taken = tmp_path / "downloads" / "file"
+    taken.write_text("")
+    with pytest.raises(NotADirectoryError):
+        cached(taken, lambda into: (into / "archive").write_text("mine"))
+    assert not [path for path in taken.parent.iterdir() if path.name.startswith(".file-")]
