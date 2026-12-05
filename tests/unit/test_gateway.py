@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 
 import pytest
-from aiohttp import ClientSession, web
+from aiohttp import ClientSession, ClientTimeout, web
 from pydantic import ValidationError
 
 from orbit.core.trace import TransportCall, read_jsonl
@@ -29,6 +29,12 @@ from orbit.run.recording import EpisodeRecording
 pytestmark = pytest.mark.unit
 
 REAL_KEY = "sk-ant-real-credential"
+#: The body every helper call sends, before its own fields.
+REQUEST = {
+    "model": "whatever-the-agent-asked-for",
+    "messages": [{"role": "user", "content": "hi"}],
+    "max_tokens": 100,
+}
 
 
 class Upstream:
@@ -43,6 +49,9 @@ class Upstream:
         self.output_tokens = 20
         self.status = 200
         self.delay = 0.0
+        #: Calls to accept and never answer, as a stalled provider does.
+        self.stalls = 0
+        self.released = asyncio.Event()
         self.stream_gap = 0.0
         self.in_band_errors = 0
         self.token_data: dict[str, object] | None = None
@@ -70,11 +79,15 @@ class Upstream:
         return self.url
 
     async def stop(self) -> None:
+        self.released.set()
         if self.runner:
             await self.runner.cleanup()
 
     async def _messages(self, request: web.Request) -> web.Response:
         self.calls += 1
+        if self.stalls:
+            self.stalls -= 1
+            await self.released.wait()
         if self.delay:
             await asyncio.sleep(self.delay)
         self.seen_keys.append(request.headers.get("x-api-key", ""))
@@ -157,15 +170,13 @@ async def stack(tmp_path: Path):
         await upstream.stop()
 
 
-async def call(gateway: Gateway, session: GatewaySession, **body: object) -> tuple[int, dict]:
-    payload = {
-        "model": "whatever-the-agent-asked-for",
-        "messages": [{"role": "user", "content": "hi"}],
-        "max_tokens": 100,
-    }
-    payload.update(body)
+async def call(
+    gateway: Gateway, session: GatewaySession, *, timeout: float | None = None, **body: object
+) -> tuple[int, dict]:
+    """POST a request, giving up on it after ``timeout`` seconds."""
+    payload = {**REQUEST, **body}
     async with (
-        ClientSession() as client,
+        ClientSession(timeout=ClientTimeout(total=timeout)) as client,
         client.post(
             f"{gateway.base_url}/v1/messages",
             json=payload,
@@ -179,13 +190,7 @@ async def stream_call(
     gateway: Gateway, session: GatewaySession, **body: object
 ) -> tuple[int, list[tuple[float, bytes]]]:
     """POST a streaming request and return every chunk with the moment it arrived."""
-    payload = {
-        "model": "whatever-the-agent-asked-for",
-        "messages": [{"role": "user", "content": "hi"}],
-        "max_tokens": 100,
-        "stream": True,
-    }
-    payload.update(body)
+    payload = {**REQUEST, "stream": True, **body}
     loop = asyncio.get_running_loop()
     started = loop.time()
     chunks: list[tuple[float, bytes]] = []
@@ -200,6 +205,15 @@ async def stream_call(
         async for chunk in response.content.iter_any():
             chunks.append((loop.time() - started, chunk))
         return response.status, chunks
+
+
+async def _until_left(session: GatewaySession) -> None:
+    """Wait until the Gateway sees that the client of every call in flight has left."""
+    for _ in range(100):
+        if not any(call.waited() for call in session._inflight.values()):
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("the Gateway never saw the client leave")
 
 
 class TestStreaming:
@@ -518,6 +532,56 @@ class TestRetryIdempotency:
         records = read_jsonl(trace.path).records
         assert [record["kind"] for record in records] == ["call", "replay"]
         assert records[1]["charged"] is False
+
+    async def test_a_retry_while_the_first_call_is_awaited_is_coalesced(self, stack) -> None:
+        gateway, upstream, session, trace = stack
+        upstream.delay = 0.5
+
+        first, second = await asyncio.gather(call(gateway, session), call(gateway, session))
+
+        assert first == second
+        assert upstream.calls == 1
+        replays = [
+            record for record in read_jsonl(trace.path).records if record["kind"] == "replay"
+        ]
+        assert [replay["reason"] for replay in replays] == ["inflight-coalesced"]
+
+    async def test_a_retry_of_a_stalled_call_its_client_left_goes_upstream(self, stack) -> None:
+        """A provider that takes a call and never answers must not hold its retries too."""
+        gateway, upstream, session, trace = stack
+        upstream.stalls = 1
+
+        with pytest.raises(TimeoutError):
+            await call(gateway, session, timeout=0.5)
+        await _until_left(session)
+        status, body = await call(gateway, session)
+
+        assert status == 200 and body["content"] == [{"type": "text", "text": "ok"}]
+        assert upstream.calls == 2
+        records = [record for record in read_jsonl(trace.path).records if record["kind"] == "call"]
+        assert sorted(record["disposition"] for record in records) == ["failed", "forwarded"]
+        assert session.usage.model_calls == 1
+
+    async def test_a_retry_of_an_answered_call_its_client_left_is_coalesced(self, stack) -> None:
+        """Once the provider answers, a retry waits for that answer instead of sampling again."""
+        gateway, upstream, session, _ = stack
+        upstream.stream_gap = 1.0
+
+        async with (
+            ClientSession() as client,
+            client.post(
+                f"{gateway.base_url}/v1/messages",
+                json={**REQUEST, "stream": True},
+                headers={"authorization": f"Bearer {session.token}"},
+            ) as response,
+        ):
+            assert b"message_start" in await response.content.readany()
+        await _until_left(session)
+        status, chunks = await stream_call(gateway, session)
+
+        assert status == 200
+        assert b"message_stop" in b"".join(chunk for _, chunk in chunks)
+        assert upstream.calls == 1
 
     async def test_a_different_request_still_goes_upstream(self, stack) -> None:
         gateway, upstream, session, _ = stack

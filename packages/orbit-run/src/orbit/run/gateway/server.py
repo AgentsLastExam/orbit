@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -320,8 +321,10 @@ class Gateway:
                 reason="completed-cache",
             )
             return self._replayed(cached)  # a retry must not sample twice
-        if replays and (pending := session.inflight(key)) is not None:
-            cached = await pending
+        waited = functools.partial(_client_waits, request)
+        pending = session.inflight(key) if replays else None
+        if pending is not None and (pending.answered or pending.waited()):
+            cached = await pending.future
             self._record_replay(
                 session,
                 call_id=cached["call_id"],
@@ -329,8 +332,12 @@ class Gateway:
                 reason="inflight-coalesced",
             )
             return self._replayed(cached)  # …nor while the first is in flight
-
-        session.begin(key)
+        if pending is not None:
+            # The provider has not answered the first and its client has given up on it: a
+            # stalled call, which only this one going upstream in its place can get past.
+            session.take_over(key, waited)
+        else:
+            session.begin(key, waited)
         call_id = f"call_{uuid.uuid4().hex}"
         try:
             response = await self._forward(
@@ -389,6 +396,7 @@ class Gateway:
         committed = False
         try:
             upstream, failure = await self._post(request, payload, session, path)
+            session.answered(key)
             try:
                 if not 200 <= upstream.status < 300:
                     # The provider's failure, or its refusal of the request, streamed or not,
@@ -843,8 +851,7 @@ class Gateway:
             or (named is not None and named > left)
             or session.purpose == "judge"
             or session.suspended
-            or request.transport is None
-            or request.transport.is_closing()
+            or not _client_waits(request)
         ):
             return None
         return min(max(_RETRY_WAITS[min(tries, len(_RETRY_WAITS) - 1)], named or 0.0), left)
@@ -1116,6 +1123,11 @@ def _json_object(raw: bytes) -> dict[str, Any]:
 def _elapsed_ms(started: float) -> int:
     """Milliseconds since ``started``, on the loop's own clock."""
     return int((asyncio.get_running_loop().time() - started) * 1000)
+
+
+def _client_waits(request: web.Request) -> bool:
+    """Whether the client that sent ``request`` is still connected for its answer."""
+    return request.transport is not None and not request.transport.is_closing()
 
 
 @dataclass(frozen=True)

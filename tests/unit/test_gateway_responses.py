@@ -209,7 +209,7 @@ async def test_disconnected_downstream_does_not_cancel_upstream_accounting(
         GatewaySession(episode_id="episode", model="grok-4.5"),
         recording.transport,
     )
-    session.begin("request")
+    session.begin("request", lambda: True)
     reservation = await session.reserve()
 
     response = await gateway._stream(
