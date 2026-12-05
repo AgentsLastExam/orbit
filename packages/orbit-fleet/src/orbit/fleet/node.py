@@ -141,8 +141,7 @@ class NodeSettings:
     """At most this many macOS VMs, when the machine runs them; never more than two."""
     state_dir: Path = Path(".")
     docker: DockerProviderConfig = field(default_factory=DockerProviderConfig)
-    """Its Docker leaves' settings, a Run's ``[sandbox.docker]``: the GPUs they may lease and
-    the margin they admit a shared Sandbox with."""
+    """Its Docker leaves' Host settings, corresponding to a local Run's ``[sandbox.docker]``."""
 
 
 # --- probing ------------------------------------------------------------------------------

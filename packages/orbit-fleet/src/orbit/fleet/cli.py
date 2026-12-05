@@ -107,6 +107,10 @@ def node(
     macos_vm_slots: Annotated[
         int, typer.Option(help="macOS VMs to run at most, when the machine runs them.")
     ] = 2,
+    docker_disk_dir: Annotated[
+        str,
+        typer.Option(help="Existing directory on the Docker daemon Host for rootful disk images."),
+    ] = "",
     gpu: Annotated[
         list[int] | None,
         typer.Option(help="A Host GPU index Docker leaves may lease (repeat). Default: all."),
@@ -149,7 +153,9 @@ def node(
         macos_vm_slots=macos_vm_slots,
         state_dir=state,
         docker=DockerProviderConfig(
-            gpus=tuple(gpu or ()), gpu_memory_margin_mb=gpu_memory_margin_mb
+            disk_dir=docker_disk_dir,
+            gpus=tuple(gpu or ()),
+            gpu_memory_margin_mb=gpu_memory_margin_mb,
         ),
     )
 
