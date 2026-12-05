@@ -143,8 +143,8 @@ async def test_a_leaf_that_mounts_the_stage_read_only_spares_the_copy(
 
 
 def test_docker_mounts_a_path_with_a_comma_as_one_field() -> None:
-    from orbit.run.providers.docker.provider import _bind_mount
+    from orbit.run.providers.docker.volumes import bind_mount
 
-    assert _bind_mount("/tasks/a,b/validation", "/opt/validation") == (
+    assert bind_mount("/tasks/a,b/validation", "/opt/validation") == (
         'type=bind,"src=/tasks/a,b/validation",dst=/opt/validation,readonly'
     )

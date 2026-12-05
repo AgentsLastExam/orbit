@@ -28,6 +28,8 @@ filesystem.
 from __future__ import annotations
 
 import base64
+import csv
+import io
 import json
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
@@ -46,6 +48,7 @@ __all__ = [
     "Mount",
     "Root",
     "Stack",
+    "bind_mount",
     "collect",
     "decode",
     "directories",
@@ -78,6 +81,14 @@ _LOCATION = '{{or (index .Options "device") .Mountpoint}}'
 #: what was deleted as whiteouts and a directory that replaced one below it as opaque, an
 #: attribute (``trusted.overlay.opaque``) only CAP_SYS_ADMIN reads and writes.
 _COPY = "cp -a --reflink=auto /s/. /d/ && chown --reference=/s /d && chmod --reference=/s /d"
+
+
+def bind_mount(source: str, target: str) -> str:
+    """``docker run --mount`` of the Host's ``source`` at ``target``, read-only, in Docker's
+    CSV form, so that a path holding a comma or a quote stays one field."""
+    line = io.StringIO()
+    csv.writer(line).writerow(["type=bind", f"src={source}", f"dst={target}", "readonly"])
+    return line.getvalue().rstrip("\r\n")
 
 
 @dataclass(frozen=True)

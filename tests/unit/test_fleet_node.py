@@ -279,13 +279,13 @@ class TestDeclaration:
             address="http://box:7471",
             providers=("docker:runc", "docker:gvisor"),
             state_dir=tmp_path,
-            docker=DockerProviderConfig(gpus=(0, 1), gpu_memory_margin_mb=2048),
+            docker=DockerProviderConfig(disk_dir="/disks", gpus=(0, 1), gpu_memory_margin_mb=2048),
         )
         declaration, lent = await probe(settings)
         # Its Docker leaves take the Node's settings, as a Run's take its [sandbox.docker].
         for leaf in lent.values():
             assert isinstance(leaf, DockerProvider)
-            assert (leaf.gpus, leaf.gpu_memory_margin_mb) == ((0, 1), 2048)
+            assert (leaf.disk_dir, leaf.gpus, leaf.gpu_memory_margin_mb) == ("/disks", (0, 1), 2048)
         # gVisor lends a profile for raw sockets and one for a container engine.
         runc, gvisor, nested = declaration.profiles
         assert (runc.provider, gvisor.provider, nested.provider) == (

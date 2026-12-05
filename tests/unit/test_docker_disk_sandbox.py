@@ -12,8 +12,9 @@ from typing import Any
 import pytest
 from tests.unit.test_docker_gpu import DIGEST, Daemon, _nothing, _ran, _request, _starts
 
-from orbit.core.errors import ProviderStartError
-from orbit.core.taskspec import Resources
+from orbit.core.errors import ProviderCapabilityError, ProviderStartError
+from orbit.core.sandbox import ResolvedImage, ResourceAllocation
+from orbit.core.taskspec import NetworkMode, Resources
 from orbit.run.providers.docker import disk, rootless
 from orbit.run.providers.docker.provider import (
     PREPARED_LABEL,
@@ -39,6 +40,7 @@ class Disks:
     def __init__(self) -> None:
         self.calls: list[tuple[str, ...]] = []
         self.volumes: set[str] = set()
+        self.allocations: dict[str, str] = {}
         self.size = self.avail = 0
         self.failure = ""
 
@@ -50,11 +52,18 @@ class Disks:
         self.calls.append(args)
         if args[:2] == ("volume", "create"):
             self.volumes.add(args[-1])
+            self.allocations[args[-1]] = next(
+                a.split("=", 1)[1] for a in args if a.startswith("orbit.disk-allocation=")
+            )
             return 0, args[-1] + "\n", ""
         if args[:2] == ("volume", "inspect"):
             if args[-1] not in self.volumes:
                 return 1, "", f"Error response from daemon: get {args[-1]}: no such volume"
-            return 0, f"/var/lib/docker/volumes/{args[-1]}/_data\n", ""
+            name = args[-1]
+            owner = name.removeprefix(disk.DISK_PREFIX)
+            allocation = self.allocations.get(name, "")
+            location = f"/var/lib/docker/volumes/{name}/_data\t\t{allocation}\t{owner}\n"
+            return 0, location, ""
         if args[:2] == ("volume", "rm"):
             self.volumes.discard(args[-1])
             return 0, "", ""
@@ -288,3 +297,68 @@ async def test_a_rootless_gvisor_leaf_refuses_volumes_on_a_filesystem_without_a_
     with pytest.raises(ProviderStartError, match="no block map"):
         await provider._store()
     assert probed == [(Path("/run/user/1000/docker/volumes"), "the rootless daemon's data-root")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["preflight", "create"])
+async def test_unsafe_backing_refuses_the_leaf_before_gpu_admission(
+    monkeypatch: pytest.MonkeyPatch, disks: Disks, entry: str
+) -> None:
+    daemon = Daemon(monkeypatch, starts=True)
+    refusal = "Unsafe Docker loop disk backing at /var/lib/docker/volumes (filesystem zfs)"
+
+    async def helper(*args: str, timeout: float = 120) -> tuple[int, str, str]:
+        assert args[:2] == ("run", "--rm") and "--read-only" in args
+        return 65, "", refusal
+
+    monkeypatch.setattr(disk, "_docker", helper)
+    provider = DockerProvider()
+    with pytest.raises(ProviderCapabilityError, match="Unsafe Docker loop disk backing"):
+        if entry == "preflight":
+            await provider.preflight()
+        else:
+            await provider.create(_request(Resources(gpus=1)))
+    assert not disks.volumes and not any(call[0] == "create" for call in daemon.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retained", [True, False])
+async def test_running_rootful_sandbox_without_its_disk_cannot_reconnect(
+    monkeypatch: pytest.MonkeyPatch, disks: Disks, retained: bool
+) -> None:
+    record = {
+        "Image": DIGEST,
+        "State": {"Running": True},
+        "HostConfig": {"Runtime": "runc"},
+        "Config": {
+            "Labels": {
+                "orbit.managed": "true",
+                "orbit.role": "solver",
+                "orbit.network": "open",
+                "orbit.retention": "keep",
+            }
+        },
+    }
+
+    async def inspect(*args: str, **_: object) -> tuple[int, str, str]:
+        assert args == ("inspect", "orbit-e1")
+        return 0, json.dumps([record]), ""
+
+    monkeypatch.setattr("orbit.run.providers.docker.provider._docker", inspect)
+    provider = DockerProvider()
+    attach = provider.attach_retained if retained else provider.reattach
+    allocation = ResourceAllocation(
+        cpus=1,
+        memory_mb=1024,
+        storage_mb=16384,
+        sudo=False,
+        network_mode=NetworkMode.OPEN,
+        provider="docker:runc",
+        leaf="docker:runc",
+    )
+    image = ResolvedImage(
+        kind="container", prepared_identity=DIGEST, observed_identity=DIGEST, observed_ref=DIGEST
+    )
+    with pytest.raises(ProviderStartError, match=r"disk volume orbit-disk-e1 is missing"):
+        await attach("docker:orbit-e1", _request(Resources()), allocation, image)
+    assert [call[:2] for call in disks.calls] == [("volume", "inspect")]

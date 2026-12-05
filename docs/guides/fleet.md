@@ -53,6 +53,8 @@ uv run orbit-fleet node --control-plane http://CONTROL:7470 --address http://NOD
 For its Docker leaves, `--gpu INDEX` (repeat) names the Host GPUs they may lease, all by
 default, and `--gpu-memory-margin-mb` sets the margin a shared GPU keeps
 ([GPU memory](../../packages/orbit-run/src/orbit/run/providers/README.md#gpu-memory)).
+`--docker-disk-dir /path` selects the daemon Host directory for rootful
+[Docker disk images](../../packages/orbit-run/src/orbit/run/providers/README.md#docker-writable-storage).
 
 The Node prepares the images it serves itself, as a local Run would: it pulls bases from
 GHCR and builds with its own Docker and KVM. It keeps the build contexts Runs send, its

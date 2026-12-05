@@ -136,6 +136,7 @@ def leaf(
         runtime = provider_id.removeprefix("docker:")
         if runtime in RUNTIMES:
             return DockerProvider(
+                disk_dir=docker.disk_dir,
                 gpus=docker.gpus,
                 gpu_memory_margin_mb=docker.gpu_memory_margin_mb,
                 runtime=runtime,

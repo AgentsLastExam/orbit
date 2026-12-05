@@ -29,9 +29,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-import csv
 import functools
-import io
 import json
 import logging
 import os
@@ -216,6 +214,13 @@ _REMOVE_SEC = 300.0
 
 async def _docker(*argv: str, timeout: float = 120) -> tuple[int, str, str]:
     return await run("docker", *argv, timeout=timeout)
+
+
+async def _remove_container(container: str) -> None:
+    """Storage can be released once the daemon has removed this container."""
+    code, _, stderr = await _docker("rm", "-f", "-v", container, timeout=_REMOVE_SEC)
+    if code and not stderr.strip().lower().endswith(f"no such container: {container}".lower()):
+        raise ProviderStartError(f"could not remove {container}: {stderr.strip()}")
 
 
 def _parse_nvidia_smi(output: str) -> tuple[GpuDevice, ...]:
@@ -1046,6 +1051,8 @@ class DockerSandbox(Sandbox):
             agent_home=agent_home,
         )
         self.container = container
+        self._destroy_lock = asyncio.Lock()
+        self._freed_disks: set[str] = set()
         #: The container's full ID, by which the Host's cgroups name it.
         self.container_id = container_id
         #: How the sandbox is kept to the Host's address while it is sealed: an internal
@@ -1317,15 +1324,16 @@ class DockerSandbox(Sandbox):
 
     async def destroy(self) -> None:
         """Idempotent: teardown also runs on failure paths, sometimes twice."""
-        if self.state is SandboxState.DESTROYED:
-            return
-        self.state = SandboxState.DESTROYED
+        async with self._destroy_lock:
+            if self.state is SandboxState.DESTROYED:
+                return
+            await self._destroy()
+            self.state = SandboxState.DESTROYED
+
+    async def _destroy(self) -> None:
         await self._release()
         try:
-            code, _, stderr = await _docker("rm", "-f", "-v", self.container, timeout=_REMOVE_SEC)
-            if code != 0:
-                # Its container keeps its disk until removed: say so where the operator looks.
-                _log.warning("could not remove %s: %s", self.container, stderr.strip())
+            await _remove_container(self.container)
             if self._committing:
                 # A snapshot that was never handed back is no one's: it goes with its Sandbox.
                 # Its container went first, which fails a commit of it still in the daemon, so
@@ -1337,15 +1345,14 @@ class DockerSandbox(Sandbox):
                 code, _, stderr = await _docker("rmi", reference, timeout=120)
                 if code != 0 and "no such image" not in stderr.lower():
                     _log.warning("could not remove %s: %s", reference, stderr.strip())
-            try:
-                # What its snapshot keeps stays; so do the disks a snapshot or a view still uses.
-                freed = await volumes.remove(self.mounts) - {self.sandbox_id}
-                await volumes.collect(self._exported.values())
-                await self.disk.remove()
-                for owner in freed:
-                    await self.disk.of(owner).remove()
-            except ProviderStartError as exc:
-                _log.warning("%s: %s", self.container, exc)
+            # Keep the disk available for retry if the daemon or unmount helper fails.
+            self._freed_disks.update(await volumes.remove(self.mounts))
+            self._freed_disks.update(await volumes.collect(self._exported.values()))
+            self._freed_disks.discard(self.sandbox_id)
+            for owner in sorted(self._freed_disks):
+                await self.disk.of(owner).remove()
+                self._freed_disks.remove(owner)
+            await self.disk.remove()
         finally:
             # Even when the container's removal failed or timed out: the network is the
             # sandbox's alone, and one Docker still finds attached is logged by name.
@@ -1722,11 +1729,13 @@ class DockerProvider(Provider):
         self,
         *,
         gpus: tuple[int, ...] = (),
+        disk_dir: str = "",
         gpu_memory_margin_mb: int = GPU_MEMORY_MARGIN_MB,
         gpu_lock_dir: Path = Path("/tmp"),
         runtime: str = "runc",
     ) -> None:
         self.gpus = gpus
+        self.disk_dir = disk_dir
         #: What a GPU must have free beyond a shared Sandbox's need to admit it.
         self.gpu_memory_margin_mb = gpu_memory_margin_mb
         #: Where the lock file of each Docker daemon's GPU admission is, which every user of
@@ -1831,7 +1840,10 @@ class DockerProvider(Provider):
             raise ProviderStartError(f"docker daemon unreachable: {stderr.strip()}")
         if why := await self._diskless():
             raise ProviderCapabilityError(f"{self.id} {why}")
-        await self._store()  # a rootful daemon must keep layers a disk can be laid over
+        if await self._rootless():
+            await self._store()  # ptq needs a block map for the daemon's volumes
+        else:
+            await (await self._disk("preflight")).preflight()
         known: dict[str, dict[str, object]] = json.loads(raw)
         runtime = RUNTIMES[self.runtime]
         names = runtime.names(needs)
@@ -1949,6 +1961,9 @@ class DockerProvider(Provider):
         await self.accepts(request)  # rootless runc's refusal among its reasons
         runtime = RUNTIMES[self.runtime]
         resources = request.resources
+        sandbox_id = f"{request.episode_id}-{uuid.uuid4().hex[:6]}"
+        sandbox_disk = await self._disk(sandbox_id)
+        await sandbox_disk.preflight()
         candidates: tuple[str, ...] = ()
         if resources.gpus:
             candidates = gpu_sharing.eligible(
@@ -1969,7 +1984,6 @@ class DockerProvider(Provider):
                 )
             resolved_image = await self._framed(resolved_image, request)
 
-        sandbox_id = f"{request.episode_id}-{uuid.uuid4().hex[:6]}"
         container = f"orbit-{sandbox_id}"
         isolated = request.network.mode is not NetworkMode.OPEN
         # Named even for runc: a Host whose default runtime is another would run it there.
@@ -1996,7 +2010,6 @@ class DockerProvider(Provider):
         room = max(0, resources.storage_mb - snapshot_mb)
         # A disk of its own, which its root and volumes share. A rootless daemon's gVisor
         # Sandbox's root and volumes are gVisor's own overlays, whose file stores are on its disk.
-        sandbox_disk = await self._disk(sandbox_id)
         overlaid = isinstance(sandbox_disk, disk.FuseDisk)
         engines = grant.volumes
         # A VOLUME the image declares would be an anonymous volume, which no snapshot keeps:
@@ -2056,11 +2069,11 @@ class DockerProvider(Provider):
         if (shown := request.shown) is not None:
             # The Task's own folder, read-only from the start: not even the agent's sudo writes
             # to it, and its assets, however large, are never copied.
-            argv += ["--mount", _bind_mount(shown.source, shown.target)]
+            argv += ["--mount", volumes.bind_mount(shown.source, shown.target)]
             argv += ["--label", f"{SHOWN_LABEL}=true"]
         argv += cpus.variables(resources.cpus)
         if runtime.host_cpus:
-            argv += ["--mount", _bind_mount(str(cpus.online(resources.cpus)), cpus.ONLINE)]
+            argv += ["--mount", volumes.bind_mount(str(cpus.online(resources.cpus)), cpus.ONLINE)]
         for key, value in request.env.items():
             argv += ["-e", f"{key}={value}"]
         argv += ["-e", f"{CONTAINER_VARIABLE}={request.desktop_resolution}"]
@@ -2196,12 +2209,17 @@ class DockerProvider(Provider):
             )
             if watcher is not None:
                 await watcher.close()
-            with contextlib.suppress(BaseException):
-                await asyncio.shield(_docker("rm", "-f", "-v", container, timeout=_REMOVE_SEC))
-            with contextlib.suppress(BaseException):
-                await asyncio.shield(volumes.remove(mounts))
-            with contextlib.suppress(BaseException):
-                await asyncio.shield(sandbox_disk.remove())
+            try:
+                await asyncio.shield(_remove_container(container))
+            except (OrbitError, OSError) as exc:
+                _log.warning("keeping %s and its volumes for cleanup: %s", sandbox_disk.volume, exc)
+            else:
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(volumes.remove(mounts))
+                try:
+                    await asyncio.shield(sandbox_disk.remove())
+                except (OrbitError, OSError) as exc:
+                    _log.warning("could not clean up %s: %s", sandbox_disk.volume, exc)
             if confinement is not None:
                 with contextlib.suppress(BaseException):
                     await asyncio.shield(confinement.remove())
@@ -2285,7 +2303,7 @@ class DockerProvider(Provider):
         its gVisor Sandboxes have."""
         store = await self._store()
         if not await self._rootless():
-            return disk.Disk(owner, store, NETFILTER_IMAGE)
+            return disk.Disk(owner, store, NETFILTER_IMAGE, disk_dir=self.disk_dir)
         if self._ptq is None:
             code, raw, stderr = await _docker("info", "--format", "{{json .Runtimes}}", timeout=30)
             if code != 0:
@@ -2636,9 +2654,7 @@ class DockerProvider(Provider):
             for name in (record.get("NetworkSettings", {}).get("Networks", {}) or {})
             if name.startswith("orbit-net-")
         )
-        code, _, stderr = await _docker("rm", "-f", "-v", container, timeout=_REMOVE_SEC)
-        if code != 0:
-            raise ProviderStartError(f"could not destroy {handle}: {stderr.strip()}")
+        await _remove_container(container)
         freed = await volumes.remove(volumes.from_label(labels.get(volumes.MOUNTS_LABEL)))
         for owner in {container.removeprefix("orbit-"), *freed}:
             await self._remove_disk(owner)
@@ -2650,7 +2666,14 @@ class DockerProvider(Provider):
         container, but what a snapshot keeps of it; whether it had one."""
         if (own := await self._found_disk(owner)) is None:
             return False
-        await own.remove()
+        try:
+            await own.remove()
+        except ProviderStartError as exc:
+            # A snapshot's image or its view may already have gone. The disk still has its
+            # owner's handle, which can be used by a fresh Orbit process.
+            raise ProviderStartError(
+                f"{exc}. Retry disk cleanup with: orbit sandbox destroy docker:orbit-{owner}"
+            ) from exc
         return True
 
     async def attach_retained(
@@ -2718,6 +2741,8 @@ class DockerProvider(Provider):
         )
         isolated = mode is not NetworkMode.OPEN
         runtime = _runtime_named(str(record.get("HostConfig", {}).get("Runtime")))
+        sandbox_disk = await self._disk(container.removeprefix("orbit-"))
+        await sandbox_disk.reopen()
         confinement = await runtime.confinement.found(networks, self._networks, labels)
         agent_user = request.user
         watcher = await _watcher(container, runtime)
@@ -2727,9 +2752,6 @@ class DockerProvider(Provider):
             await self._host_ports.hold(container, _ports_on_host(request))
             await confinement.wire(container, request, reattached=True)
             sealed = isolated and await confinement.sealed(container, attached)
-            sandbox_disk = await self._disk(container.removeprefix("orbit-"))
-            # Found as its creator found it, so that a snapshot of it measures what it holds.
-            await sandbox_disk.found()
             session = await self._connect(container, agent_user, memory_mb, watcher)
             agent_home, _ = await self._guest_contract(session.client)
             file_session = await self._connect(container, agent_user, memory_mb, watcher)
@@ -2831,14 +2853,6 @@ def _url_port(url: str | None) -> str:
 #: The hosts of a URL this Host serves, which a container reaches at the Host's address on
 #: its network.
 _ON_HOST = frozenset({"0.0.0.0", "127.0.0.1", "localhost", "::"})
-
-
-def _bind_mount(source: str, target: str) -> str:
-    """``docker run --mount`` of the Host's ``source`` at ``target``, read-only, in Docker's
-    CSV form, so that a path holding a comma or a quote stays one field."""
-    line = io.StringIO()
-    csv.writer(line).writerow(["type=bind", f"src={source}", f"dst={target}", "readonly"])
-    return line.getvalue().rstrip("\r\n")
 
 
 def _ports_on_host(request: SandboxRequest) -> list[int]:
