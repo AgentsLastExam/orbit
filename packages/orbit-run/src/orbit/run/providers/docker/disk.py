@@ -654,13 +654,16 @@ class Disk:
         self._helper_image(self._external, self.root)
         return True
 
-    async def preflight(self) -> None:
-        """Check the daemon's disk directory without making a volume or attaching a loop."""
-        if self._root is not None:
-            await self._run(
-                _CHECK_BACKING
-                + _LOOP_DISK
-                + r"""
+    async def reopen(self) -> None:
+        """Verify the running Sandbox's mounted disk using its original volume record."""
+        if not await self.found():
+            raise ProviderStartError(
+                f"cannot reconnect to {self.owner}: disk volume {self.volume} is missing"
+            )
+        await self._run(
+            _CHECK_BACKING
+            + _LOOP_DISK
+            + r"""
 set -eu
 exec 9<"$1"
 flock -s 9
@@ -669,10 +672,12 @@ check_disk_image "$2"
 check_image_identity "$1" "$2"
 check_mount "$2" "$1/mnt"
 """,
-                self.root,
-                self._helper_image(self._external, self.root),
-            )
-            return
+            self.root,
+            self._helper_image(self._external, self.root),
+        )
+
+    async def preflight(self) -> None:
+        """Check the daemon's disk directory without making a volume or attaching a loop."""
         directory = self.backing_dir
         code, out, stderr = await _docker(
             "run", "--rm", *HELPER_RUNTIME, "--network", "none", "--read-only",
@@ -860,6 +865,10 @@ class FuseDisk(Disk):
         if scoped:
             argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", *argv]
         return self._ran(*await run(*argv, "sh", *args, timeout=timeout))
+
+    async def reopen(self) -> None:
+        """Find the rootless disk for snapshot accounting."""
+        await self.found()
 
     async def preflight(self) -> None:
         """ptq serves a directory. Its block map was checked when the store was found."""

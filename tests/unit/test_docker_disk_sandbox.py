@@ -13,7 +13,8 @@ import pytest
 from tests.unit.test_docker_gpu import DIGEST, Daemon, _nothing, _ran, _request, _starts
 
 from orbit.core.errors import ProviderCapabilityError, ProviderStartError
-from orbit.core.taskspec import Resources
+from orbit.core.sandbox import ResolvedImage, ResourceAllocation
+from orbit.core.taskspec import NetworkMode, Resources
 from orbit.run.providers.docker import disk, rootless
 from orbit.run.providers.docker.provider import (
     PREPARED_LABEL,
@@ -318,3 +319,46 @@ async def test_unsafe_backing_refuses_the_leaf_before_gpu_admission(
         else:
             await provider.create(_request(Resources(gpus=1)))
     assert not disks.volumes and not any(call[0] == "create" for call in daemon.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retained", [True, False])
+async def test_running_rootful_sandbox_without_its_disk_cannot_reconnect(
+    monkeypatch: pytest.MonkeyPatch, disks: Disks, retained: bool
+) -> None:
+    record = {
+        "Image": DIGEST,
+        "State": {"Running": True},
+        "HostConfig": {"Runtime": "runc"},
+        "Config": {
+            "Labels": {
+                "orbit.managed": "true",
+                "orbit.role": "solver",
+                "orbit.network": "open",
+                "orbit.retention": "keep",
+            }
+        },
+    }
+
+    async def inspect(*args: str, **_: object) -> tuple[int, str, str]:
+        assert args == ("inspect", "orbit-e1")
+        return 0, json.dumps([record]), ""
+
+    monkeypatch.setattr("orbit.run.providers.docker.provider._docker", inspect)
+    provider = DockerProvider()
+    attach = provider.attach_retained if retained else provider.reattach
+    allocation = ResourceAllocation(
+        cpus=1,
+        memory_mb=1024,
+        storage_mb=16384,
+        sudo=False,
+        network_mode=NetworkMode.OPEN,
+        provider="docker:runc",
+        leaf="docker:runc",
+    )
+    image = ResolvedImage(
+        kind="container", prepared_identity=DIGEST, observed_identity=DIGEST, observed_ref=DIGEST
+    )
+    with pytest.raises(ProviderStartError, match=r"disk volume orbit-disk-e1 is missing"):
+        await attach("docker:orbit-e1", _request(Resources()), allocation, image)
+    assert [call[:2] for call in disks.calls] == [("volume", "inspect")]

@@ -2741,11 +2741,10 @@ class DockerProvider(Provider):
         )
         isolated = mode is not NetworkMode.OPEN
         runtime = _runtime_named(str(record.get("HostConfig", {}).get("Runtime")))
+        sandbox_disk = await self._disk(container.removeprefix("orbit-"))
+        await sandbox_disk.reopen()
         confinement = await runtime.confinement.found(networks, self._networks, labels)
         agent_user = request.user
-        sandbox_disk = await self._disk(container.removeprefix("orbit-"))
-        if await sandbox_disk.found():
-            await sandbox_disk.preflight()
         watcher = await _watcher(container, runtime)
         memory_mb = allocation.memory_mb
         session: _Session | None = None

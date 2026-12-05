@@ -625,7 +625,7 @@ async def test_retained_disk_diagnostic_names_its_original_external_image(
     filename = Path(first.image).name
     daemon.code, daemon.stderr = 65, f"Unsafe backing: /orbit-disk-images/{filename}/{filename}"
     with pytest.raises(ProviderCapabilityError, match="/old disks") as error:
-        await retained.preflight()
+        await retained.reopen()
     assert str(error.value) == f"Unsafe backing: {first.image}"
     assert "/new disks" not in str(daemon.calls[-1])
 
@@ -642,7 +642,11 @@ def test_cleanup_keeps_the_control_volume_if_the_external_image_disappears_or_is
         external.touch()
     (root / "image-id").write_text("old-filesystem 1\n")
     commands = """
-findmnt() { if [ "$2" = UUID ]; then echo replacement-filesystem; else return 1; fi; }
+findmnt() {
+  if [ "$2" = UUID ]; then echo replacement-filesystem; return; fi
+  for path do :; done
+  [ "$path" = / ]
+}
 losetup() { touch touched-loop; return 1; }
 """
     checked = subprocess.run(

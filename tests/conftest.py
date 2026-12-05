@@ -91,6 +91,9 @@ class _UnitDisk:
     async def preflight(self) -> None:
         pass
 
+    async def reopen(self) -> None:
+        pass
+
     async def found(self) -> bool:
         return False
 
