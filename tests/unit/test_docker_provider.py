@@ -391,6 +391,7 @@ def _sandbox() -> DockerSandbox:
 
     sandbox = DockerSandbox.__new__(DockerSandbox)
     sandbox._destroy_lock = asyncio.Lock()
+    sandbox._freed_disks = set()
     sandbox._sealed = False
     sandbox.sandbox_id = "e1-abcdef"
     sandbox.container = "orbit-e1-abcdef"
@@ -1153,6 +1154,26 @@ async def test_destroy_retries_disk_cleanup_after_the_container_is_gone(
     assert sandbox.state is SandboxState.DESTROYED
     await sandbox.destroy()
     assert cleanup.await_count == rm.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_destroy_retries_cleanup_of_a_disk_freed_by_a_snapshot_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(docker_provider, "_docker", AsyncMock(return_value=(0, "", "")))
+    # Only the first collection sees the volume that identifies the parent.
+    monkeypatch.setattr(
+        docker_provider.volumes, "remove", AsyncMock(side_effect=[{"parent"}, set()])
+    )
+    sandbox = _sandbox()
+    sandbox.state = SandboxState.READY
+    sandbox.confinement = SimpleNamespace(remove=AsyncMock())  # type: ignore[assignment]
+    release_parent = AsyncMock(side_effect=[ProviderStartError("mount is busy"), None])
+    monkeypatch.setattr(sandbox.disk, "of", lambda owner: SimpleNamespace(remove=release_parent))
+    with pytest.raises(ProviderStartError, match="mount is busy"):
+        await sandbox.destroy()
+    await sandbox.destroy()
+    assert release_parent.await_count == 2
 
 
 @pytest.mark.asyncio

@@ -475,6 +475,7 @@ def _watched_sandbox(
     sessions = (_Session([], "orbit-e1", 1024), _Session([], "orbit-e1", 1024))
     sandbox = DockerSandbox.__new__(DockerSandbox)
     sandbox._destroy_lock = asyncio.Lock()
+    sandbox._freed_disks = set()
     sandbox.container = "orbit-e1"
     sandbox.container_id = A
     sandbox._sessions = sessions

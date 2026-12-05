@@ -1052,6 +1052,7 @@ class DockerSandbox(Sandbox):
         )
         self.container = container
         self._destroy_lock = asyncio.Lock()
+        self._freed_disks: set[str] = set()
         #: The container's full ID, by which the Host's cgroups name it.
         self.container_id = container_id
         #: How the sandbox is kept to the Host's address while it is sealed: an internal
@@ -1345,10 +1346,12 @@ class DockerSandbox(Sandbox):
                 if code != 0 and "no such image" not in stderr.lower():
                     _log.warning("could not remove %s: %s", reference, stderr.strip())
             # Keep the disk available for retry if the daemon or unmount helper fails.
-            freed = await volumes.remove(self.mounts) - {self.sandbox_id}
-            await volumes.collect(self._exported.values())
-            for owner in freed:
+            self._freed_disks.update(await volumes.remove(self.mounts))
+            self._freed_disks.update(await volumes.collect(self._exported.values()))
+            self._freed_disks.discard(self.sandbox_id)
+            for owner in sorted(self._freed_disks):
                 await self.disk.of(owner).remove()
+                self._freed_disks.remove(owner)
             await self.disk.remove()
         finally:
             # Even when the container's removal failed or timed out: the network is the
@@ -2663,7 +2666,14 @@ class DockerProvider(Provider):
         container, but what a snapshot keeps of it; whether it had one."""
         if (own := await self._found_disk(owner)) is None:
             return False
-        await own.remove()
+        try:
+            await own.remove()
+        except ProviderStartError as exc:
+            # A snapshot's image or its view may already have gone. The disk still has its
+            # owner's handle, which can be used by a fresh Orbit process.
+            raise ProviderStartError(
+                f"{exc}. Retry disk cleanup with: orbit sandbox destroy docker:orbit-{owner}"
+            ) from exc
         return True
 
     async def attach_retained(
