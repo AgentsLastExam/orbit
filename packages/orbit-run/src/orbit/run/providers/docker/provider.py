@@ -1726,11 +1726,13 @@ class DockerProvider(Provider):
         self,
         *,
         gpus: tuple[int, ...] = (),
+        disk_dir: str = "",
         gpu_memory_margin_mb: int = GPU_MEMORY_MARGIN_MB,
         gpu_lock_dir: Path = Path("/tmp"),
         runtime: str = "runc",
     ) -> None:
         self.gpus = gpus
+        self.disk_dir = disk_dir
         #: What a GPU must have free beyond a shared Sandbox's need to admit it.
         self.gpu_memory_margin_mb = gpu_memory_margin_mb
         #: Where the lock file of each Docker daemon's GPU admission is, which every user of
@@ -2298,7 +2300,7 @@ class DockerProvider(Provider):
         its gVisor Sandboxes have."""
         store = await self._store()
         if not await self._rootless():
-            return disk.Disk(owner, store, NETFILTER_IMAGE)
+            return disk.Disk(owner, store, NETFILTER_IMAGE, disk_dir=self.disk_dir)
         if self._ptq is None:
             code, raw, stderr = await _docker("info", "--format", "{{json .Runtimes}}", timeout=30)
             if code != 0:

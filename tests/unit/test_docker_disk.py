@@ -3,13 +3,16 @@ refuses, and what it leaves behind."""
 
 from __future__ import annotations
 
+import csv
 import json
 import subprocess
-from pathlib import Path
+from itertools import pairwise
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
 
+from orbit.core.config import DockerProviderConfig
 from orbit.core.errors import ProviderCapabilityError, ProviderStartError
 from orbit.run.providers import storage
 from orbit.run.providers.docker import disk
@@ -29,13 +32,24 @@ class Daemon:
         self.info: dict[str, Any] = {}
         self.stderr = ""
         self.code = 1
+        self.images: dict[str, str] = {}
 
     async def __call__(self, *args: str, timeout: float = 120) -> tuple[int, str, str]:
         self.calls.append(args)
         if args[:2] == ("info", "--format"):
             return 0, json.dumps(self.info), ""
+        if args[:2] == ("volume", "create"):
+            self.images.setdefault(
+                args[-1],
+                next(
+                    (a.split("=", 1)[1] for a in args if a.startswith(f"{disk.IMAGE_LABEL}=")), ""
+                ),
+            )
         if args[:2] == ("volume", "inspect"):
-            return 0, f"/var/lib/docker/volumes/{args[-1]}/_data\n", ""
+            rows = (
+                f"/var/lib/docker/volumes/{v}/_data\t{self.images.get(v, '')}\n" for v in args[4:]
+            )
+            return 0, "".join(rows), ""
         if args[:2] == ("container", "inspect"):
             return 0, json.dumps({"UpperDir": "/var/lib/docker/overlay2/l1/diff"}), ""
         if args[0] == "run" and self.stderr:
@@ -168,7 +182,7 @@ async def test_a_disk_a_snapshot_keeps_a_layer_of_stays_holding_that_alone(
     held = disk.Disk("e1-abc", CLASSIC, HELPER)
     assert await held.found()
     await held.remove()
-    assert daemon.calls[-1][-3:] == (held.root, "loop", "orbit-v-1")
+    assert daemon.calls[-1][-4:] == (held.root, "loop", held.image, "orbit-v-1")
     assert not any(call[:2] == ("volume", "rm") for call in daemon.calls)
 
 
@@ -281,3 +295,68 @@ async def test_preflight_probes_the_daemon_before_allocating_anything(daemon: Da
         == "type=bind,src=/remote/volumes,dst=/orbit-backing,readonly"
     )
     assert "--privileged" not in probe
+
+
+@pytest.mark.asyncio
+async def test_external_disks_and_retained_layers_use_their_original_daemon_paths(
+    daemon: Daemon,
+) -> None:
+    # A new client can use another directory. The source snapshot and its eventual
+    # cleanup must still find the first client's disk, even with a remote daemon.
+    old_dir = '/data,1/"orbit" images'
+    first = disk.Disk("e-old", CLASSIC, HELPER, disk_dir=old_dir)
+    await first.create()
+    assert PurePosixPath(first.image).parent == PurePosixPath(old_dir)
+    legacy = disk.Disk("e-legacy", CLASSIC, HELPER)
+    await legacy.create()
+    assert legacy.image == f"{legacy.root}/disk.img"
+
+    next_disk = disk.Disk("e-next", CLASSIC, HELPER, disk_dir="/data2")
+    await next_disk.create()
+    next_disk.reads(first.directory("old"), legacy.directory("legacy"))
+    await next_disk.lay("orbit-e-next", 1024)
+    call = daemon.calls[-1]
+    binds = [next(csv.reader([value])) for flag, value in pairwise(call) if flag == "--mount"]
+    assert {bind[1] for bind in binds} == {f"src={old_dir}", "src=/data2"}
+    for held in [first, next_disk]:
+        bind = next(b for b in binds if b[1] == f"src={PurePosixPath(held.image).parent}")
+        file = PurePosixPath(held.image).name
+        assert f"{bind[2].removeprefix('dst=')}/{file}" in call
+    assert legacy.image in call
+
+    reopened = disk.Disk("e-old", CLASSIC, HELPER, disk_dir="/another")
+    assert await reopened.found() and reopened.image == first.image
+    await reopened.remove()
+    cleanup = next(call for call in reversed(daemon.calls) if call[0] == "run")
+    assert f"src={old_dir}" in next(csv.reader([cleanup[cleanup.index("--mount") + 1]]))
+    assert "/another" not in str(cleanup)
+
+
+@pytest.mark.asyncio
+async def test_a_reused_disk_name_cannot_claim_or_remove_another_external_image(
+    daemon: Daemon,
+) -> None:
+    original = disk.Disk("e1", CLASSIC, HELPER, disk_dir="/one")
+    await original.create()
+    with pytest.raises(ProviderStartError, match="claim the disk volume"):
+        await disk.Disk("e1", CLASSIC, HELPER, disk_dir="/two").create()
+    daemon.images[original.volume] = f"/two/{PurePosixPath(original.image).name}"
+    with pytest.raises(ProviderStartError, match="replaced the disk volume"):
+        await original.remove()
+    assert all(call[:2] != ("volume", "rm") for call in daemon.calls)
+
+
+@pytest.mark.asyncio
+async def test_external_image_capacity_is_reported_on_its_own_filesystem(daemon: Daemon) -> None:
+    held = disk.Disk("e1", CLASSIC, HELPER, disk_dir="/local/images")
+    await held.create()
+    daemon.stderr, daemon.code = "8000\n", 28
+    with pytest.raises(ProviderStartError) as raised:
+        await held.lay("orbit-e1", 1024)
+    assert str(raised.value) == str(storage.host_full("/local/images", 8000))
+
+
+@pytest.mark.parametrize("value", ["relative", "~/images", "/local/../etc", "/local\nimages"])
+def test_docker_disk_dir_is_an_absolute_path_on_the_daemon(value: str) -> None:
+    with pytest.raises(ValueError, match="absolute directory on the Docker daemon"):
+        DockerProviderConfig(disk_dir=value)

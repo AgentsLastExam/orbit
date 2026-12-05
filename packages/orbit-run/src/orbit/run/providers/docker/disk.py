@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,6 +44,11 @@ DISK_PREFIX = "orbit-disk-"
 #: The label a disk's volume carries, its Sandbox's id: volumes of a Sandbox's own
 #: (``orbit.volume``) are another kind, which a snapshot may keep.
 DISK_LABEL = "orbit.disk"
+#: The absolute path of an external disk image on the daemon Host, fixed at volume creation.
+IMAGE_LABEL = "orbit.disk-image"
+_DISK_LOCATION = '{{.Mountpoint}}\t{{with index .Labels "orbit.disk-image"}}{{.}}{{end}}'
+_IMAGE_NAME = re.compile(r"orbit-disk-[0-9a-f]{32}\.img")
+
 
 #: Check the filesystem that will receive loop I/O in the daemon's mount namespace. A bind
 #: mount can have a misleading source name: findmnt's device number identifies the actual
@@ -80,9 +86,19 @@ check_new_image() {
   if [ -e "$1" ] || [ -L "$1" ]; then
     check_disk_image "$1"
   else
-    check_backing "$(dirname -- "$1")"
+    check_backing "$(dirname -- "$1")" "$1"
   fi
 }
+check_images() (
+  check_new_image "$1" || return
+  count=$2
+  shift 2
+  while [ "$count" -gt 0 ]; do
+    check_disk_image "$2" || return
+    count=$((count - 1))
+    shift 2
+  done
+)
 """
 
 #: Make the disk and lay it over the container's writable layer, once Docker made the container
@@ -104,28 +120,22 @@ _LAY = (
     + r"""
 set -eu
 root=$1 base=$2 share=$3 keep=$4 layer=$5 address=$6 namespace=$7 snapshotter=$8
-container=$9 read=${10} make=${11} options=${12}
-image=$root/disk.img
-shift 12
-if [ "$make" = loop ]; then
-  check_new_image "$image"
-  parents=$read
-  while [ -n "$parents" ]; do
-    other=${parents%%:*}
-    parents=${parents#"$other"}; parents=${parents#:}
-    check_disk_image "$other/disk.img"
-  done
-fi
+container=$9 read=${10} make=${11} options=${12} image=${13}
+shift 13
+if [ "$make" = loop ]; then check_images "$image" "$read" "$@"; fi
 cd "$root"
-host=$(df -B1M --output=avail . | tail -n 1)
+host=$(df -B1M --output=avail "$(dirname "$image")" | tail -n 1)
 if [ "$host" -lt "$keep" ]; then
   echo "$host" >&2
   exit 28
 fi
-for other in $(printf '%s' "$read" | tr ':' ' '); do
-  flock "$other/disk.img" sh -c 'mountpoint -q "$1/mnt" || { mount -o loop,discard \
-    "$1/disk.img" "$1/mnt" && losetup --direct-io=on "$(findmnt -n -o SOURCE "$1/mnt")"; }' \
-    sh "$other"
+while [ "$read" -gt 0 ]; do
+  other=$1 source_image=$2
+  flock "$source_image" sh -c 'mountpoint -q "$1/mnt" || { mount -o loop,discard \
+    "$2" "$1/mnt" && losetup --direct-io=on "$(findmnt -n -o SOURCE "$1/mnt")"; }' \
+    sh "$other" "$source_image"
+  read=$((read - 1))
+  shift 2
 done
 if [ -z "$layer" ]; then
   mounts=$(ctr --address "$address" -n "$namespace" snapshots --snapshotter "$snapshotter" \
@@ -165,9 +175,15 @@ done
 size=$(( base + extra + extra / share ))
 mkdir -p mnt
 if [ "$make" = loop ]; then
-  truncate -s "${size}M" disk.img
-  mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 disk.img
-  mount -o loop,discard disk.img mnt
+  # Refuse any existing file, even one named by a reused volume. Only this allocation's
+  # inode can be removed on cleanup.
+  if [ -e "$image" ] || [ -L "$image" ] || ! (umask 077; set -C; : > "$image"); then
+    echo "refusing to replace existing disk image $image" >&2; exit 1
+  fi
+  if [ "$image" != "$root/disk.img" ]; then stat -c %i "$image" > image-inode; fi
+  truncate -s "${size}M" "$image"
+  mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 "$image"
+  mount -o loop,discard "$image" mnt
   losetup --direct-io=on "$(findmnt -n -o SOURCE mnt)"
   mkdir -p mnt/layer
 else
@@ -211,8 +227,8 @@ echo $(( $(df -B1M --output=used "$1/mnt" | tail -n 1) - $(cat "$1/laid") ))
 #: FUSE mount fails a ``stat``, so its mount table says what is mounted.
 _UNMOUNT = r"""
 set -u
-root=$1 kind=$2
-shift 2
+root=$1 kind=$2 image=$3
+shift 3
 mounted() { grep -qs " $1 " /proc/self/mountinfo; }
 layer=$(cat "$root/layer" 2>/dev/null || true)
 for path in "$layer" "$root/image"; do
@@ -224,6 +240,15 @@ if [ "$kind" = fuse ]; then
   files=$root/src
 elif mounted "$root/mnt" && [ $# -eq 0 ]; then
   umount "$root/mnt" || umount -l "$root/mnt"
+fi
+if [ $# -eq 0 ] && [ "$kind" = loop ] && [ "$image" != "$root/disk.img" ]; then
+  if [ -e "$image" ] || [ -L "$image" ]; then
+    if [ ! -f "$image" ] || [ -L "$image" ] ||
+        [ "$(cat "$root/image-inode" 2>/dev/null)" != "$(stat -c %i "$image")" ]; then
+      echo "refusing to remove an unowned external disk image: $image" >&2; exit 1
+    fi
+    rm -- "$image" || exit 1
+  fi
 fi
 if [ $# -eq 0 ] || [ ! -d "$files/volumes" ]; then
   exit 0
@@ -343,11 +368,14 @@ class Disk:
     #: What :data:`_UNMOUNT` takes it for.
     kind = "loop"
 
-    def __init__(self, owner: str, store: Store, helper: str) -> None:
+    def __init__(self, owner: str, store: Store, helper: str, *, disk_dir: str = "") -> None:
         self.owner = owner
         self.volume = f"{DISK_PREFIX}{owner}"
         self.store = store
         self._helper = helper
+        self._disk_dir = disk_dir
+        self._external = ""
+        self._source_images: dict[str, str] = {}
         self._root: str | None = None
         #: The directories its volumes take on it, each with the directory it copies or the
         #: path in the image it holds what Docker would fill it with, if either.
@@ -363,13 +391,33 @@ class Disk:
 
     def of(self, owner: str) -> Disk:
         """The disk of the Sandbox ``owner``, of the same kind."""
-        return Disk(owner, self.store, self._helper)
+        return Disk(owner, self.store, self._helper, disk_dir=self._disk_dir)
 
     @property
     def root(self) -> str:
         """The disk volume's directory on the Host."""
         assert self._root is not None, "a disk's volume is found before it is used"
         return self._root
+
+    @property
+    def backing_dir(self) -> str:
+        """Where a new image goes on the daemon Host, for checking its backing filesystem."""
+        return self._disk_dir or f"{self.store.root.rstrip('/')}/volumes"
+
+    @property
+    def image(self) -> str:
+        """The image's absolute path on the daemon Host, as recorded by its volume."""
+        return self._external or f"{self.root}/disk.img"
+
+    @staticmethod
+    def _helper_image(external: str, root: str) -> str:
+        """Where a helper sees the image; its private bind needs no mount propagation."""
+        if not external:
+            return f"{root}/disk.img"
+        name = Path(external).name
+        if not Path(external).is_absolute() or not _IMAGE_NAME.fullmatch(name):
+            raise ProviderStartError(f"invalid external disk image in Docker volume: {external}")
+        return f"/orbit-disk-images/{name}/{name}"
 
     @property
     def mount(self) -> str:
@@ -410,6 +458,14 @@ class Disk:
         volumes = [f"-v={path}:{path}:rshared" for path in shared if path] + [
             f"-v={path}:{path}" for path in ("/dev", *files)
         ]
+        external = {self._external}
+        if scoped:
+            external.update(self._source_images.values())
+        for image in sorted(external - {""}):
+            target = _parent(self._helper_image(image, ""))
+            # --mount fails for a missing source on a remote daemon; -v silently creates it.
+            source = _parent(image).replace('"', '""')
+            volumes.extend(("--mount", f'type=bind,"src={source}",dst={target}'))
         code, out, stderr = await _docker(
             "run", "--rm", *HELPER_RUNTIME, "--privileged", "--network", "none",
             "--label", "orbit.managed=true", "--label", f"{DISK_LABEL}={self.owner}",
@@ -422,34 +478,39 @@ class Disk:
         if code == 65:
             raise ProviderCapabilityError(stderr.strip() or out.strip())
         if code == 28:
-            raise storage.host_full(self.store.root, (stderr.split() or ["?"])[-1])
+            raise storage.host_full(
+                _parent(self._external) if self._external else self.store.root,
+                (stderr.split() or ["?"])[-1],
+            )
         if code != 0:
             raise ProviderStartError(f"the disk of {self.owner}: {stderr.strip() or out.strip()}")
         return out
 
-    async def _mountpoint(self, *volumes: str) -> list[str]:
-        code, out, stderr = await _docker(
-            "volume", "inspect", "--format", "{{.Mountpoint}}", *volumes, timeout=60
-        )
-        if code != 0:
-            raise ProviderStartError(f"could not find {', '.join(volumes)}: {stderr.strip()}")
-        return out.split()
-
     async def found(self) -> bool:
-        """Whether its volume exists, as a Sandbox's with a disk does; finds it."""
-        code, root, _ = await _docker(
-            "volume", "inspect", "--format", "{{.Mountpoint}}", self.volume, timeout=60
+        """Find the volume and its persisted image, including after reconfiguration."""
+        code, out, stderr = await _docker(
+            "volume", "inspect", "--format", _DISK_LOCATION, self.volume, timeout=60
         )
-        if code == 0:
-            self._root = root.strip()
-        return code == 0
+        if code:
+            if "no such volume" in stderr.lower():
+                return False
+            raise ProviderStartError(f"could not inspect {self.volume}: {stderr.strip()}")
+        root, _, external = out.rstrip("\n").partition("\t")
+        if self._root is not None and (root != self._root or external != self._external):
+            raise ProviderStartError(f"Docker replaced the disk volume {self.volume}")
+        self._root, self._external = root, external
+        self._helper_image(self._external, self.root)
+        return True
 
     async def preflight(self) -> None:
         """Check the daemon's disk directory without making a volume or attaching a loop."""
         if self._root is not None:
-            await self._run(_CHECK_BACKING + 'check_disk_image "$1"', f"{self.root}/disk.img")
+            await self._run(
+                _CHECK_BACKING + 'check_disk_image "$1"',
+                self._helper_image(self._external, self.root),
+            )
             return
-        directory = f"{self.store.root}/volumes"
+        directory = self.backing_dir
         code, out, stderr = await _docker(
             "run", "--rm", *HELPER_RUNTIME, "--network", "none", "--read-only",
             "--cap-drop", "ALL", "--mount", bind_mount(directory, "/orbit-backing"),
@@ -467,15 +528,45 @@ check_backing /orbit-backing "$1"
         self._ran(code, out, stderr)
 
     async def create(self) -> None:
-        """Make its volume, which :meth:`lay` fills."""
+        """Make its volume, which :meth:`lay` fills. Its immutable labels record the placement."""
+        image = ""
+        labels: tuple[str, ...] = ()
+        if self._disk_dir:
+            image = str(Path(self._disk_dir) / f"{DISK_PREFIX}{uuid.uuid4().hex}.img")
+            labels = ("--label", f"{IMAGE_LABEL}={image}")
         code, _, stderr = await _docker(
             "volume", "create", "--label", "orbit.managed=true",
-            "--label", f"{DISK_LABEL}={self.owner}", self.volume, timeout=60,
+            "--label", f"{DISK_LABEL}={self.owner}", *labels, self.volume, timeout=60,
         )  # fmt: skip
         if code != 0:
             raise ProviderStartError(f"could not create {self.volume}: {stderr.strip()}")
+        if not await self.found() or self._external != image:
+            raise ProviderStartError(f"could not claim the disk volume {self.volume}")
         self._mounted = False
-        (self._root,) = await self._mountpoint(self.volume)
+
+    async def _sources(self) -> list[str]:
+        """Locate retained images by their volumes, independent of current configuration."""
+        if not self._read:
+            return []
+        volumes = [Path(root).parent.name for root in sorted(self._read)]
+        code, out, stderr = await _docker(
+            "volume", "inspect", "--format", _DISK_LOCATION, *volumes, timeout=60
+        )
+        if code:
+            raise ProviderStartError(f"could not locate retained disk images: {stderr.strip()}")
+        self._source_images = {}
+        for line in out.splitlines():
+            root, _, external = line.partition("\t")
+            self._source_images[root] = external
+        if self._source_images.keys() != self._read:
+            raise ProviderStartError(
+                "Docker returned different mountpoints for retained disk images"
+            )
+        return [
+            part
+            for root, image in self._source_images.items()
+            for part in (root, self._helper_image(image, root))
+        ]
 
     async def lay(self, container: str, room_mb: int) -> None:
         """Make the disk, with ``room_mb`` MiB free beside Orbit's reserve and what it holds,
@@ -500,13 +591,15 @@ check_backing /orbit-backing "$1"
             )
             if code != 0:
                 raise ProviderStartError(f"could not inspect {container}: {stderr.strip()}")
+        sources = await self._sources()
         held = [part for entry in self._held for part in entry]
         self._mounted = True
         out = await self._run(
             _LAY, self.root, str(storage.disk_mb(0, room_mb)), str(storage.METADATA_SHARE),
             str(storage.HOST_RESERVE_MB), layer, self.store.containerd, self.store.namespace,
-            self.store.snapshotter or "", identity.strip(), ":".join(sorted(self._read)),
-            *self._make(), *held, scoped=True,
+            self.store.snapshotter or "", identity.strip(), str(len(self._read)),
+            *self._make(), self._helper_image(self._external, self.root), *sources, *held,
+            scoped=True,
         )  # fmt: skip
         size, _, cgroup = out.split()[-3:]
         self.size_mb, self._cgroup = int(size), cgroup.removeprefix("cgroup=")
@@ -527,12 +620,8 @@ check_backing /orbit-backing "$1"
         while a volume a snapshot keeps binds a directory of it, delete all else it holds.
         Idempotent: a disk already gone is left alone, and one this process made but never set
         out to mount holds nothing mounted."""
-        code, root, _ = await _docker(
-            "volume", "inspect", "--format", "{{.Mountpoint}}", self.volume, timeout=60
-        )
-        if code != 0:
+        if not await self.found():
             return
-        self._root = root.strip()
         code, owned, stderr = await _docker(
             "volume", "ls", "-q", "--filter", f"label={VOLUME_LABEL}={self.owner}", timeout=60
         )
@@ -547,10 +636,17 @@ check_backing /orbit-backing "$1"
         kept = [
             name
             for name, _, device in (line.partition(" ") for line in owned.splitlines())
-            if device.startswith(self.root)
+            if device.startswith(f"{self.root}{_VOLUMES}")
         ]
         if self._mounted is not False:
-            await self._run(_UNMOUNT, self.root, self.kind, *kept, timeout=UNMOUNT_SEC)
+            await self._run(
+                _UNMOUNT,
+                self.root,
+                self.kind,
+                self._helper_image(self._external, self.root),
+                *kept,
+                timeout=UNMOUNT_SEC,
+            )
         if kept:
             return
         code, _, stderr = await _docker("volume", "rm", self.volume, timeout=300)

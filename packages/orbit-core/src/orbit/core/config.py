@@ -334,6 +334,9 @@ class DockerProviderConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    disk_dir: str = ""
+    """Existing absolute directory on the Docker daemon Host for rootful Sandbox disk images;
+    empty keeps them in their Docker volumes."""
     gpus: tuple[Annotated[int, Field(ge=0, strict=True)], ...] = ()
     """The Host's GPU indices Docker may lease; empty leases any of them."""
     gpu_memory_margin_mb: int = Field(default=GPU_MEMORY_MARGIN_MB, ge=0, strict=True)
@@ -341,6 +344,17 @@ class DockerProviderConfig(BaseModel):
     ``gpu_memory_mb`` to admit it: other tenants' jobs grow after they start."""
 
     # --- validation ---
+
+    @field_validator("disk_dir")
+    @classmethod
+    def _disk_dir(cls, value: str) -> str:
+        if value and (
+            not value.startswith("/")
+            or ".." in Path(value).parts
+            or any(ch in value for ch in "\x00\r\n\t")
+        ):
+            raise ValueError("disk_dir must be an absolute directory on the Docker daemon Host")
+        return value
 
     @field_validator("gpus")
     @classmethod
