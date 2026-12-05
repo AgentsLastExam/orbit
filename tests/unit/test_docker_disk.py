@@ -198,6 +198,7 @@ async def test_a_disk_a_snapshot_keeps_a_layer_of_stays_holding_that_alone(
     assert not any(call[:2] == ("volume", "rm") for call in daemon.calls)
 
 
+@linux_shell
 @pytest.mark.parametrize(
     ("filesystem", "topology", "allowed"),
     [
@@ -269,7 +270,7 @@ def test_actual_filesystem_and_every_backing_device_must_qualify(
             "-c",
             """
 resolved=$2 filesystem=$3
-findmnt() { [ "$5" = "$resolved" ] && echo "$filesystem 8:1"; }
+findmnt() { [ "$5" = "$resolved" ] && echo "$filesystem 8:1 pool/docker"; }
 """
             + probe
             + 'check_disk_image "$1"',
@@ -287,6 +288,7 @@ findmnt() { [ "$5" = "$resolved" ] && echo "$filesystem 8:1"; }
         assert (
             str(alias) in result.stderr
             and filesystem in result.stderr
+            and "pool/docker" in result.stderr
             and "disk_dir" in result.stderr
         )
 
@@ -549,3 +551,107 @@ async def test_external_disk_keeps_the_reserve_for_docker_itself(daemon: Daemon)
     with pytest.raises(ProviderStartError) as raised:
         await held.lay("orbit-e1", 1024)
     assert str(raised.value) == str(storage.host_full(CLASSIC.root, 99))
+
+
+@linux_shell
+@pytest.mark.parametrize("problem", ["filesystem", "replaced_external"])
+def test_checks_all_snapshot_sources_before_mounting_any(tmp_path: Path, problem: str) -> None:
+    own = tmp_path / "new sandbox"
+    own.mkdir()
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    (legacy / "disk.img").touch()
+    control = tmp_path / "control"
+    control.mkdir()
+    external = tmp_path / "external.img"
+    external.touch()
+    (control / "image-id").write_text(f"previous-filesystem {external.stat().st_ino}\n")
+    sysdev = tmp_path / "sysdev"
+    (sysdev / "8:1/device").mkdir(parents=True)
+    # Neither probe has a mount command available to it. Reaching mount_disk would report
+    # a different error. The first source is a legitimate old, in-volume disk.
+    script = """
+findmnt() {
+  case "$2" in UUID) echo current-filesystem; return;; esac
+  if [ "$5" = "$external" ] && [ "$problem" = filesystem ]; then
+    echo 'zfs 0:88 pool/subvolume'; else echo 'ext4 8:1 /dev/physical'; fi
+}
+mount() { echo 'unexpected mount' >&2; exit 1; }
+losetup() { echo 'unexpected loop' >&2; exit 1; }
+""" + disk._LAY.replace("/sys/dev/block", str(sysdev))
+    result = subprocess.run(
+        [
+            "sh",
+            "-c",
+            script,
+            "sh",
+            str(own),
+            "64",
+            "4",
+            "1",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "2",
+            "loop",
+            "",
+            str(own / "disk.img"),
+            str(legacy),
+            str(legacy / "disk.img"),
+            str(control),
+            str(external),
+        ],
+        env={**os.environ, "external": str(external), "problem": problem},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode != 0
+    assert ("pool/subvolume" if problem == "filesystem" else "unowned external") in result.stderr
+    assert str(external) in result.stderr
+    assert not list(own.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_retained_disk_diagnostic_names_its_original_external_image(
+    daemon: Daemon,
+) -> None:
+    first = disk.Disk("e1", CLASSIC, HELPER, disk_dir="/old disks")
+    await first.create()
+    retained = disk.Disk("e1", CLASSIC, HELPER, disk_dir="/new disks")
+    assert await retained.found()
+    filename = Path(first.image).name
+    daemon.code, daemon.stderr = 65, f"Unsafe backing: /orbit-disk-images/{filename}/{filename}"
+    with pytest.raises(ProviderCapabilityError, match="/old disks") as error:
+        await retained.preflight()
+    assert str(error.value) == f"Unsafe backing: {first.image}"
+    assert "/new disks" not in str(daemon.calls[-1])
+
+
+@linux_shell
+@pytest.mark.parametrize("missing", [True, False])
+def test_cleanup_keeps_the_control_volume_if_the_external_image_disappears_or_is_replaced(
+    tmp_path: Path, missing: bool
+) -> None:
+    root = tmp_path / "control"
+    root.mkdir()
+    external = tmp_path / "external.img"
+    if not missing:
+        external.touch()
+    (root / "image-id").write_text("old-filesystem 1\n")
+    commands = """
+findmnt() { if [ "$2" = UUID ]; then echo replacement-filesystem; else return 1; fi; }
+losetup() { touch touched-loop; return 1; }
+"""
+    checked = subprocess.run(
+        ["sh", "-c", commands + disk._UNMOUNT, "sh", str(root), "loop", str(external)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert checked.returncode != 0 and str(external) in checked.stderr
+    assert not (root / "detached").exists() and not (tmp_path / "touched-loop").exists()
+    assert external.exists() != missing

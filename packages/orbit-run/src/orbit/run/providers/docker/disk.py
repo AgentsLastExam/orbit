@@ -75,14 +75,19 @@ block_backed() (
   fi
 )
 check_backing() (
-  actual=$(realpath -e -- "$1") && mount=$(findmnt -rn -o FSTYPE,MAJ:MIN -T "$actual") || mount=
-  fs=${mount% *} number=${mount#* }
+  display=${2:-$1}
+  actual=$(realpath -e -- "$1") && mount=$(findmnt -rn -o FSTYPE,MAJ:MIN,SOURCE -T "$actual") ||
+    mount=
+  # findmnt --raw escapes whitespace in SOURCE. Keep glob characters in that field literal.
+  IFS=' ' read -r fs number source <<EOF
+$mount
+EOF
   case "$fs" in
     ext4|xfs) if block_backed "/sys/dev/block/$number"; then return 0; fi ;;
   esac
-  printf 'Unsafe Docker loop disk backing at %s (filesystem %s, device %s). %s\n' \
-    "${2:-$1}" "${fs:-unknown}" "${number:-unknown}" \
-    'Set [sandbox.docker] disk_dir to a directory on block-backed ext4 or XFS.' >&2
+  printf 'Unsafe Docker loop disk backing at %s (filesystem %s, source %s, device %s). %s\n' \
+    "$display" "${fs:-unknown}" "${source:-unknown}" "${number:-unknown}" \
+    'Use ext4 or XFS on a non-loop block device; set [sandbox.docker] disk_dir for new disks.' >&2
   return 65
 )
 check_disk_image() {
@@ -102,6 +107,7 @@ check_images() (
   shift 2
   while [ "$count" -gt 0 ]; do
     check_disk_image "$2" || return
+    check_image_identity "$1" "$2" || return
     count=$((count - 1))
     shift 2
   done
@@ -121,7 +127,7 @@ check_source() {
 }
 check_mount() {
   check_source "$1" "$2" /
-  [ "$(associated "$1" DIO,AUTOCLEAR)" = "1 1" ] ||
+  [ "$(associated "$1" DIO,AUTOCLEAR,OFFSET,SIZELIMIT,RO)" = "1 1 0 0 0" ] ||
     fail_disk "$2 is not a direct-I/O autoclear mount of $1"
 }
 release_image() (
@@ -143,11 +149,18 @@ release_image() (
   done
   fail_disk "$backing is still attached to $devices; retry cleanup"
 )
+image_fs_uuid() (
+  uuid=$(findmnt -nro UUID -T "$1") && [ -n "$uuid" ] ||
+    fail_disk "cannot identify the filesystem UUID of the external disk backing at $1"
+  printf '%s\n' "$uuid"
+)
 check_image_identity() {
   [ -f "$2" ] && [ ! -L "$2" ] || fail_disk "missing or invalid disk image: $2"
   if [ "$2" != "$1/disk.img" ]; then
     inode=$(stat -c %i -- "$2") || exit 1
-    [ "$inode" = "$(cat "$1/image-inode")" ] || fail_disk "unowned external disk image: $2"
+    actual_uuid=$(image_fs_uuid "$2") || exit 1
+    [ "$actual_uuid $inode" = "$(cat "$1/image-id")" ] ||
+      fail_disk "unowned external disk image: $2"
   fi
 }
 mount_disk() (
@@ -192,7 +205,10 @@ set -eu
 root=$1 base=$2 share=$3 keep=$4 layer=$5 address=$6 namespace=$7 snapshotter=$8
 container=$9 read=${10} make=${11} options=${12} image=${13}
 shift 13
-if [ "$make" = loop ]; then check_images "$image" "$read" "$@"; fi
+if [ "$make" = loop ]; then
+  check_images "$image" "$read" "$@"
+  if [ "$image" != "$root/disk.img" ]; then fs_uuid=$(image_fs_uuid "$(dirname "$image")"); fi
+fi
 cd "$root"
 if [ "$make" = loop ]; then
   exec 9<.
@@ -266,7 +282,10 @@ if [ "$make" = loop ]; then
   if [ -e "$image" ] || [ -L "$image" ] || ! (umask 077; set -C; : > "$image"); then
     echo "refusing to replace existing disk image $image" >&2; exit 1
   fi
-  if [ "$image" != "$root/disk.img" ]; then stat -c %i "$image" > image-inode; fi
+  if [ "$image" != "$root/disk.img" ]; then
+    inode=$(stat -c %i -- "$image")
+    printf '%s %s\n' "$fs_uuid" "$inode" > image-id
+  fi
   truncate -s "${size}M" "$image"
   mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 "$image"
   mount_disk "$image" "$root/mnt"
@@ -349,7 +368,8 @@ elif [ $# -eq 0 ]; then
     # Autoclear can outlive the mount (e.g. another namespace still holds it). A
     # recycled loop number proves nothing; query the backing file's device and inode.
     release_image "$image"
-  elif [ ! -e "$root/detached" ] && { [ -e "$root/laid" ] || [ -e "$root/layer" ]; }; then
+  elif [ ! -e "$root/detached" ] &&
+    { [ -e "$root/image-id" ] || [ -e "$root/laid" ] || [ -e "$root/layer" ]; }; then
     fail_disk "missing $image; cannot verify loop detachment"
   fi
   : > "$root/detached"
@@ -593,6 +613,13 @@ class Disk:
             with contextlib.suppress(ProviderStartError):
                 await asyncio.shield(_docker("rm", "-f", helper, timeout=30))
             raise
+        if code:
+            # Report daemon paths even when a snapshot came from another disk directory.
+            detail = stderr.strip() or out.strip()
+            for image in external - {""}:
+                target = _parent(self._helper_image(image, ""))
+                detail = detail.replace(target, _parent(image).rstrip("/"))
+            stderr = detail
         return self._ran(code, out, stderr)
 
     def _ran(self, code: int, out: str, stderr: str) -> str:
