@@ -4,6 +4,8 @@ refuses, and what it leaves behind."""
 from __future__ import annotations
 
 import json
+import subprocess
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -168,3 +170,114 @@ async def test_a_disk_a_snapshot_keeps_a_layer_of_stays_holding_that_alone(
     await held.remove()
     assert daemon.calls[-1][-3:] == (held.root, "loop", "orbit-v-1")
     assert not any(call[:2] == ("volume", "rm") for call in daemon.calls)
+
+
+@pytest.mark.parametrize(
+    ("filesystem", "topology", "allowed"),
+    [
+        ("ext4", "physical", True),
+        ("xfs", "partition", True),
+        ("xfs", "dm-md", True),
+        ("ext4", "loop", False),
+        ("ext4", "dm-loop-partition", False),
+        ("ext4", "unknown-virtual", False),
+        ("xfs", "unknown-device", False),
+        ("xfs", "empty-md", False),
+        ("zfs", "physical", False),
+        ("btrfs", "physical", False),
+        ("nfs4", "physical", False),
+        ("overlay", "physical", False),
+        ("tmpfs", "physical", False),
+    ],
+)
+def test_actual_filesystem_and_every_backing_device_must_qualify(
+    tmp_path: Path, filesystem: str, topology: str, allowed: bool
+) -> None:
+    """Synthetic sysfs and mount information: a real disk partition, MD over two leaves
+    behind LVM, or a virtual device. The daemon may bind the image from another filesystem."""
+    sys = tmp_path / "sys"
+    disks = sys / "dev/block"
+    disks.mkdir(parents=True)
+    drive = sys / "devices/pci/nvme0n1"
+    (drive / "device").mkdir(parents=True)
+    partition = drive / "p1"
+    partition.mkdir()
+    (partition / "partition").touch()
+    virtual = sys / "devices/virtual/block"
+    loop = virtual / "loop0"
+    (loop / "loop").mkdir(parents=True)
+    loop_part = loop / "loop0p1"
+    loop_part.mkdir()
+    (loop_part / "partition").touch()
+    raid = virtual / "md0"
+    (raid / "md").mkdir(parents=True)
+    (raid / "slaves").mkdir()
+    if topology != "empty-md":
+        (raid / "slaves/sda1").symlink_to(partition)
+        (raid / "slaves/sdb").symlink_to(loop_part if topology == "dm-loop-partition" else drive)
+    dm = virtual / "dm-0"
+    (dm / "dm").mkdir(parents=True)
+    (dm / "slaves").mkdir()
+    (dm / "slaves/md0").symlink_to(raid)
+    unknown = virtual / "zd0"
+    unknown.mkdir()
+    devices = {
+        "physical": drive,
+        "partition": partition,
+        "loop": loop,
+        "empty-md": raid,
+        "dm-md": dm,
+        "dm-loop-partition": dm,
+        "unknown-virtual": unknown,
+        "unknown-device": disks / "absent",
+    }
+    (disks / "8:1").symlink_to(devices[topology])
+    image = tmp_path / "backing image"
+    image.touch()
+    alias = tmp_path / "disk.img"
+    alias.symlink_to(image)
+    probe = disk._CHECK_BACKING.replace("/sys/dev/block", str(disks))
+    result = subprocess.run(
+        [
+            "sh",
+            "-c",
+            """
+resolved=$2 filesystem=$3
+findmnt() { [ "$5" = "$resolved" ] && echo "$filesystem 8:1"; }
+"""
+            + probe
+            + 'check_disk_image "$1"',
+            "sh",
+            str(alias),
+            str(image),
+            filesystem,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == (0 if allowed else 65), result.stderr
+    if not allowed:
+        assert (
+            str(alias) in result.stderr
+            and filesystem in result.stderr
+            and "disk_dir" in result.stderr
+        )
+
+
+@pytest.mark.asyncio
+async def test_preflight_probes_the_daemon_before_allocating_anything(daemon: Daemon) -> None:
+    daemon.code, daemon.stderr = (
+        65,
+        "Unsafe Docker loop disk backing at /remote/volumes (filesystem zfs)",
+    )
+    store = disk.Store(root="/remote", layers="/remote")
+    with pytest.raises(ProviderCapabilityError, match=r"/remote/volumes .*zfs"):
+        await disk.Disk("preflight", store, HELPER).preflight()
+    (probe,) = daemon.calls
+    assert probe[:2] == ("run", "--rm")
+    assert (
+        probe[probe.index("--mount") + 1]
+        == "type=bind,src=/remote/volumes,dst=/orbit-backing,readonly"
+    )
+    assert "--privileged" not in probe

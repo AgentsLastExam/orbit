@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from tests.unit.test_docker_gpu import DIGEST, Daemon, _nothing, _ran, _request, _starts
 
-from orbit.core.errors import ProviderStartError
+from orbit.core.errors import ProviderCapabilityError, ProviderStartError
 from orbit.core.taskspec import Resources
 from orbit.run.providers.docker import disk, rootless
 from orbit.run.providers.docker.provider import (
@@ -288,3 +288,25 @@ async def test_a_rootless_gvisor_leaf_refuses_volumes_on_a_filesystem_without_a_
     with pytest.raises(ProviderStartError, match="no block map"):
         await provider._store()
     assert probed == [(Path("/run/user/1000/docker/volumes"), "the rootless daemon's data-root")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["preflight", "create"])
+async def test_unsafe_backing_refuses_the_leaf_before_gpu_admission(
+    monkeypatch: pytest.MonkeyPatch, disks: Disks, entry: str
+) -> None:
+    daemon = Daemon(monkeypatch, starts=True)
+    refusal = "Unsafe Docker loop disk backing at /var/lib/docker/volumes (filesystem zfs)"
+
+    async def helper(*args: str, timeout: float = 120) -> tuple[int, str, str]:
+        assert args[:2] == ("run", "--rm") and "--read-only" in args
+        return 65, "", refusal
+
+    monkeypatch.setattr(disk, "_docker", helper)
+    provider = DockerProvider()
+    with pytest.raises(ProviderCapabilityError, match="Unsafe Docker loop disk backing"):
+        if entry == "preflight":
+            await provider.preflight()
+        else:
+            await provider.create(_request(Resources(gpus=1)))
+    assert not disks.volumes and not any(call[0] == "create" for call in daemon.calls)
