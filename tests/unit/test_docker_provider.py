@@ -390,6 +390,7 @@ def _sandbox() -> DockerSandbox:
         pass
 
     sandbox = DockerSandbox.__new__(DockerSandbox)
+    sandbox._destroy_lock = asyncio.Lock()
     sandbox._sealed = False
     sandbox.sandbox_id = "e1-abcdef"
     sandbox.container = "orbit-e1-abcdef"
@@ -1122,14 +1123,36 @@ async def test_a_destroyed_sandbox_removes_its_network_whatever_its_container_re
     sandbox = _sandbox()
     sandbox.confinement = _on_own_bridge()
     sandbox.state = SandboxState.READY
-    with caplog.at_level("WARNING"):
-        if removal == "timed out":
-            with pytest.raises(ProviderStartError, match="timed out"):
-                await sandbox.destroy()
-        else:
-            await sandbox.destroy()
+    cleanup = AsyncMock()
+    monkeypatch.setattr(sandbox.disk, "remove", cleanup)
+    with (
+        caplog.at_level("WARNING"),
+        pytest.raises(ProviderStartError, match=r"timed out|cannot remove"),
+    ):
+        await sandbox.destroy()
+    cleanup.assert_not_awaited()
+    assert sandbox.state is not SandboxState.DESTROYED
     assert calls[-1] == ("network", "rm", "orbit-net-e1")
     assert "could not remove network orbit-net-e1: " in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_destroy_retries_disk_cleanup_after_the_container_is_gone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rm = AsyncMock(side_effect=[(0, "", ""), (1, "", "No such container: orbit-e1-abcdef")])
+    monkeypatch.setattr(docker_provider, "_docker", rm)
+    sandbox = _sandbox()
+    sandbox.state = SandboxState.READY
+    sandbox.confinement = SimpleNamespace(remove=AsyncMock())  # type: ignore[assignment]
+    cleanup = AsyncMock(side_effect=[ProviderStartError("mount is busy"), None])
+    monkeypatch.setattr(sandbox.disk, "remove", cleanup)
+    with pytest.raises(ProviderStartError, match="mount is busy"):
+        await sandbox.destroy()
+    await sandbox.destroy()
+    assert sandbox.state is SandboxState.DESTROYED
+    await sandbox.destroy()
+    assert cleanup.await_count == rm.await_count == 2
 
 
 @pytest.mark.asyncio

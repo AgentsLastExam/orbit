@@ -218,6 +218,13 @@ async def _docker(*argv: str, timeout: float = 120) -> tuple[int, str, str]:
     return await run("docker", *argv, timeout=timeout)
 
 
+async def _remove_container(container: str) -> None:
+    """Storage can be released once the daemon has removed this container."""
+    code, _, stderr = await _docker("rm", "-f", "-v", container, timeout=_REMOVE_SEC)
+    if code and not stderr.strip().lower().endswith(f"no such container: {container}".lower()):
+        raise ProviderStartError(f"could not remove {container}: {stderr.strip()}")
+
+
 def _parse_nvidia_smi(output: str) -> tuple[GpuDevice, ...]:
     return parse_nvidia_smi(output)
 
@@ -1046,6 +1053,7 @@ class DockerSandbox(Sandbox):
             agent_home=agent_home,
         )
         self.container = container
+        self._destroy_lock = asyncio.Lock()
         #: The container's full ID, by which the Host's cgroups name it.
         self.container_id = container_id
         #: How the sandbox is kept to the Host's address while it is sealed: an internal
@@ -1317,15 +1325,16 @@ class DockerSandbox(Sandbox):
 
     async def destroy(self) -> None:
         """Idempotent: teardown also runs on failure paths, sometimes twice."""
-        if self.state is SandboxState.DESTROYED:
-            return
-        self.state = SandboxState.DESTROYED
+        async with self._destroy_lock:
+            if self.state is SandboxState.DESTROYED:
+                return
+            await self._destroy()
+            self.state = SandboxState.DESTROYED
+
+    async def _destroy(self) -> None:
         await self._release()
         try:
-            code, _, stderr = await _docker("rm", "-f", "-v", self.container, timeout=_REMOVE_SEC)
-            if code != 0:
-                # Its container keeps its disk until removed: say so where the operator looks.
-                _log.warning("could not remove %s: %s", self.container, stderr.strip())
+            await _remove_container(self.container)
             if self._committing:
                 # A snapshot that was never handed back is no one's: it goes with its Sandbox.
                 # Its container went first, which fails a commit of it still in the daemon, so
@@ -1337,15 +1346,12 @@ class DockerSandbox(Sandbox):
                 code, _, stderr = await _docker("rmi", reference, timeout=120)
                 if code != 0 and "no such image" not in stderr.lower():
                     _log.warning("could not remove %s: %s", reference, stderr.strip())
-            try:
-                # What its snapshot keeps stays; so do the disks a snapshot or a view still uses.
-                freed = await volumes.remove(self.mounts) - {self.sandbox_id}
-                await volumes.collect(self._exported.values())
-                await self.disk.remove()
-                for owner in freed:
-                    await self.disk.of(owner).remove()
-            except ProviderStartError as exc:
-                _log.warning("%s: %s", self.container, exc)
+            # Keep the disk available for retry if the daemon or unmount helper fails.
+            freed = await volumes.remove(self.mounts) - {self.sandbox_id}
+            await volumes.collect(self._exported.values())
+            for owner in freed:
+                await self.disk.of(owner).remove()
+            await self.disk.remove()
         finally:
             # Even when the container's removal failed or timed out: the network is the
             # sandbox's alone, and one Docker still finds attached is logged by name.
@@ -2196,12 +2202,17 @@ class DockerProvider(Provider):
             )
             if watcher is not None:
                 await watcher.close()
-            with contextlib.suppress(BaseException):
-                await asyncio.shield(_docker("rm", "-f", "-v", container, timeout=_REMOVE_SEC))
-            with contextlib.suppress(BaseException):
-                await asyncio.shield(volumes.remove(mounts))
-            with contextlib.suppress(BaseException):
-                await asyncio.shield(sandbox_disk.remove())
+            try:
+                await asyncio.shield(_remove_container(container))
+            except (OrbitError, OSError) as exc:
+                _log.warning("keeping %s and its volumes for cleanup: %s", sandbox_disk.volume, exc)
+            else:
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(volumes.remove(mounts))
+                try:
+                    await asyncio.shield(sandbox_disk.remove())
+                except (OrbitError, OSError) as exc:
+                    _log.warning("could not clean up %s: %s", sandbox_disk.volume, exc)
             if confinement is not None:
                 with contextlib.suppress(BaseException):
                     await asyncio.shield(confinement.remove())
@@ -2636,9 +2647,7 @@ class DockerProvider(Provider):
             for name in (record.get("NetworkSettings", {}).get("Networks", {}) or {})
             if name.startswith("orbit-net-")
         )
-        code, _, stderr = await _docker("rm", "-f", "-v", container, timeout=_REMOVE_SEC)
-        if code != 0:
-            raise ProviderStartError(f"could not destroy {handle}: {stderr.strip()}")
+        await _remove_container(container)
         freed = await volumes.remove(volumes.from_label(labels.get(volumes.MOUNTS_LABEL)))
         for owner in {container.removeprefix("orbit-"), *freed}:
             await self._remove_disk(owner)
