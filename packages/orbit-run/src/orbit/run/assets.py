@@ -434,6 +434,11 @@ def _asset_inventory(task: Task | AssetLocation) -> list[dict[str, int | str]]:
         for path in (root, *sorted(root.rglob("*"))):
             if path.is_symlink() or not (path.is_file() or path.is_dir()):
                 raise AssetError(f"Task assets support only regular files and directories: {path}")
+            if path.name.casefold() == ".git":
+                raise AssetError(
+                    "Task assets cannot hold a Git repository, which the asset dataset cannot "
+                    f"store; pack it into an archive: {path}"
+                )
             stat = path.stat()
             inventory.append(
                 {
