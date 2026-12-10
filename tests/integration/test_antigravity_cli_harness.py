@@ -42,6 +42,7 @@ pytestmark = [
 ]
 
 HOST_SECRET = "host-only-secret"
+EXPIRED_BEARER = "expired-fixture-token"
 MODEL = "gemini-3.8-flash"
 SKILL = "resource-proof"
 #: A minimal stdio MCP server: newline-delimited JSON-RPC with one ``echo`` tool.
@@ -92,6 +93,25 @@ SEARCH = ("search_web", {"query": "grounding-proof"})
 
 
 @dataclass
+class FixtureCredential:
+    """Serve the loopback model with a credential file visible only to the test Host."""
+
+    upstream: str
+    profile: Path
+    dialect = "gemini"
+    upstream_path = ""
+    supports_output_limit = True
+
+    async def headers(self) -> dict[str, str]:
+        return {"authorization": f"Bearer {self.profile.read_text()}"}
+
+    async def refresh(self, *, rejected_token: str) -> bool:
+        assert rejected_token == EXPIRED_BEARER
+        self.profile.write_text(HOST_SECRET)
+        return True
+
+
+@dataclass
 class ScriptedGemini:
     """Answers the agent loop's requests from a script, in order; others get plain text.
 
@@ -101,6 +121,7 @@ class ScriptedGemini:
 
     steps: list[tuple[str, Any]]
     requests: list[dict[str, Any]] = field(default_factory=list)
+    rejected: int = 0
     #: The response ID of each call the agent loop made, in order.
     loop: list[str] = field(default_factory=list)
     url: str = ""
@@ -120,11 +141,18 @@ class ScriptedGemini:
             await self._runner.cleanup()
 
     async def _generate(self, request: web.Request) -> web.StreamResponse:
+        if request.headers.get("authorization") == f"Bearer {EXPIRED_BEARER}":
+            assert "x-goog-api-key" not in request.headers
+            self.rejected += 1
+            return web.json_response({"error": {"status": "UNAUTHENTICATED"}}, status=401)
         body = await request.json()
         self.requests.append(
             {
                 "path": request.path_qs,
-                "auth": request.headers.get("x-goog-api-key"),
+                "credentials": (
+                    request.headers.get("x-goog-api-key"),
+                    request.headers.get("authorization"),
+                ),
                 "body": body,
             }
         )
@@ -202,7 +230,10 @@ def _resources(tmp_path: Path) -> EffectiveAgentResources:
     )
 
 
-async def test_agy_runs_through_the_gateway_with_resources_and_resumes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bearer_auth", [False, True], ids=["api-key", "host-bearer"])
+async def test_agy_runs_through_the_gateway_with_resources_and_resumes(
+    tmp_path: Path, bearer_auth: bool
+) -> None:
     harness = AntigravityCliHarness()
     first_prompt = "Use the shell, the MCP tool and a web search.\nSecond line: 'quoted' $HOME"
     upstream = ScriptedGemini(
@@ -216,7 +247,13 @@ async def test_agy_runs_through_the_gateway_with_resources_and_resumes(tmp_path:
         ]
     )
     await upstream.start()
-    gateway = Gateway(api_key=HOST_SECRET, upstream=upstream.url, dialect="gemini")
+    if bearer_auth:
+        profile = tmp_path / "host.token"
+        profile.touch(mode=0o600)
+        profile.write_text(EXPIRED_BEARER)
+        gateway = Gateway(subscription=FixtureCredential(upstream.url, profile))  # type: ignore[arg-type]
+    else:
+        gateway = Gateway(api_key=HOST_SECRET, upstream=upstream.url, dialect="gemini")
     await gateway.start()
     recording = EpisodeRecording(tmp_path / "episode")
     gateway_session = gateway.open_session(
@@ -225,12 +262,18 @@ async def test_agy_runs_through_the_gateway_with_resources_and_resumes(tmp_path:
     resources = _resources(tmp_path)
     try:
         async with cli_sandbox("agy", gateway.base_url, tmp_path) as (sandbox, home):
+            if bearer_auth:
+                hidden = await sandbox.exec(
+                    ["test", "!", "-e", str(profile)], identity=Identity.AGENT
+                )
+                assert hidden.exit_code == 0
             await sandbox.open_egress()
             version = await harness.install(sandbox)
             session = HarnessSession(
                 episode_id="agy",
                 gateway_url=sandbox.gateway_url or gateway.base_url,
                 token=gateway_session.token,
+                authentication="subscription" if bearer_auth else "api-key",
                 model=MODEL,
                 sandbox_id=sandbox.sandbox_id,
                 resources_digest=resources.digest,
@@ -270,10 +313,16 @@ async def test_agy_runs_through_the_gateway_with_resources_and_resumes(tmp_path:
         await gateway.stop()
         await upstream.stop()
 
-    # agy reached the model only through the Gateway, which swapped in the host key and
+    # agy reached the model only through the Gateway, which supplied its host credential and
     # named the run's model on every call; the hook kept agy from asking for a search.
     assert upstream.requests
-    assert {request["auth"] for request in upstream.requests} == {HOST_SECRET}
+    assert bool(upstream.rejected) == bearer_auth
+    expected_credentials = (None, f"Bearer {HOST_SECRET}") if bearer_auth else (HOST_SECRET, None)
+    assert {request["credentials"] for request in upstream.requests} == {expected_credentials}
+    assert any(
+        request["path"] == f"/v1beta/models/{MODEL}:streamGenerateContent?alt=sse"
+        for request in upstream.requests
+    )
     assert {request["path"].split("/")[-1].split(":")[0] for request in upstream.requests} == {
         MODEL
     }
@@ -288,7 +337,15 @@ async def test_agy_runs_through_the_gateway_with_resources_and_resumes(tmp_path:
     transport = read_jsonl(recording.directory / "trace.transport.jsonl").records
     calls = [record for record in transport if record["kind"] == "call"]
     forwarded = [call for call in calls if call["disposition"] == "forwarded"]
-    assert len(forwarded) == len(calls) == len(upstream.requests)
+    assert (
+        len(forwarded) == len(calls) == len(upstream.requests) == gateway_session.usage.model_calls
+    )
+    for token_count in ("input_tokens", "output_tokens"):
+        assert (
+            0
+            < sum(call[token_count] for call in forwarded)
+            == getattr(gateway_session.usage, token_count)
+        )
 
     context = TrajectoryParseContext(
         episode_id=session.episode_id,
