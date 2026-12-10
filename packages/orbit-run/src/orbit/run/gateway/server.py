@@ -26,6 +26,7 @@ import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, web
@@ -34,6 +35,7 @@ from orbit.core.episode import EventSink
 from orbit.core.errors import ConfigError
 from orbit.core.trace import TransportCall, TransportReplay, UpstreamError
 from orbit.run.gateway import anthropic, gemini, openai_chat_completions, openai_responses
+from orbit.run.gateway.antigravity_egress import AntigravityEgress
 from orbit.run.gateway.session import (
     CallUsage,
     GatewayReservation,
@@ -143,6 +145,7 @@ class Gateway:
         self.outage_retry_sec = outage_retry_sec
         self.sessions = SessionRegistry()
         self._traces: dict[str, EventSink] = {}
+        self._antigravity: dict[str, AntigravityEgress] = {}
         self._app = self._build_app()
         self._runner: web.AppRunner | None = None
         self._client: ClientSession | None = None
@@ -164,6 +167,8 @@ class Gateway:
         return self.base_url
 
     async def stop(self) -> None:
+        if self._antigravity:
+            await asyncio.gather(*(egress.wait_closed() for egress in self._antigravity.values()))
         if self._client is not None:
             await self._client.close()
             self._client = None
@@ -179,13 +184,65 @@ class Gateway:
         self, session: GatewaySession, trace: EventSink | None = None
     ) -> GatewaySession:
         """Register an episode. Its token is valid until :meth:`close_session`."""
+        if not session.native_indeterminate and session.token in self._antigravity:
+            raise ValueError("Antigravity egress is already open for this session")
+        self.sessions.open(session)
         if trace is not None:
             self._traces[session.token] = trace
-        return self.sessions.open(session)
+        return session
+
+    @contextlib.asynccontextmanager
+    async def antigravity_egress(
+        self, session: GatewaySession, directory: Path
+    ) -> AsyncIterator[Path]:
+        """Yield a private Unix socket for an authorized host-side native model egress.
+
+        The directory and its parents must remain host-controlled. Give the socket
+        only to a trusted forwarder, which obtains provider authorization independently.
+        The peer must request admission before sending and report the terminal outcome
+        on the same connection. Losing an admitted call's outcome revokes the session.
+        """
+        if session.purpose != "agent" or self.sessions.resolve(session.token) is not session:
+            raise ValueError("Antigravity egress requires an active, registered agent session")
+        if session.token in self._antigravity:
+            raise ValueError("Antigravity egress is already open for this session")
+
+        if self._dialect_name(session) != "gemini":
+            raise ValueError("Antigravity egress requires a Gemini session")
+        if session.payload_dir is not None or session.exact_token_dir is not None:
+            raise ValueError("Antigravity egress cannot supply raw payload or exact token evidence")
+
+        def revoke() -> None:
+            session.native_indeterminate = True
+            if self.sessions.known(session.token) is session:
+                self.sessions.close(session)
+
+        egress = AntigravityEgress(
+            session, self.sessions.resolve, revoke, self._record, _failure_kind
+        )
+        with TemporaryDirectory(dir=directory, prefix="a") as private:
+            path = Path(private) / "s"
+            self._antigravity[session.token] = egress
+            try:
+                await egress.start(path)
+                if egress.closed or self.sessions.resolve(session.token) is not session:
+                    raise ValueError("Antigravity egress session closed during startup")
+                yield path
+            finally:
+                try:
+                    await egress.wait_closed()
+                finally:
+                    del self._antigravity[session.token]
+                    if self.sessions.known(session.token) is not session:
+                        self._traces.pop(session.token, None)
 
     def close_session(self, session: GatewaySession) -> None:
         self.sessions.close(session)
-        self._traces.pop(session.token, None)
+        if (egress := self._antigravity.get(session.token)) is not None:
+            # Its context drains admitted calls before dropping their trace sink.
+            egress.close()
+        else:
+            self._traces.pop(session.token, None)
 
     # --- routes ---
 
@@ -309,6 +366,9 @@ class Gateway:
         ``path`` is the upstream path when it varies per call, as Gemini's does; ``None``
         selects the Gateway's fixed path for the session's dialect.
         """
+        # A native settlement can be lost while this HTTP request is reading its body.
+        if session.native_indeterminate:
+            return _google_error(403, "PERMISSION_DENIED", "session revoked", "ORBIT_REVOKED")
         key = _request_digest(payload, path)
         request_digest = f"sha256:{key}"
 

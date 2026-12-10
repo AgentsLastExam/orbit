@@ -131,3 +131,37 @@ inline, such as a base64 image. A model that searches by itself, such as
   and files would store state with Google, `embedContent` would run another model, and the
   `models` listing would name models the run cannot use.
 - The body's `model` field is dropped, since the path names the model.
+
+## Native Antigravity model egress
+
+A trusted process that already controls the model traffic can use the Host Gateway's
+existing episode limits. Open `gateway.antigravity_egress(session, directory)` as an
+async context manager with a registered Gemini agent session and a host-controlled
+directory. It yields a private Unix socket for that episode. The forwarder needs
+exclusive control of the native client's model path, including background calls.
+It must enforce the episode model and request policy, and coalesce or replay
+duplicates before requesting a new upstream call. Socket access grants the right
+to spend the episode budget and report usage. Keep it outside the Sandbox.
+
+Use one connection per logical call and send one JSON object per line.
+
+1. Send `model` and `request_digest` (lowercase hexadecimal SHA-256). Forward only
+   after receiving `{"status":"allowed","call_id":"…"}`. A refusal includes the
+   existing limit name. Requests compete for the same budget as the episode's
+   ordinary Gateway requests.
+2. On that connection, return the terminal `http_status` and `status` (`answered`
+   or `failed`). Report provider-measured `usage` with `input_tokens` and
+   `output_tokens`, including thinking tokens in output. Optional cache counts
+   are included in input. A 2xx response, including a failed stream, requires
+   usage. A recognized provider failure can carry `upstream_error`, and a
+   provider refusal of the request itself counts as answered. The peer may also
+   provide a `response_digest` and `provider_response_id`.
+3. Wait for `recorded` with the matching call ID before releasing the response
+   to the client. If the peer cannot determine the outcome after admission,
+   close the connection. The Gateway revokes that session and refuses to export
+   an incomplete accounting snapshot. Start a new episode to recover.
+
+The socket carries digests and accounting metadata only. Raw-payload and exact-token
+evidence modes require the ordinary model transport. The stock CLI's personal-login
+mode does not implement this exchange. Using a local Google login with the public
+`orbit run` command still requires a supported native model transport.
