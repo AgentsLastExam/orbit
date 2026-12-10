@@ -303,7 +303,8 @@ class TestCredentialIsolation:
             async def headers(self) -> dict[str, str]:
                 return {"authorization": f"Bearer {self.token}"}
 
-            async def refresh(self) -> bool:
+            async def refresh(self, *, rejected_token: str) -> bool:
+                assert rejected_token == "stale"
                 self.refreshes += 1
                 self.token = "fresh"
                 return True
@@ -338,7 +339,7 @@ class TestCredentialIsolation:
             async def headers(self) -> dict[str, str]:
                 return {"authorization": "Bearer subscription"}
 
-            async def refresh(self) -> bool:
+            async def refresh(self, *, rejected_token: str) -> bool:
                 return False
 
         gateway = Gateway(

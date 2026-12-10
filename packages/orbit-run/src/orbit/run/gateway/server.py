@@ -777,7 +777,8 @@ class Gateway:
                 subscription = self._subscription(session)
                 if upstream.status == 401 and not refreshed and subscription is not None:
                     refreshed = True
-                    if await subscription.refresh():
+                    rejected = upstream.request_info.headers.get("authorization", "")
+                    if await subscription.refresh(rejected_token=rejected.removeprefix("Bearer ")):
                         upstream.release()
                         continue
                 error = _json_object(await upstream.read())

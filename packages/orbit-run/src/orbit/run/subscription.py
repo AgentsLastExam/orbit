@@ -209,11 +209,12 @@ class SubscriptionCredential:
             await self.refresh()
         return dict(self._headers)
 
-    async def refresh(self) -> bool:
+    async def refresh(self, *, rejected_token: str | None = None) -> bool:
+        """Refresh the token that expired or was rejected, reusing a concurrent replacement."""
         profile = self.authentication.profile
         if profile is None:
             return False
-        stale_token = self._token
+        stale_token = self._token if rejected_token is None else rejected_token
         async with self._refresh_lock:
             if self._token != stale_token and not self._needs_refresh():
                 return True
