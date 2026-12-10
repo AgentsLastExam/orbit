@@ -70,6 +70,9 @@ jobs:
           - repository: orbit-kubernetes-worker
             dockerfile: images/runtimes/kubernetes-worker/Dockerfile
             context: images/runtimes/kubernetes-worker
+          - repository: orbit-rdp-client
+            dockerfile: images/runtimes/rdp-client/Dockerfile
+            context: images/runtimes/rdp-client
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 

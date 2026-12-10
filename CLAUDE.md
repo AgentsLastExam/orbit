@@ -83,8 +83,10 @@ and `just test-vm` after changing VM or Windows behavior. After changing macOS b
 the Orchard suites the [macOS guide](docs/guides/macos-orchard.md) names on a Mac, and after
 changing GCE behavior the `needs_gce` suites, which create billable VMs, against a project
 the [GCE guide](docs/guides/gce.md#checking-a-project) prepares: `-m "needs_gce and not
-needs_gpu"` without GPU quota, `-m needs_gce` with it.
+needs_gpu"` without GPU quota, `-m needs_gce` with it. After changing the station Provider,
+run `-m needs_station` against a disposable machine of each system the change touches,
+prepared as the [station guide](docs/guides/station.md#checking-a-machine) says.
 
 Mark infrastructure tests with `needs_docker`, `needs_kvm`, `needs_orchard`, `needs_gce`,
-`needs_gui`, `needs_llm`, `needs_cli_install` or the appropriate Hugging Face marker so they
-can be selected deliberately.
+`needs_station`, `needs_gui`, `needs_llm`, `needs_cli_install` or the appropriate Hugging
+Face marker so they can be selected deliberately.

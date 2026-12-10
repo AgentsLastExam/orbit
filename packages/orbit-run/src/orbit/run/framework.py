@@ -87,7 +87,7 @@ from orbit.run.images import (
     valid_qcow2,
 )
 from orbit.run.process import run
-from orbit.run.sources import cache_root, fetched
+from orbit.run.sources import cache_root, cached, fetched
 
 __all__ = [
     "CUA_DRIVER_VERSION",
@@ -361,6 +361,37 @@ def macos_framework_identity(*, user: str) -> str:
             "user": user,
         }
     )
+
+
+def station_framework(platform: str, program: Path, *, driver: bool = True) -> tuple[str, Path]:
+    """The framework a Station of ``platform`` installs into one directory, as its identity
+    and a gzipped tar of that directory, made once per identity: the framework's Python in
+    ``python/``, Cua Driver in ``bin/`` (on Windows its whole release in ``cua-driver/``, as on
+    every Windows Sandbox) unless the Station drives its desktops otherwise, guestd in
+    ``guestd/``, and ``program`` (the Station's own control program) at its top."""
+    identity = content_hash(
+        {
+            "guestd": _guestd_digests(),
+            "cua_driver": _CUA_DRIVER[platform][1] if driver else None,
+            "python": _PYTHON[platform][1],
+            "program": hashlib.sha256(program.read_bytes()).hexdigest(),
+        }
+    )
+
+    def fill(into: Path) -> None:
+        with tarfile.open(into / "framework.tar.gz", "w:gz", compresslevel=6) as bundle:
+            bundle.add(_python(platform), arcname="python")
+            if driver and platform == "windows":
+                bundle.add(_cua_driver(platform), arcname="cua-driver")
+            elif driver:
+                binary = _cua_driver(platform) / _CUA_DRIVER_BINARY[platform]
+                bundle.add(binary, arcname=f"bin/{binary.name}")
+            for name in guestd.FILES:
+                bundle.add(guestd.SOURCE / name, arcname=f"guestd/{name}")
+            bundle.add(program, arcname=program.name)
+
+    root = cached(cache_root() / "station" / identity.removeprefix("sha256:")[:32], fill)
+    return identity, root / "framework.tar.gz"
 
 
 def fleet_framework_identity() -> str:

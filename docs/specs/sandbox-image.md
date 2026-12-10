@@ -31,7 +31,9 @@ of the Task's own build or the image it names (the framework layer, listed in
   run it, so the agent's desktop tool and Harness helpers need no Python of the image's; the
   agent's PATH never includes it;
 - Cua Driver at a pinned version, the one desktop capture and input implementation, with
-  usage reports off, since the Task never asked for one to report on it;
+  usage reports off, since the Task never asked for one to report on it, except where
+  Sandboxes share a machine whose input Cua Driver cannot keep to one of them
+  ([Station](../../packages/orbit-run/src/orbit/run/providers/README.md#station));
 - sudo, installed with the image's package manager when the image lacks it, so any
   sandbox can be granted elevation; an image with neither serves only a Task that asks for
   none, and the grant itself is never part of the image ([Permissions](#permissions));
@@ -305,7 +307,8 @@ How each leaf does it is in
 Setup and artifact collection and restoration use the framework's elevated identity, root
 on Linux and macOS and Administrator on Windows, and so does verification unless the Task
 names a `[verifier].user`, whatever the agent's `[agent].sudo`. Solver and oracle use the
-image's agent account.
+image's agent account, or the fresh account a Provider whose Sandboxes are accounts of one
+machine makes for them ([Provider contract](#provider-contract)).
 
 Directory uploads ignore Host permissions: POSIX files get `0644` and directories `0755`,
 owned by the selected framework or agent identity, and Windows ACLs are reset to the same
@@ -406,7 +409,9 @@ Task content (the engine).
   or disk it was handed.
 - **Identity.** Agent work runs as `[agent].user`, framework work as root or Administrator,
   and the agent elevates exactly when `[agent].sudo` asks, whatever image or snapshot it
-  starts from.
+  starts from. A Provider whose Sandboxes are accounts of one machine it keeps makes a fresh
+  account for each, which the Sandbox reports as its `agent_user`, since the machine's own
+  accounts are not its to lend, and refuses `[agent].sudo`.
 - **Files.** Uploads land with the fixed modes and owner of their identity; a Host file
   arrives whole, streamed, so the Host's memory does not grow with its size; reads,
   listings and digests proceed while a command runs and never pass through a link; replies
@@ -428,8 +433,12 @@ Task content (the engine).
 - **Storage.** A ready Sandbox has its `storage_mb` free over its image on a disk of its
   own, where a write past it fails as on a full disk
   ([Writable storage](../../packages/orbit-run/src/orbit/run/providers/README.md#writable-storage)).
+  Sandboxes that are accounts of one machine share its disk: their Provider refuses a
+  Task whose `storage_mb` the machine does not have free, and holds none to it.
 - **Lifecycle.** Destroy is idempotent. Retained Sandboxes and snapshots are listed and
-  destroyed through their Provider, a snapshot never under a Sandbox booted from it. Any
+  destroyed through their Provider, a snapshot never under a Sandbox booted from it. What a
+  Provider set up for a Run, such as its framework on a machine, it gives back as the Run
+  ends (`close`). Any
   number of Sandboxes boot from a snapshot, each with its own request's role and resources;
   a Provider without snapshots refuses them before provisioning. A Provider that can names
   each Sandbox by a `handle` by which another process on the machine reattaches or discards

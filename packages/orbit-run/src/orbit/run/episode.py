@@ -61,6 +61,7 @@ from orbit.core.sandbox import (
 )
 from orbit.core.task import ResolvedVariables, Stage, Task
 from orbit.core.taskspec import (
+    Artifact,
     NetworkMode,
     NetworkPolicy,
     OperatingSystem,
@@ -746,6 +747,10 @@ class _Artifacts(ArtifactSink):
     A separate verifier receives the solver's output only through the Host, so separate
     verification always captures it, as in Harbor. Unless run policy collects it, that copy
     is discarded with the episode.
+
+    Each entry keeps the path it was copied from and, for an artifact declared relative, its
+    path below the solver's start directory, so that a verifier whose account has another
+    home receives it below its own.
     """
 
     run_dir: Path
@@ -760,14 +765,7 @@ class _Artifacts(ArtifactSink):
         return self.run_dir / "artifacts"
 
     async def collect(
-        self,
-        sandbox: Sandbox,
-        source: str,
-        name: str,
-        exclude: tuple[str, ...] = (),
-        destination: str | None = None,
-        *,
-        restored: bool = True,
+        self, sandbox: Sandbox, artifact: Artifact, start: str, *, restored: bool = True
     ) -> None:
         if not self.enabled:
             return
@@ -777,6 +775,11 @@ class _Artifacts(ArtifactSink):
         path_type = (
             PureWindowsPath if sandbox.request.os is OperatingSystem.WINDOWS else PurePosixPath
         )
+        declared = path_type(artifact.source)
+        # Absolute, or rooted as Windows's ``\out`` is: the same place in any account.
+        below = None if declared.anchor else path_type(start)
+        source = str(path_type(start) / declared)
+        destination = artifact.destination
         pattern = any(char in source for char in "*?[")
         base = path_type(source).parent
         while any(char in str(base) for char in "*?["):
@@ -790,11 +793,12 @@ class _Artifacts(ArtifactSink):
             batch = self.root.joinpath(*PurePosixPath(destination).parts)
             if not pattern:
                 base = path_type(source)
-        self.collected.append(name)
+        self.collected.append(source)
         captured = {entry["source"] for entry in self.entries}
         try:
             probe = await sandbox.exec(
-                [python, "-c", script, "inspect", source, *exclude], identity=Identity.FRAMEWORK
+                [python, "-c", script, "inspect", source, *artifact.exclude],
+                identity=Identity.FRAMEWORK,
             )
             if not probe.ok:
                 raise OSError(probe.stderr or "artifact inspection failed")
@@ -811,6 +815,10 @@ class _Artifacts(ArtifactSink):
                         raise ValueError("artifact path escapes its declaration")
                     if remote in captured:
                         continue
+                    # With forward slashes, whatever the verifier's system.
+                    below_start = (
+                        None if below is None else path_type(remote).relative_to(below).as_posix()
+                    )
                     target = batch.joinpath(*relative.parts)
                     kind = item["kind"]
                     if kind == "directory":
@@ -843,6 +851,7 @@ class _Artifacts(ArtifactSink):
                     self.entries.append(
                         {
                             "source": remote,
+                            "below_start": below_start,
                             "kind": kind,
                             "stored_path": target.relative_to(self.root).as_posix(),
                             "mode": int(item["mode"]),
@@ -858,15 +867,12 @@ class _Artifacts(ArtifactSink):
         except Exception as exc:
             logger.warning("artifact skipped: %s: %s", source, exc)
 
-    def path(self, name: str) -> Path:
-        return self.root / name
-
     def for_validation(self, directory: Path) -> _Artifacts:
         """A sink of its own for one validation round's separate verifier, below
         ``directory``, whose copy goes once it is cleaned up."""
         return _Artifacts(directory, enabled=True, retained=False)
 
-    async def restore(self, sandbox: Sandbox) -> None:
+    async def restore(self, sandbox: Sandbox, start: str) -> None:
         if self.truncated:
             # A verifier scoring part of the output gives a wrong score, not a low one.
             raise TaskError(f"artifacts too large to copy whole: {', '.join(self.truncated)}")
@@ -877,14 +883,20 @@ class _Artifacts(ArtifactSink):
         path_type = (
             PureWindowsPath if sandbox.request.os is OperatingSystem.WINDOWS else PurePosixPath
         )
-        for entry in sorted(
-            (item for item in self.entries if item.get("restored", True)),
-            key=lambda item: len(path_type(str(item["source"])).parts),
+
+        def placed(entry: dict[str, object]) -> PurePosixPath | PureWindowsPath:
+            below_start = entry["below_start"]
+            if below_start is None:
+                return path_type(str(entry["source"]))
+            return path_type(start).joinpath(*PurePosixPath(str(below_start)).parts)
+
+        for path, entry in sorted(
+            ((placed(item), item) for item in self.entries if item.get("restored", True)),
+            key=lambda item: len(item[0].parts),
         ):
-            source = str(entry["source"])
+            written = str(path)
             target = self.root / str(entry["stored_path"])
             try:
-                path = path_type(source)
                 clear = not any(path == root or root in path.parents for root in roots)
                 if clear:
                     roots.append(path)
@@ -900,7 +912,7 @@ class _Artifacts(ArtifactSink):
                             "else None; "
                             "(p if directory else p.parent).mkdir(parents=True,exist_ok=True)"
                         ),
-                        source,
+                        written,
                         str(entry["kind"]),
                         str(clear),
                     ],
@@ -910,17 +922,17 @@ class _Artifacts(ArtifactSink):
                     raise OSError(prepared.stderr or "cannot prepare artifact destination")
                 if entry["kind"] == "file":
                     # Streamed: a captured file can exceed the Host's memory.
-                    await sandbox.upload_file(str(target), source, identity=Identity.FRAMEWORK)
+                    await sandbox.upload_file(str(target), written, identity=Identity.FRAMEWORK)
                 if sandbox.request.os is not OperatingSystem.WINDOWS:
                     mode = await sandbox.exec(
-                        ["chmod", "--", f"{int(entry['mode']):o}", source],
+                        ["chmod", "--", f"{int(entry['mode']):o}", written],
                         identity=Identity.FRAMEWORK,
                     )
                     if not mode.ok:
                         raise OSError(mode.stderr or "cannot restore artifact mode")
             except Exception as exc:
                 logging.getLogger("orbit.execution").warning(
-                    "artifact restore skipped: %s: %s", source, exc
+                    "artifact restore skipped: %s: %s", written, exc
                 )
 
     def cleanup(self) -> None:

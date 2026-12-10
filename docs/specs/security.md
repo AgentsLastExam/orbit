@@ -160,9 +160,10 @@ network, send anywhere, so give it only keys scoped to the experiment.
 
 ## 4. The agent cannot change what it is measured under
 
-The agent runs as the account the image declares, and so does the oracle that stands in for
-it during calibration. Framework work runs as root, or Administrator on Windows, and so does
-verification unless the Task names a `[verifier].user`. The agent elevates only as the
+The agent runs as the account the image declares, or the fresh account a Provider whose
+Sandboxes are accounts of one machine makes for it, and so does the oracle that stands in
+for it during calibration. Framework work runs as root, or Administrator on Windows, and so
+does verification unless the Task names a `[verifier].user`. The agent elevates only as the
 Provider sets it at every start: on Linux and macOS the root guest service grants or revokes
 the agent's sudo, and on Windows only the Host's grant for that boot, a value of the
 platform nothing in the guest can change, permits an elevated agent command. The Provider
@@ -326,6 +327,10 @@ listing such leaves first in `sandbox.providers`, or only them, keeps Tasks off 
 kernel. Each [container feature](task-authoring.md#container-features) a Task names exposes
 more of its kernel. A cloud Provider's operator sees everything in its Sandboxes and in the
 images Orbit pushes there.
+
+**An account's view of its machine.** Sandboxes that are accounts of one machine, as a
+Station's Lanes are, are kept apart only as that machine keeps its accounts apart: each sees
+its processes, network and shared directories, and setup and verification run as root there.
 
 **What is said over an admitted tunnel.** Past a blocklist's look at the server name, a
 tunnel is opaque by design. An allowlisted host is a trusted host.

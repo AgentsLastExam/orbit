@@ -1,0 +1,28 @@
+schema_version = "0.2"
+artifacts = ["note.txt"]
+
+[task]
+name = "agentslastexam/windows-notepad-note"
+keywords = ["windows", "desktop", "notepad", "smoke"]
+
+[metadata]
+network_justification = "a Station's Lanes share the machine's network, which serves open Tasks alone"
+
+[environment]
+os = "windows"
+image = "ghcr.io/agentslastexam/vm-windows10-base:0.1.5"
+cpus = 2
+memory_mb = 4096
+
+[agent]
+user = "user"
+timeout_sec = 900
+network_mode = "public"
+
+[verifier]
+timeout_sec = 300
+network_mode = "public"
+
+[[calibration]]
+name = "untouched"
+expect = { reward = 0 }

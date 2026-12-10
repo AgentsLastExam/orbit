@@ -54,10 +54,10 @@ the `test` entry. `[environment].image` and `environment/` decide the solver's i
   on the VM image `image` names.
 - `image` alone is used directly.
 
-Windows and macOS Tasks run only in VMs, so a Dockerfile fails there. A Linux image used
-directly is a VM when `image` is an absolute path to a qcow2 or names an Orbit VM disk, and
-a container when it names a container image
-([Sandbox image](sandbox-image.md#source-selection-and-identity)). Every image build has
+Windows and macOS Tasks never run in a container, so a Dockerfile fails there. A Linux image
+used directly is a VM when `image` is an absolute path to a qcow2 or names an Orbit VM disk,
+and a container when it names a container image ([Sandbox
+image](sandbox-image.md#source-selection-and-identity)). Every image build has
 `environment/` as its context, `setup/` excluded.
 
 ## task.toml
@@ -178,7 +178,9 @@ examples in `instruction.md` write to that same destination.
 relative path is below the directory the agent starts in. A table adds `exclude`, patterns
 matched as `tar --exclude` matches them, and `destination`, a relative path below the
 episode's `artifacts/` where the Host keeps the copy. A verifier receives every copy at its
-source path.
+source path: an absolute one where it was, and a relative one below its own start
+directory, the same `[agent].workdir` below its own account's home, which need not be the
+solver's.
 
 Orbit copies each match by its actual type and skips links, missing paths and copy
 failures, leaving the score to the verifier. It follows no link anywhere on an artifact's
@@ -554,7 +556,10 @@ its value came from, never the value.
 `reward.json` to the verifier directory ([Result](verification.md#result)). The verifier's
 implementation conventionally lives in `tests/verify.py`. Orbit uploads the whole directory
 to a stage directory the agent cannot read and runs the entry there, with `ORBIT_STAGE_DIR`
-naming it: stage code uses relative paths, and solver outputs their literal absolute paths.
+naming it: stage code uses relative paths, and finds a solver output at the absolute path
+`artifacts` declares or, for one declared relative, below the start directory of the agent
+account in the Sandbox it runs in: `[agent].workdir` below `ORBIT_HOME`, that account's
+home.
 
 Before the entry starts, Orbit sets `ORBIT_VERIFY_PYTHON` to a Python 3.12 or later that
 imports `orbit_verify` ([Runtime](verification.md#runtime)): the image's own when it has

@@ -13,6 +13,7 @@ Providers turn prepared Task images into Sandboxes. Orbit ships these backends:
 | `gce/` | Linux or Windows VM on Google Compute Engine ([GCE](#gce)) | a GCE image made from a qcow2 disk and any build on it ([GCE images](#gce-images)) |
 | `orchard/` | macOS VM on Orchard/Tart | digest-pinned OCI image, or a local image `build.sh` built |
 | `fleet/` | a Sandbox of a Docker, QEMU or Orchard leaf on a Fleet Node ([Fleet](../../../../../../docs/specs/fleet.md)) | what the Node's leaf takes; each Node prepares its own images |
+| `station/` | a Lane of a machine reached over SSH as its administrator ([Station](#station)) | none: the machine as it is |
 
 Each package keeps its Provider and Sandbox in `provider.py`. Beside the packages is what
 several Providers share: `runner.py`, the runner container QEMU and Firecracker boot their
@@ -49,6 +50,7 @@ Each Provider states its capability profiles in `profiles()`, compared by
 | `orchard` | macOS VMs on arm64 | none | yes | none: a VM takes none | an agent account that is root, or `admin` for an agent without `[agent].sudo` |
 | `daytona` (scheduler) | Linux containers on x86-64 | Daytona's, whole | no | `nested_containers`, `fuse`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | memory that is not whole GiB; `gpu_types` naming no Daytona GPU type |
 | `fleet` (scheduler) | what the leaves lent by its registered Nodes that run this engine's framework start, online or not, read once per Run | as those leaves | as those leaves | as those leaves | as those leaves |
+| `station` | a solver of either image kind on the machine's own system and architecture: Linux, Windows Server on x86-64 or macOS on Apple silicon, `open` only, up to the machine's CPUs and its memory less one Lane's overhead | none | no | none | a verifier of its own; `[agent].sudo`; more `storage_mb` than the machine has free; on Windows and macOS a Task that shows its agent the stage that validates |
 
 Every profile applies `open`, `block`, `allowlist` and `blocklist`, apart from Orchard's,
 which applies the last three only where setup's Softnet is the worker's. A Linux Task's
@@ -81,6 +83,7 @@ Host serves it on; where a tunnel carries it, the egress proxy of an `allowlist`
 | Podman | the same listener in the container, carried by `podman exec` to Orbit's process |
 | Slurm, PBS, LSF | the same listener in the container, carried by `podman exec`, or from another node by a step of the job, to Orbit's process in the job |
 | Orchard | `127.0.0.1:7412`, a relay the Provider starts as root at boot, which connects to the Gateway's port at the Mac |
+| Station | port 7412 at the Lane's own loopback address (`127.79.x.y`), since Lanes share the machine's loopback: on Linux and macOS `guestd/tunnel.py` listens there, run as root over an SSH session; on Windows the Lane's guestd, over a connection the Lane's SSH session forwards |
 | Fleet | the Node's leaf's own route, to the node agent, which carries each connection over the Run's tunnel to its Gateway |
 
 ## Agent programs
@@ -146,8 +149,8 @@ A Provider whose profiles say `volumes` keeps each
 [volume](../../../../../../docs/specs/task-authoring.md#volumes) of a Sandbox apart from its
 root, on Linux as a filesystem of its own, which its snapshot keeps and which counts toward
 `storage_mb` as the root does, and gives a separate verifier on the same leaf a view of it;
-Daytona and Orchard keep none, so a separate verifier there gets a copy of every artifact,
-as of any other.
+Daytona, Orchard and Station keep none, so a separate verifier there gets a copy of every
+artifact, as of any other.
 
 | Provider | A volume | A separate verifier's view |
 |---|---|---|
@@ -194,6 +197,7 @@ same machine, such as a restarted Fleet node agent, drives it again or destroys 
 | QEMU | `qemu:<runner>`: the same for the runner container, whose overlay must sit on the recorded disk. Reattaching refills the runner's `ORBIT_GATEWAY` chain and reads the seal back from its `FORWARD` drop rule. `discard` removes the runner and its overlay |
 | Podman | `podman:<container>`: the container by its record in the store, which names its image, network mode and disk; it must be running the recorded image. Reattaching reads the seal back from its interface and opens new sessions and a Gateway tunnel; a sealed one gets a relay of the run's own. `discard` removes the container, its disk and its record |
 | Orchard | `orchard:<name>:<uid>`: the VM by its name, which must still have that UID and run the image recorded on this Mac. Reattaching opens new guest sessions; the Gateway relay started at boot outlives the old ones. `discard` deletes the VM unless Orchard replaced it |
+| Station | `station:<user>@<host>:<port>/<lane>`: the Lane's record on that machine. Reattaching opens new guestd sessions and the Gateway's tunnel, and on Windows signs the Host's Remote Desktop client in again; the desktop runs on. `discard` tears the Lane down, and the framework once nothing else uses it |
 | Daytona, Firecracker, GCE, Fleet, clusters | None: their Sandboxes have no handle, and `reattach` refuses |
 
 ## GPU models
@@ -209,7 +213,7 @@ models it got with `orbit.core.capability.accepts_model`, which applies that rul
 | Slurm, PBS, LSF | A partition names its one model (`gpu_model`); the job's GPUs are checked against the Task's names, the partition's model and the devices the guest sees |
 | GCE | Knows each model by the name `nvidia-smi` gives it (`machines.GPUS`) and asks for those the Task's names accept, in the order of its names, or, when it names none, every model, cheapest first; a Windows Sandbox only T4 and L4, as virtual workstations. The guest's `nvidia-smi` is read once it boots: another count, or a model the Task does not accept, destroys the Sandbox before any Task code runs |
 | Daytona | Maps the names to Daytona's GPU types as Harbor does: `h100` and `nvidia-h100-80gb` to `H100`, `h200` and `nvidia-h200-141gb` to `H200`, `rtx-pro-6000` and `nvidia-rtx-pro-6000` to `RTX-PRO-6000`, `rtx-4090` and `rtx-5090` to themselves, ignoring case, and asks for them in the Task's order, which Daytona tries in turn. A Task left with no type is refused before anything is created; one naming no model sends none, so Daytona chooses. `MI355X` is never asked for, as `nvidia-smi` cannot see it to record it |
-| QEMU, Firecracker, Orchard | Attach none |
+| QEMU, Firecracker, Orchard, Station | Attach none |
 
 ## GPU memory
 
@@ -291,13 +295,12 @@ sees the whole GPU in `nvidia-smi` and `cudaMemGetInfo`, not its share.
 
 ## Memory
 
-A Sandbox's memory is its Task's `memory_mb`: a container's limit, a VM's size. Its kernel
-decides what dies when that, or the memory around it such as the Host's, runs out. A
-Sandbox, or guestd in it, lost after an OOM kill in it since it started raises
-`MemoryExhaustedError`
-([Episode protocol](../../../../../../docs/specs/episode-protocol.md#agent-or-oracle)),
-whose message gives what showed the kill and, where that evidence says, whose memory ran
-out.
+A Sandbox's memory is its Task's `memory_mb`: a container's limit, a VM's size, a Station
+Lane's limit beside its desktop session's. Its kernel decides what dies when that, or the
+memory around it such as the Host's, runs out. A Sandbox, or guestd in it, lost after an OOM
+kill in it since it started raises `MemoryExhaustedError` ([Episode
+protocol](../../../../../../docs/specs/episode-protocol.md#agent-or-oracle)), whose message
+gives what showed the kill and, where that evidence says, whose memory ran out.
 
 | Provider | Where the limit is | One process past it | What loses the Sandbox | How Orbit tells |
 |---|---|---|---|---|
@@ -310,6 +313,9 @@ out.
 | `qemu`, `gce`, Windows | the VM's memory and its page file | its allocation fails | nothing measured | none: Windows has no OOM killer, and a lost guestd is an environment error |
 | `daytona` | the sandbox's cgroup, inside it | killed alone | many processes, or a mounted tmpfs written full; Daytona then destroys the sandbox itself | `oom_kill` or `oom` in its `memory.events`, which a watcher reports ([Daytona](daytona/AGENTS.md#a-sandbox-that-runs-out-of-its-memory)) |
 | `orchard` | the VM's memory, and the swap macOS keeps on its disk | killed by macOS once swap has nearly filled the disk | processes past memory and free disk freeze the guest | none: the frozen guest answers nothing, and a loss is an environment error ([Orchard](orchard/AGENTS.md#a-macos-vm-that-runs-out-of-its-memory)) |
+| `station`, Linux | the Lane's slice on the machine, with its session's 512 MiB | killed alone | guestd, which runs in the slice | `oom_kill` in the slice's `memory.events`, which a watcher reports ([Station](#station)) |
+| `station`, Windows | guestd's job, which the session's `explorer.exe` joins, with the session's 512 MiB | its allocation fails | nothing measured | none |
+| `station`, macOS | Orbit's watch of the Lane's processes, as root, with the session's 3.5 GiB | the Lane's largest ended by the watch | nothing measured | the watch's count, which a watcher reports |
 | `fleet` | its Node's leaf | as on that leaf | as on that leaf | the Node's leaf; the error crosses to the Run by name |
 
 A Linux Sandbox's `/dev/shm` holds half its `memory_mb` ([`memory.shm_mb`](memory.py)), as a
@@ -323,8 +329,9 @@ with it full, a write fails as on a full disk.
 | `docker:gvisor` | `--shm-size` with `--ipc=shareable`, a tmpfs on the Host that runsc reaches through its gofer, charged to the container's cgroup ([Docker](docker/AGENTS.md#the-size-of-devshm)) |
 | `slurm`, `pbs`, `lsf`, `podman:gvisor` | Podman's `--shm-size`, a tmpfs on the node that runsc reaches through its gofer, charged to the Sandbox's step or cgroup |
 | `firecracker`, `qemu`, `gce`, Linux | half the guest's memory, its kernel's default |
+| `station`, Linux | the machine's own, which its Lanes share |
 | `daytona` | a tmpfs that root mounts over Daytona's 64 MiB one at start, charged to the sandbox's cgroup ([Daytona](daytona/AGENTS.md#devshm-is-64-mib)) |
-| `qemu`, `gce`, Windows; `orchard` | none: Windows and macOS have no `/dev/shm` |
+| `qemu`, `gce`, `station`, Windows; `orchard`, `station`, macOS | none: Windows and macOS have no `/dev/shm` |
 | `fleet` | as on its Node's leaf |
 
 Where gVisor overlays a Sandbox's files, every file written over the image, directories and
@@ -355,6 +362,8 @@ process limit.
 | `slurm`, `pbs`, `lsf`, `podman:gvisor` | the Sentry's own, as on `docker:gvisor` |
 | `daytona` | Daytona's: its sandbox's cgroup has a `pids.max` of 16,384, which Orbit cannot change |
 | `firecracker`, `qemu`, `gce`, `orchard` | none: a guest's tasks are its kernel's, which only its memory bounds |
+| `station`, Linux | the Lane's slice's `TasksMax` |
+| `station`, Windows and macOS | none |
 | `fleet` | as on its Node's leaf |
 
 ## Writable storage
@@ -374,6 +383,7 @@ authoring](../../../../../../docs/specs/task-authoring.md#resources-and-network)
 | `firecracker` | a sparse ext4 the root overlays, keeping no blocks for root ([Firecracker](#firecracker)) |
 | `orchard` | the VM's disk, its APFS container grown in the guest ([Orchard disks](#orchard-disks)) |
 | `daytona` | Daytona's own, which counts only what the sandbox writes: `storage_mb`, the reserve and the 64 MiB, in whole GiB |
+| `station` | none of its own: the machine's filesystems, which its Lanes share and nothing holds them to; a Task asking more than the Lanes' homes have free is refused ([Station](#station)) |
 | `fleet` | as on its Node's leaf |
 
 Each disk also holds Orbit's reserve, a file of guestd's (`/opt/orbit/reserve`,
@@ -395,11 +405,11 @@ A Task's `container_features` name the kernel features its container needs ([Con
 features](../../../../../../docs/specs/task-authoring.md#container-features)). Each
 container profile lists those its Provider gives, and a Provider adds a grant, such as a
 flag, only to a Sandbox that names the feature. QEMU, GCE and Orchard start VMs, which take
-none. [`capprobe.py`](../capprobe.py) shows a Sandbox's: run as root on the framework's
-Python, it makes the syscalls each named feature needs and reports each one's errno. Before
-any episode, the Run's preflight probes the features a leaf's selected Tasks need in a
-throwaway Sandbox of that leaf; a cluster's are probed in its episodes' jobs, and a
-scheduler's only by its conformance suite.
+none, and a Station's Lanes take none either. [`capprobe.py`](../capprobe.py) shows a
+Sandbox's: run as root on the framework's Python, it makes the syscalls each named feature
+needs and reports each one's errno. Before any episode, the Run's preflight probes the
+features a leaf's selected Tasks need in a throwaway Sandbox of that leaf; a cluster's are
+probed in its episodes' jobs, and a scheduler's only by its conformance suite.
 
 | Provider | Gives | How | Lacks, as probed |
 |---|---|---|---|
@@ -413,7 +423,8 @@ A Task that needs `perf`, `bpf` or `io_uring` runs on Firecracker, or as a VM on
 ## Desktop resolution
 
 Each Provider starts a desktop at the request's `desktop_resolution` and then checks it with
-`desktop.require_resolution`, which reads Cua Driver's `get_screen_size`; a size the
+`desktop.require_resolution`, which reads the desktop's size through guestd (Cua Driver's
+`get_screen_size`, or a Mac Lane's screen relay); a size the
 desktop cannot take is refused, saying which it can.
 
 | Provider | How the desktop is started at the requested size |
@@ -422,15 +433,17 @@ desktop cannot take is refused, saying which it can.
 | QEMU | QEMU's standard VGA, whose EDID names the size as the display's preferred mode; OVMF sets it at boot, and Linux and Windows keep it. OVMF sets no mode above 3200x1800, which is why `DesktopResolution` stops there |
 | GCE | The desktop starts at a size of its display's own and the Provider changes it from inside the guest, refusing a size the display does not offer with those it does. Windows without GPUs draws on GCE's display device through Google's GGA driver, which the base gets as it is imported ([GCE images](#gce-images)), offering 25 modes up to 1920x1440; with GPUs the display device is off and Windows draws on them, whose virtual workstation driver offers 29 up to 7680x4320. The Provider sets the mode with `ChangeDisplaySettingsExW` in the agent's session. Linux draws on GCE's display device with or without GPUs, bound to the `bochs` driver, which offers 11 modes from 640x480 to 1360x768, as it keeps two frames of the screen in the display's 8 MiB; the Provider sets the mode with `xrandr`, as the agent, in its X session |
 | Orchard | Each resolution boots its own clone of the framed image, `orbit-framed-<key>-<WIDTHxHEIGHT>`, made on first use with `tart set --display WIDTHxHEIGHTpt`, as Tart keeps a display's size in the VM's configuration. The size is in points: a 1024x768 desktop is 2048x1536 pixels. macOS keeps a display narrower than 1024 points at 1024x768, which is why `DesktopResolution` starts there |
+| Station | On Linux `Xvfb -screen` at the size, as the Lane opens; on Windows the Host's Remote Desktop client's `/size`, which the session takes as it signs in; on macOS 1920x1080 alone, a Run of another failing at preflight |
 
 ## Agent elevation on Linux and macOS
 
 The Linux framework layer installs `sudo` with the image's package manager when the image
-lacks it, and grants nothing. Before any Task code runs, every Linux and macOS Provider
-calls `privileges.set_elevation` through the root guestd, then
-`privileges.verify_identities`. A verifier runs no agent, so a verifier's Sandbox leaves the
-account's elevation as the disk has it; the Linux Providers still prove the framework's root
-there, and QEMU and GCE a Windows framework's Administrator token.
+lacks it, and grants nothing. Before any Task code runs, every Linux and macOS Provider but
+`station`, whose Lanes never elevate ([Station](#station)), calls `privileges.set_elevation`
+through the root guestd, then `privileges.verify_identities`. A verifier runs no agent, so a
+verifier's Sandbox leaves the account's elevation as the disk has it; the Linux Providers
+still prove the framework's root there, and QEMU and GCE a Windows framework's Administrator
+token.
 
 - `set_elevation` replaces the last two lines of `/etc/sudoers`, a marker comment and one
   rule: `<user> ALL=(ALL:ALL) NOPASSWD: ALL` to grant, `<user> ALL=(ALL:ALL) !ALL` to
@@ -1217,6 +1230,54 @@ works around several of its defaults to hold the same contract; why is in
 | Rate-limits creates, and creates a sandbox even when the caller is cancelled mid-request | A create answered 429 is retried, honoring `Retry-After`, for up to five minutes, and no other failed create is repeated. Every way out of a start deletes what Daytona made; a create whose reply was lost is found by its unique name |
 | Gives every sandbox a 64 MiB `/dev/shm` | Mounts a tmpfs of half the sandbox's memory over it as root, before anything else in the sandbox runs ([Memory](#memory)) |
 | Shares an organization between tools | Labels live under `orbit.run.*`, and listing and destroying act only on those. Every sandbox has a lifetime (`ttlMinutes`) of `lifetime_hours`, or `retained_lifetime_hours` once kept, so one a crashed run leaves behind is deleted by Daytona |
+
+## Station
+
+`station/` runs Sandboxes in Lanes of one machine the Host reaches over SSH as an
+administrator. The [station guide](../../../../../../docs/guides/station.md) says what the
+machine needs; [`station/AGENTS.md`](station/AGENTS.md) says why each part is as it is, as
+measured.
+
+| Part | Every Station |
+|---|---|
+| Machine | `machine.py` reaches it with the user's own `ssh`, one session per operation; `provider.py` reads its system and hands the rest to that system's `machine.Backend`, whose probe names what the machine lacks. A Task's image is not used: Task preparation makes none for a Station (`station:<host>`), and a separate verifier on another Provider prepares the Task's own |
+| Framework | One directory, installed under a machine-wide lock with `stationctl.py`, the program that runs there as root (the elevated administrator on Windows), and a record of what the Run's Lanes change outside themselves. Each Run holds a token there while it runs; the Run's end, or `orbit sandbox destroy`, that leaves no Run and no Lane, kept ones included, uninstalls it and puts the record back |
+| Lane | A fresh account for each Sandbox, never reused within an install, admitted while the open Lanes, each its Task's CPUs and memory plus its system's per-Lane overhead, fit the machine and `lanes`, else waiting up to `lane_wait_sec`; ready once a capture of its desktop shows more than one colour. Its Gateway is at a loopback address of its own ([Gateway address](#gateway-address)) |
+| Engine paths | A Linux Lane has the paths the engine names on every Sandbox as its own (`Backend.own_paths`). Windows and macOS cannot give it them: each Lane stages in a root of its own below the framework's directory (`Backend.stage_root`), a verification holds the machine's one slot (`stationctl slot`, over an SSH session of its own) while it uses the verifier directory, and a Task that shows its agent the stage that validates is refused |
+
+| Part | Linux (`linux.py`) |
+|---|---|
+| Framework | `/opt/orbit-station`: the framework's Python, Cua Driver, guestd and `stationctl.py` |
+| Lane | uid from 61184, expired at once so PAM refuses it everywhere; its own X display and cookie, slice `orbit-<id>.slice` and mount namespace, held by `orbit-<id>-ns.service`, where `/opt/orbit`, `/opt/validation` and `/logs` are its own directories and `/opt/orbit-python` and the machine's Python package directories overlays of its own; overhead 512 MiB |
+| Desktop | `Xvfb` at the Run's resolution with the Lane's cookie, a session bus and the machine's first X session, screen lockers hidden; guestd starts Cua Driver as the Lane on a socket in its home |
+| guestd | Over SSH as root, in a scope of the Lane's slice and in its mount namespace |
+| Memory and CPUs | The slice's `MemoryMax` (the Task's memory and the overhead), `CPUQuota`, `TasksMax` and no swap; the scope's `OOMPolicy=continue` lets a process past it die alone, which a watcher of the slice's `memory.events` reports |
+| Teardown | `stationctl teardown`: the account expired, the slice's processes killed at once, then every process of its uid, its System V IPC, FUSE mounts, cron and at jobs, login record, account, everything its uid owns on a local filesystem (links removed, never followed) and the records kept under its name |
+| Run's end | Units a Lane woke stopped and what they made since removed; the account files' backups, at's counter and `lastlog` put back; apport's lock and the mountpoints the install made removed; anything else new reported and left |
+
+| Part | Windows Server on x86-64 (`windows.py`) |
+|---|---|
+| Framework | `C:\ProgramData\Orbit`, where every Windows Sandbox has the framework's Python and Cua Driver, the two parts every account may read; unpacked under the mutex `Global\OrbitStation`, with the launcher service `OrbitStation` (`stationctl.py`'s `service` mode), which starts each Lane's processes. The rest runs in the administrator's elevated SSH session: files arrive as a tar stream that `tar.exe` unpacks, and PowerShell runs scripts with `-File` |
+| Lane | A standard account in Remote Desktop Users with a fresh password, its own loopback address, guestd port and token, and stage root `lanes\<id>\stage`; two Lanes at most without the Remote Desktop Session Host role; overhead 512 MiB |
+| Desktop | The Host's RDP client (`orbit-rdp-client`, FreeRDP 3 in Xvfb, at the engine's version) signs the Lane in at the Run's resolution through the Lane's SSH session, which forwards port 3389 and the Lane's guestd; the password reaches it on its input from a file only the Host's account reads |
+| guestd | Started by the launcher as SYSTEM in the Lane's session and reached with the Lane's token. Commands as the agent get the Lane's own environment and token; the framework's own keep their profile, temporary and Python user directories in the Lane's own. Cua Driver runs as the Lane on `\\.\pipe\orbit-cua-driver-<account>`, which a file in its profile names |
+| Memory and CPUs | guestd's job, which the session's `explorer.exe` joins: the Task's memory and the overhead, past which an allocation fails, and a hard cap of its share of the CPUs |
+| Teardown | The jobs end, its stored credentials go as itself, the account is disabled and signed out, its processes end; then its scheduled tasks and firewall rules, account, profile, Windows' records of it by SID, its sessions' keys and devices, and what it owns in shared places |
+| Run's end | LogonUI's last account, service start types, per-session values, the lock screen's cache and devices' deletion dates put back; records written minutes after a teardown swept again; `wlidsvc` stopped; `C:\logs` removed where the machine had none; the Host removes the framework's directory once `stationctl` has ended |
+
+| Part | macOS on Apple silicon (`macos.py`) |
+|---|---|
+| Framework | `/opt/orbit-station`: the framework's Python, guestd and `stationctl.py`, no Cua Driver; where absent, `/opt/orbit-python` is made a link to its Python and `/opt/orbit/logs` the verifier directory's parent |
+| Lane | A standard account with a private group, uid from 600, home `700`, a random password only root keeps, in `com.apple.access_screensharing`; its loopback address an alias of `lo0`; an APFS clone of the framework's Python first on the framework's `PATH`; stage root `lanes/<id>/stage`; overhead 3.5 GiB |
+| Desktop | Its own login session, which Screen Sharing opens beside the console's, 1920x1080 alone, so a Run sets `desktop_resolution = "1920x1080"`, which preflight checks. `guestd/screen.py`, as root, signs it in, one first login at a time, clicks through Setup Assistant, and stays as the Lane's screen relay, through which `gui.py` takes every capture, key and click |
+| guestd | Over SSH as root, through `launchctl asuser`, so everything it starts runs in the Lane's session |
+| Memory and CPUs | Orbit's watch, as root, ends the Lane's largest process once its processes take more than the Task's memory and the overhead; nothing limits CPUs |
+| Teardown | The screen relay, the Lane's sessions (`launchctl bootout`), every process of its uid, its group memberships, crontab, account, home and group, what launchd and loginwindow keep of it, its login records and `lo0` alias, and everything its uid owns on the Data volume |
+| Run's end | Two minutes after the last teardown every Lane uid is swept again; loginwindow's records, the first-login marker, `/dev/console`'s owner and at's counter go back as recorded; the link and directories the install made go |
+
+A backend fills `machine.Backend`: `probe`, `framework` and `install`, `open` (how guestd is
+reached, the Gateway's tunnel and the desktop), and `stationctl.py`'s functions named for
+its system.
 
 ## QEMU
 

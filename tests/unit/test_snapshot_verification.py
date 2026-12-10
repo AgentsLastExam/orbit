@@ -30,6 +30,7 @@ from orbit.core.sandbox import (
     SandboxRole,
 )
 from orbit.core.taskspec import (
+    Artifact,
     ContainerFeature,
     NetworkMode,
     NetworkPolicy,
@@ -663,10 +664,10 @@ async def test_reverification_from_a_snapshot_keeps_the_agent_s_output_when_aske
     collect = _Artifacts.collect
 
     async def collecting(
-        self: _Artifacts, sandbox: Any, source: str, *args: Any, **options: Any
+        self: _Artifacts, sandbox: Any, artifact: Artifact, *args: Any, **options: Any
     ) -> None:
-        order.append(f"collect {source}")
-        await collect(self, sandbox, source, *args, **options)
+        order.append(f"collect {artifact.source}")
+        await collect(self, sandbox, artifact, *args, **options)
 
     upload = MemorySandbox.upload_dir
 

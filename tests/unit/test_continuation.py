@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
@@ -235,33 +236,45 @@ def test_a_shared_sandbox_follows_the_solvers_retention_first(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("os", "path"),
+    ("os", "root", "path"),
     [
-        (OperatingSystem.LINUX, "/opt/orbit/agent-episode"),
-        (OperatingSystem.WINDOWS, r"C:\ProgramData\Orbit\agent-episode"),
+        (OperatingSystem.LINUX, "/opt/orbit", "/opt/orbit/agent-episode"),
+        (OperatingSystem.WINDOWS, r"C:\ProgramData\Orbit", r"C:\ProgramData\Orbit\agent-episode"),
+        # A Sandbox that shares its machine names a stage root of its own.
+        (
+            OperatingSystem.WINDOWS,
+            r"C:\ProgramData\Orbit\lanes\0a1b2c3d\stage",
+            r"C:\ProgramData\Orbit\lanes\0a1b2c3d\stage\agent-episode",
+        ),
     ],
 )
 async def test_a_retained_solver_serves_only_the_episode_whose_agent_it_holds(
-    os: OperatingSystem, path: str
+    os: OperatingSystem, root: str, path: str
 ) -> None:
     held = {path: b"earlier"}
 
     async def read_file(name: str, **_: object) -> bytes:
         return held[name]
 
-    sandbox = SimpleNamespace(sandbox_id="kept", read_file=read_file, retain=AsyncMock())
-    await _require_agent_episode(sandbox, os, "earlier")  # type: ignore[arg-type]
+    sandbox = SimpleNamespace(
+        sandbox_id="kept",
+        request=SimpleNamespace(os=os),
+        stage_root=root,
+        read_file=read_file,
+        retain=AsyncMock(),
+    )
+    await _require_agent_episode(sandbox, "earlier")  # type: ignore[arg-type]
     sandbox.retain.assert_not_awaited()
 
     held[path] = b"later"
     with pytest.raises(ProviderCapabilityError, match="holds episode later's agent state"):
-        await _require_agent_episode(sandbox, os, "earlier")  # type: ignore[arg-type]
+        await _require_agent_episode(sandbox, "earlier")  # type: ignore[arg-type]
     # Refused, it is only disconnected: it stays retained for the episode that owns it.
     sandbox.retain.assert_awaited_once()
 
     del held[path]
     with pytest.raises(ProviderCapabilityError, match="no recorded episode's"):
-        await _require_agent_episode(sandbox, os, "earlier")  # type: ignore[arg-type]
+        await _require_agent_episode(sandbox, "earlier")  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
@@ -278,6 +291,7 @@ async def test_a_snapshot_continuation_boots_a_new_solver_and_claims_it(tmp_path
         read_file=read_file,
         write_file=write_file,
         request=_request(),
+        stage_root="/opt/orbit",
         resolved_image=None,
         allocation=None,
         agent_user="user",
@@ -383,11 +397,12 @@ async def test_native_logs_are_restored_as_the_agent_into_a_new_solver(tmp_path:
 
 
 def _retention_context(
-    os: OperatingSystem, home: str, record: list[tuple[bool, str | None]]
+    os: OperatingSystem, record: list[tuple[bool, str | None]]
 ) -> SimpleNamespace:
     return SimpleNamespace(
         spec=SimpleNamespace(os=os),
-        home=home,
+        # The solver's; a retained Sandbox is cleaned in its own account's home.
+        home="/elsewhere",
         episode_id="episode",
         sandboxes=SimpleNamespace(
             mark_sanitized=lambda _, *, succeeded, reason=None: record.append((succeeded, reason)),
@@ -421,11 +436,14 @@ async def test_retention_removes_every_task_stage_and_names_the_agents_episode(
 
     sandbox = SimpleNamespace(
         request=_request(role).model_copy(update={"retention": "keep"}),
+        stage_root="/opt/orbit",
+        verification_slot=contextlib.nullcontext,
+        agent_home="/home/user",
         exec=exec,
         write_file=write_file,
     )
     sanitized: list[tuple[bool, str | None]] = []
-    ctx = _retention_context(OperatingSystem.LINUX, "/home/user", sanitized)
+    ctx = _retention_context(OperatingSystem.LINUX, sanitized)
     protocol = EpisodeProtocol(ClaudeCodeHarness(), agent_enabled=agent)
     assert await protocol._sanitize_for_retention(ctx, sandbox)  # type: ignore[arg-type]
 
@@ -452,12 +470,17 @@ async def test_windows_retention_empties_the_bases_stage_directories() -> None:
         pass
 
     sandbox = SimpleNamespace(
-        request=_request(SandboxRole.SOLVER).model_copy(update={"retention": "keep"}),
+        request=_request(SandboxRole.SOLVER).model_copy(
+            update={"retention": "keep", "os": OperatingSystem.WINDOWS}
+        ),
+        stage_root=r"C:\ProgramData\Orbit",
+        verification_slot=contextlib.nullcontext,
+        agent_home=r"C:\Users\user",
         exec=exec,
         write_file=write_file,
     )
     sanitized: list[tuple[bool, str | None]] = []
-    ctx = _retention_context(OperatingSystem.WINDOWS, r"C:\Users\user", sanitized)
+    ctx = _retention_context(OperatingSystem.WINDOWS, sanitized)
     protocol = EpisodeProtocol(ClaudeCodeHarness())
     assert await protocol._sanitize_for_retention(ctx, sandbox)  # type: ignore[arg-type]
 
@@ -483,10 +506,13 @@ async def test_a_failed_stage_clearing_stops_retention_with_its_reason() -> None
 
     sandbox = SimpleNamespace(
         request=_request(SandboxRole.SOLVER).model_copy(update={"retention": "keep"}),
+        stage_root="/opt/orbit",
+        verification_slot=contextlib.nullcontext,
+        agent_home="/home/user",
         exec=exec,
     )
     sanitized: list[tuple[bool, str | None]] = []
-    ctx = _retention_context(OperatingSystem.LINUX, "/home/user", sanitized)
+    ctx = _retention_context(OperatingSystem.LINUX, sanitized)
     protocol = EpisodeProtocol(ClaudeCodeHarness())
     assert not await protocol._sanitize_for_retention(ctx, sandbox)  # type: ignore[arg-type]
     assert len(calls) == 1
@@ -1156,6 +1182,9 @@ def test_a_message_is_told_only_to_a_continued_agent(
 
 class _Saved:
     """A kept solver as its Provider reattaches it: what it holds, and what became of it."""
+
+    stage_root = "/opt/orbit"
+    request = SimpleNamespace(os=OperatingSystem.LINUX)
 
     def __init__(self, holder: str | None) -> None:
         self.holder = holder

@@ -8,8 +8,9 @@ is no provider-specific path for callers to special-case.
 
 from __future__ import annotations
 
+import contextlib
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from enum import StrEnum
 from typing import ClassVar, Literal, Protocol, Self
@@ -30,6 +31,7 @@ from orbit.core.taskspec import ImageKind, NetworkMode, NetworkPolicy, Operating
 __all__ = [
     "SANDBOX_GATEWAY_PORT",
     "SANDBOX_PIDS_LIMIT",
+    "STAGE_ROOTS",
     "DesktopResolution",
     "ExecOutputSink",
     "ExecResult",
@@ -63,6 +65,14 @@ SANDBOX_GATEWAY_PORT = 7412
 #: beside other Sandboxes. Daytona's own limit, which Orbit cannot change, so that a Task gets
 #: the same on every such Provider; a busy Sandbox holds a few hundred.
 SANDBOX_PIDS_LIMIT = 16384
+#: Where the framework stages a Task's material and keeps what it records in a Sandbox, a
+#: directory only the framework may enter, by operating system: every Sandbox's, but where
+#: its Provider gives it one of its own (:attr:`Sandbox.stage_root`).
+STAGE_ROOTS: Mapping[OperatingSystem, str] = {
+    OperatingSystem.LINUX: "/opt/orbit",
+    OperatingSystem.MACOS: "/opt/orbit",
+    OperatingSystem.WINDOWS: "C:\\ProgramData\\Orbit",
+}
 
 
 class ImageRef(BaseModel):
@@ -328,6 +338,7 @@ class SandboxRequest(BaseModel):
             snapshot=self.saves > 0 or self.snapshot is not None or self.volumes_from is not None,
             saves=self.saves,
             duration_sec=self.duration_sec,
+            shown=self.shown is not None,
             verifier=verifiers_needs(
                 self.image_kind,
                 self.os,
@@ -563,6 +574,21 @@ class Sandbox(ABC):
         """What this Sandbox's Provider names it by in :meth:`Provider.reattach` and
         :meth:`Provider.discard`; None where the Provider cannot reattach to it."""
         return None
+
+    @property
+    def stage_root(self) -> str:
+        """The framework's own directory in it, where the episode stages the Task's material
+        and records which episode's agent ran in it: its operating system's
+        (:data:`STAGE_ROOTS`), unless it shares a machine with other Sandboxes that cannot each
+        have that path, which give it one of its own."""
+        return STAGE_ROOTS[self.request.os]
+
+    def verification_slot(self) -> contextlib.AbstractAsyncContextManager[None]:
+        """What the episode holds while anything writes or reads the verifier directory,
+        whose path Tasks name, so it cannot be one Sandbox's own where several share a
+        machine: those give a slot of the machine's, which one verification holds at a time.
+        Every other Sandbox gives none."""
+        return contextlib.nullcontext()
 
     @abstractmethod
     async def exec(
@@ -803,3 +829,8 @@ class Provider(ABC):
         """Destroy a Sandbox this Provider created on this machine by its handle, when no
         process drives it any more; nothing happens if it is already gone."""
         raise ProviderCapabilityError(f"{self.name} cannot discard a Sandbox by its handle")
+
+    async def close(self) -> None:
+        """Give back what it set up for the Run once the Run's last Sandbox is gone, such as
+        a framework it installed on a machine; nothing for a Provider that sets up none."""
+        return None
