@@ -58,10 +58,11 @@ class Limits:
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
     max_total_tokens: int | None = None
+    max_upstream_attempts: int | None = None
 
 
 class LimitReached(Exception):
-    """A completed-usage ceiling was reached, so the next call was refused."""
+    """A Gateway limit refused a model call or an upstream send."""
 
     def __init__(self, limit: str, value: float, observed: float | None = None) -> None:
         super().__init__(f"{limit} limit reached ({value:g})")
@@ -86,14 +87,14 @@ class CallUsage:
 
 @dataclass
 class Usage:
-    """One session's calls the provider answered, and the tokens of all its calls, with
-    :class:`CallUsage` meanings."""
+    """One session's attempted sends, answered calls and tokens with :class:`CallUsage` meanings."""
 
     model_calls: int = 0
     input_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
     output_tokens: int = 0
+    upstream_attempts: int = 0
 
     @property
     def total_tokens(self) -> int:
@@ -211,6 +212,16 @@ class GatewaySession:
             if refusal is None
             else LimitReached(refusal.name, float(refusal.configured_value), refusal.observed_value)
         )
+
+    async def charge_upstream_attempt(self) -> int:
+        """Spend one attempt before sending, including a retry or an HTTP redirect."""
+        async with self._lock:
+            attempt = self.usage.upstream_attempts + 1
+            limit = self.limits.max_upstream_attempts
+            if limit is not None and attempt > limit:
+                raise LimitReached("max_upstream_attempts", limit, attempt)
+            self.usage.upstream_attempts = attempt
+            return attempt
 
     async def reserve(self) -> GatewayReservation:
         """Refuse reached limits, then reserve one model call."""

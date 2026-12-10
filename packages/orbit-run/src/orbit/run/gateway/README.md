@@ -43,6 +43,14 @@ It replaces the authentication and hop-by-hop headers and forwards the client's 
   once an output ceiling is reached.
 - A request without an output ceiling is forwarded without one.
 
+The optional `gateway.limits.max_upstream_attempts` caps the agent's upstream HTTP sends
+per episode (default `"unlimited"`; zero admits none). Each send spends one attempt before
+it contacts the provider, including connection failures, redirect hops and retries after
+a provider error or subscription refresh. Replays and coalesced requests spend no extra
+attempts. Token refresh itself is authentication traffic. The separate `max_model_calls`
+continues to count answered calls. Exceeding either limit ends the episode as
+`budget_exceeded`.
+
 ## Refusals
 
 Each refusal is a `refused` call in the Transport Trace naming its `refusal_limit`, and

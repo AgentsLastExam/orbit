@@ -419,6 +419,7 @@ class TestConfigLayering:
         limits = RunConfig().gateway.limits
         assert limits.model_dump() == {
             "max_model_calls": "unlimited",
+            "max_upstream_attempts": "unlimited",
             "max_input_tokens": "unlimited",
             "max_output_tokens": "unlimited",
             "max_total_tokens": "unlimited",
@@ -429,6 +430,8 @@ class TestConfigLayering:
         [
             {"max_model_calls": "default"},
             {"max_model_calls": 0},
+            {"max_upstream_attempts": -1},
+            {"max_upstream_attempts": False},
             {"max_input_tokens": -1},
             {"max_output_tokens": False},
         ],
@@ -439,6 +442,7 @@ class TestConfigLayering:
         with pytest.raises(ValidationError):
             GatewayLimits.model_validate(payload)
         assert GatewayLimits(max_model_calls="unlimited").max_model_calls == "unlimited"
+        assert GatewayLimits(max_upstream_attempts=0).max_upstream_attempts == 0
 
     def test_logging_retention_defaults_are_explicit_and_strict(self) -> None:
         assert LoggingPolicy().model_dump() == {

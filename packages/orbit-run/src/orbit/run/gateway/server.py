@@ -28,7 +28,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, web
+from aiohttp import (
+    ClientError,
+    ClientHandlerType,
+    ClientRequest,
+    ClientResponse,
+    ClientSession,
+    ClientTimeout,
+    web,
+)
 
 from orbit.core.episode import EventSink
 from orbit.core.errors import ConfigError
@@ -360,30 +368,7 @@ class Gateway:
         try:
             reservation = await session.reserve()
         except LimitReached as limit:
-            if session.refusal is None:
-                session.refusal = limit
-            self._record(
-                session,
-                call_id=call_id,
-                request_digest=_request_digest(payload, path),
-                refused=limit.limit,
-            )
-            raw = json.dumps(
-                self._dialect(session).refusal_body(limit.limit, limit.value, limit.observed)
-            ).encode()
-            self._retain_payload(session, call_id, payload, raw)
-            cached = {
-                "status": (
-                    gemini.REFUSAL_STATUS if self._dialect_name(session) == "gemini" else 429
-                ),
-                "body": raw,
-                "streaming": False,
-                "call_id": call_id,
-                # A limit does not lift by waiting; SDKs that honor this stop retrying.
-                "headers": {"x-should-retry": "false"},
-            }
-            session.finish(key, cached)
-            return self._replayed(cached)
+            return self._refused_limit(session, limit, key, payload, call_id)
         payload = self._normalized_output_limit(payload, session)
         self._retain_payload(session, call_id, payload, None)
 
@@ -481,6 +466,9 @@ class Gateway:
                 )
             finally:
                 upstream.release()
+        except LimitReached as limit:
+            await session.commit(reservation, answered=False)
+            return self._refused_limit(session, limit, key, payload, call_id)
         except BaseException as error:
             if not committed:
                 # Not reached, or cut off in its stream: the provider's failure, which the
@@ -590,6 +578,37 @@ class Gateway:
         )
 
     # --- policy and accounting ---
+
+    def _refused_limit(
+        self,
+        session: GatewaySession,
+        limit: LimitReached,
+        key: str,
+        payload: dict[str, Any],
+        call_id: str,
+    ) -> web.Response:
+        if session.refusal is None:
+            session.refusal = limit
+        self._record(
+            session,
+            call_id=call_id,
+            request_digest=key,
+            refused=limit.limit,
+        )
+        raw = json.dumps(
+            self._dialect(session).refusal_body(limit.limit, limit.value, limit.observed)
+        ).encode()
+        self._retain_payload(session, call_id, payload, raw)
+        cached = {
+            "status": (gemini.REFUSAL_STATUS if self._dialect_name(session) == "gemini" else 429),
+            "body": raw,
+            "streaming": False,
+            "call_id": call_id,
+            # A limit does not lift by waiting; SDKs that honor this stop retrying.
+            "headers": {"x-should-retry": "false"},
+        }
+        session.finish(key, cached)
+        return self._replayed(cached)
 
     def _refused_web_tools(
         self, session: GatewaySession, payload: dict[str, Any], path: str | None = None
@@ -834,7 +853,15 @@ class Gateway:
                 headers.setdefault("anthropic-version", "2023-06-01")
             else:
                 headers["authorization"] = f"Bearer {key}"
-        return await self._client.post(endpoint, json=payload, headers=headers)
+
+        async def admit(req: ClientRequest, send: ClientHandlerType) -> ClientResponse:
+            # aiohttp invokes middleware before each send, including redirect hops.
+            await session.charge_upstream_attempt()
+            return await send(req)
+
+        return await self._client.post(
+            endpoint, json=payload, headers=headers, middlewares=(admit,)
+        )
 
     def _retry_wait(
         self,
@@ -929,6 +956,7 @@ class Gateway:
                 stop_reason=stop_reason,
                 disposition=disposition or ("refused" if refused is not None else "forwarded"),  # type: ignore[arg-type]
                 refusal_limit=refused,
+                session_upstream_attempts=session.usage.upstream_attempts,
                 request_bytes=request_bytes,
                 upstream_status=upstream_status,
                 upstream_error=upstream_error,

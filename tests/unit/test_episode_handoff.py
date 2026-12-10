@@ -107,11 +107,16 @@ class JobHarness(TurnsHarness):
     ``calls`` model calls at each run's start through ``sessions``, the Gateway's."""
 
     def __init__(
-        self, *works: float, calls: int = 0, sessions: SessionRegistry | None = None
+        self,
+        *works: float,
+        calls: int = 0,
+        sessions: SessionRegistry | None = None,
+        provider_answers: bool = True,
     ) -> None:
         super().__init__()
         self.works = works
         self.calls = calls
+        self.provider_answers = provider_answers
         self.sessions = sessions
         #: Each call it tried: whether the Gateway took it.
         self.taken: list[bool] = []
@@ -146,12 +151,17 @@ class JobHarness(TurnsHarness):
         for _ in range(self.calls):
             try:
                 reservation = await gateway.reserve()
+                answered = False
+                try:
+                    await gateway.charge_upstream_attempt()
+                    answered = self.provider_answers
+                finally:
+                    await gateway.commit(reservation, answered=answered)
             except LimitReached as limit:
                 # As the Gateway refuses it, which a CLI reports as its failure.
                 gateway.refusal = gateway.refusal or limit
                 self.taken.append(False)
                 return
-            await gateway.commit(reservation, answered=True)
             self.taken.append(True)
 
 
@@ -427,17 +437,18 @@ async def test_a_round_handed_off_is_the_submission_the_next_job_scores_where_it
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider_answers", [True, False], ids=["answers", "failed-attempts"])
 async def test_a_turns_gateway_limits_hold_across_jobs(
-    tmp_path: Path, verifiers: Verifiers
+    tmp_path: Path, verifiers: Verifiers, provider_answers: bool
 ) -> None:
     """Two of the episode's three calls are spent before the hand-off: the next job's Gateway
     takes one more and refuses the next, as one Gateway would have in one process."""
     store: dict[str, dict[str, bytes]] = {}
     task = _task(tmp_path)
-    limits = Limits(max_model_calls=3)
+    limits = Limits(max_model_calls=3) if provider_answers else Limits(max_upstream_attempts=3)
     sessions = [SessionRegistry(), SessionRegistry()]
-    first = JobHarness(1.0, calls=2, sessions=sessions[0])
-    second = JobHarness(1.0, calls=2, sessions=sessions[1])
+    first = JobHarness(1.0, calls=2, sessions=sessions[0], provider_answers=provider_answers)
+    second = JobHarness(1.0, calls=2, sessions=sessions[1], provider_answers=provider_answers)
     record = await _job(
         tmp_path,
         task,
@@ -447,7 +458,10 @@ async def test_a_turns_gateway_limits_hold_across_jobs(
         limits=limits,
     )
     assert isinstance(record, EpisodeContinuation)
-    assert record.gateway is not None and record.gateway.usage.model_calls == 2
+    record = EpisodeContinuation.model_validate_json(record.model_dump_json())
+    assert record.gateway is not None
+    assert record.gateway.usage.upstream_attempts == 2
+    assert record.gateway.usage.model_calls == (2 if provider_answers else 0)
     result = await _job(
         tmp_path,
         task,

@@ -118,6 +118,9 @@ class GatewayLimits(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     max_model_calls: Annotated[int, Field(gt=0, strict=True)] | Literal["unlimited"] = "unlimited"
+    max_upstream_attempts: Annotated[int, Field(ge=0, strict=True)] | Literal["unlimited"] = (
+        "unlimited"
+    )
     max_input_tokens: Annotated[int, Field(gt=0, strict=True)] | Literal["unlimited"] = "unlimited"
     max_output_tokens: Annotated[int, Field(gt=0, strict=True)] | Literal["unlimited"] = "unlimited"
     max_total_tokens: Annotated[int, Field(gt=0, strict=True)] | Literal["unlimited"] = "unlimited"

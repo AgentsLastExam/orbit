@@ -61,13 +61,14 @@ a timestamp, the episode ID and one of:
   usage, stop reason, latency and a `forwarded`, `failed` or `refused` disposition.
   `input_tokens` counts every input token, and `cache_read_tokens` and `cache_write_tokens`
   how many of them the prompt cache served or stored. A refused call's `refusal_limit` names
-  the ceiling or policy that refused it, or `session_suspended` for a call made while its
-  session was closed. A failed call's `upstream_error` says how the provider failed it
-  (`overloaded`, `rate_limited`, `server_error`, `unreachable` or `quota`);
+  the ceiling or policy that refused it. `session_upstream_attempts` is the session's
+  cumulative number of admitted HTTP sends when the record was written. `session_suspended`
+  denotes a call made while its session was closed. A failed call's `upstream_error` says
+  how the provider failed it (`overloaded`, `rate_limited`, `server_error`, `unreachable` or `quota`);
 - `replay`: the original call ID, request digest, reason and `charged=false`;
 - `trajectory_link`: call ID, trajectory ID and ATIF step ID.
 
-An agent's retries are never counted twice. Only a successful response, a stream that
+A replay consumes no additional budget. Only a successful response, a stream that
 reached its dialect's terminal event without an in-band error, or a Gateway refusal is
 replayed to a retry of the same request; after a provider error the retry is a new `call`.
 The Gateway itself retries an agent's call the provider failed, briefly and before anything

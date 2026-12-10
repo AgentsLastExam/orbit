@@ -9,7 +9,7 @@ dependencies = [
     "orbit-core",
     "orbit-verify",
     "typer>=0.15",
-    "aiohttp>=3.11",
+    "aiohttp>=3.12",
     "pyyaml>=6.0",
     "yarl>=1.17",
     "zstandard>=0.25",

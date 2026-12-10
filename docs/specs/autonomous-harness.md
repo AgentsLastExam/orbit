@@ -186,7 +186,8 @@ successful result semantics are pinned to AgentsLastExam commit
 
 ## Limits
 
-- Gateway limits own model calls and provider-reported input, output and total tokens.
+- Gateway limits own answered model calls, upstream attempts and provider-reported input, output and
+  total tokens.
 - Harness settings own native controls such as Claude Code's `max_turns`. Where the program
   has them, every Harness takes the context window it assumes for the model, the context
   size at which it compacts the conversation and the output-token ceiling it asks for as

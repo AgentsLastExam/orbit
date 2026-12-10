@@ -285,7 +285,10 @@ class TestCredentialIsolation:
             await gateway.stop()
             await upstream.stop()
 
-    async def test_subscription_refreshes_once_after_unauthorized(self) -> None:
+    @pytest.mark.parametrize(("cap", "expected_status"), [(None, 200), (1, 429), (2, 200)])
+    async def test_subscription_refreshes_once_after_unauthorized(
+        self, cap: int | None, expected_status: int
+    ) -> None:
         upstream = Upstream()
         await upstream.start()
         upstream.required_authorization = "Bearer fresh"
@@ -314,10 +317,13 @@ class TestCredentialIsolation:
         await gateway.start()
         session = gateway.open_session(GatewaySession(episode_id="oauth", model="claude-opus-4-8"))
         try:
+            session.limits = Limits(max_upstream_attempts=cap)
             status, _ = await call(gateway, session)
-            assert status == 200
+            assert status == expected_status
             assert credential.refreshes == 1
-            assert upstream.seen_authorizations == ["Bearer stale", "Bearer fresh"]
+            expected = ["Bearer stale"] if cap == 1 else ["Bearer stale", "Bearer fresh"]
+            assert upstream.seen_authorizations == expected
+            assert session.usage.upstream_attempts == len(expected)
         finally:
             await gateway.stop()
             await upstream.stop()
@@ -489,9 +495,10 @@ class TestLimits:
         assert session.usage.model_calls == 1
         assert upstream.calls == 2
 
-    async def test_concurrent_calls_cannot_oversubscribe(self, stack) -> None:
+    @pytest.mark.parametrize("limits", [Limits(max_model_calls=1), Limits(max_upstream_attempts=1)])
+    async def test_concurrent_calls_cannot_oversubscribe(self, stack, limits) -> None:
         gateway, upstream, session, _ = stack
-        session.limits = Limits(max_model_calls=1)
+        session.limits = limits
         upstream.delay = 0.05
 
         results = await asyncio.gather(
@@ -502,12 +509,39 @@ class TestLimits:
         assert sorted(status for status, _ in results) == [200, 429]
         assert upstream.calls == 1
 
+    async def test_zero_attempts_refuses_before_the_provider_is_contacted(self, stack) -> None:
+        gateway, upstream, session, trace = stack
+        session.limits = Limits(max_upstream_attempts=0)
+
+        status, body = await call(gateway, session)
+
+        assert status == 429
+        assert body["error"]["orbit"]["observed_value"] == 1
+        assert session.usage.upstream_attempts == upstream.calls == 0
+        [record] = read_jsonl(trace.path).records
+        assert record["refusal_limit"] == "max_upstream_attempts"
+        assert record["session_upstream_attempts"] == 0
+
+    @pytest.mark.parametrize(("cap", "expected_status"), [(1, 429), (2, 200)])
+    async def test_each_http_redirect_hop_spends_an_attempt(
+        self, stack, cap, expected_status
+    ) -> None:
+        gateway, upstream, session, _ = stack
+        session.limits = Limits(max_upstream_attempts=cap)
+        upstream.statuses = [307]
+        upstream.error_headers = {"location": "/v1/messages"}
+
+        status, _ = await call(gateway, session)
+
+        assert status == expected_status
+        assert session.usage.upstream_attempts == upstream.calls == cap
+
 
 class TestRetryIdempotency:
     async def test_identical_request_is_served_from_cache(self, stack) -> None:
         """An SDK retry must not sample twice, double-count, or fork the conversation."""
         gateway, upstream, session, trace = stack
-        session.limits = Limits(max_input_tokens=10)
+        session.limits = Limits(max_input_tokens=10, max_upstream_attempts=1)
 
         first = await call(gateway, session)
         second = await call(gateway, session)
@@ -519,6 +553,20 @@ class TestRetryIdempotency:
         records = read_jsonl(trace.path).records
         assert [record["kind"] for record in records] == ["call", "replay"]
         assert records[1]["charged"] is False
+        assert session.usage.upstream_attempts == records[0]["session_upstream_attempts"] == 1
+
+    async def test_identical_concurrent_requests_share_one_attempt(self, stack) -> None:
+        gateway, upstream, session, trace = stack
+        session.limits = Limits(max_upstream_attempts=1)
+        upstream.delay = 0.05
+
+        replies = await asyncio.gather(call(gateway, session), call(gateway, session))
+
+        assert replies[0] == replies[1] and replies[0][0] == 200
+        assert session.usage.upstream_attempts == upstream.calls == 1
+        _, replay = read_jsonl(trace.path).records
+        assert replay["reason"] == "inflight-coalesced"
+        assert replay["charged"] is False
 
     async def test_a_different_request_still_goes_upstream(self, stack) -> None:
         gateway, upstream, session, _ = stack
@@ -598,6 +646,7 @@ class TestRecording:
         # Input counts every token the provider processed, cache reads and writes included.
         assert session.usage == Usage(
             model_calls=2,
+            upstream_attempts=2,
             input_tokens=74,
             cache_read_tokens=60,
             cache_write_tokens=10,
@@ -794,6 +843,25 @@ class TestProviderFailures:
         assert len({record["call_id"] for record in read_jsonl(trace.path).records}) == 3
         assert session.failure is None
         assert session.usage.model_calls == 1
+
+    async def test_internal_retry_and_client_retry_obey_one_attempt_budget(self, stack) -> None:
+        gateway, upstream, session, trace = stack
+        session.limits = Limits(max_upstream_attempts=1)
+        upstream.statuses = [503]
+
+        first = await call(gateway, session)
+        repeated = await call(gateway, session)
+        distinct = await call(gateway, session, messages=[{"role": "user", "content": "retry"}])
+
+        assert first == repeated == distinct
+        assert first[0] == 429 and first[1]["error"]["orbit"]["limit"] == "max_upstream_attempts"
+        assert session.usage.upstream_attempts == upstream.calls == 1
+        assert session.usage.model_calls == 0
+        assert outcomes(trace) == [
+            ("failed", 503, "server_error"),
+            ("refused", None, None),
+            ("refused", None, None),
+        ]
 
     async def test_a_stream_is_tried_again_before_it_begins(self, stack) -> None:
         gateway, upstream, session, _ = stack

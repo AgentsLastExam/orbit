@@ -189,12 +189,12 @@ class Budget:
 
 
 class ModelUsage(BaseModel):
-    """A Gateway session's model calls the provider answered, and the tokens of all its
-    calls."""
+    """A Gateway session's attempted upstream sends, answered calls and token usage."""
 
     model_config = _STRICT
 
     model_calls: int = Field(default=0, ge=0)
+    upstream_attempts: int = Field(default=0, ge=0)
     input_tokens: int = Field(default=0, ge=0)
     cache_read_tokens: int = Field(default=0, ge=0)
     cache_write_tokens: int = Field(default=0, ge=0)

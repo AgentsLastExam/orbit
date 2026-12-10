@@ -107,6 +107,8 @@ class TransportCall(_Event):
     latency_ms: int = Field(default=0, ge=0)
     disposition: Literal["forwarded", "refused", "failed"]
     refusal_limit: str | None = None
+    session_upstream_attempts: int | None = Field(default=None, ge=0)
+    """Cumulative sends admitted for this session as of this record."""
     request_bytes: int | None = Field(default=None, ge=0)
     """The size of a body refused as ``request_bytes``, larger than its dialect accepts."""
     upstream_status: int | None = None
