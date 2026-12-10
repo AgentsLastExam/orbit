@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
 
 from orbit.core.trace import read_jsonl
@@ -121,3 +121,73 @@ async def test_egress_applies_the_episode_limit_before_an_auxiliary_call_reaches
     assert [c["provider_response_id"] for c in calls[:2]] == ["response-1", "response-2"]
     assert [(c["input_tokens"], c["output_tokens"]) for c in calls[:2]] == [(7, 4), (7, 4)]
     assert calls[2]["refusal_limit"] == expected_limit
+
+
+async def test_lost_native_receipt_blocks_an_ordinary_retry_waiting_for_credentials() -> None:
+    calls = 0
+    preparing_retry = asyncio.Event()
+    allow_headers = asyncio.Event()
+    route = f"/v1beta/models/{MODEL}:generateContent"
+
+    async def generate(request: web.Request) -> web.Response:
+        nonlocal calls
+        calls += 1
+        return web.json_response({}, status=503 if calls == 1 else 200)
+
+    app = web.Application()
+    app.router.add_post(route, generate)
+    async with TestServer(app) as origin:
+
+        class Credential:
+            upstream = str(origin.make_url("")).rstrip("/")
+            upstream_path = route
+            dialect = "gemini"
+            supports_output_limit = True
+
+            async def headers(self) -> dict[str, str]:
+                if calls:
+                    preparing_retry.set()
+                    await allow_headers.wait()
+                return {"x-goog-api-key": "fixture"}
+
+        gateway = Gateway(host="127.0.0.1", subscription=Credential())  # type: ignore[arg-type]
+        session = gateway.open_session(GatewaySession(episode_id="agent", model=MODEL))
+        url = await gateway.start()
+        try:
+            with TemporaryDirectory() as directory:
+                async with gateway.antigravity_egress(session, Path(directory)) as path:
+                    async with ClientSession() as client:
+                        ongoing = asyncio.create_task(
+                            client.post(
+                                url + route, json={}, headers={"x-goog-api-key": session.token}
+                            )
+                        )
+                        try:
+                            async with asyncio.timeout(5):
+                                await preparing_retry.wait()
+                                reader, writer = await asyncio.open_unix_connection(path)
+                                try:
+                                    admission = {
+                                        "model": MODEL,
+                                        "request_digest": GatewaySession.digest(b"native"),
+                                    }
+                                    writer.write(json.dumps(admission).encode() + b"\n")
+                                    await writer.drain()
+                                    assert (
+                                        json.loads(await reader.readline())["status"] == "allowed"
+                                    )
+                                    writer.write_eof()
+                                    await reader.read()
+                                    assert session.native_indeterminate
+                                finally:
+                                    writer.close()
+                                    await writer.wait_closed()
+                        finally:
+                            allow_headers.set()
+                        async with await ongoing as denied:
+                            assert denied.status == 403
+                            assert (await denied.json())["error"]["status"] == "PERMISSION_DENIED"
+        finally:
+            await gateway.stop()
+    assert calls == 1
+    assert session.usage.model_calls == 0

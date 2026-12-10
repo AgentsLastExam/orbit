@@ -12,7 +12,7 @@ import pytest
 from orbit.run.gateway.server import Gateway
 from orbit.run.gateway.session import GatewaySession, Limits
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="Host Unix socket")
+pytestmark = [pytest.mark.unit, pytest.mark.skipif(os.name != "posix", reason="Host Unix socket")]
 
 MODEL = "gemini-4-neon"
 

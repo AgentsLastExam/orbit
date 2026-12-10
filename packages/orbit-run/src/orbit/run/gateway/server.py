@@ -368,7 +368,7 @@ class Gateway:
         """
         # A native settlement can be lost while this HTTP request is reading its body.
         if session.native_indeterminate:
-            return _google_error(403, "PERMISSION_DENIED", "session revoked", "ORBIT_REVOKED")
+            raise _native_revoked()
         key = _request_digest(payload, path)
         request_digest = f"sha256:{key}"
 
@@ -397,6 +397,17 @@ class Gateway:
             response = await self._forward(
                 request, session, payload, key, call_id, started, streaming=streaming, path=path
             )
+        except web.HTTPForbidden as denied:
+            # The native session was revoked while an ordinary call waited to send.
+            # Release any coalesced clients with the same local denial.
+            cached = {
+                "status": denied.status,
+                "body": denied.body,
+                "streaming": False,
+                "call_id": call_id,
+            }
+            session.finish(key, cached, replayable=False)
+            return self._replayed(cached)
         except Exception as exc:
             session.finish(key, None, error=exc)
             raise
@@ -894,6 +905,9 @@ class Gateway:
                 headers.setdefault("anthropic-version", "2023-06-01")
             else:
                 headers["authorization"] = f"Bearer {key}"
+        # A native receipt can disappear during outage backoff or credential preparation.
+        if session.native_indeterminate:
+            raise _native_revoked()
         return await self._client.post(endpoint, json=payload, headers=headers)
 
     def _retry_wait(
@@ -914,6 +928,7 @@ class Gateway:
         named = _retry_after(headers)
         if (
             failure.kind == "quota"
+            or session.native_indeterminate
             or left <= 0
             or (named is not None and named > left)
             or session.purpose == "judge"
@@ -1267,6 +1282,11 @@ def _stream_response_id(chunks: list[bytes]) -> str | None:
         if isinstance(event, dict) and (found := _response_id(event)) is not None:
             return found
     return None
+
+
+def _native_revoked() -> web.HTTPForbidden:
+    body = gemini.error_body(403, "PERMISSION_DENIED", "session revoked", "ORBIT_REVOKED")
+    return web.HTTPForbidden(text=json.dumps(body), content_type="application/json")
 
 
 def _google_error(code: int, status: str, message: str, reason: str) -> web.Response:
