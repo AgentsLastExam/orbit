@@ -33,7 +33,13 @@ from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, w
 from orbit.core.episode import EventSink
 from orbit.core.errors import ConfigError
 from orbit.core.trace import TransportCall, TransportReplay, UpstreamError
-from orbit.run.gateway import anthropic, gemini, openai_chat_completions, openai_responses
+from orbit.run.gateway import (
+    anthropic,
+    antigravity,
+    gemini,
+    openai_chat_completions,
+    openai_responses,
+)
 from orbit.run.gateway.session import (
     CallUsage,
     GatewayReservation,
@@ -143,6 +149,7 @@ class Gateway:
         self.outage_retry_sec = outage_retry_sec
         self.sessions = SessionRegistry()
         self._traces: dict[str, EventSink] = {}
+        self._antigravity_projects: dict[str, str] = {}
         self._app = self._build_app()
         self._runner: web.AppRunner | None = None
         self._client: ClientSession | None = None
@@ -186,6 +193,7 @@ class Gateway:
     def close_session(self, session: GatewaySession) -> None:
         self.sessions.close(session)
         self._traces.pop(session.token, None)
+        self._antigravity_projects.pop(session.token, None)
 
     # --- routes ---
 
@@ -193,6 +201,7 @@ class Gateway:
         # Request bodies are read by _read_body, under the ceiling of each session's dialect.
         app = web.Application()
         app.router.add_get("/healthz", self._healthz)
+        app.router.add_route("*", "/v1internal:{method}", self._antigravity)
         # First, so every `v1beta` path is Gemini's, its model listing included.
         app.router.add_route("*", _GEMINI_ROUTE, self._gemini)
         # `/models`, `/v1/models`, and a CLI's own catalog path such as `/muse-code/models`.
@@ -260,6 +269,13 @@ class Gateway:
                 f"this episode's Gateway dialect is {self._dialect_name(session)}, not gemini",
                 "ORBIT_WRONG_DIALECT",
             )
+        if self._native_antigravity(session):
+            return _google_error(
+                404,
+                "NOT_FOUND",
+                "this subscription uses native Antigravity RPCs",
+                "ORBIT_WRONG_ROUTE",
+            )
         body = await _read_body(request, gemini.MAX_REQUEST_BYTES)
         if isinstance(body, _Oversized):
             return self._refused_size(session, body)
@@ -292,6 +308,178 @@ class Gateway:
             return refused
         return await self._call(
             request, session, payload, started=started, streaming=streaming, path=path
+        )
+
+    async def _antigravity(self, request: web.Request) -> web.StreamResponse:
+        """Authorize native CLI calls without giving its Work any provider credentials."""
+        started = asyncio.get_running_loop().time()
+        token = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        session = self.sessions.resolve(token)
+        if session is None:
+            if self._refuse_suspended(token, request):
+                return _google_error(
+                    403,
+                    "PERMISSION_DENIED",
+                    "this Orbit session is suspended",
+                    "ORBIT_SESSION_SUSPENDED",
+                )
+            return _google_error(
+                401, "UNAUTHENTICATED", "unknown Orbit episode token", "ORBIT_UNKNOWN_SESSION"
+            )
+        if not self._native_antigravity(session):
+            return _google_error(
+                404,
+                "NOT_FOUND",
+                "this episode has no native Antigravity subscription",
+                "ORBIT_WRONG_DIALECT",
+            )
+        method = request.match_info["method"]
+        if (
+            request.method != "POST"
+            or method not in antigravity.BOOTSTRAP_METHODS | gemini.METHODS.keys()
+        ):
+            self._record(
+                session,
+                call_id=f"call_{uuid.uuid4().hex}",
+                request_digest=_request_digest({}, f"{request.method} {request.path}"),
+                refused="unsupported_method",
+            )
+            return _google_error(
+                404, "NOT_FOUND", "unsupported Antigravity RPC", "ORBIT_UNSUPPORTED_METHOD"
+            )
+        body = await _read_body(request, gemini.MAX_REQUEST_BYTES)
+        if isinstance(body, _Oversized):
+            return self._refused_size(session, body)
+        payload = _json_object(body)
+        if not payload:
+            return _google_error(
+                400,
+                "INVALID_ARGUMENT",
+                "request body must be a nonempty JSON object",
+                "ORBIT_INVALID_BODY",
+            )
+        if method in antigravity.BOOTSTRAP_METHODS:
+            return await self._antigravity_bootstrap(request, session, payload, method)
+        inner = payload.get("request")
+        if not isinstance(inner, dict):
+            return _google_error(
+                400,
+                "INVALID_ARGUMENT",
+                "native request field must be an object",
+                "ORBIT_INVALID_BODY",
+            )
+        project = self._antigravity_projects.get(session.token)
+        if project is None:
+            return _google_error(
+                400,
+                "FAILED_PRECONDITION",
+                "initialize this session with loadCodeAssist first",
+                "ORBIT_ACCOUNT_NOT_INITIALIZED",
+            )
+        subscription = self._subscription(session)
+        assert subscription is not None
+        # The original CLI's helper calls use the same imposed model and budget as its
+        # main conversation. Neither a client-selected project nor another model survives.
+        payload = {
+            **{
+                key: value
+                for key, value in payload.items()
+                if key in {"requestId", "requestType", "userAgent"}
+            },
+            "model": subscription.upstream_model(session.model),
+            "project": project,
+            "request": {key: value for key, value in inner.items() if key != "model"},
+        }
+        streaming = gemini.METHODS[method]
+        if streaming and request.query.get("alt", "sse") != "sse":
+            return _google_error(
+                400,
+                "INVALID_ARGUMENT",
+                "the Gateway streams only server-sent events",
+                "ORBIT_UNSUPPORTED_METHOD",
+            )
+        path = f"/v1internal:{method}" + ("?alt=sse" if streaming else "")
+        if (refused := self._refused_web_tools(session, payload, path)) is not None:
+            return refused
+        return await self._call(
+            request, session, payload, started=started, streaming=streaming, path=path
+        )
+
+    async def _antigravity_bootstrap(
+        self, request: web.Request, session: GatewaySession, payload: dict[str, Any], method: str
+    ) -> web.Response:
+        """Relay only read-only native initialization; it performs no model inference."""
+        if method == "loadCodeAssist":
+            metadata = payload.get("metadata")
+            payload = {"metadata": metadata if isinstance(metadata, dict) else {}}
+        else:
+            project = self._antigravity_projects.get(session.token)
+            if project is None:
+                return _google_error(
+                    400,
+                    "FAILED_PRECONDITION",
+                    "initialize this session with loadCodeAssist first",
+                    "ORBIT_ACCOUNT_NOT_INITIALIZED",
+                )
+            payload = {"project": project}
+        # Account metadata has no inference cost and must not clear a model outage or
+        # manufacture a model-call trace. It shares only the credential refresh path.
+        path = f"/v1internal:{method}"
+        upstream = await self._send(request, payload, session, path)
+        if upstream.status == 401:
+            subscription = self._subscription(session)
+            assert subscription is not None
+            rejected = upstream.request_info.headers.get("authorization", "")
+            try:
+                refreshed = await subscription.refresh(
+                    rejected_token=rejected.removeprefix("Bearer ")
+                )
+            except BaseException:
+                upstream.release()
+                raise
+            if refreshed:
+                upstream.release()
+                upstream = await self._send(request, payload, session, path)
+        try:
+            parts: list[bytes] = []
+            size = 0
+            async for chunk in upstream.content.iter_chunked(65536):
+                size += len(chunk)
+                if size > antigravity.MAX_BOOTSTRAP_BYTES:
+                    return _google_error(
+                        502,
+                        "INTERNAL",
+                        "native account response exceeds its size limit",
+                        "ORBIT_ACCOUNT_RESPONSE_INVALID",
+                    )
+                parts.append(chunk)
+            raw = _hide_secrets(b"".join(parts), _sent_subscription_secrets(upstream))
+            if not 200 <= upstream.status < 300:
+                return web.Response(
+                    body=raw, status=upstream.status, content_type="application/json"
+                )
+            parsed = _json_object(raw)
+            if method == "loadCodeAssist":
+                project = antigravity.project(parsed)
+                if project:
+                    self._antigravity_projects[session.token] = project
+            elif method == "fetchAvailableModels" and isinstance(parsed.get("models"), dict):
+                subscription = self._subscription(session)
+                assert subscription is not None
+                model = subscription.upstream_model(session.model)
+                parsed["models"] = {
+                    key: value for key, value in parsed["models"].items() if key == model
+                }
+            return web.json_response(parsed)
+        finally:
+            upstream.release()
+
+    def _native_antigravity(self, session: GatewaySession) -> bool:
+        subscription = self._subscription(session)
+        return (
+            subscription is not None
+            and self._dialect_name(session) == "gemini"
+            and subscription.authentication.harness == "antigravity-cli"
         )
 
     async def _call(
@@ -835,6 +1023,17 @@ class Gateway:
                 headers.setdefault("anthropic-version", "2023-06-01")
             else:
                 headers["authorization"] = f"Bearer {key}"
+        if self._native_antigravity(session):
+            # Preserve the official client's own identification; a Work cannot supply
+            # cookies, routing overrides, or a second credential to the native service.
+            headers = {
+                name: value
+                for name, value in headers.items()
+                if name.lower() in {"user-agent", "content-type", "accept", "authorization"}
+            }
+            return await self._client.post(
+                endpoint, json=payload, headers=headers, allow_redirects=False
+            )
         return await self._client.post(endpoint, json=payload, headers=headers)
 
     def _retry_wait(
@@ -874,6 +1073,8 @@ class Gateway:
         return session.upstream.dialect if session.upstream is not None else self.dialect
 
     def _dialect(self, session: GatewaySession):  # type: ignore[no-untyped-def]
+        if self._native_antigravity(session):
+            return antigravity
         return _DIALECTS[self._dialect_name(session)]
 
     def _normalized_output_limit(

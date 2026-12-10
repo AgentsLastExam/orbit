@@ -3,8 +3,8 @@
 The Gateway is the only model-traffic entry point a Task Sandbox reaches. Each episode
 gets a short-lived bearer token and a URL; the Host Gateway selects the upstream,
 authenticates to it, enforces limits, records usage and writes the Transport Trace. API-key
-and subscription modes share the Sandbox-side protocol; only the upstream authentication
-differs, which `orbit.run.subscription` loads and refreshes
+and subscription modes share accounting and limits. The adapter's native protocol carries
+only an episode token; `orbit.run.subscription` loads and refreshes the Host credential
 ([Subscription authentication](../../../../../../docs/guides/subscription-auth.md)). The
 rules the Gateway follows are in [Security](../../../../../../docs/specs/security.md) and
 [Trace](../../../../../../docs/specs/trace.md#transport-trace); this file records how each
@@ -131,3 +131,19 @@ inline, such as a base64 image. A model that searches by itself, such as
   and files would store state with Google, `embedContent` would run another model, and the
   `models` listing would name models the run cannot use.
 - The body's `model` field is dropped, since the path names the model.
+
+### Native Antigravity subscriptions
+
+The original CLI's ACP mode uses `POST /v1internal:{method}` with an episode Bearer token.
+The Gateway forwards only the three inference methods above and six read-only startup
+RPCs: `loadCodeAssist`, `fetchAvailableModels`, `fetchAdminControls`, `fetchUserInfo`,
+`retrieveUserQuotaSummary`, and `listExperiments`. Startup performs no inference and does
+not consume the model budget. It binds the session's project to the provider's reply;
+the catalog exposes only the configured native model. Account changes, uploads, other
+RPCs and the public Gemini route are refused for this subscription.
+
+Every inference request, helper calls included, uses the configured model and bound
+project. Network-tool policy inspects the inner request. Native response envelopes reach
+the CLI unchanged; their inner Gemini usage and terminal events drive the existing
+limits, replay and Transport Trace. The fixed Host upstream receives the original CLI's
+client headers with Host OAuth replacing the episode token, and redirects are not followed.

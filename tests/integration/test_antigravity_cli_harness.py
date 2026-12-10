@@ -33,6 +33,7 @@ from orbit.run.harnesses.antigravity_cli import AntigravityCliHarness
 from orbit.run.harnesses.base import CONTINUE_PROMPT
 from orbit.run.protocol.log_mirror import LogMirror
 from orbit.run.recording import EpisodeRecording
+from orbit.run.subscription import ResolvedAuthentication
 from tests.support import check_steps_against_gateway, cli_os, cli_sandbox
 
 pytestmark = [
@@ -98,6 +99,9 @@ class FixtureCredential:
 
     upstream: str
     profile: Path
+    authentication = ResolvedAuthentication(
+        harness="test-gemini-subscription", requested="subscription", mode="subscription"
+    )
     dialect = "gemini"
     upstream_path = ""
     supports_output_limit = True
@@ -273,7 +277,9 @@ async def test_agy_runs_through_the_gateway_with_resources_and_resumes(
                 episode_id="agy",
                 gateway_url=sandbox.gateway_url or gateway.base_url,
                 token=gateway_session.token,
-                authentication="subscription" if bearer_auth else "api-key",
+                # This fixture speaks the public Gemini protocol. Native Google OAuth
+                # uses ACP and is qualified by the live subscription acceptance.
+                authentication="api-key",
                 model=MODEL,
                 sandbox_id=sandbox.sandbox_id,
                 resources_digest=resources.digest,

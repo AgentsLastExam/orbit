@@ -245,6 +245,7 @@ class TestAuthentication:
     async def test_host_subscription_routes_each_method_and_refuses_at_the_limit(self, stack):
         gateway, upstream, session, trace = stack
         credential = Mock(spec=SubscriptionCredential)
+        credential.authentication = Mock(harness="test-gemini-subscription")
         credential.upstream = upstream.url
         credential.upstream_path = ""
         credential.dialect = "gemini"
