@@ -48,6 +48,7 @@ from orbit.core.result import SandboxOutcome
 from orbit.core.sandbox import PreparedTaskImage, ResolvedImage, ResourceAllocation
 from orbit.core.taskspec import ImageSpec, NetworkMode, TaskSpec, VerifySpec
 from orbit.run import __version__
+from orbit.run.subscription import antigravity_model
 from orbit_verify import JudgeInvocation
 
 __all__ = [
@@ -205,7 +206,13 @@ def agent_provenance(
         version=harness.version(),  # type: ignore[attr-defined]
         integrity=harness.integrity(),  # type: ignore[attr-defined]
         model=model,
-        native_model=harness.native_model(model),  # type: ignore[attr-defined]
+        native_model=(
+            antigravity_model(model, harness_settings.get("effort", "high"))
+            if getattr(harness, "name", None) == "antigravity-cli"
+            and authentication is not None
+            and authentication.effective == "subscription"
+            else harness.native_model(model)  # type: ignore[attr-defined]
+        ),
         preset=preset,
         settings=harness_settings,
         native_limits=native_limits,

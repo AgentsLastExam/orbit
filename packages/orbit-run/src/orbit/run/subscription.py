@@ -8,7 +8,9 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import stat
+import tempfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,15 +33,21 @@ from orbit.run.secrets import find_env_file
 __all__ = [
     "ResolvedAuthentication",
     "SubscriptionCredential",
+    "antigravity_model",
     "auth_root",
     "classify_subscription_error",
     "resolve_authentication",
     "subscription_endpoint",
 ]
 
-Provider = Literal["anthropic", "openai", "xai"]
+Provider = Literal["anthropic", "openai", "xai", "gemini"]
 
 _PROVIDERS: dict[str, tuple[Provider, str | None, str]] = {
+    "antigravity-cli": (
+        "gemini",
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+        "run agy login with HOME=$PWD/.orbit/auth/antigravity-cli",
+    ),
     "claude-code": (
         "anthropic",
         None,
@@ -58,11 +66,13 @@ _PROVIDERS: dict[str, tuple[Provider, str | None, str]] = {
     ),
 }
 _UPSTREAMS = {
+    "antigravity-cli": "https://daily-cloudcode-pa.googleapis.com",
     "claude-code": "https://api.anthropic.com",
     "codex-cli": "https://chatgpt.com/backend-api/codex",
     "grok-build": "https://cli-chat-proxy.grok.com",
 }
 _PATHS = {
+    "gemini": "/v1internal:streamGenerateContent",
     "anthropic": "/v1/messages",
     "openai-chat-completions": "/v1/chat/completions",
     "openai-responses": "/v1/responses",
@@ -161,6 +171,30 @@ def subscription_endpoint(harness: str) -> str:
     return _UPSTREAMS[harness]
 
 
+def antigravity_model(model: str, effort: str = "high") -> str:
+    """Resolve a native catalog entry without changing its model family.
+
+    Native personal catalogs include effort in their IDs. An explicit catalog ID
+    wins over the Harness's default high effort; another explicit effort must agree.
+    """
+    efforts = {"none", "low", "medium", "high", "xhigh", "max"}
+    if effort != "default" and effort not in efforts:
+        raise SubscriptionCompatibilityError(f"unsupported Antigravity effort {effort!r}")
+    suffix = model.rsplit("-", 1)[-1]
+    if suffix in efforts:
+        if effort not in {"default", "high", suffix}:
+            raise SubscriptionCompatibilityError(
+                "Antigravity model's effort suffix conflicts with the requested effort"
+            )
+        return model
+    if effort == "default":
+        raise SubscriptionCompatibilityError(
+            "Antigravity subscriptions require an explicit effort or a full native catalog "
+            "model ID; a bare model with effort='default' has no fixed native entry"
+        )
+    return f"{model}-{effort}"
+
+
 class SubscriptionCredential:
     """Supply current subscription headers; lock only the rare token refresh."""
 
@@ -170,6 +204,7 @@ class SubscriptionCredential:
         *,
         cli_version: str,
         dialect: str,
+        effort: str = "high",
     ) -> None:
         if authentication.mode != "subscription":
             raise ValueError("SubscriptionCredential requires subscription authentication")
@@ -177,11 +212,16 @@ class SubscriptionCredential:
             raise SubscriptionCompatibilityError("claude-code requires the anthropic dialect")
         if authentication.harness == "codex-cli" and dialect != "openai-responses":
             raise SubscriptionCompatibilityError("codex-cli requires the openai-responses dialect")
+        if authentication.harness == "antigravity-cli" and dialect != "gemini":
+            raise SubscriptionCompatibilityError("antigravity-cli requires the gemini dialect")
+        if dialect == "gemini" and authentication.harness != "antigravity-cli":
+            raise SubscriptionCompatibilityError("gemini subscriptions require antigravity-cli")
         if dialect not in _PATHS:
             raise SubscriptionCompatibilityError(f"unsupported subscription dialect {dialect!r}")
         self.authentication = authentication
         self.cli_version = cli_version
         self.dialect = dialect
+        self.effort = effort
         self.upstream = subscription_endpoint(authentication.harness)
         self.upstream_path = (
             "/responses" if authentication.harness == "codex-cli" else _PATHS[dialect]
@@ -193,6 +233,12 @@ class SubscriptionCredential:
         # One refresh at a time per process: each waiter would otherwise park a worker
         # thread in flock, starving the holder's own write and unlock of threads.
         self._refresh_lock = asyncio.Lock()
+
+    def upstream_model(self, model: str) -> str:
+        """Name the imposed model in this provider's subscription catalog."""
+        if self.authentication.harness == "antigravity-cli":
+            return antigravity_model(model, self.effort)
+        return model
 
     async def preflight(self) -> None:
         """Validate and, if necessary, refresh before provisioning a sandbox."""
@@ -261,7 +307,12 @@ class SubscriptionCredential:
         self._apply(self._read_profile(profile))
 
     def _apply(self, payload: dict[str, Any]) -> None:
-        if self.authentication.harness == "codex-cli":
+        if self.authentication.harness == "antigravity-cli":
+            token, expiry = _antigravity_token(payload)
+            self._token = token["access_token"]
+            self._headers = {}
+            self._expires_at = expiry
+        elif self.authentication.harness == "codex-cli":
             if payload.get("auth_mode") != "chatgpt" or not isinstance(
                 tokens := payload.get("tokens"), dict
             ):
@@ -283,9 +334,86 @@ class SubscriptionCredential:
         )
 
     async def _refresh_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.authentication.harness == "antigravity-cli":
+            return await self._refresh_antigravity(payload)
         if self.authentication.harness == "codex-cli":
             return await self._refresh_codex(payload)
         return await self._refresh_grok(payload)
+
+    async def _refresh_antigravity(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Let the official CLI renew its own personal login, without running an agent.
+
+        Only the isolated profile enters this temporary Host home. The quota command
+        takes no Task input, executes no tools and generates no model response. Discard
+        all CLI output; its account details never enter the episode or an error.
+        """
+        binary = shutil.which("agy")
+        if binary is None:
+            raise SubscriptionAuthenticationError(
+                "install agy on the Host to refresh the Antigravity subscription login"
+            )
+        _required_string(payload["token"], "refresh_token", "Antigravity")
+        with tempfile.TemporaryDirectory(prefix="orbit-agy-auth-") as directory:
+            home = Path(directory)
+            profile = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+            profile.parent.mkdir(parents=True, mode=0o700)
+            refresh_payload = {**payload, "token": {**payload["token"]}}
+            # Force the native refresh path even when an unexpired token received 401.
+            refresh_payload["token"]["expiry"] = "1970-01-01T00:00:00Z"
+            self._atomic_write(profile, refresh_payload)
+            environment = {
+                key: value
+                for key, value in os.environ.items()
+                if key.lower()
+                in {
+                    "path",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                    "no_proxy",
+                    "ssl_cert_file",
+                    "ssl_cert_dir",
+                    "lang",
+                    "lc_all",
+                    "tmpdir",
+                }
+            }
+            environment.update(
+                {
+                    "HOME": str(home),
+                    "XDG_CONFIG_HOME": str(home / ".config"),
+                    "XDG_CACHE_HOME": str(home / ".cache"),
+                    "XDG_DATA_HOME": str(home / ".local" / "share"),
+                    "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+                }
+            )
+            process = await asyncio.create_subprocess_exec(
+                binary,
+                "usage",
+                "--json",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                cwd=home,
+                env=environment,
+            )
+            try:
+                status = await asyncio.wait_for(process.wait(), timeout=30)
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+            if status != 0:
+                raise SubscriptionAuthenticationError(
+                    "Antigravity native login refresh failed; repeat the isolated agy login"
+                )
+            refreshed = self._read_profile(profile)
+            _, expiry = _antigravity_token(refreshed)
+            if expiry <= datetime.now(UTC) + _REFRESH_WINDOW:
+                raise SubscriptionAuthenticationError(
+                    "Antigravity native refresh did not renew the login"
+                )
+            return refreshed
 
     async def _refresh_codex(self, payload: dict[str, Any]) -> dict[str, Any]:
         tokens = payload["tokens"]
@@ -408,6 +536,20 @@ def _required_string(payload: dict[str, Any], key: str, owner: str) -> str:
     if not isinstance(value, str) or not value:
         raise SubscriptionProfileError(f"{owner} subscription profile has no {key}")
     return value
+
+
+def _antigravity_token(payload: dict[str, Any]) -> tuple[dict[str, Any], datetime]:
+    token = payload.get("token")
+    if payload.get("auth_method") != "consumer" or not isinstance(token, dict):
+        raise SubscriptionProfileError("isolated Antigravity profile is not a personal login")
+    _required_string(token, "access_token", "Antigravity")
+    token_type = token.get("token_type", "Bearer")
+    if not isinstance(token_type, str) or token_type.lower() != "bearer":
+        raise SubscriptionProfileError("Antigravity subscription requires a Bearer token")
+    expiry = _timestamp(token.get("expiry"))
+    if expiry is None or expiry.tzinfo is None:
+        raise SubscriptionProfileError("Antigravity subscription profile has no valid expiry")
+    return token, expiry
 
 
 def _grok_entry(payload: dict[str, Any]) -> dict[str, Any]:

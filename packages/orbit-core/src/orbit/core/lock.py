@@ -196,7 +196,7 @@ class AuthenticationProvenance(BaseModel):
     requested: Literal["auto", "api-key", "subscription"] = "api-key"
     effective: Literal["api-key", "subscription"] = "api-key"
     selection_source: Literal["cli", "run", "preset", "default"] = "default"
-    provider: Literal["anthropic", "openai", "xai"] | None = None
+    provider: Literal["anthropic", "openai", "xai", "gemini"] | None = None
     profile_slot_id: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
     transport: Literal["gateway", "native-proxy", "subscription-relay"] = "gateway"
     credential_exposed_to_agent: bool = False

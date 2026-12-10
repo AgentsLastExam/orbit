@@ -82,7 +82,8 @@ A policy refusal is a `refused` call naming the policy and, unlike a limit, does
 the episode. Each dialect's routes, authentication and policies are in the
 [Gateway README](../../packages/orbit-run/src/orbit/run/gateway/README.md). In
 subscription mode the CLI in the Sandbox still receives only the episode token and the
-Gateway URL; only the Gateway's upstream authentication changes.
+Gateway URL. Its native transport shares the same session authorization, model enforcement
+and budgets as API-key transport.
 
 **The egress proxy** serves `CONNECT` for what the phase's list admits: under an
 allowlist the declared hosts, under a blocklist every public host but the declared ones.

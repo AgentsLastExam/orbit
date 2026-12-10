@@ -323,8 +323,12 @@ async def _solver_subscription(
     if authentication.mode != "subscription":
         return None
     credential = SubscriptionCredential(
-        authentication, cli_version=harness.version(), dialect=settings.gateway.dialect
+        authentication,
+        cli_version=harness.version(),
+        dialect=settings.gateway.dialect,
+        effort=settings.agent.settings.get("effort", "high"),
     )
+    credential.upstream_model(settings.agent.model)
     await credential.preflight()
     return credential
 
