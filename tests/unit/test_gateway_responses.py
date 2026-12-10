@@ -15,7 +15,7 @@ from orbit.run.gateway.openai_responses import (
     stream_error,
     usage_from_stream,
 )
-from orbit.run.gateway.server import Gateway
+from orbit.run.gateway.server import Gateway, _redacted_events
 from orbit.run.gateway.session import CallUsage, GatewaySession, Limits
 from orbit.run.recording import EpisodeRecording
 
@@ -119,6 +119,27 @@ def test_responses_stream_usage_may_cross_network_chunk_boundaries() -> None:
     assert usage_from_stream([event[:37], event[37:91], event[91:]]) == (
         CallUsage(input_tokens=6, output_tokens=4),
         "completed",
+    )
+
+
+@pytest.mark.parametrize("tail", [b"\n\n", b""])
+async def test_subscription_error_events_hide_echoed_headers_across_reads(tail: bytes) -> None:
+    secrets = (b"fake-access-token", b"fake-account-id")
+    before = b'data: {"type":"response.created"}\n\n'
+    data = b'data: {"type":"error","message":"fake-access-token for fake-account-id"}' + tail
+
+    async def upstream():
+        yield before
+        for byte in data:
+            yield bytes([byte])
+            yield None  # the network may go quiet in the middle of either value
+
+    stream = _redacted_events(upstream(), secrets)
+    assert await anext(stream) == before  # completed events reach the client immediately
+    rest = [chunk async for chunk in stream]
+    assert None in rest
+    assert b"".join(chunk for chunk in rest if chunk) == (
+        b'data: {"type":"error","message":"[REDACTED] for [REDACTED]"}' + tail
     )
 
 

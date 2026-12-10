@@ -391,23 +391,18 @@ class Gateway:
         try:
             upstream, failure = await self._post(request, payload, session, path)
             try:
+                secrets = (
+                    _sent_subscription_secrets(upstream)
+                    if self._subscription(session) is not None
+                    else ()
+                )
                 if not 200 <= upstream.status < 300:
                     # The provider's failure, or its refusal of the request, streamed or not,
                     # as it sent it. A failed call is still recorded: that is the difference
                     # between "the agent stalled" and "the provider was returning 529s for
                     # eleven minutes". It is never replayed: the client's retry of the same
                     # request is forwarded. A refusal counts as a call; a failure does not.
-                    raw = await upstream.read()
-                    if self._subscription(session) is not None:
-                        # A provider can echo a rejected credential. Redact the headers
-                        # actually sent, even if a concurrent call has refreshed them since.
-                        sent = upstream.request_info.headers
-                        for secret in (
-                            sent.get("authorization", "").removeprefix("Bearer "),
-                            sent.get("ChatGPT-Account-ID", ""),
-                        ):
-                            if secret:
-                                raw = raw.replace(secret.encode(), b"[REDACTED]")
+                    raw = _hide_secrets(await upstream.read(), secrets)
                     self._retain_payload(session, call_id, None, raw)
                     self._record(
                         session,
@@ -449,12 +444,13 @@ class Gateway:
                         call_id,
                         reservation,
                         started,
+                        secrets=secrets,
                         path=path,
                     )
                     committed = True
                     return response
 
-                raw = await upstream.read()
+                raw = _hide_secrets(await upstream.read(), secrets)
                 self._retain_payload(session, call_id, None, raw)
                 parsed = _json_object(raw)
                 await self._account(
@@ -514,9 +510,10 @@ class Gateway:
         reservation: GatewayReservation,
         started: float,
         *,
+        secrets: tuple[bytes, ...] = (),
         path: str | None = None,
     ) -> web.StreamResponse:
-        """Pass the event stream straight through, counting usage as it goes."""
+        """Stream the provider's events and count their usage."""
         # The upstream's own type: one that answers a streamed request with plain JSON
         # must not reach the client labelled as an event stream.
         response = web.StreamResponse(
@@ -533,7 +530,8 @@ class Gateway:
         # Antigravity CLI rejects an SSE comment as an invalid chunk and fails the turn
         # without retrying, so a Gemini stream carries the provider's bytes and nothing else.
         keepalive = None if self._dialect_name(session) == "gemini" else self.sse_keepalive_sec
-        async for chunk in _iter_chunks(upstream, keepalive_sec=keepalive):
+        incoming = _iter_chunks(upstream, keepalive_sec=keepalive)
+        async for chunk in _redacted_events(incoming, secrets) if secrets else incoming:
             if chunk is None:
                 # Upstream has gone quiet. The heartbeat goes to the connection only: the
                 # recorded body, the usage it is counted from and the bytes a coalesced
@@ -1018,6 +1016,44 @@ def _redacted(session: GatewaySession, data: bytes) -> bytes:
     text = data.decode("utf-8", errors="surrogateescape")
     redactor = Redactor(session.redacted, patterns=False)
     return redactor(text).encode("utf-8", errors="surrogateescape")
+
+
+def _sent_subscription_secrets(upstream: ClientResponse) -> tuple[bytes, ...]:
+    """Use the actual request headers, including for a response arriving after a refresh."""
+    sent = upstream.request_info.headers
+    return tuple(
+        value.encode()
+        for value in (
+            sent.get("authorization", "").removeprefix("Bearer "),
+            sent.get("ChatGPT-Account-ID", ""),
+        )
+        if value
+    )
+
+
+def _hide_secrets(data: bytes, secrets: tuple[bytes, ...]) -> bytes:
+    for secret in secrets:
+        data = data.replace(secret, b"[REDACTED]")
+    return data
+
+
+async def _redacted_events(
+    chunks: AsyncIterator[bytes | None], secrets: tuple[bytes, ...]
+) -> AsyncIterator[bytes | None]:
+    """A provider error can echo a header across network chunks, inside one SSE line."""
+    pending = bytearray()
+    async for chunk in chunks:
+        if chunk is None:
+            yield None
+            continue
+        boundary = chunk.rfind(b"\n") + 1
+        if boundary:
+            pending.extend(chunk[:boundary])
+            yield _hide_secrets(bytes(pending), secrets)
+            pending.clear()
+        pending.extend(chunk[boundary:])
+    if pending:
+        yield _hide_secrets(bytes(pending), secrets)
 
 
 async def _iter_chunks(
