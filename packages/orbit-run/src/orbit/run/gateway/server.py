@@ -889,7 +889,8 @@ class Gateway:
             name: value for name, value in request.headers.items() if name.lower() not in _STRIP
         }
         if (subscription := self._subscription(session)) is not None:
-            endpoint = subscription.upstream + subscription.upstream_path
+            # Gemini names the imposed model and method in the Gateway-built path.
+            endpoint = subscription.upstream + (path or subscription.upstream_path)
             headers.update(await subscription.headers())
         else:
             own = session.upstream

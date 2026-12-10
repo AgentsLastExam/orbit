@@ -6,6 +6,7 @@ import asyncio
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import ClientSession, web
@@ -23,6 +24,7 @@ from orbit.run.gateway.server import Gateway
 from orbit.run.gateway.session import CallUsage, GatewaySession, Limits
 from orbit.run.recording import EpisodeRecording
 from orbit.run.secrets import provider_credentials
+from orbit.run.subscription import SubscriptionCredential
 
 pytestmark = pytest.mark.unit
 
@@ -239,6 +241,34 @@ class TestAuthentication:
             assert seen.headers["x-goog-api-key"] == REAL_KEY
             assert "key" not in seen.query
             assert session.token not in json.dumps(seen.headers)
+
+    async def test_host_subscription_routes_each_method_and_refuses_at_the_limit(self, stack):
+        gateway, upstream, session, trace = stack
+        credential = Mock(spec=SubscriptionCredential)
+        credential.upstream = upstream.url
+        credential.upstream_path = ""
+        credential.dialect = "gemini"
+        credential.supports_output_limit = True
+        credential.headers = AsyncMock(return_value={"authorization": "Bearer test-host-grant"})
+        session.upstream = credential
+        session.limits = Limits(max_model_calls=2)
+
+        for target in (f"models/{HELPER}:countTokens", STREAM):
+            assert (await send(gateway, target, BODY, token=session.token)).status == 200
+        denied = await send(gateway, GENERATE, BODY, token=session.token)
+
+        assert denied.status == 400
+        assert [(call.path, call.query) for call in upstream.seen] == [
+            (f"/v1beta/models/{MODEL}:countTokens", {}),
+            (f"/v1beta/models/{MODEL}:streamGenerateContent", {"alt": "sse"}),
+        ]
+        assert credential.headers.await_count == 2
+        assert [call["disposition"] for call in records(trace)] == [
+            "forwarded",
+            "forwarded",
+            "refused",
+        ]
+        assert session.accounting().usage.model_calls == 2
 
     @pytest.mark.parametrize("credential", [{}, {"token": "forged"}, {"key": "forged"}])
     async def test_without_a_live_token_the_request_is_unauthenticated(

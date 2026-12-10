@@ -1,9 +1,10 @@
 # Antigravity CLI
 
-Runs Google's Antigravity CLI, `agy`, headless with stream-json input and output, in its
-documented Gemini API-key mode aimed at the Gateway. Google-account mode, and with it the
-Claude and GPT-OSS models agy serves through Google, is not available: its backend cannot
-be redirected to the Gateway.
+Orbit runs Google's Antigravity CLI, `agy`, inside the Task Sandbox with stream-json input
+and output. Its Gemini API-key mode sends the episode token to the Host Gateway, which
+chooses the model upstream and supplies its credential. The shipped upstream uses a Gemini
+API key. Personal Antigravity subscriptions, including their Claude and GPT-OSS models,
+still require a host-side subscription adapter.
 
 Any Gemini model runs: the Gateway sends the run's model upstream whatever model agy names.
 agy names only an entry of its catalog (`agy models`) or a custom `gemini-api://<model>`, so
