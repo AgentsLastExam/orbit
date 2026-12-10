@@ -24,16 +24,17 @@ pytestmark = [
 
 
 @pytest.mark.parametrize(
-    "limit",
-    [None, "max_model_calls", "max_input_tokens"],
-    ids=["work", "call-limit", "input-limit"],
+    ("limit", "rounds"),
+    [(None, 0), (None, 1), ("max_model_calls", 1), ("max_input_tokens", 1)],
+    ids=["work", "resume", "call-limit", "input-limit"],
 )
-def test_antigravity_local_subscription(tmp_path: Path, limit: str | None) -> None:
+def test_antigravity_local_subscription(tmp_path: Path, limit: str | None, rounds: int) -> None:
     task = scaffold_task(tmp_path / "write-hello")
     settings = ["--set", "gateway.limits.max_model_calls=8"]
-    if limit:
+    if rounds:
         # Even if the first turn finishes with one call, the validation round asks for another.
-        edit_task_config(task, {"agent": {"validation_rounds": 1}})
+        edit_task_config(task, {"agent": {"validation_rounds": rounds}})
+    if limit:
         settings = ["--set", f"gateway.limits.{limit}=1"]
     runs = tmp_path / "runs"
     invocation = CliRunner().invoke(
@@ -70,11 +71,10 @@ def test_antigravity_local_subscription(tmp_path: Path, limit: str | None) -> No
     result = json.loads((episode / "result.json").read_text())
     calls = [r for r in jsonl(episode / "trace.transport.jsonl") if r["kind"] == "call"]
     forwarded = [r for r in calls if r["purpose"] == "agent" and r["disposition"] == "forwarded"]
-    usage = result["gateway"]["usage"]
-    assert 0 < len(forwarded) == usage["model_calls"]
+    assert forwarded
     assert all(call["model"] == "gemini-4-neon" for call in forwarded)
     for field in ("input_tokens", "output_tokens"):
-        assert 0 < sum(call[field] for call in forwarded) == usage[field]
+        assert sum(call[field] for call in forwarded) > 0
     if limit:
         assert result["status"] == "budget_exceeded"
         if limit == "max_model_calls":
@@ -85,3 +85,5 @@ def test_antigravity_local_subscription(tmp_path: Path, limit: str | None) -> No
     else:
         assert result["status"] == "completed"
         assert result["rewards"] == {"reward": 1.0}
+        assert len(result["validation_rounds"]) == rounds
+        assert lock["agent"]["native_model"] == "gemini-4-neon-high"

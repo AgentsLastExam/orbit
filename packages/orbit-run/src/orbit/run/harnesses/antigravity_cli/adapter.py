@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import shlex
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from orbit.core.errors import ConfigError
@@ -22,6 +22,7 @@ from orbit.run.harnesses.base import (
     http_headers,
     install_skills,
 )
+from orbit.run.subscription import antigravity_model
 from orbit.run.tools import CUA_DESKTOP_NAME, stage_cua_desktop
 
 from . import trajectory
@@ -97,7 +98,7 @@ _DENY_SEARCH = "print({!r})\n".format(
 
 
 class AntigravityCliHarness(CliHarness):
-    """Runs Google's Antigravity CLI headless, with Gemini API-key mode aimed at the Gateway."""
+    """Runs Google's Antigravity CLI inside Work, with model traffic through the Gateway."""
 
     name = "antigravity-cli"
     package = "https://antigravity.google/cli"
@@ -106,6 +107,7 @@ class AntigravityCliHarness(CliHarness):
     release_assets = RELEASE_ASSETS
     settings_type = AntigravityCliSettings
     settings: AntigravityCliSettings
+    credentials = (f"{trajectory.NATIVE}/antigravity-oauth-token",)
     logs = (
         LOG_ROOT,
         trajectory.BRAIN,
@@ -125,10 +127,12 @@ class AntigravityCliHarness(CliHarness):
         await sandbox.exec(
             ["mkdir", "-p", str(skills_root), str(gemini / "config")], identity=Identity.AGENT
         )
-        # API-key mode, documented: the key comes from GEMINI_API_KEY at launch.
+        # Native subscription mode gets an episode-token placeholder at launch. The
+        # real Google login and refresh token remain on the Host Gateway.
+        settings = {} if session.authentication == "subscription" else {"modelProvider": "gemini"}
         await sandbox.write_file(
             gemini / "antigravity-cli" / "settings.json",
-            (json.dumps({"modelProvider": "gemini"}, indent=2) + "\n").encode(),
+            (json.dumps(settings, indent=2) + "\n").encode(),
             identity=Identity.AGENT,
         )
         await install_skills(sandbox, session, resources, skills_root)
@@ -183,6 +187,10 @@ class AntigravityCliHarness(CliHarness):
         *,
         native_session_id: str | None,
     ) -> CliCommand:
+        if session.authentication == "subscription":
+            return await self._subscription_command(
+                prompt_path, sandbox, session, native_session_id=native_session_id
+            )
         if isinstance(self.settings.max_output_tokens, int) and session.model in CATALOG:
             raise ConfigError(
                 f"agy keeps its catalog's output ceiling for {session.model!r}; "
@@ -224,6 +232,50 @@ class AntigravityCliHarness(CliHarness):
         ):
             if isinstance(value, int):
                 env[variable] = str(value)
+        return CliCommand(script, env, native_session_id)
+
+    async def _subscription_command(
+        self,
+        prompt_path: str,
+        sandbox: Sandbox,
+        session: HarnessSession,
+        *,
+        native_session_id: str | None,
+    ) -> CliCommand:
+        if isinstance(self.settings.max_output_tokens, int):
+            raise ConfigError(
+                "agy subscription models use their native catalog's output ceiling; "
+                "max_output_tokens must be default"
+            )
+        home = agent_path(session.home)
+        client_path = home / LOG_ROOT / "agy-acp-client.py"
+        await sandbox.write_file(
+            client_path,
+            Path(__file__).with_name("_acp_client.py").read_bytes(),
+            identity=Identity.AGENT,
+        )
+        argv = [
+            agent_python(session.os),
+            "-I",
+            str(client_path),
+            _binary(session.home),
+            prompt_path,
+            session.gateway_url,
+            antigravity_model(session.model, self.settings.effort),
+            native_session_id or "",
+        ]
+        script = (
+            f"unset {' '.join((*_AMBIENT, 'GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL'))}; "
+            f"exec {shlex.join(argv)}"
+        )
+        env = {
+            **await agent_env(sandbox, session.home),
+            "HOME": str(home),
+            "ORBIT_AGY_GATEWAY_TOKEN": session.token,
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        }
+        if isinstance(self.settings.auto_compact_threshold, int):
+            env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = str(self.settings.auto_compact_threshold)
         return CliCommand(script, env, native_session_id)
 
     def read_result(self, stdout: str) -> NativeResult:

@@ -1,10 +1,11 @@
 # Subscription authentication
 
-Claude Code, Codex CLI and Grok Build can run Tasks on an existing consumer subscription
-instead of an API key; no other Harness can. Orbit uses a login of its own, kept in
+Claude Code, Codex CLI, Grok Build and Antigravity CLI can run Tasks on an existing consumer
+subscription instead of an API key. Orbit uses a login of its own, kept in
 `.orbit/auth/<harness>/` beside the `.env` it reads (the checkout's, or the one
 `ORBIT_ENV_FILE` names), and never reads or changes your ordinary `~/.claude`, `~/.codex`
-or `~/.grok` profile. `.orbit/` and `.env` are gitignored.
+or `~/.grok` profile, or Antigravity's ordinary `~/.gemini` login. `.orbit/` and `.env` are
+gitignored.
 
 ## Log in once
 
@@ -33,8 +34,20 @@ GROK_HOME="$PWD/.orbit/auth/grok-build" grok login
 chmod 0600 .orbit/auth/codex-cli/auth.json .orbit/auth/grok-build/auth.json
 ```
 
-Orbit refuses an `auth.json` that is a symbolic link, belongs to another user, or gives the
-group or others any access. It refreshes the Codex and Grok tokens in that file when they
+Antigravity CLI, with a personal Google login:
+
+```bash
+mkdir -p .orbit/auth/antigravity-cli
+HOME="$PWD/.orbit/auth/antigravity-cli" agy login
+chmod 0600 .orbit/auth/antigravity-cli/.gemini/antigravity-cli/antigravity-oauth-token
+```
+
+Keep the official `agy` executable on the Host's `PATH`. To renew this login, Orbit runs
+its read-only `usage --json` command in a temporary Host home containing only the isolated
+profile. This does not run a Task, execute agent tools, or generate model responses.
+
+Orbit refuses a credential file that is a symbolic link, belongs to another user, or gives
+the group or others any access. It refreshes Codex, Grok and Antigravity tokens when they
 near expiry or are rejected, so concurrent episodes and Runs can share one login. A Claude
 Code setup token is not refreshed: make a new one when it is revoked or expires.
 
@@ -43,6 +56,7 @@ Code setup token is not refreshed: make a new one when it is revoked or expires.
 ```bash
 uv run orbit run TASK --agent claude-code --auth subscription
 uv run orbit run TASK --agent codex-cli --auth subscription -n 4 --concurrency 4
+uv run orbit run TASK --agent antigravity-cli --auth subscription --model gemini-4-neon
 ```
 
 `--auth` sets `agent.authentication`, which is `auto` by default: the subscription when its
@@ -86,7 +100,7 @@ same path as on the dispatcher. The profile and refresh lock stay in that direct
   ([Gateway](../../packages/orbit-run/src/orbit/run/gateway/README.md#provider-failures)).
 - Codex's subscription endpoint takes no `max_output_tokens`: a token ceiling refuses the
   next call but cannot cut the current response short.
-- The Codex and Grok subscription endpoints are private and matched to the CLI version
+- The Codex, Grok and Antigravity subscription endpoints are matched to the CLI version
   Orbit pins; another `agent.version` may fail with a compatibility error.
 - Orbit reads only the files above, never a login a CLI keeps in the macOS Keychain or the
   Windows Credential Manager.
