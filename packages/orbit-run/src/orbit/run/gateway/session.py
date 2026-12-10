@@ -119,8 +119,6 @@ class UpstreamFailure:
 class GatewayReservation:
     """One unique upstream request held against the model-call limit."""
 
-    native: bool = False
-
 
 @dataclass
 class GatewaySession:
@@ -185,19 +183,10 @@ class GatewaySession:
     _inflight: dict[str, asyncio.Future[Any]] = field(default_factory=dict, repr=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _reserved_calls: int = field(default=0, repr=False)
-    _pending_native: int = field(default=0, init=False, repr=False)
-    native_indeterminate: bool = field(default=False, init=False, repr=False)
-
-    def _require_complete_native_accounting(self) -> None:
-        if self.native_indeterminate:
-            raise RuntimeError("native model call outcome is indeterminate")
-        if self._pending_native:
-            raise RuntimeError("native model call is pending")
 
     def accounting(self) -> GatewayAccounting:
         """What its limits count, for the session of its episode's next process to go on
         from: its usage and its first refusal."""
-        self._require_complete_native_accounting()
         refusal = self.refusal
         return GatewayAccounting(
             usage=ModelUsage(**asdict(self.usage)),
@@ -215,7 +204,6 @@ class GatewaySession:
     def restore(self, accounting: GatewayAccounting) -> None:
         """Count on from ``accounting``, an earlier process's session's of the same episode,
         whose limits cover the whole episode: a limit it reached holds."""
-        self._require_complete_native_accounting()
         refusal = accounting.refusal
         self.usage = Usage(**accounting.usage.model_dump())
         self.refusal = (
@@ -224,7 +212,7 @@ class GatewaySession:
             else LimitReached(refusal.name, float(refusal.configured_value), refusal.observed_value)
         )
 
-    async def reserve(self, *, native: bool = False) -> GatewayReservation:
+    async def reserve(self) -> GatewayReservation:
         """Refuse reached limits, then reserve one model call."""
         async with self._lock:
             limits, usage = self.limits, self.usage
@@ -242,8 +230,7 @@ class GatewaySession:
                     raise LimitReached(name, limit, observed)
 
             self._reserved_calls += 1
-            self._pending_native += int(native)
-            return GatewayReservation(native=native)
+            return GatewayReservation()
 
     async def commit(
         self,
@@ -258,7 +245,6 @@ class GatewaySession:
         usage = usage or CallUsage()
         async with self._lock:
             self._reserved_calls -= 1
-            self._pending_native -= int(reservation.native)
             self.usage.model_calls += int(answered)
             self.usage.input_tokens += usage.input_tokens
             self.usage.cache_read_tokens += usage.cache_read_tokens
@@ -331,8 +317,6 @@ class SessionRegistry:
         self._by_token: dict[str, GatewaySession] = {}
 
     def open(self, session: GatewaySession) -> GatewaySession:
-        if session.native_indeterminate:
-            raise ValueError("native model call outcome is indeterminate")
         self._by_token[session.token] = session
         return session
 
