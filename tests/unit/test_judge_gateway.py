@@ -8,12 +8,22 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientSession, web
 
-from orbit.core.config import VerificationConfig
+from orbit.core.config import AgentJudgeConfig, VerificationConfig
+from orbit.core.errors import ConfigError
 from orbit.core.trace import read_jsonl
-from orbit.run.gateway.server import Gateway
+from orbit.run import subscription
+from orbit.run.gateway.server import REQUEST_PATHS, Gateway
 from orbit.run.gateway.session import GatewaySession
+from orbit.run.harnesses.claude_code import ClaudeCodeHarness
+from orbit.run.harnesses.codex_cli import CodexCliHarness
 from orbit.run.recording import EpisodeRecording
-from orbit.run.verification import judge_endpoints, open_judge_sessions, verifier_judge_config
+from orbit.run.verification import (
+    judge_endpoints,
+    open_judge_sessions,
+    preflight_judges,
+    resolve_judge_subscription,
+    verifier_judge_config,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -151,3 +161,154 @@ def test_a_judge_without_its_key_gets_no_session(monkeypatch: pytest.MonkeyPatch
     assert payload["agent"]["base_url"] == "http://gw:1"
     assert env == {"ORBIT_AGENT_JUDGE_TOKEN": "tok"}
     assert GatewaySession(episode_id="e", model="m").purpose == "agent"
+
+
+@pytest.mark.parametrize(
+    ("harness", "provider"), [(CodexCliHarness, "openai"), (ClaudeCodeHarness, "anthropic")]
+)
+@pytest.mark.asyncio
+async def test_native_subscription_only_serves_the_agent_judge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness, provider: str
+) -> None:
+    judge = AgentJudgeConfig(
+        provider=provider,
+        adapter=harness.name,
+        version=harness.default_version,
+        model="judge-model",
+        reasoning_effort="high",
+        authentication="subscription",
+    )
+    config = VerificationConfig(agent=judge)
+    codex = harness is CodexCliHarness
+    secret = "host-only-subscription-access"
+    env_file = tmp_path / ".env"
+    env_file.touch()
+    monkeypatch.setenv("ORBIT_ENV_FILE", str(env_file))
+    monkeypatch.setenv("ORBIT_CLAUDE_CODE_OAUTH_TOKEN", secret)
+    profile = tmp_path / ".orbit" / "auth" / "codex-cli" / "auth.json"
+    profile.parent.mkdir(parents=True)
+    profile.write_text(
+        json.dumps(
+            {
+                "auth_mode": "chatgpt",
+                "tokens": {"access_token": secret, "account_id": "host-account"},
+            }
+        )
+    )
+    profile.chmod(0o600)
+    monkeypatch.setenv(f"ORBIT_{provider.upper()}_API_KEY", "api-key-for-another-account")
+    monkeypatch.setenv(f"ORBIT_{provider.upper()}_BASE_URL", "https://override.invalid")
+
+    received = []
+    status = 200
+    stream_status = "completed"
+
+    async def respond(request: web.Request) -> web.Response:
+        body = await request.json()
+        received.append((request.path, request.headers.copy(), body))
+        if status != 200:
+            return web.json_response(
+                {"error": {"message": f"invalid {secret} host-account"}}, status=status
+            )
+        if body.get("stream"):
+            return web.Response(
+                text="data: "
+                + json.dumps(
+                    {"type": f"response.{stream_status}", "response": {"status": stream_status}}
+                )
+                + "\n\n",
+                content_type="text/event-stream",
+            )
+        return web.json_response(
+            {"id": "response-1", "usage": {"input_tokens": 2, "output_tokens": 1}}
+        )
+
+    app = web.Application()
+    app.router.add_post("/{tail:.*}", respond)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    server = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+    monkeypatch.setitem(subscription._UPSTREAMS, harness.name, server + "/judge")
+    gateway = Gateway(
+        api_key="solver-key", dialect=judge.dialect, upstream=server + "/solver", host="127.0.0.1"
+    )
+    try:
+        url = await gateway.start()
+        (tmp_path / "verify.py").write_text('from orbit_verify import judge\njudge("agent", "q")\n')
+        await preflight_judges([tmp_path], config)
+        if codex:
+            [(path, headers, body)] = received
+            assert path == "/judge/responses"
+            assert body["stream"] and body["store"] is False and body["instructions"]
+            assert headers["ChatGPT-Account-ID"] == "host-account"
+            assert headers["Authorization"] == f"Bearer {secret}"
+            assert body["model"] == judge.model
+        else:
+            assert received == []  # The setup token is spent only by the native CLI.
+        received.clear()
+        credential = await resolve_judge_subscription(config)
+        recording = EpisodeRecording(tmp_path / "episode")
+        sessions = open_judge_sessions(
+            gateway, config, episode_id="e", trace=recording.transport, subscription=credential
+        )
+        solver = gateway.open_session(GatewaySession(episode_id="e", model="solver-model"))
+        token = sessions["agent"].token
+        payload, env = verifier_judge_config(config, {"agent": token}, url)
+        assert env == {"ORBIT_AGENT_JUDGE_TOKEN": token}
+        assert payload["agent"]["base_url"] == (url + "/v1" if codex else url)
+        assert payload["agent"]["api_key_env"] == "ORBIT_AGENT_JUDGE_TOKEN"
+        assert secret not in json.dumps(payload) and str(profile) not in json.dumps(payload)
+        assert judge_endpoints(config)["agent"] == server + "/judge"
+        route = REQUEST_PATHS[judge.dialect]
+        async with ClientSession() as client:
+            for bearer in (solver.token, token):
+                async with client.post(
+                    url + route,
+                    headers={
+                        "Authorization": f"Bearer {bearer}",
+                        "ChatGPT-Account-ID": "guest-account",
+                    },
+                    json={"model": "requested-by-client", "max_output_tokens": 8},
+                ) as response:
+                    assert response.status == 200
+            status = 403
+            async with client.post(
+                url + route, headers={"Authorization": f"Bearer {token}"}, json={}
+            ) as denied:
+                assert denied.status == 403
+                detail = await denied.text()
+                assert secret not in detail
+                if codex:
+                    assert "host-account" not in detail
+        (solver_path, solver_headers, solver_body), (judge_path, judge_headers, judge_body), _ = (
+            received
+        )
+        assert solver_path == "/solver" + route
+        assert solver_body["model"] == "solver-model"
+        assert solver_headers.get("Authorization", solver_headers.get("x-api-key")) == (
+            "Bearer solver-key" if codex else "solver-key"
+        )
+        assert "ChatGPT-Account-ID" not in solver_headers
+        assert judge_path == ("/judge/responses" if codex else "/judge/v1/messages")
+        assert (
+            judge_headers["Authorization"] == f"Bearer {secret}"
+            and "x-api-key" not in judge_headers
+        )
+        assert judge_body["model"] == judge.model
+        if codex:
+            assert "max_output_tokens" not in judge_body
+            with pytest.raises(ConfigError, match="403"):
+                await preflight_judges([tmp_path], config)
+            status = 200
+            for terminal in ("incomplete", "failed"):
+                stream_status = terminal
+                with pytest.raises(ConfigError, match="failed to stream"):
+                    await preflight_judges([tmp_path], config)
+        calls = read_jsonl(tmp_path / "episode" / "trace.transport.jsonl").records
+        assert [row["purpose"] for row in calls] == ["judge", "judge"]
+        assert secret not in json.dumps(calls)
+    finally:
+        await gateway.stop()
+        await runner.cleanup()

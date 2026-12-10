@@ -58,6 +58,27 @@ credential stays on the Host
 always goes to the provider's own subscription endpoint, never to an
 `ORBIT_<PROVIDER>_BASE_URL`.
 
+## Agent Judges
+
+To use the checkout login for an Agent Judge, add `authentication = "subscription"` to its
+`[verification.agent]` section. Use `adapter = "codex-cli"` with `provider = "openai"`, or
+`adapter = "claude-code"` with `provider = "anthropic"`. Set `version` to the exact pin in
+the [Harness index](../../packages/orbit-run/src/orbit/run/harnesses/README.md) and choose
+a model your plan includes. The default is `"api-key"`, even when a login exists or the
+solver uses a subscription. The setting also applies to validation, calibration and
+`orbit reverify`.
+
+Codex preflight makes one small streaming model call against the selected subscription
+when a selected verifier calls the Agent Judge. Claude preflight checks the pin and the
+presence of the setup token. The official Claude Code program first checks token validity
+and model access when it runs in the verifier. A rejection fails verification and the Run
+never substitutes an API key or another model. Judge model calls consume the Judge's plan
+quota and appear as `purpose: judge` in the episode transport trace. Each observed Judge's
+`authentication` is recorded in `lock.json`.
+
+On a cluster, the Codex login directory must be visible to the trusted Gateway job at the
+same path as on the dispatcher. The profile and refresh lock stay in that directory.
+
 ## Limits
 
 - Quota, billing and account concurrency are the provider's. A usage limit is not tried

@@ -145,6 +145,7 @@ from orbit.run.sources import resolve
 from orbit.run.subscription import (
     ResolvedAuthentication,
     SubscriptionCredential,
+    auth_root,
     resolve_authentication,
 )
 from orbit.run.task_images import (
@@ -158,11 +159,12 @@ from orbit.run.task_images import (
     validates_separately,
 )
 from orbit.run.tasksets.manifest import ManifestTask, load_tasks
-from orbit.run.verification import preflight_judges
+from orbit.run.verification import preflight_judges, resolve_judge_subscription, verification_dirs
 
 EXIT_SOME_FAILED = 2
 EXIT_BAD_REFERENCE = 3
 PRESET_DIR = Path(__file__).resolve().parents[1] / "presets"
+_JOB_AUTH_DIRECTORY = "ORBIT_JOB_AUTH_DIRECTORY"
 
 # --- internals ---
 
@@ -315,6 +317,18 @@ def _require_gateway_dialect(settings: RunConfig, expected: str) -> None:
         )
 
 
+async def _solver_subscription(
+    authentication: ResolvedAuthentication, settings: RunConfig, harness: Harness
+) -> SubscriptionCredential | None:
+    if authentication.mode != "subscription":
+        return None
+    credential = SubscriptionCredential(
+        authentication, cli_version=harness.version(), dialect=settings.gateway.dialect
+    )
+    await credential.preflight()
+    return credential
+
+
 async def _run_one(
     reference: str,
     settings: RunConfig,
@@ -328,14 +342,7 @@ async def _run_one(
     try:
         authentication = resolve_authentication(settings.agent)
         harness = _harness(settings)
-        subscription = None
-        if authentication.mode == "subscription":
-            subscription = SubscriptionCredential(
-                authentication,
-                cli_version=harness.version(),
-                dialect=settings.gateway.dialect,
-            )
-            await subscription.preflight()
+        subscription = await _solver_subscription(authentication, settings, harness)
     except OrbitError as error:
         typer.echo(f"{error}", err=True)
         return EXIT_BAD_REFERENCE
@@ -357,7 +364,7 @@ async def _run_one(
             tasks, settings, oracle=oracle, agent=not oracle
         ) or (None, ())
         if not settings.verification.skip:
-            await preflight_judges(_verify_dirs(tasks), settings.verification)
+            await preflight_judges(verification_dirs(tasks), settings.verification)
         continued = (
             _continued(continue_from, tasks, settings, restore_native_logs=restore_native_logs)
             if continue_from is not None
@@ -554,7 +561,7 @@ async def _reverify(
         # headers are resolved for their credentials to be redacted; no command here
         # receives them.
         _resolve_variables(tasks, settings, oracle=False, agent=True)
-        await preflight_judges(_verify_dirs(tasks), settings.verification)
+        await preflight_judges(verification_dirs(tasks), settings.verification)
         matched = []
         for source in sources:
             task = by_name.get(str(source.lock.task.name))
@@ -1260,7 +1267,7 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
                 task.validation_stage is Stage.VALIDATION or task.spec.validation_rounds > 0
             )
         _resolve_variables(tasks, settings, oracle=True)
-        await preflight_judges(_verify_dirs(tasks), settings.verification)
+        await preflight_judges(verification_dirs(tasks), settings.verification)
         await _prepare_images(tasks, providers)
         await providers.preflight(tasks)
         services = await _episode_services(settings, authentication, None, tasks)
@@ -1449,6 +1456,7 @@ class _Services:
 
     gateway: Gateway | None = None
     gateway_url: str = ""
+    judge_subscription: SubscriptionCredential | None = None
     limits: Limits | None = None
     proxy: EgressProxy | None = None
     sessions: SessionRegistry | None = None
@@ -1473,17 +1481,30 @@ async def _episode_services(
     site = settings.sandbox.cluster
     if site is None:
         return await _services(settings, authentication, subscription, tasks)
-    # Each episode's job runs its own Gateway; the credentials go to it, checked here.
-    if settings.agent.name not in {"oracle", "nop"}:
+    # Each episode's job runs its own Gateway; the selected credential is checked here.
+    if settings.agent.name not in {"oracle", "nop"} and authentication.mode == "api-key":
         provider_credentials(
             settings.gateway.provider,
             dialect=settings.gateway.dialect,
             base_url=settings.gateway.base_url,
             key_var=settings.gateway.api_key_env,
         )
+    held = host_credentials(_protected(settings))
+    judge = settings.verification.agent
+    judge_profile = (
+        not settings.verification.skip
+        and judge
+        and judge.authentication == "subscription"
+        and judge.adapter == "codex-cli"
+    )
+    if authentication.profile is not None or judge_profile:
+        # Only its location travels in the trusted job's private credential file. The
+        # shared profile and refresh lock stay in place. Hex preserves any filesystem path
+        # in the line-oriented .env file.
+        held[_JOB_AUTH_DIRECTORY] = os.fsencode(auth_root().resolve()).hex()
     return _Services(
         dispatcher=Dispatcher(site, await engine(site)),
-        secrets=credentials(find_env_file(), host_credentials(_protected(settings))),
+        secrets=credentials(find_env_file(), held),
     )
 
 
@@ -1494,11 +1515,18 @@ async def _services(
     tasks: list[ManifestTask],
     *,
     host: str | None = None,
+    judge_auth_directory: Path | None = None,
 ) -> _Services:
     """Start the Gateway the Run's agent or Judges call through, bound at ``host``, and the
     egress proxy its Tasks' networks need."""
     host = host or _gateway_host()
-    services = _Services()
+    services = _Services(
+        judge_subscription=await resolve_judge_subscription(
+            settings.verification,
+            directory=judge_auth_directory,
+            verify_dirs=verification_dirs(tasks),
+        )
+    )
     if settings.agent.name not in {"oracle", "nop"}:
         if authentication.mode == "subscription":
             assert subscription is not None
@@ -1528,7 +1556,11 @@ async def _services(
 
 def _protected(settings: RunConfig) -> tuple[str | None, ...]:
     """The variables beyond the ``ORBIT_`` ones that hold the Host's own credentials."""
-    return (settings.gateway.api_key_env, settings.sandbox.daytona.api_key_env)
+    return (
+        settings.gateway.api_key_env,
+        settings.sandbox.daytona.api_key_env,
+        _JOB_AUTH_DIRECTORY,
+    )
 
 
 def _protocol(
@@ -1602,6 +1634,7 @@ async def _episode(
         phase_callback=phase_callback,
         logging_policy=settings.logging,
         verification_config=settings.verification,
+        judge_subscription=services.judge_subscription,
         sandbox_retention=settings.sandbox_retention if reverifies is None else _REVERIFIED,
         desktop_resolution=settings.desktop_resolution,
         destroy_failed_sandboxes=settings.episode_retries > 0 or reverifies is not None,
@@ -1815,6 +1848,24 @@ def _recorded(episode: Path) -> EpisodeResult:
     )
 
 
+def _job_authentication(
+    settings: RunConfig, observed: AgentProvenance, directory: Path | None
+) -> ResolvedAuthentication:
+    agent = settings.agent
+    if agent.name in {"oracle", "nop"}:
+        # A reverification records its source agent, but runs no solver.
+        return resolve_authentication(agent)
+    # An auto choice is already decided on the dispatcher. Reopen the same profile
+    # on the compute Host, with the provenance the dispatcher recorded.
+    locked = observed.authentication
+    resolved = resolve_authentication(
+        agent.model_copy(update={"authentication": locked.effective}), directory=directory
+    )
+    if resolved.profile_slot_id != locked.profile_slot_id:
+        raise ConfigError("the episode's Gateway job cannot use the recorded subscription profile")
+    return resolved
+
+
 async def episode_job(directory: Path) -> int:
     """Run the part of an episode one of its cluster's jobs holds, as the dispatcher asked in
     ``directory``: the whole episode from its start, or from where the previous job's wall
@@ -1838,8 +1889,12 @@ async def episode_job(directory: Path) -> int:
                     f"this node does not see {seen}: the Run's directory and its Tasks "
                     "belong on the cluster's shared file system"
                 )
-        authentication = resolve_authentication(settings.agent)
+        observed_agent = AgentProvenance.model_validate(spec.provenance["agent"])
+        encoded = os.environ.get(_JOB_AUTH_DIRECTORY)
+        directory_hint = Path(os.fsdecode(bytes.fromhex(encoded))) if encoded else None
+        authentication = _job_authentication(settings, observed_agent, directory_hint)
         harness = _harness(settings)
+        subscription = await _solver_subscription(authentication, settings, harness)
         (task,) = [each for each in _load(Path(spec.task)) if each.task_digest == spec.task_digest]
         task.validations = spec.validations
         task.provider = task.verifier_provider = site.workload_manager
@@ -1851,6 +1906,7 @@ async def episode_job(directory: Path) -> int:
         task.prepared_validation_image = images.get("validation")
         oracle = settings.agent.name == "oracle"
         _resolve_variables([task], settings, oracle=oracle, agent=not oracle)
+        os.environ.pop(_JOB_AUTH_DIRECTORY, None)
         # Everything the file holds is in this process now; it lies on a shared file system.
         env_file.unlink(missing_ok=True)
         source = TaskSource.model_validate(spec.provenance["source"])
@@ -1872,7 +1928,7 @@ async def episode_job(directory: Path) -> int:
         )
         inputs = ProvenanceInputs(
             source=source,
-            agent=AgentProvenance.model_validate(spec.provenance["agent"]),
+            agent=observed_agent,
             gateway=GatewayProvenance.model_validate(spec.provenance["gateway"]),
             config_hash=spec.provenance["config_hash"],
             timeouts=RunTimeouts.model_validate(spec.provenance["timeouts"]),
@@ -1891,7 +1947,14 @@ async def episode_job(directory: Path) -> int:
         )
         # Sandboxes reach the Gateway through their control channel, which this process
         # opens: nothing outside the node needs to reach it.
-        services = await _services(settings, authentication, None, [task], host="127.0.0.1")
+        services = await _services(
+            settings,
+            authentication,
+            subscription,
+            [task],
+            host="127.0.0.1",
+            judge_auth_directory=directory_hint,
+        )
         continuation = (
             EpisodeContinuation.model_validate_json((directory / spec.continuation).read_text())
             if spec.continuation is not None
@@ -2010,17 +2073,6 @@ def _resolve_variables(
         agent_mcp_headers=declared_mcp_headers(settings.agent.mcp_servers) if agent else None,
     )
     return resolved if agent else None
-
-
-def _verify_dirs(tasks: list[ManifestTask]) -> list[Path]:
-    """The verifier stages the Run runs: ``tests/``, and ``validation/`` where it validates."""
-    return [
-        task.folder.root / stage
-        for task in tasks
-        for stage in dict.fromkeys(
-            (Stage.TESTS, task.validation_stage) if task.validates else (Stage.TESTS,)
-        )
-    ]
 
 
 def _load(path: Path) -> list[ManifestTask]:

@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import json
 import stat
+from importlib import import_module
 from pathlib import Path
 from typing import ClassVar
+from unittest.mock import AsyncMock
 
 import pytest
+from tests.unit.test_subscription_auth import codex_profile, isolated_auth_root
 
 from orbit.core.config import RunConfig, SlurmProviderConfig
+from orbit.core.errors import SubscriptionUnavailableError
 from orbit.core.result import ResultRecord
 from orbit.core.verdict import Status
+from orbit.run.harnesses.codex_cli import CodexCliHarness
+from orbit.run.provenance import agent_provenance
 from orbit.run.providers.cluster import episodes
+from orbit.run.secrets import read_env_file
+from orbit.run.subscription import resolve_authentication
 
 pytestmark = pytest.mark.unit
 
@@ -208,6 +216,63 @@ def test_credentials_carry_the_env_file_and_the_overrides_of_this_process(tmp_pa
         "ORBIT_ANTHROPIC_API_KEY": "from-env",
         "TASK_TOKEN": "t",
     }
+
+
+@pytest.mark.asyncio
+async def test_cluster_gateway_reopens_only_the_dispatched_solver_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = import_module("orbit.run.cli.tasks")
+    directory = isolated_auth_root(tmp_path, monkeypatch)
+    profile = directory / "codex-cli" / "auth.json"
+    codex_profile(profile)
+    monkeypatch.delenv("ORBIT_OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(cli, "engine", AsyncMock(return_value=Path("/usr/bin/python3")))
+    settings = RunConfig.model_validate(
+        {
+            "sandbox": {
+                "providers": ["slurm"],
+                "slurm": {"partitions": [{"name": "cpu", "max_cpus": 4, "max_memory_mb": 8192}]},
+            },
+            "agent": {"name": "codex-cli", "model": "solver"},
+            "gateway": {"provider": "openai", "dialect": "openai-responses"},
+        }
+    )
+    harness = CodexCliHarness()
+    auth = resolve_authentication(settings.agent)
+    observed = agent_provenance(
+        harness,
+        "solver",
+        settings,
+        authentication=auth.provenance(source="run", cli_version=harness.version()),
+    )
+    services = await cli._episode_services(
+        settings, auth, await cli._solver_subscription(auth, settings, harness), []
+    )
+    job_env = tmp_path / "job" / "credentials.env"
+    job_env.parent.mkdir()
+    job_env.write_text(services.secrets)
+    assert "refresh-1" not in services.secrets
+    monkeypatch.setenv("ORBIT_ENV_FILE", str(job_env))
+    shared = Path(bytes.fromhex(read_env_file(job_env)[cli._JOB_AUTH_DIRECTORY]).decode())
+    reopened = cli._job_authentication(settings, observed, shared)
+    credential = await cli._solver_subscription(reopened, settings, harness)
+    assert (await credential.headers())["ChatGPT-Account-ID"] == "account-1"
+    assert reopened.profile_slot_id == observed.authentication.profile_slot_id
+
+    # A profile appearing in a worker must not upgrade an API-key solver, and a missing
+    # dispatched profile cannot downgrade a subscription solver even with a valid API key.
+    keyed = observed.model_copy(
+        update={
+            "authentication": observed.authentication.model_copy(
+                update={"effective": "api-key", "profile_slot_id": None}
+            )
+        }
+    )
+    assert cli._job_authentication(settings, keyed, shared).mode == "api-key"
+    monkeypatch.setenv("ORBIT_OPENAI_API_KEY", "different-account")
+    with pytest.raises(SubscriptionUnavailableError):
+        cli._job_authentication(settings, observed, tmp_path / "missing")
 
 
 def test_a_cluster_is_the_runs_only_provider():

@@ -112,6 +112,7 @@ def judge_provenance(
     endpoints: Mapping[str, str] | None = None,
     *,
     placement: Literal["verify", "validate"] = "verify",
+    agent_authentication: Literal["api-key", "subscription"] = "api-key",
 ) -> tuple[JudgeProvenance, ...]:
     """Project collected sandbox observations into the stable RunLock shape.
 
@@ -128,6 +129,7 @@ def judge_provenance(
             JudgeProvenance(
                 invocation_id=invocation.id,
                 kind=invocation.kind,
+                authentication=agent_authentication if invocation.kind == "agent" else "api-key",
                 model=first.model,
                 reasoning_effort=first.reasoning_effort,
                 endpoint_identity=endpoints.get(invocation.kind, first.endpoint_identity),

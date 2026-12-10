@@ -78,13 +78,19 @@ from orbit.run.protocol.episode_protocol import SETUP_TIMEOUT_SEC, EpisodeProtoc
 from orbit.run.provenance import ProvenanceInputs, build_lock, judge_provenance
 from orbit.run.providers import ProviderRegistry
 from orbit.run.recording import EpisodeRecording, Redactor
+from orbit.run.subscription import SubscriptionCredential
 from orbit.run.task_images import (
     prepare_task_image,
     prepare_validation_image,
     prepare_verifier_image,
     resolve_image_kinds,
 )
-from orbit.run.verification import judge_endpoints, open_judge_sessions
+from orbit.run.verification import (
+    judge_endpoints,
+    open_judge_sessions,
+    resolve_judge_subscription,
+    verification_dirs,
+)
 from orbit_verify import JudgeInvocation
 
 __all__ = ["EpisodeResult", "check_retention", "run_episode", "run_episode_with_retries"]
@@ -1006,6 +1012,7 @@ async def run_episode(
     phase_callback: Callable[[Phase], None] | None = None,
     logging_policy: LoggingPolicy | None = None,
     verification_config: VerificationConfig | None = None,
+    judge_subscription: SubscriptionCredential | None = None,
     sandbox_retention: SandboxRetentionConfig | None = None,
     desktop_resolution: DesktopResolution = DesktopResolution(),
     destroy_failed_sandboxes: bool = False,
@@ -1032,6 +1039,15 @@ async def run_episode(
             raise TaskDefinitionError(f"{task.spec.name}: its variables were not resolved")
         task.variables = ResolvedVariables()
     variables = task.variables
+    if task.provider is None:
+        task.validations = protocol.validations
+    if verification_config is not None and not protocol.skip_verification:
+        if judge_subscription is None:
+            judge_subscription = await resolve_judge_subscription(
+                verification_config, verify_dirs=verification_dirs([task])
+            )
+        if judge_subscription is not None and gateway is None:
+            raise ConfigError("the Agent Judge requires a Host Gateway for its subscription")
     task.asset_observation = observe_task_assets(task)
     await resolve_image_kinds([task])
     sandbox_retention = sandbox_retention or SandboxRetentionConfig()
@@ -1039,7 +1055,6 @@ async def run_episode(
     # their retention.
     alone = task.provider is None
     if alone:
-        task.validations = protocol.validations
         check_retention(
             task.spec,
             sandbox_retention,
@@ -1114,6 +1129,7 @@ async def run_episode(
         open_judge_sessions(
             gateway,
             verification_config,
+            subscription=judge_subscription,
             episode_id=episode_id,
             trace=recording.transport,
         )
@@ -1543,8 +1559,15 @@ def _write_lock(
     )
     if invocations or validations:
         endpoints = judge_endpoints(ctx.verification_config)
-        judges = judge_provenance(validations, endpoints, placement="validate")
-        inputs = replace(inputs, judges=judges + judge_provenance(invocations, endpoints))
+        agent_judge = ctx.verification_config.agent
+        project = partial(
+            judge_provenance,
+            endpoints=endpoints,
+            agent_authentication=agent_judge.authentication if agent_judge else "api-key",
+        )
+        inputs = replace(
+            inputs, judges=project(validations, placement="validate") + project(invocations)
+        )
     observed_asset = task.asset_observation
     asset = (
         AssetProvenance(

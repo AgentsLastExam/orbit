@@ -8,19 +8,29 @@ import hashlib
 import importlib.metadata
 import importlib.resources
 import os
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from orbit.core.config import VerificationConfig
+from aiohttp import ClientError, ClientSession, ClientTimeout
+
+from orbit.core.config import AgentJudgeConfig, VerificationConfig
 from orbit.core.episode import EventSink
-from orbit.core.errors import ConfigError, TaskDefinitionError
+from orbit.core.errors import ConfigError, SubscriptionCompatibilityError, TaskDefinitionError
 from orbit.core.ids import content_hash
 from orbit.core.sandbox import Identity, Sandbox
+from orbit.core.task import Stage, Task
+from orbit.run.gateway import openai_responses
 from orbit.run.gateway.server import REQUEST_PATHS, Gateway
 from orbit.run.gateway.session import GatewaySession, Upstream
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.harnesses.codex_cli import CodexCliHarness
 from orbit.run.secrets import provider_endpoint
+from orbit.run.subscription import (
+    SubscriptionCredential,
+    resolve_authentication,
+    subscription_endpoint,
+)
 from orbit_verify import ConfigurationError, endpoint_identity, judge_route, probe_judge
 
 __all__ = [
@@ -30,7 +40,9 @@ __all__ = [
     "judge_kinds",
     "open_judge_sessions",
     "preflight_judges",
+    "resolve_judge_subscription",
     "resolved_judges",
+    "verification_dirs",
     "verifier_judge_config",
 ]
 
@@ -71,6 +83,18 @@ def installed_orbit_verify() -> tuple[Path, str, str]:
             }
         ),
     )
+
+
+def verification_dirs(tasks: Iterable[Task]) -> list[Path]:
+    """The verifier stages the Run runs: ``tests/``, and ``validation/`` where it validates."""
+    return [
+        task.folder.root / stage
+        for task in tasks
+        if task.folder is not None
+        for stage in dict.fromkeys(
+            (Stage.TESTS, task.validation_stage) if task.validates else (Stage.TESTS,)
+        )
+    ]
 
 
 def judge_kinds(verify_dirs: Iterable[Path]) -> frozenset[str]:
@@ -127,8 +151,8 @@ def judge_kinds(verify_dirs: Iterable[Path]) -> frozenset[str]:
 def resolved_judges(config: VerificationConfig) -> dict[str, dict[str, str]]:
     """Each configured Judge as ``orbit_verify`` reads it: its provider's endpoint and key name.
 
-    A Judge names only its provider, so its key and URL resolve exactly as the Gateway's do,
-    from ``ORBIT_<PROVIDER>_API_KEY`` and ``ORBIT_<PROVIDER>_BASE_URL``. An LLM Judge's
+    API-key Judges resolve their provider variables. A subscription Judge names only its
+    fixed subscription endpoint and the verifier's episode token variable. An LLM Judge's
     endpoint carries its dialect's path, which is how ``orbit_verify`` learns the protocol;
     an Agent Judge's protocol follows from its CLI.
     """
@@ -137,24 +161,91 @@ def resolved_judges(config: VerificationConfig) -> dict[str, dict[str, str]]:
         section = getattr(config, kind)
         if section is None:
             continue
-        key_var, base_url = provider_endpoint(section.provider, dialect=section.dialect)
-        if kind == "llm":
-            base_url += REQUEST_PATHS[section.dialect]
+        if isinstance(section, AgentJudgeConfig) and section.authentication == "subscription":
+            key_var, base_url = _TOKEN_ENV[kind], subscription_endpoint(section.adapter)
+        else:
+            key_var, base_url = provider_endpoint(section.provider, dialect=section.dialect)
+            if kind == "llm":
+                base_url += REQUEST_PATHS[section.dialect]
         resolved[kind] = {
-            **section.model_dump(mode="json", exclude={"provider", "dialect"}),
+            **section.model_dump(
+                mode="json", exclude={"provider", "dialect"}, exclude_defaults=True
+            ),
             "base_url": base_url,
             "api_key_env": key_var,
         }
     return resolved
 
 
-async def preflight_judges(verify_dirs: Iterable[Path], config: VerificationConfig) -> None:
-    """Stop before any agent runs when a verifier's Judge cannot answer.
+async def resolve_judge_subscription(
+    config: VerificationConfig,
+    *,
+    directory: Path | None = None,
+    verify_dirs: Iterable[Path] | None = None,
+) -> SubscriptionCredential | None:
+    """Validate a configured Agent Judge's exact CLI and prepare its Host credential."""
+    judge = config.agent
+    if judge is None or judge.authentication == "api-key" or config.skip:
+        return None
+    if verify_dirs is not None and "agent" not in judge_kinds(verify_dirs):
+        return None
+    pin = _JUDGE_PROGRAMS[judge.adapter].default_version
+    if judge.version != pin:
+        raise SubscriptionCompatibilityError(
+            f"the Agent Judge's {judge.adapter} subscription requires version {pin}, "
+            f"got {judge.version}"
+        )
+    credential = SubscriptionCredential(
+        resolve_authentication(judge, directory=directory),
+        cli_version=judge.version,
+        dialect=judge.dialect,
+    )
+    await credential.preflight()
+    return credential
 
-    A Judge reached only after an agent has spent its budget turns a configuration
-    mistake into a batch of failed, paid-for episodes. One tiny request per Judge kind
-    proves the endpoint, key and model first.
-    """
+
+async def _probe_codex_subscription(credential: SubscriptionCredential, model: str) -> None:
+    """Check ChatGPT's streaming Responses endpoint through the Judge's actual transport."""
+    gateway = Gateway(host="127.0.0.1")
+    try:
+        url = await gateway.start()
+        session = gateway.open_session(
+            GatewaySession(
+                episode_id="preflight", model=model, purpose="judge", upstream=credential
+            )
+        )
+        async with (
+            ClientSession(timeout=ClientTimeout(total=60)) as client,
+            client.post(
+                url + REQUEST_PATHS[credential.dialect],
+                headers={"Authorization": f"Bearer {session.token}"},
+                json={
+                    "model": model,
+                    "input": [{"role": "user", "content": "Say OK."}],
+                    "instructions": "Reply in one word.",
+                    "store": False,
+                    "stream": True,
+                },
+            ) as response,
+        ):
+            if response.status != 200:
+                raise ConfigError(
+                    f"Agent Judge subscription rejected {model!r} (HTTP {response.status})"
+                )
+            events = [await response.read()]
+            _, status = openai_responses.usage_from_stream(events)
+            if not openai_responses.stream_completed(events) or status != "completed":
+                raise ConfigError(
+                    f"Agent Judge subscription failed to stream a response for {model!r}"
+                )
+    except (ClientError, TimeoutError) as exc:
+        raise ConfigError(f"Agent Judge subscription preflight could not reach {model!r}") from exc
+    finally:
+        await gateway.stop()
+
+
+async def preflight_judges(verify_dirs: Iterable[Path], config: VerificationConfig) -> None:
+    """Check each used Judge's credential, probing its model where the provider permits it."""
     judges = resolved_judges(config)
     for kind in sorted(judge_kinds(verify_dirs)):
         if kind not in judges:
@@ -162,6 +253,17 @@ async def preflight_judges(verify_dirs: Iterable[Path], config: VerificationConf
                 f"a selected verifier calls the {kind} Judge, but verification.{kind} "
                 "is not configured"
             )
+        if kind == "agent" and (subscription := await resolve_judge_subscription(config)):
+            if subscription.authentication.harness == "codex-cli":
+                await _probe_codex_subscription(subscription, judges[kind]["model"])
+            else:
+                # A setup token is for the native Claude Code client. A generic Messages
+                # request cannot qualify the subscription for this model.
+                print(
+                    "Agent Judge: Claude Code will check model access in the verifier.",
+                    file=sys.stderr,
+                )
+            continue
         try:
             await asyncio.to_thread(probe_judge, kind, judges[kind])
         except ConfigurationError as error:
@@ -185,9 +287,14 @@ def judge_endpoints(config: VerificationConfig) -> dict[str, str]:
 
 
 def open_judge_sessions(
-    gateway: Gateway, config: VerificationConfig, *, episode_id: str, trace: EventSink
+    gateway: Gateway,
+    config: VerificationConfig,
+    *,
+    episode_id: str,
+    trace: EventSink,
+    subscription: SubscriptionCredential | None = None,
 ) -> dict[str, GatewaySession]:
-    """Open one Gateway session per configured Judge, holding that Judge's own key.
+    """Open a separate Gateway session for each Judge with an available Host credential.
 
     The key stays on the Host: the verifier receives only the session's token, so code the
     solver wrote cannot read a credential it could spend elsewhere. A Judge whose key is
@@ -195,15 +302,29 @@ def open_judge_sessions(
     """
     sessions: dict[str, GatewaySession] = {}
     for kind, section in resolved_judges(config).items():
-        if not (key := os.environ.get(section["api_key_env"], "")):
-            continue
-        protocol, endpoint = judge_route(kind, section)
+        upstream: Upstream | SubscriptionCredential
+        if section.get("authentication") == "subscription":
+            if subscription is None:
+                continue
+            if (
+                subscription.authentication.harness != section["adapter"]
+                or subscription.cli_version != section["version"]
+            ):
+                raise SubscriptionCompatibilityError(
+                    "the Agent Judge requires its configured subscription adapter and version"
+                )
+            upstream = subscription
+        else:
+            if not (key := os.environ.get(section["api_key_env"], "")):
+                continue
+            protocol, endpoint = judge_route(kind, section)
+            upstream = Upstream(dialect=protocol, endpoint=endpoint, api_key=key)
         sessions[kind] = gateway.open_session(
             GatewaySession(
                 episode_id=episode_id,
                 model=section["model"],
                 purpose="judge",
-                upstream=Upstream(dialect=protocol, endpoint=endpoint, api_key=key),
+                upstream=upstream,
                 # The Task's evaluator, not the agent it evaluates: a Judge's provider tools
                 # are its own, as its CLI offers them, whatever the Task's network.
                 provider_web_tools=True,
@@ -219,9 +340,11 @@ def verifier_judge_config(
     """The Judge configuration and environment a verifier sees: the Gateway, not the key."""
     payload = resolved_judges(config)
     env: dict[str, str] = {}
-    for kind, section in payload.items():
+    for kind, section in tuple(payload.items()):
         token = tokens.get(kind)
         if token is None:
+            if section.get("authentication") == "subscription":
+                del payload[kind]
             continue
         if not gateway_url:
             raise ConfigError(
