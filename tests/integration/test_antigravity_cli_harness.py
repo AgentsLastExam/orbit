@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 
+from orbit.core.errors import AgentError
 from orbit.core.harness import (
     EffectiveAgentResources,
     HarnessSession,
@@ -28,11 +29,12 @@ from orbit.core.sandbox import Identity
 from orbit.core.taskspec import OperatingSystem, StdioMcpServer
 from orbit.core.trace import read_jsonl
 from orbit.run.gateway.server import Gateway
-from orbit.run.gateway.session import GatewaySession
+from orbit.run.gateway.session import GatewaySession, Limits
 from orbit.run.harnesses.antigravity_cli import AntigravityCliHarness
 from orbit.run.harnesses.base import CONTINUE_PROMPT
 from orbit.run.protocol.log_mirror import LogMirror
 from orbit.run.recording import EpisodeRecording
+from tests.integration.scripted_model import ScriptedModel
 from tests.support import check_steps_against_gateway, cli_os, cli_sandbox
 
 pytestmark = [
@@ -200,6 +202,52 @@ def _resources(tmp_path: Path) -> EffectiveAgentResources:
         ),
         digest="sha256:" + "d" * 64,
     )
+
+
+async def test_agy_retry_is_refused_before_a_second_upstream_attempt(tmp_path: Path) -> None:
+    harness = AntigravityCliHarness()
+    model = "gemini-4-neon"
+    upstream = ScriptedModel(
+        fail=lambda: (503, {"error": {"code": 503, "message": "busy", "status": "UNAVAILABLE"}})
+    )
+    # Pass the first 503 back to agy, so the retry is made by the pinned CLI itself.
+    gateway = Gateway(
+        api_key=HOST_SECRET, upstream=await upstream.start(), dialect="gemini", outage_retry_sec=0
+    )
+    await gateway.start()
+    recording = EpisodeRecording(tmp_path / "episode")
+    session = gateway.open_session(
+        GatewaySession(episode_id="agy-limit", model=model, limits=Limits(max_upstream_attempts=1)),
+        recording.transport,
+    )
+    try:
+        async with cli_sandbox("agy-limit", gateway.base_url, tmp_path) as (sandbox, home):
+            await sandbox.open_egress()
+            await harness.install(sandbox)
+            agent = HarnessSession(
+                episode_id=session.episode_id,
+                gateway_url=sandbox.gateway_url or gateway.base_url,
+                token=session.token,
+                model=model,
+                home=home,
+                os=cli_os(),
+            )
+            await harness.install_resources(sandbox, agent, EffectiveAgentResources())
+            await sandbox.close_egress()
+            with pytest.raises(AgentError):
+                await harness.launch("Answer OK.", sandbox, agent, timeout_sec=90)
+    finally:
+        gateway.close_session(session)
+        await gateway.stop()
+        await upstream.stop()
+
+    assert upstream.failed == 1 and not upstream.requests
+    assert session.refusal is not None and session.refusal.limit == "max_upstream_attempts"
+    trace = read_jsonl(recording.directory / "trace.transport.jsonl").records
+    failed, retried = [row for row in trace if row["kind"] == "call"]
+    assert failed["disposition"] == "failed" and failed["upstream_status"] == 503
+    assert retried["refusal_limit"] == "max_upstream_attempts"
+    assert retried["request_digest"] == failed["request_digest"]
 
 
 async def test_agy_runs_through_the_gateway_with_resources_and_resumes(tmp_path: Path) -> None:

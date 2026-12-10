@@ -384,8 +384,15 @@ class GatewayLimitedHarness(NativeLimitedHarness):
         return AgentRun(exit_code=0)
 
 
-async def _upstream() -> tuple[web.AppRunner, str]:
+async def _upstream(received: list[str], status: int) -> tuple[web.AppRunner, str]:
     async def messages(request: web.Request) -> web.Response:
+        payload = await request.json()
+        received.append(payload["messages"][0]["content"])
+        if status == 503:
+            return web.json_response(
+                {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}},
+                status=503,
+            )
         return web.json_response(
             {
                 "type": "message",
@@ -424,13 +431,20 @@ async def test_native_limit_records_layer_and_preserves_partial_evidence(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limit", "upstream_status"),
+    [("max_model_calls", 200), ("max_upstream_attempts", 503)],
+)
 async def test_gateway_limit_records_gateway_layer(
     tmp_path: Path,
     write_repo: Callable[..., Path],
+    limit: str,
+    upstream_status: int,
 ) -> None:
     task_root = write_repo(tmp_path / "repo")
     task = load_tasks(task_root)[0]
-    runner, upstream = await _upstream()
+    received: list[str] = []
+    runner, upstream = await _upstream(received, upstream_status)
     gateway = Gateway(api_key="host-secret", upstream=upstream, host="0.0.0.0")
     gateway_url = await gateway.start()
     try:
@@ -442,15 +456,16 @@ async def test_gateway_limit_records_gateway_layer(
             gateway=gateway,
             gateway_url=gateway_url,
             model="claude-opus-4-8",
-            limits=Limits(max_model_calls=1),
+            limits=Limits(**{limit: 1}),
         )
     finally:
         await gateway.stop()
         await runner.cleanup()
 
+    assert received == ["first"]
     assert result.verdict.status is Status.BUDGET_EXCEEDED
     transport = read_jsonl(result.run_dir / "trace.transport.jsonl").records
     refusal = next(record for record in transport if record["disposition"] == "refused")
-    assert refusal["refusal_limit"] == "max_model_calls"
+    assert refusal["refusal_limit"] == limit
     assert result.verdict.failure is not None
-    assert "max_model_calls" in result.verdict.failure.message
+    assert limit in result.verdict.failure.message
