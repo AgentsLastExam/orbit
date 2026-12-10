@@ -268,6 +268,7 @@ class LLMJudgeConfig(_JudgeConfig):
 class AgentJudgeConfig(_JudgeConfig):
     adapter: Literal["codex-cli", "claude-code"]
     version: str = Field(min_length=1)
+    authentication: Literal["api-key", "subscription"] = "api-key"
 
     @property
     def dialect(self) -> JudgeDialect:
@@ -275,6 +276,13 @@ class AgentJudgeConfig(_JudgeConfig):
         return "openai-responses" if self.adapter == "codex-cli" else "anthropic"
 
     # --- validation ---
+
+    @model_validator(mode="after")
+    def _subscription_provider(self) -> Self:
+        native = "openai" if self.adapter == "codex-cli" else "anthropic"
+        if self.authentication == "subscription" and self.provider != native:
+            raise ValueError(f"{self.adapter} subscription requires provider={native!r}")
+        return self
 
     @field_validator("version")
     @classmethod

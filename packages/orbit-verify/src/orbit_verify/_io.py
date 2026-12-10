@@ -96,7 +96,7 @@ def load_config() -> dict[str, dict[str, str]]:
         if kind == "agent":
             required.update({"adapter", "version"})
         # The engine installs an Agent Judge's program only where it has a session.
-        optional = {"executable"} if kind == "agent" else set()
+        optional = {"executable", "authentication"} if kind == "agent" else set()
         if not isinstance(section, dict) or not required <= set(section) <= required | optional:
             raise ConfigurationError(f"verification {kind} config fields are invalid")
         if any(not isinstance(value, str) or not value.strip() for value in section.values()):
@@ -106,6 +106,11 @@ def load_config() -> dict[str, dict[str, str]]:
             raise ConfigurationError(f"verification {kind} base_url must be absolute HTTP(S)")
         if not _ENV_NAME.fullmatch(section["api_key_env"]):
             raise ConfigurationError(f"verification {kind} api_key_env is invalid")
+        if kind == "agent" and section.get("authentication", "api-key") not in {
+            "api-key",
+            "subscription",
+        }:
+            raise ConfigurationError("verification agent authentication is unsupported")
         if kind == "agent" and section["adapter"] not in {"codex-cli", "claude-code"}:
             raise ConfigurationError("verification agent adapter is unsupported")
         if kind == "agent" and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", section["version"]):

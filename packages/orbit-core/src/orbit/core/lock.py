@@ -281,6 +281,7 @@ class JudgeProvenance(BaseModel):
 
     invocation_id: str
     kind: Literal["llm", "agent"]
+    authentication: Literal["api-key", "subscription"] = "api-key"
     model: str
     reasoning_effort: str
     endpoint_identity: str

@@ -9,6 +9,7 @@ import pytest
 from orbit.core.config import RunConfig, VerificationConfig
 from orbit.core.errors import ConfigError
 from orbit.run import verification
+from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.scaffold import scaffold_task
 from orbit.run.verification import judge_kinds, preflight_judges
 from orbit_verify import ConfigurationError
@@ -120,3 +121,70 @@ def test_preflight_recognizes_aliases_and_ignores_task_owned_methods(tmp_path):
         "custom.judge(image, reference)\n",
     )
     assert judge_kinds([path]) == {"llm"}
+
+
+@pytest.mark.asyncio
+async def test_subscription_judge_preflight_requires_matching_pin_and_native_login_only_when_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ORBIT_CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.setenv("ORBIT_ANTHROPIC_API_KEY", "different-account")
+    agent = {
+        "provider": "anthropic",
+        "adapter": "claude-code",
+        "version": ClaudeCodeHarness.default_version,
+        "authentication": "subscription",
+        "model": "requested-model",
+        "reasoning_effort": "high",
+    }
+    with pytest.raises(ValueError, match="requires provider"):
+        VerificationConfig.model_validate({"agent": {**agent, "provider": "deepseek"}})
+    with pytest.raises(ValueError):
+        VerificationConfig.model_validate({"llm": {**LLM, "authentication": "subscription"}})
+    config = VerificationConfig.model_validate({"agent": agent})
+    plain = verifier(tmp_path / "plain", "assert True")
+    await preflight_judges([plain], config)
+    assert await verification.resolve_judge_subscription(config, verify_dirs=[plain]) is None
+    dirs = [verifier(tmp_path / "judged", 'from orbit_verify import judge\njudge("agent", "q")')]
+    with pytest.raises(ConfigError, match=r"subscription profile .* absent"):
+        await preflight_judges(dirs, config)
+    monkeypatch.setenv("ORBIT_CLAUDE_CODE_OAUTH_TOKEN", "host-login")
+    with pytest.raises(ConfigError, match=ClaudeCodeHarness.default_version):
+        await preflight_judges(
+            dirs, VerificationConfig.model_validate({"agent": {**agent, "version": "0.0.1"}})
+        )
+
+
+@pytest.mark.asyncio
+async def test_reverification_stops_before_sandbox_work_without_its_judge_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    task_cli = import_module("orbit.run.cli.tasks")
+    monkeypatch.setattr(task_cli, "_retained_source_episodes", lambda _: ())
+    monkeypatch.delenv("ORBIT_CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.setenv("ORBIT_ANTHROPIC_API_KEY", "different-account")
+    task_path = scaffold_task(tmp_path / "task")
+    (task_path / "tests" / "judged.py").write_text(
+        'from orbit_verify import judge\njudge("agent", "q")'
+    )
+    settings = RunConfig.model_validate(
+        {
+            "agent": {"name": "nop"},
+            "verification": {
+                "agent": {
+                    "provider": "anthropic",
+                    "adapter": "claude-code",
+                    "authentication": "subscription",
+                    "version": ClaudeCodeHarness.default_version,
+                    "model": "m",
+                    "reasoning_effort": "high",
+                }
+            },
+        }
+    )
+    code = await task_cli._reverify(
+        str(task_path), tmp_path / "source", settings, tmp_path / "runs"
+    )
+    assert code == task_cli.EXIT_BAD_REFERENCE
+    assert "subscription profile" in capsys.readouterr().err
+    assert not (tmp_path / "runs").exists()

@@ -10,6 +10,8 @@ from orbit.core.verdict import Status
 from orbit.run.episode import run_episode
 from orbit.run.gateway.server import Gateway
 from orbit.run.harnesses.builtin import OracleHarness
+from orbit.run.harnesses.claude_code import ClaudeCodeHarness
+from orbit.run.harnesses.codex_cli import CodexCliHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.providers.docker import DockerProvider
 from orbit.run.scaffold import scaffold_task
@@ -79,6 +81,7 @@ def test_multiple_agent_judges_allow_later_checks_without_touching_solver_trajec
 
 
 @pytest.mark.needs_docker
+@pytest.mark.parametrize("authentication", ["api-key", "subscription"])
 @pytest.mark.parametrize(
     ("adapter", "binary_name", "model", "model_provider"),
     (
@@ -94,9 +97,32 @@ async def test_root_agent_judge_repairs_in_place_without_republishing_mutations(
     binary_name: str,
     model: str,
     model_provider: str,
+    authentication: str,
 ) -> None:
     secret = "agent-direct-secret"
-    monkeypatch.setenv(f"ORBIT_{model_provider.upper()}_API_KEY", secret)
+    harness = CodexCliHarness if adapter == "codex-cli" else ClaudeCodeHarness
+    version = harness.default_version
+    if authentication == "api-key":
+        monkeypatch.setenv(f"ORBIT_{model_provider.upper()}_API_KEY", secret)
+    else:
+        monkeypatch.delenv(f"ORBIT_{model_provider.upper()}_API_KEY", raising=False)
+        env_file = tmp_path / ".env"
+        env_file.touch()
+        monkeypatch.setenv("ORBIT_ENV_FILE", str(env_file))
+        if adapter == "claude-code":
+            monkeypatch.setenv("ORBIT_CLAUDE_CODE_OAUTH_TOKEN", secret)
+        else:
+            profile = tmp_path / ".orbit/auth/codex-cli/auth.json"
+            profile.parent.mkdir(parents=True)
+            profile.write_text(
+                json.dumps(
+                    {
+                        "auth_mode": "chatgpt",
+                        "tokens": {"access_token": secret, "account_id": "judge"},
+                    }
+                )
+            )
+            profile.chmod(0o600)
     monkeypatch.setenv(f"ORBIT_{model_provider.upper()}_BASE_URL", "https://example.test")
     task_root = scaffold_task(tmp_path / "agent-integrity")
     (task_root / "task.toml").write_text(
@@ -105,11 +131,15 @@ async def test_root_agent_judge_repairs_in_place_without_republishing_mutations(
     (task_root / "instruction.md").write_text("Write baseline to /home/user/output/result.txt\n")
     (task_root / "environment" / "fake-agent.py").write_text(
         "#!/usr/bin/env python3\n"
-        "import json, sys\n"
+        "import json, os, sys\n"
         "from pathlib import Path\n"
         "if '--version' in sys.argv:\n"
-        "    print(Path(sys.argv[0]).name + ' fake 1.0.0')\n"
+        f"    print(Path(sys.argv[0]).name + ' fake {version}')\n"
         "    raise SystemExit\n"
+        "assert 'ORBIT_CLAUDE_CODE_OAUTH_TOKEN' not in os.environ\n"
+        "assert 'ORBIT_OPENAI_API_KEY' not in os.environ\n"
+        "assert not (Path(os.environ['HOME']) / '.codex/auth.json').exists()\n"
+        "assert os.environ['ORBIT_AGENT_JUDGE_TOKEN']\n"
         "sys.stdin.read()\n"
         "name = Path(sys.argv[0]).name\n"
         "resumed = 'resume' in sys.argv or '--resume' in sys.argv\n"
@@ -174,7 +204,8 @@ async def test_root_agent_judge_repairs_in_place_without_republishing_mutations(
                 agent=AgentJudgeConfig(
                     provider=model_provider,  # type: ignore[arg-type]
                     adapter=adapter,  # type: ignore[arg-type]
-                    version="1.0.0",
+                    version=version,
+                    authentication=authentication,  # type: ignore[arg-type]
                     model=model,
                     reasoning_effort="high",
                 )

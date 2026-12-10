@@ -142,8 +142,9 @@ subscription endpoint, and replace the episode token only after the Gateway auth
 the session. Framework-authored results, traces and RunLocks contain neither a raw
 credential nor a profile path.
 
-Judges name a model provider, and their keys and endpoints resolve by the same rule. Each
-episode opens one Gateway session per configured Judge; the verifier receives only the
+Each Judge has its own provider and credential, including a checkout-local subscription
+where the Run selects one for the Agent Judge. Each episode opens a separate Gateway
+session per configured Judge. The verifier receives only the
 Gateway's address and that session's token, which Orbit redacts from output and revokes
 when the episode ends. This trusts reviewed Task verifier code with the episode's Judge
 sessions; a malicious Task author is outside this threat model.

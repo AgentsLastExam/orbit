@@ -9,14 +9,14 @@ import hashlib
 import json
 import os
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
 from aiohttp import ClientSession, ClientTimeout
 
-from orbit.core.config import AgentConfig
+from orbit.core.config import AgentConfig, AgentJudgeConfig
 from orbit.core.errors import (
     AgentError,
     SubscriptionAuthenticationError,
@@ -34,6 +34,7 @@ __all__ = [
     "auth_root",
     "classify_subscription_error",
     "resolve_authentication",
+    "subscription_endpoint",
 ]
 
 Provider = Literal["anthropic", "openai", "xai"]
@@ -78,7 +79,7 @@ class ResolvedAuthentication:
     provider: Provider | None = None
     profile: Path | None = None
     profile_slot_id: str | None = None
-    token: str = ""
+    token: str = field(default="", repr=False)
 
     def provenance(
         self,
@@ -111,40 +112,41 @@ def auth_root() -> Path:
     return Path.cwd().resolve() / ".orbit" / "auth"
 
 
-def resolve_authentication(agent: AgentConfig) -> ResolvedAuthentication:
+def resolve_authentication(
+    agent: AgentConfig | AgentJudgeConfig, *, directory: Path | None = None
+) -> ResolvedAuthentication:
+    harness = agent.adapter if isinstance(agent, AgentJudgeConfig) else agent.name
     requested = agent.authentication
-    provider = _PROVIDERS.get(agent.name)
+    provider = _PROVIDERS.get(harness)
     if provider is None:
         if requested == "subscription":
             raise SubscriptionUnavailableError(
-                f"{agent.name} does not support subscription authentication"
+                f"{harness} does not support subscription authentication"
             )
-        return ResolvedAuthentication(harness=agent.name, requested=requested, mode="api-key")
+        return ResolvedAuthentication(harness=harness, requested=requested, mode="api-key")
 
     provider_name, filename, recovery = provider
-    profile = auth_root() / agent.name / filename if filename else None
+    profile = (directory or auth_root()) / harness / filename if filename else None
     token = ""
-    if agent.name == "claude-code":
+    if harness == "claude-code":
         token = os.environ.get("ORBIT_CLAUDE_CODE_OAUTH_TOKEN", "").strip()
     available = bool(token) if profile is None else profile.is_file()
 
     if requested == "api-key" or (requested == "auto" and not available):
         return ResolvedAuthentication(
-            harness=agent.name,
+            harness=harness,
             requested=requested,
             mode="api-key",
             provider=provider_name,
         )
     if not available:
         raise SubscriptionUnavailableError(
-            f"isolated subscription profile for {agent.name} is absent; {recovery}"
+            f"isolated subscription profile for {harness} is absent; {recovery}"
         )
 
-    source = (
-        f"{agent.name}:checkout-env" if profile is None else f"{agent.name}:{profile.resolve()}"
-    )
+    source = f"{harness}:checkout-env" if profile is None else f"{harness}:{profile.resolve()}"
     return ResolvedAuthentication(
-        harness=agent.name,
+        harness=harness,
         requested=requested,
         mode="subscription",
         provider=provider_name,
@@ -152,6 +154,11 @@ def resolve_authentication(agent: AgentConfig) -> ResolvedAuthentication:
         profile_slot_id="sha256:" + hashlib.sha256(source.encode()).hexdigest(),
         token=token,
     )
+
+
+def subscription_endpoint(harness: str) -> str:
+    """The subscription service's fixed base URL, independent of API-key configuration."""
+    return _UPSTREAMS[harness]
 
 
 class SubscriptionCredential:
@@ -175,7 +182,7 @@ class SubscriptionCredential:
         self.authentication = authentication
         self.cli_version = cli_version
         self.dialect = dialect
-        self.upstream = _UPSTREAMS[authentication.harness]
+        self.upstream = subscription_endpoint(authentication.harness)
         self.upstream_path = (
             "/responses" if authentication.harness == "codex-cli" else _PATHS[dialect]
         )
@@ -202,11 +209,12 @@ class SubscriptionCredential:
             await self.refresh()
         return dict(self._headers)
 
-    async def refresh(self) -> bool:
+    async def refresh(self, *, rejected_token: str | None = None) -> bool:
+        """Refresh the token that expired or was rejected, reusing a concurrent replacement."""
         profile = self.authentication.profile
         if profile is None:
             return False
-        stale_token = self._token
+        stale_token = self._token if rejected_token is None else rejected_token
         async with self._refresh_lock:
             if self._token != stale_token and not self._needs_refresh():
                 return True

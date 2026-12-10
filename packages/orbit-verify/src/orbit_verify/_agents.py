@@ -478,6 +478,20 @@ def _environment(
                 "IS_SANDBOX": "1",
             }
         )
+    if config.get("authentication") == "subscription":
+        if adapter == "claude-code":
+            # Match the supported Claude Code Gateway login, with only the episode token.
+            for name in (
+                "ANTHROPIC_API_KEY",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX",
+                "CLAUDE_CODE_USE_FOUNDRY",
+            ):
+                environment.pop(name, None)
+            environment["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
+        else:
+            environment.pop("CODEX_ACCESS_TOKEN", None)
     return environment
 
 

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -17,16 +17,16 @@ from orbit.run.harnesses.builtin import OracleHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.provenance import ProvenanceInputs, agent_provenance, gateway_provenance
 from orbit.run.providers.docker import DockerProvider
+from orbit.run.scaffold import scaffold_task
 from orbit.run.secrets import provider_endpoint
 from orbit.run.tasksets.manifest import load_tasks
 from orbit_verify import _agents
-from tests.support import provider_registry, sibling_checkout
+from tests.support import edit_task_config, provider_registry
 
 from .trajectory import MODELS
 
 pytestmark = [pytest.mark.needs_docker, pytest.mark.needs_llm]
 
-TASKS = sibling_checkout("ale-tasks-base")
 CASES = (
     ("codex-cli", "ORBIT_LIVE_CODEX_CLI_VERSION", "openai"),
     ("claude-code", "ORBIT_LIVE_CLAUDE_CODE_VERSION", "anthropic"),
@@ -38,29 +38,42 @@ CASES = (
     CASES,
     ids=[case[0] for case in CASES],
 )
+@pytest.mark.parametrize("authentication", ["api-key", "subscription"])
 @pytest.mark.asyncio
 async def test_live_agent_judge_records_transcript_without_an_extra_trajectory(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authentication: Literal["api-key", "subscription"],
     adapter: str,
     version_env: str,
     provider: str,
 ) -> None:
     key_env, _ = provider_endpoint(provider)
-    if not os.environ.get(key_env):
+    if authentication == "subscription":
+        if os.environ.get("ORBIT_LIVE_SUBSCRIPTION_JUDGE") != "1":
+            pytest.skip("set ORBIT_LIVE_SUBSCRIPTION_JUDGE=1 to spend a Judge subscription")
+        monkeypatch.delenv(key_env, raising=False)
+    elif not os.environ.get(key_env):
         pytest.skip(f"no {key_env}")
     version = os.environ.get(version_env)
     if not version:
         pytest.skip(f"no exact Agent Judge CLI version in {version_env}")
-    repo = tmp_path / "repo"
-    task_path = repo / "tasks" / "demo" / "verification_agent_judge"
-    task_path.parent.mkdir(parents=True)
-    shutil.copytree(TASKS / "tasks" / "demo" / "verification_agent_judge", task_path)
+    task_path = scaffold_task(tmp_path / "verification-agent-judge")
+    edit_task_config(task_path, {"verifier": {"network_mode": "no-network", "timeout_sec": 300}})
+    (task_path / "tests" / "verify.py").write_text(
+        "from orbit_verify import judge, write\n"
+        'result = judge("agent", prompt="Read result.txt. Choose yes if it says hello, else no.", '
+        'files=["/home/user/output/result.txt"], output_schema={"type": "object", '
+        '"properties": {"choice": {"enum": ["yes", "no"]}}, "required": ["choice"]})\n'
+        'write({"reward": float(result["choice"] == "yes")})\n'
+    )
     task = load_tasks(task_path)[0]
     verification = VerificationConfig(
         agent=AgentJudgeConfig(
             provider=provider,  # type: ignore[arg-type]
             adapter=adapter,  # type: ignore[arg-type]
             version=version,
+            authentication=authentication,
             model=MODELS[provider],
             reasoning_effort="high",
         )
@@ -113,11 +126,12 @@ async def test_live_agent_judge_records_transcript_without_an_extra_trajectory(
     assert result.lock is not None
     assert len(result.lock.judges) == 1
     assert result.lock.judges[0].kind == "agent"
+    assert result.lock.judges[0].authentication == authentication
     assert result.lock.judges[0].adapter == adapter
     assert result.lock.judges[0].adapter_version
     assert result.lock.judges[0].reasoning_effort == "high"
     assert not (result.run_dir / "logs" / adapter).exists()
-    secret = os.environ[key_env]
-    for path in result.run_dir.rglob("*"):
-        if path.is_file():
-            assert secret.encode() not in path.read_bytes()
+    if secret := os.environ.get(key_env):
+        for path in result.run_dir.rglob("*"):
+            if path.is_file() and secret.encode() in path.read_bytes():
+                pytest.fail(f"provider credential in {path.name}")

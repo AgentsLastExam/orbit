@@ -83,6 +83,7 @@ _STRIP = frozenset(
         "authorization",
         "x-api-key",
         "x-goog-api-key",
+        "chatgpt-account-id",
         "connection",
         "accept-encoding",
     }
@@ -135,7 +136,7 @@ class Gateway:
         self.dialect = dialect
         self.bearer_auth = bearer_auth
         self.subscription = subscription
-        self.upstream_path = subscription.upstream_path if subscription is not None else None
+
         self.host = host
         self.port = port
         self.sse_keepalive_sec = sse_keepalive_sec
@@ -390,13 +391,18 @@ class Gateway:
         try:
             upstream, failure = await self._post(request, payload, session, path)
             try:
+                secrets = (
+                    _sent_subscription_secrets(upstream)
+                    if self._subscription(session) is not None
+                    else ()
+                )
                 if not 200 <= upstream.status < 300:
                     # The provider's failure, or its refusal of the request, streamed or not,
                     # as it sent it. A failed call is still recorded: that is the difference
                     # between "the agent stalled" and "the provider was returning 529s for
                     # eleven minutes". It is never replayed: the client's retry of the same
                     # request is forwarded. A refusal counts as a call; a failure does not.
-                    raw = await upstream.read()
+                    raw = _hide_secrets(await upstream.read(), secrets)
                     self._retain_payload(session, call_id, None, raw)
                     self._record(
                         session,
@@ -438,12 +444,13 @@ class Gateway:
                         call_id,
                         reservation,
                         started,
+                        secrets=secrets,
                         path=path,
                     )
                     committed = True
                     return response
 
-                raw = await upstream.read()
+                raw = _hide_secrets(await upstream.read(), secrets)
                 self._retain_payload(session, call_id, None, raw)
                 parsed = _json_object(raw)
                 await self._account(
@@ -503,9 +510,10 @@ class Gateway:
         reservation: GatewayReservation,
         started: float,
         *,
+        secrets: tuple[bytes, ...] = (),
         path: str | None = None,
     ) -> web.StreamResponse:
-        """Pass the event stream straight through, counting usage as it goes."""
+        """Stream the provider's events and count their usage."""
         # The upstream's own type: one that answers a streamed request with plain JSON
         # must not reach the client labelled as an event stream.
         response = web.StreamResponse(
@@ -522,7 +530,8 @@ class Gateway:
         # Antigravity CLI rejects an SSE comment as an invalid chunk and fails the turn
         # without retrying, so a Gemini stream carries the provider's bytes and nothing else.
         keepalive = None if self._dialect_name(session) == "gemini" else self.sse_keepalive_sec
-        async for chunk in _iter_chunks(upstream, keepalive_sec=keepalive):
+        incoming = _iter_chunks(upstream, keepalive_sec=keepalive)
+        async for chunk in _redacted_events(incoming, secrets) if secrets else incoming:
             if chunk is None:
                 # Upstream has gone quiet. The heartbeat goes to the connection only: the
                 # recorded body, the usage it is counted from and the bytes a coalesced
@@ -765,15 +774,11 @@ class Gateway:
             else:
                 if 200 <= upstream.status < 300:
                     return upstream, None
-                if (
-                    upstream.status == 401
-                    and not refreshed
-                    and session.upstream is None
-                    and self.subscription is not None
-                ):
-                    # The Gateway's own credential, which only it can refresh.
+                subscription = self._subscription(session)
+                if upstream.status == 401 and not refreshed and subscription is not None:
                     refreshed = True
-                    if await self.subscription.refresh():
+                    rejected = upstream.request_info.headers.get("authorization", "")
+                    if await subscription.refresh(rejected_token=rejected.removeprefix("Bearer ")):
                         upstream.release()
                         continue
                 error = _json_object(await upstream.read())
@@ -809,17 +814,27 @@ class Gateway:
         path: str | None,
     ) -> ClientResponse:
         assert self._client is not None
-        if session.upstream is not None:
-            return await self._client.post(
-                session.upstream.endpoint,
-                json=payload,
-                headers=self._own_headers(request, session.upstream),
-            )
-        return await self._client.post(
-            f"{self.upstream}{path or self.upstream_path or REQUEST_PATHS[self.dialect]}",
-            json=payload,
-            headers=await self._upstream_headers(request),
-        )
+        headers = {
+            name: value for name, value in request.headers.items() if name.lower() not in _STRIP
+        }
+        if (subscription := self._subscription(session)) is not None:
+            endpoint = subscription.upstream + subscription.upstream_path
+            headers.update(await subscription.headers())
+        else:
+            own = session.upstream
+            if isinstance(own, Upstream):
+                endpoint, key, dialect = own.endpoint, own.api_key, own.dialect
+            else:
+                endpoint = self.upstream + (path or REQUEST_PATHS[self.dialect])
+                key, dialect = self.api_key, self.dialect
+            if dialect == "gemini":
+                headers["x-goog-api-key"] = key
+            elif dialect == "anthropic" and (own is not None or not self.bearer_auth):
+                headers["x-api-key"] = key
+                headers.setdefault("anthropic-version", "2023-06-01")
+            else:
+                headers["authorization"] = f"Bearer {key}"
+        return await self._client.post(endpoint, json=payload, headers=headers)
 
     def _retry_wait(
         self,
@@ -849,31 +864,10 @@ class Gateway:
             return None
         return min(max(_RETRY_WAITS[min(tries, len(_RETRY_WAITS) - 1)], named or 0.0), left)
 
-    async def _upstream_headers(self, request: web.Request) -> dict[str, str]:
-        headers = {
-            name: value for name, value in request.headers.items() if name.lower() not in _STRIP
-        }
-        if self.subscription is not None:
-            headers.update(await self.subscription.headers())
-        elif self.dialect == "gemini":
-            headers["x-goog-api-key"] = self.api_key
-        elif self.dialect == "anthropic" and not self.bearer_auth:
-            headers["x-api-key"] = self.api_key
-            headers.setdefault("anthropic-version", "2023-06-01")
-        else:
-            headers["authorization"] = f"Bearer {self.api_key}"
-        return headers
-
-    def _own_headers(self, request: web.Request, upstream: Upstream) -> dict[str, str]:
-        headers = {
-            name: value for name, value in request.headers.items() if name.lower() not in _STRIP
-        }
-        if upstream.dialect == "anthropic":
-            headers["x-api-key"] = upstream.api_key
-            headers.setdefault("anthropic-version", "2023-06-01")
-        else:
-            headers["authorization"] = f"Bearer {upstream.api_key}"
-        return headers
+    def _subscription(self, session: GatewaySession) -> SubscriptionCredential | None:
+        if session.upstream is None:
+            return self.subscription
+        return None if isinstance(session.upstream, Upstream) else session.upstream
 
     def _dialect_name(self, session: GatewaySession) -> str:
         return session.upstream.dialect if session.upstream is not None else self.dialect
@@ -891,11 +885,7 @@ class Gateway:
         """
         limited = dict(payload)
         dialect = self._dialect_name(session)
-        if (
-            session.upstream is None
-            and self.subscription is not None
-            and not self.subscription.supports_output_limit
-        ):
+        if (subscription := self._subscription(session)) and not subscription.supports_output_limit:
             # The ChatGPT Codex backend rejects the public Responses API field.
             limited.pop("max_output_tokens", None)
             return limited
@@ -1027,6 +1017,44 @@ def _redacted(session: GatewaySession, data: bytes) -> bytes:
     text = data.decode("utf-8", errors="surrogateescape")
     redactor = Redactor(session.redacted, patterns=False)
     return redactor(text).encode("utf-8", errors="surrogateescape")
+
+
+def _sent_subscription_secrets(upstream: ClientResponse) -> tuple[bytes, ...]:
+    """Use the actual request headers, including for a response arriving after a refresh."""
+    sent = upstream.request_info.headers
+    return tuple(
+        value.encode()
+        for value in (
+            sent.get("authorization", "").removeprefix("Bearer "),
+            sent.get("ChatGPT-Account-ID", ""),
+        )
+        if value
+    )
+
+
+def _hide_secrets(data: bytes, secrets: tuple[bytes, ...]) -> bytes:
+    for secret in secrets:
+        data = data.replace(secret, b"[REDACTED]")
+    return data
+
+
+async def _redacted_events(
+    chunks: AsyncIterator[bytes | None], secrets: tuple[bytes, ...]
+) -> AsyncIterator[bytes | None]:
+    """A provider error can echo a header across network chunks, inside one SSE line."""
+    pending = bytearray()
+    async for chunk in chunks:
+        if chunk is None:
+            yield None
+            continue
+        boundary = chunk.rfind(b"\n") + 1
+        if boundary:
+            pending.extend(chunk[:boundary])
+            yield _hide_secrets(bytes(pending), secrets)
+            pending.clear()
+        pending.extend(chunk[boundary:])
+    if pending:
+        yield _hide_secrets(bytes(pending), secrets)
 
 
 async def _iter_chunks(

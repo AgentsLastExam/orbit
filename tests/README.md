@@ -31,9 +31,10 @@ so that local and CI runs select them deliberately.
 Live acceptance tests that call models are billed, so CI does not run them: a change to
 what one covers runs it locally before merging. Most run only with
 `ORBIT_RUN_LIVE_ACCEPTANCE=1`; the Judge tests instead skip without their provider's key,
-and an Agent Judge test also without its CLI version variable. They load the checkout's
-`.env` before any test module is imported (`ORBIT_ENV_FILE` points every worktree at one
-file) and resolve keys and endpoints exactly as `orbit` does. `ORBIT_LIVE_ANTHROPIC_MODEL`
+and an Agent Judge test also without its CLI version variable. The local subscription
+Judge cases require `ORBIT_LIVE_SUBSCRIPTION_JUDGE=1` and the pinned CLI version. These
+tests load the checkout's `.env` before importing test modules (`ORBIT_ENV_FILE` points every
+worktree at one file) and resolve keys and endpoints exactly as `orbit` does. `ORBIT_LIVE_ANTHROPIC_MODEL`
 and `ORBIT_LIVE_OPENAI_MODEL` choose the models.
 
 `tests/conformance/test_harbor_atif.py` checks the ATIF model against Harbor's schema in

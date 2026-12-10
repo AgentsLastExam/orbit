@@ -273,6 +273,39 @@ async def test_concurrent_refreshes_take_the_profile_lock_once(
     assert (locks, refreshes) == (1, 1)
 
 
+@pytest.mark.parametrize("separate_credentials", [False, True])
+async def test_delayed_401_reuses_the_replacement_for_its_rejected_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, separate_credentials: bool
+) -> None:
+    profile = isolated_auth_root(tmp_path, monkeypatch) / "codex-cli" / "auth.json"
+    codex_profile(profile)
+    resolved = resolve_authentication(AgentConfig(name="codex-cli", authentication="subscription"))
+    first = SubscriptionCredential(resolved, cli_version="0.146.0", dialect="openai-responses")
+    late = (
+        SubscriptionCredential(resolved, cli_version="0.146.0", dialect="openai-responses")
+        if separate_credentials
+        else first
+    )
+    await first.preflight()
+    await late.preflight()
+    rejected = (await late.headers())["authorization"].removeprefix("Bearer ")
+    refreshes = 0
+
+    async def replace_token(self: SubscriptionCredential, payload: dict) -> dict:
+        nonlocal refreshes
+        refreshes += 1
+        payload["tokens"]["access_token"] = f"replacement-{refreshes}"
+        return payload
+
+    monkeypatch.setattr(SubscriptionCredential, "_refresh_payload", replace_token)
+    assert await first.refresh(rejected_token=rejected)
+    # Both requests left with the old token. The second rejection arrived after the
+    # first request completed its refresh, possibly in another Gateway.
+    assert await late.refresh(rejected_token=rejected)
+    assert (await late.headers())["authorization"] == "Bearer replacement-1"
+    assert refreshes == 1
+
+
 async def test_profile_permissions_are_checked_before_use(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -23,6 +23,7 @@ from orbit.core.episode import GatewayAccounting, ModelUsage
 from orbit.core.lock import LimitTermination
 from orbit.core.taskspec import NetworkPolicy
 from orbit.core.trace import UpstreamError
+from orbit.run.subscription import SubscriptionCredential
 
 __all__ = [
     "CallUsage",
@@ -150,7 +151,7 @@ class GatewaySession:
     """A Judge session is unlimited and never replays: a retried verdict must sample again.
     An egress session authenticates a Sandbox's relay to the egress proxy and nothing else:
     the Gateway refuses it, as the proxy refuses every other session."""
-    upstream: Upstream | None = field(default=None, repr=False)
+    upstream: Upstream | SubscriptionCredential | None = field(default=None, repr=False)
     """The session's own upstream, or ``None`` for the Gateway's."""
 
     policy: NetworkPolicy = field(default_factory=NetworkPolicy)
