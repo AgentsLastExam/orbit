@@ -823,6 +823,8 @@ class EpisodeProtocol:
                 if ctx.agent_stop is not None:
                     raise ctx.agent_stop
                 try:
+                    with self._traced(ctx, Phase.AGENT):
+                        await self._collect(ctx, solver.sandbox, "final")
                     await self._capture_solver_evidence(ctx, solver.sandbox, logs=logs)
                 except BaseException:
                     ctx.failure_phase = Phase.AGENT
@@ -831,7 +833,10 @@ class EpisodeProtocol:
             if self.validates and not verifying:
                 await self._validation_rounds(task, ctx, solver, logs=logs, budget=budget)
             scored_trajectory: Path | None = None
-            if solver.cut and solver.submitted is not None:
+            # A solver put back to the agent's last submission holds what its round's collect
+            # hooks wrote then, and none of what was running when it was saved.
+            submission = solver.cut and solver.submitted is not None
+            if submission:
                 scored_trajectory = await self._back_to_submission(
                     ctx, solver, logs=logs, budget=budget
                 )
@@ -849,6 +854,9 @@ class EpisodeProtocol:
             handle: str | None = None
             viewed: tuple[str, ...] = ()
             try:
+                if not submission:
+                    with self._traced(ctx, Phase.AGENT):
+                        await self._collect(ctx, solver.sandbox, "final")
                 viewed = await self._viewed(ctx, solver.sandbox, spec.verify, saved=False)
                 await self._capture_solver_evidence(ctx, solver.sandbox, logs=logs, viewed=viewed)
                 if mode is VerificationMode.SNAPSHOT or viewed:
@@ -2013,6 +2021,7 @@ class EpisodeProtocol:
                 if ctx.agent_started:
                     copied = logs is None or await self._copy_logs(logs)
                     trajectory = self._round_trajectory(ctx, directory, copied=copied)
+                await self._collect(ctx, solver.sandbox, f"round-{index}")
                 if mode is VerificationMode.SEPARATE:
                     # Captured before the save, as for a separate verifier of tests/; volumes
                     # it mounts views of, from the snapshot the round saves anyway, are not.
@@ -2833,6 +2842,79 @@ class EpisodeProtocol:
         target.write_text(text, encoding="utf-8")
         return text
 
+    async def _collect(self, ctx: EpisodeContext, sandbox: Sandbox, label: str) -> None:
+        """Run ``[[verifier.collect]]`` in the solver, in order, where the agent starts, as
+        the framework or the hook's ``user``, just before the agent's work is copied or saved
+        for a verifier. A hook that fails, exits non-zero or runs out of time is logged and the
+        next one runs: a file it did not write is the verifier's to miss, never a reason to
+        fail the Episode."""
+        logger = logging.getLogger("orbit.execution")
+        cwd = ctx.spec.start_directory(ctx.home)
+        env = dict(ctx.variables.values.environment)
+        assert ctx.execution is not None
+        assert ctx.blobs is not None
+        for index, hook in enumerate(ctx.spec.collect, 1):
+            argv = (
+                ["cmd.exe", "/c", hook.command]
+                if ctx.spec.os is OperatingSystem.WINDOWS
+                else ["bash", "-c", hook.command]
+            )
+            if hook.user is not None:
+                argv = [guestd.PYTHON[ctx.spec.os.value], "-c", _RUN_AS, str(hook.user), *argv]
+            recorder = CommandRecorder(
+                execution=ctx.execution,
+                blobs=cast(BlobStore, ctx.blobs),
+                episode_id=ctx.episode_id,
+                phase=Phase.AGENT.value,
+                component="task-collect",
+                execution_id=f"collect-{label}-{index}",
+                actor="task",
+                argv=argv,
+                cwd=cwd,
+                secrets=ctx.secrets,
+            )
+            started = time.monotonic()
+            try:
+                result = await sandbox.exec(
+                    argv,
+                    cwd=cwd,
+                    env=env,
+                    timeout_sec=hook.timeout_sec,
+                    output_sink=recorder.write,
+                )
+            except asyncio.CancelledError:
+                recorder.finish(
+                    ExecResult(
+                        exit_code=None, duration_ms=int((time.monotonic() - started) * 1000)
+                    ),
+                    outcome="cancelled",
+                )
+                raise
+            except Exception as error:
+                recorder.finish(
+                    ExecResult(
+                        exit_code=None, duration_ms=int((time.monotonic() - started) * 1000)
+                    ),
+                    outcome="failed",
+                )
+                logger.warning(
+                    "collect hook failed",
+                    extra={"orbit_data": {"hook": index, "error": type(error).__name__}},
+                )
+                continue
+            recorder.finish(result)
+            if not result.ok:
+                logger.warning(
+                    "collect hook failed",
+                    extra={
+                        "orbit_data": {
+                            "hook": index,
+                            "exit_code": result.exit_code,
+                            "timed_out": result.timed_out,
+                        }
+                    },
+                )
+
     async def _capture_solver_evidence(
         self,
         ctx: EpisodeContext,
@@ -3007,6 +3089,8 @@ class EpisodeProtocol:
         # Best-effort interrupted evidence does not replace the primary failure.
         if capture and ctx.agent_started and not ctx.solver_evidence_captured:
             try:
+                if not snapshotted:
+                    await self._collect(ctx, sandbox, "final")
                 await self._capture_solver_evidence(ctx, sandbox, logs=logs)
             except Exception as exc:
                 logging.getLogger("orbit.execution").warning(

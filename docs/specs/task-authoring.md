@@ -132,6 +132,11 @@ env = { REFERENCE_DB = "${REFERENCE_DB}" }  # the verifier only
 # allowed_hosts = ["pypi.org"]              # with allowlist, as in [agent]
 # blocked_hosts = ["github.com"]            # Orbit; with blocklist, as in [agent]
 
+[[verifier.collect]]                        # one per command; see Collecting runtime state
+command = "pg_dump shop > /tmp/shop.sql"    # run where the agent starts, before verification
+timeout_sec = 60                            # positive seconds; default 60
+# user = "postgres"                         # account it runs as on Linux and macOS; default root
+
 [verifier.environment]                      # a separate or snapshot verifier's own sandbox
 # image = "registry.example/verifier:tag"   # Orbit; separate only; not with tests/Dockerfile
 build_timeout_sec = 3600                    # separate only; default 3600
@@ -146,7 +151,7 @@ container_features = []                     # Orbit; default none
 env = {}                                    # replaces [environment].env
 
 [verifier.validation]                       # Orbit; the rounds' verifier; default [verifier]
-timeout_sec = 300                           # every [verifier] key, each over [verifier]'s
+timeout_sec = 300                           # every [verifier] key but collect, over its
 environment_mode = "snapshot"               # shared | separate | snapshot
 env = { SPLIT = "validation" }              # over [verifier].env, by variable
 # network_mode = "public"                   # with its hosts, replaces [verifier]'s whole
@@ -192,7 +197,21 @@ shared or snapshot verifier reads them where the agent left them. Run-level
 `artifacts.collect`, `"none"` by default or `"host"`, decides only whether the episode keeps
 a copy. A separate verifier's image holds no candidate answers. A Task that grades links as
 the agent left them uses shared or snapshot verification, and one that grades live state,
-such as a running service, shared verification.
+such as a running service, shared verification or
+[collect hooks](#collecting-runtime-state).
+
+### Collecting runtime state
+
+State that lives only while the solver runs, such as a database's contents or a service's
+counters, reaches any verifier through `[[verifier.collect]]`: hooks, commands that write it
+into files an artifact declares or a shared or snapshot verifier reads. They run in the
+solver, in the order written, where the agent starts, with `[environment].env`, as root or
+`user`, each time the agent's work is about to be verified: after each turn a validation
+round follows and after the last, before artifacts are copied or the solver is saved. A hook
+that fails, exits non-zero or runs past `timeout_sec` is recorded and the next one runs; a
+file it did not write is the verifier's to score, so the Episode never fails for it. A
+solver put back to the agent's last submission keeps what that round's hooks wrote, and they
+do not run again.
 
 ### Volumes
 
@@ -609,11 +628,11 @@ protocol](episode-protocol.md#validation-rounds)).
 
 Rounds run in `[verifier]`'s verifier unless Orbit's `[verifier.validation]` says otherwise,
 since a round often needs less, or other things, than the final score: a shorter limit, a
-smaller Sandbox, a sealed network. That table takes every key of `[verifier]`, each over
-`[verifier]`'s: a key replaces, a table merges key by key and `env` variable by variable,
-and a network replaces the inherited one whole. A placement drops what it cannot use, so a
-shared one takes no environment and a snapshot one no image, and an environment declared
-over a shared verifier makes it separate. A separate one runs the image
+smaller Sandbox, a sealed network. That table takes every key of `[verifier]` but `collect`,
+each over `[verifier]`'s: a key replaces, a table merges key by key and `env` variable by
+variable, and a network replaces the inherited one whole. A placement drops what it cannot
+use, so a shared one takes no environment and a snapshot one no image, and an environment
+declared over a shared verifier makes it separate. A separate one runs the image
 `[verifier.validation.environment].image` names, one `validation/Dockerfile` builds, or the
 one it inherits ([Verifier images](sandbox-image.md#verifier-images)). A shared round runs
 in a Sandbox booted from the agent's snapshot, without sudo, since the agent goes on from
@@ -723,15 +742,16 @@ sections above describe.
   `[verifier.environment]` that of a verifier of its own; a phase's own mode wins.
 - Harbor's names for GKE accelerators, such as `nvidia-tesla-t4`, are `gpu_types` names.
 - `reward.txt`, holding one number, is read as a `reward.json` of `reward` if there is none.
+- A `[[verifier.collect]]` entry's `service` may be `main`, the agent's Sandbox.
 - An MCP server's `transport` may be `sse`, the default when omitted, with
   `streamable-http`'s rules, and `http` means `streamable-http`
   ([Harnesses](../../packages/orbit-run/src/orbit/run/harnesses/README.md#mcp-transports)).
 
 Nothing in Orbit replaces Harbor's multi-step Tasks (`steps`, `multi_step_reward_strategy`),
-compose sidecars (an artifact's `service`, `[[verifier.collect]]`) or TPU selection (`tpu`):
-a Task that sets one of these keys fails to load, and `orbit lint` refuses a
-`docker-compose.yaml`. An origin belongs in `[metadata]`, so there is no root-level
-`source`.
+compose sidecars (an artifact's `service`, a collect hook's other than `main`) or TPU
+selection (`tpu`): a Task that sets one of these keys fails to load, and `orbit lint`
+refuses a `docker-compose.yaml`. An origin belongs in `[metadata]`, so there is no
+root-level `source`.
 
 These values differ from Harbor's:
 
@@ -740,6 +760,7 @@ These values differ from Harbor's:
 - `[agent].user` is `user`, not the image's `USER`; `[agent].network_mode` is `no-network`,
   not `public`; `build_timeout_sec` is 3600, not 600.
 - `os = "windows"` is a VM with `.ps1` entries, where Harbor's is a container with `.bat`.
+- A collect hook without `user` runs as root, not the image's `USER`.
 - `artifacts` may be globs, and nothing undeclared is collected, where Harbor always
   collects `/logs/artifacts`.
 - `${NAME}` resolves from the checkout's `.env`, not the process environment, and an empty

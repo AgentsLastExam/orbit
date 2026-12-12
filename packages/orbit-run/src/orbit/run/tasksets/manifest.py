@@ -463,6 +463,7 @@ def _spec(config: TaskConfig, folder: TaskFolder, name: TaskId) -> TaskSpec:
         network=config.agent_network,
         workdir=config.agent.workdir or config.environment.workdir,
         healthcheck=config.environment.healthcheck,
+        collect=config.verifier.collect,
         timeouts={
             "agent": config.agent.timeout_sec,
             "verify": config.verifier.timeout_sec,

@@ -706,6 +706,17 @@ def test_harbor_s_healthcheck_loads_with_docker_s_defaults(tmp_path: Path):
     assert load_tasks(task)[0].spec.spec_hash == unset.spec_hash
 
 
+def test_collect_hooks_reach_the_specification_in_order(tmp_path: Path):
+    task = scaffold_task(tmp_path / "demo")
+    unset = load_tasks(task)[0].spec
+    assert unset.collect == ()
+    commands = ["git diff > /tmp/agent.patch", "cp /tmp/agent.patch /tmp/kept.patch"]
+    edit(task, {"verifier": {"collect": [{"command": command} for command in commands]}})
+    assert [hook.command for hook in load_tasks(task)[0].spec.collect] == commands
+    edit(task, {"verifier": {"collect": None}})
+    assert load_tasks(task)[0].spec.spec_hash == unset.spec_hash
+
+
 def test_a_verifier_runs_as_the_framework_unless_harbor_s_user_names_an_account(
     tmp_path: Path,
 ) -> None:

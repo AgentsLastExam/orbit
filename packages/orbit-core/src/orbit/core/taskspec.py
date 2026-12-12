@@ -38,6 +38,7 @@ __all__ = [
     "Artifact",
     "Author",
     "CalibrationCase",
+    "CollectHook",
     "ContainerFeature",
     "EnvironmentTable",
     "Expectation",
@@ -538,6 +539,40 @@ class Healthcheck(BaseModel):
     retries: int = Field(default=3, ge=1, strict=True)
 
 
+#: The account a verifier or a collect hook runs as, by name or uid.
+_RunAs = Annotated[str, Field(pattern=_ACCOUNT)] | Annotated[int, Field(ge=0, strict=True)]
+
+
+class CollectHook(BaseModel):
+    """``[[verifier.collect]]``: a command run in the agent's Sandbox, where the agent starts,
+    each time the agent's work is about to be verified, before artifacts are copied or the
+    Sandbox is saved: it writes state that lives only while the Sandbox runs, such as a
+    database's contents, into a file that an artifact or the verifier reads."""
+
+    model_config = _FROZEN
+
+    command: str = Field(min_length=1)
+    timeout_sec: float = Field(default=60, gt=0, allow_inf_nan=False, strict=True)
+    user: _RunAs | None = Field(default=None, exclude_if=lambda value: value is None)
+    """The account it runs as on Linux and macOS; ``None`` for the framework's identity."""
+
+    # --- validation ---
+
+    @model_validator(mode="before")
+    @classmethod
+    def _main_service_only(cls, data: Any) -> Any:
+        """Harbor's ``service``, which names a compose service: the agent's Sandbox is its
+        ``main``, and Orbit has no other."""
+        if not isinstance(data, dict) or "service" not in data:
+            return data
+        if data["service"] != "main":
+            raise ValueError(
+                f"service {data['service']!r}: a collect hook runs in the agent's Sandbox, "
+                "Harbor's 'main'; Orbit has no compose services"
+            )
+        return {key: value for key, value in data.items() if key != "service"}
+
+
 class ToolProvision(BaseModel):
     """What a Task's image gives its agent, as ``[environment]`` declares it."""
 
@@ -925,6 +960,9 @@ class TaskSpec(BaseModel):
     read-only copy of the stage that validates."""
     healthcheck: Healthcheck | None = Field(default=None, exclude_if=lambda value: value is None)
     """``[environment.healthcheck]``, run where the agent starts once setup is done."""
+    collect: tuple[CollectHook, ...] = Field(default=(), exclude_if=lambda value: not value)
+    """``[[verifier.collect]]``, run in the solver each time a verifier is about to receive
+    the agent's work."""
     artifacts: tuple[Artifact, ...] = ()
     tools: ToolProvision = ToolProvision()
     verify: VerifySpec = VerifySpec()
@@ -1089,8 +1127,6 @@ _GpuType = Annotated[str, Field(pattern=r"[A-Za-z0-9]")]
 _UNSUPPORTED_HARBOR_KEYS: dict[tuple[str, ...], frozenset[str]] = {
     (): frozenset({"multi_step_reward_strategy", "source", "steps"}),
     ("environment",): _HARBOR_ENVIRONMENT_ONLY,
-    ("verifier",): frozenset({"collect"}),
-    ("verifier", "validation"): frozenset({"collect"}),
     # Harbor runs a healthcheck in the agent's environment only.
     ("verifier", "environment"): _VERIFIER_ENVIRONMENT_ONLY,
     ("verifier", "validation", "environment"): _VERIFIER_ENVIRONMENT_ONLY,
@@ -1413,9 +1449,7 @@ class _VerifierKeys(BaseModel):
     env: TaskEnv = Field(default_factory=dict)
     environment_mode: VerificationMode | None = None
     environment: VerifierEnvironmentTable | None = None
-    user: (
-        Annotated[str, Field(pattern=_ACCOUNT)] | Annotated[int, Field(ge=0, strict=True)] | None
-    ) = None
+    user: _RunAs | None = None
     """Harbor's account for the verifier, by name or uid; unset, the framework's identity."""
     network_mode: _NetworkModeName | None = None
     """The verifier's own network; unset, Harbor's baseline applies
@@ -1487,6 +1521,9 @@ class VerifierTable(_VerifierKeys):
     ``[verifier.validation]`` what differs for the verifier of validation rounds."""
 
     validation: ValidationTable | None = Field(default=None, exclude_if=lambda value: value is None)
+    collect: tuple[CollectHook, ...] = Field(default=(), exclude_if=lambda value: not value)
+    """``[[verifier.collect]]``, in the order they run: before every verifier, validation
+    rounds' included, so ``[verifier.validation]`` has none of its own."""
 
     def for_validation(self) -> VerifierTable:
         """The verifier of validation rounds: each key ``[verifier.validation]`` sets, over
@@ -1720,6 +1757,13 @@ class TaskConfig(BaseModel):
                     f"[{table}].user is for Linux and macOS; Windows verification runs as "
                     "Administrator"
                 )
+        if environment.os is OperatingSystem.WINDOWS and any(
+            hook.user is not None for hook in verifier.collect
+        ):
+            raise ValueError(
+                "[[verifier.collect]] user is for Linux and macOS; on Windows a collect hook "
+                "runs as Administrator"
+            )
         rounds: VerifierTable | None = None
         if verifier.validation is not None:
             try:
