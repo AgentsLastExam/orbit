@@ -15,6 +15,7 @@ from orbit.run.tasksets.manifest import (
     BUILD_SCRIPTS,
     ENVIRONMENT_DIR,
     INSTRUCTION,
+    README,
     TASK_CONFIG,
     TaskFolder,
     discover_task_folders,
@@ -31,6 +32,7 @@ _FIXED_SETUP = re.compile(
 _TOP_LEVEL = {
     TASK_CONFIG,
     INSTRUCTION,
+    README,
     ENVIRONMENT_DIR,
     Stage.TESTS,
     Stage.VALIDATION,
@@ -181,15 +183,18 @@ def _check_folder(folder: TaskFolder) -> list[Finding]:
         )
     findings.extend(_check_variables(folder.root / TASK_CONFIG, config))
     metadata = config.get("metadata")
-    # A blocklist gives the agent nearly what public does: every host but a few, mirrors of
-    # those included, so a reviewer needs its reason as well.
+    # An open network can hand the agent its answer, so a Task without a reason for one asks
+    # its reviewer to check. A blocklist gives the agent nearly what public does: every host
+    # but a few, mirrors of those included.
     if (mode := _agent_network_mode(config)) in ("public", "blocklist") and not (
         isinstance(metadata, dict) and metadata.get("network_justification")
     ):
         findings.append(
             Finding(
                 folder.root / TASK_CONFIG,
-                f"network_mode {mode!r} needs a reason in [metadata].network_justification",
+                f"network_mode {mode!r} gives no reason in [metadata].network_justification; "
+                "check that the open network cannot hand the agent its answer",
+                "warning",
             )
         )
     return findings

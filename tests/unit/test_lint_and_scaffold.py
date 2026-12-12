@@ -14,6 +14,7 @@ from orbit.core.taskspec import SCHEMA_VERSION
 from orbit.run.cli.main import app
 from orbit.run.lint import lint_repository
 from orbit.run.scaffold import scaffold_task
+from orbit.run.tasksets.manifest import load_tasks
 
 pytestmark = pytest.mark.unit
 
@@ -86,6 +87,18 @@ def test_removed_repository_concepts_are_reported(tmp_path: Path) -> None:
     assert "helpers below the owning Task" in report
     assert "top-level files/" in report
     assert "unsupported top-level Task entry" in report
+
+
+def test_a_readme_describes_a_task_and_is_no_part_of_its_identity(tmp_path: Path) -> None:
+    task = scaffold_task(tmp_path / "fresh")
+    (before,) = load_tasks(task)
+    (task / "README.md").write_text("# Fresh\n\nWhere the Task comes from.\n")
+    assert lint_repository(task) == []
+    (after,) = load_tasks(task)
+    assert (after.task_digest, after.non_verifier_digest) == (
+        before.task_digest,
+        before.non_verifier_digest,
+    )
 
 
 @pytest.mark.parametrize("stage", ["environment", "tests"])
@@ -195,22 +208,26 @@ def test_a_local_disk_is_its_own_version(tmp_path: Path) -> None:
     "network",
     [{"network_mode": "public"}, {"network_mode": "blocklist", "blocked_hosts": ["github.com"]}],
 )
-def test_a_public_network_needs_its_reason(tmp_path: Path, network: dict[str, object]) -> None:
+def test_a_public_network_without_its_reason_is_a_warning(
+    tmp_path: Path, network: dict[str, object]
+) -> None:
     """A blocklist reaches every host but a few, mirrors of those included, as near public
-    as a reviewer needs to know why."""
+    as a reviewer needs to check."""
     task = scaffold_task(tmp_path / "fresh")
     edit(task, {"agent": network})
-    assert f"network_mode {network['network_mode']!r} needs a reason" in messages(task)
+    (finding,) = lint_repository(task)
+    assert finding.severity == "warning"
+    assert f"network_mode {network['network_mode']!r} gives no reason" in finding.message
     edit(task, {"metadata": {"network_justification": "reads a live catalog"}})
     assert messages(task) == ""
 
 
-def test_a_public_harbor_baseline_needs_its_reason_too(tmp_path: Path) -> None:
+def test_a_public_harbor_baseline_without_its_reason_is_a_warning_too(tmp_path: Path) -> None:
     task = scaffold_task(tmp_path / "fresh")
     edit(task, {"agent": {"network_mode": None}, "environment": {"allow_internet": True}})
-    assert "needs a reason" in messages(task)
+    assert "gives no reason" in messages(task)
     edit(task, {"environment": {"allow_internet": None, "network_mode": "public"}})
-    assert "needs a reason" in messages(task)
+    assert "gives no reason" in messages(task)
     edit(task, {"agent": {"network_mode": "no-network"}})
     assert messages(task) == ""
 

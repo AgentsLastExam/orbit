@@ -23,6 +23,7 @@ fails as it loads instead of being read with a different meaning.
 my-task/
 ├── task.toml                  # Task configuration
 ├── instruction.md             # instruction shown to the evaluated agent
+├── README.md                  # optional; describes the Task to people
 ├── environment/               # the machine the agent starts on
 │   ├── Dockerfile             # Linux container image; context environment/ without setup/
 │   ├── build.sh               # Linux or macOS VM image on [environment].image, same context
@@ -46,7 +47,9 @@ my-task/
 Required files are `task.toml`, `instruction.md`, `tests/test.sh` and `solution/solve.sh`
 (`test.ps1` and `solve.ps1` on Windows); every further [calibration case](#calibration)'s
 directory holds the same `solve` entry, and [`validation/`](#validation), when there is one,
-the `test` entry. `[environment].image` and `environment/` decide the solver's image:
+the `test` entry. No episode reads `README.md`, so it is in no identity of the Task and
+editing it changes nothing a run records. `[environment].image` and `environment/` decide
+the solver's image:
 
 - `environment/Dockerfile` builds a Linux container. It names its base in `FROM`, so an
   `image` beside it fails, and any `build.sh` beside it is only a file in its context.
@@ -272,9 +275,10 @@ as `pip`, `git` over HTTPS and a browser, and never plain HTTP, raw TCP, UDP or 
 allowlist admits names, never the addresses they resolve to. A blocklist also refuses a name
 that resolves to a blocked, private or Host address, so a host on a private network takes
 an allowlist, and it does not block a mirror of what its hosts serve
-([Security](security.md#2-egress-is-a-decision-made-in-our-code)). `orbit lint` requires
-`[metadata].network_justification` when the agent's network is `public` or `blocklist`; the
-quality standard owns network-policy selection.
+([Security](security.md#2-egress-is-a-decision-made-in-our-code)). An open network can hand
+the agent its answer, so `orbit lint` warns when the agent's network is `public` or
+`blocklist` and `[metadata].network_justification` gives no reason, for whoever reviews the
+Task to check; the quality standard owns network-policy selection.
 
 `[verifier].network_mode` and its hosts are the verifier's network, and
 `[verifier.validation]`'s that of [validation rounds](#validation), in every topology. The

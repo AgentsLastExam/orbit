@@ -45,6 +45,7 @@ from orbit.run.content import tree_digest
 
 __all__ = [
     "INSTRUCTION",
+    "README",
     "TASK_CONFIG",
     "ManifestTask",
     "TaskFolder",
@@ -56,6 +57,8 @@ __all__ = [
 
 TASK_CONFIG = "task.toml"
 INSTRUCTION = "instruction.md"
+#: What the Task is, for people; no episode reads it, so no identity of the Task holds it.
+README = "README.md"
 ENVIRONMENT_DIR = "environment"
 #: Below ``environment/``: never part of an image build context.
 SETUP_DIR = "setup"
@@ -164,7 +167,7 @@ class TaskFolder:
 
     @cached_property
     def content_digest(self) -> str:
-        return tree_digest(self.root, exclude=(*asset_roots(self.root), _CACHE_DIR))
+        return tree_digest(self.root, exclude=(README, *asset_roots(self.root), _CACHE_DIR))
 
     def non_verifier_digest(self, config: TaskConfig) -> str:
         """Identity of everything an evaluated agent's episode depends on.
@@ -184,6 +187,7 @@ class TaskFolder:
             self.root,
             exclude=(
                 TASK_CONFIG,
+                README,
                 *(() if shown else (Stage.TESTS,)),
                 SOLUTION_DIR,
                 CALIBRATION_DIR,
