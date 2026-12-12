@@ -99,7 +99,9 @@ def _task(tmp_path: Path, kind: str, image: str) -> ManifestTask:
         (root / "environment/build.ps1").write_text("exit 0\n")
         (root / "environment/setup/setup.ps1").write_text("exit 0\n")
         (root / "solution/solve.ps1").write_text("exit 0\n")
-        (root / "tests/test.ps1").write_text("python.exe .\\verify.py\nexit $LASTEXITCODE\n")
+        (root / "tests/test.ps1").write_text(
+            'python.exe "$env:ORBIT_STAGE_DIR\\verify.py"\nexit $LASTEXITCODE\n'
+        )
     else:
         scaffold_task(root)
     if kind == "vm":

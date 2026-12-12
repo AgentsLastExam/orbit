@@ -240,13 +240,15 @@ def _write_task(root: Path, operating_system: OperatingSystem) -> Path:
                 if (([Security.Principal.WindowsPrincipal] `
                     [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
                         [Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 18 }
-                $seed = (Get-Content ".\assets\suffix.txt").Trim()
+                $seed = (Get-Content "$env:ORBIT_STAGE_DIR\assets\suffix.txt").Trim()
                 $word = (Get-Content "$env:ORBIT_HOME\input\seed.txt").Trim()
                 Set-Content "$env:ORBIT_HOME\output\result.txt" "hello $word $seed" -NoNewline
                 """
             ).lstrip()
         )
-        (task / "tests" / "test.ps1").write_text("python.exe .\\verify.py\nexit $LASTEXITCODE\n")
+        (task / "tests" / "test.ps1").write_text(
+            'python.exe "$env:ORBIT_STAGE_DIR\\verify.py"\nexit $LASTEXITCODE\n'
+        )
     else:
         (task / "environment" / "setup" / "setup.sh").write_text(
             textwrap.dedent(
@@ -267,13 +269,13 @@ def _write_task(root: Path, operating_system: OperatingSystem) -> Path:
                 #!/usr/bin/env bash
                 set -euo pipefail
                 word=$(cat "$ORBIT_HOME/input/seed.txt")
-                suffix=$(cat assets/suffix.txt)
+                suffix=$(cat "$ORBIT_STAGE_DIR/assets/suffix.txt")
                 printf 'hello %s %s' "$word" "$suffix" > "$ORBIT_HOME/output/result.txt"
                 """
             )
         )
         (task / "tests" / "test.sh").write_text(
-            "#!/usr/bin/env bash\nset -euo pipefail\nexec python3 verify.py\n"
+            '#!/usr/bin/env bash\nset -euo pipefail\nexec python3 "$ORBIT_STAGE_DIR/verify.py"\n'
         )
 
     (task / "tests" / "verify.py").write_text(
@@ -282,7 +284,8 @@ def _write_task(root: Path, operating_system: OperatingSystem) -> Path:
             "from pathlib import Path\n"
             "from orbit_verify import checks, write\n"
             "home = Path(os.environ['ORBIT_HOME'])\n"
-            "suffix = Path('assets/expected-suffix.txt').read_text().strip()\n"
+            "stage = Path(os.environ['ORBIT_STAGE_DIR'])\n"
+            "suffix = (stage / 'assets/expected-suffix.txt').read_text().strip()\n"
             "verification = {}\n"
             "verification['output'] = checks.text_equals(str(home / 'output/re"
             "sult.txt'), f'hello world {suffix}')['score']\n"
@@ -344,7 +347,8 @@ def _write_windows_gui_task(root: Path) -> Path:
         ).lstrip()
     )
     (task / "solution" / "solve.ps1").write_text(
-        'Copy-Item ".\\assets\\answer.txt" "$env:ORBIT_HOME\\output\\result.txt" -Force\n'
+        'Copy-Item "$env:ORBIT_STAGE_DIR\\assets\\answer.txt" '
+        '"$env:ORBIT_HOME\\output\\result.txt" -Force\n'
     )
     (task / "tests" / "verify.py").write_text(
         textwrap.dedent(
@@ -352,7 +356,7 @@ def _write_windows_gui_task(root: Path) -> Path:
             "from pathlib import Path\n"
             "from orbit_verify import checks, write\n"
             "home = Path(os.environ['ORBIT_HOME'])\n"
-            "expected = Path('assets/answer.txt').read_text()\n"
+            "expected = Path(os.environ['ORBIT_STAGE_DIR'], 'assets/answer.txt').read_text()\n"
             "verification = {}\n"
             "verification['desktop_answer'] = checks.text_equals(str(home / 'o"
             "utput/result.txt'), expected)['score']\n"

@@ -61,7 +61,10 @@ codecs = Path("/home/user/codecs.txt").read_text().strip()
 reward = float(len(gpus) == 1 and cuda == "1" and codecs == "loaded")
 write({"reward": reward, "gpus": gpus, "cuda": cuda, "codecs": codecs})
 """
-LINUX_TEST = '#!/usr/bin/env bash\nset -euo pipefail\nexec "$ORBIT_VERIFY_PYTHON" verify.py\n'
+LINUX_TEST = (
+    "#!/usr/bin/env bash\nset -euo pipefail\n"
+    'exec "$ORBIT_VERIFY_PYTHON" "$ORBIT_STAGE_DIR/verify.py"\n'
+)
 
 #: As the agent, in its desktop session: the GPUs the driver shows, the display adapters
 #: attached to the desktop with the primary one first, and OpenGL's renderer in a window of
@@ -158,7 +161,7 @@ nvidia = len(seen["gpus"]) == 1 and seen["displays"] and "NVIDIA" in seen["displ
 renders = "T4" in seen["opengl"]["renderer"]
 write({"reward": float(bool(nvidia and renders and len(seen["displays"]) == 1)), **seen})
 """
-WINDOWS_TEST = "& $env:ORBIT_VERIFY_PYTHON .\\verify.py\nexit $LASTEXITCODE\n"
+WINDOWS_TEST = '& $env:ORBIT_VERIFY_PYTHON "$env:ORBIT_STAGE_DIR\\verify.py"\nexit $LASTEXITCODE\n'
 
 
 def _linux_task(root: Path, gpu_types: list[str]) -> Path:

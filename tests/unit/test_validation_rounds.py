@@ -1209,7 +1209,7 @@ async def test_feedback_that_is_too_large_or_not_text_fails_its_round(
 
     async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
         result = await exec_(self, argv, **options)
-        if list(argv) == ["bash", "test.sh"] and options.get("cwd") == "/opt/orbit/validation":
+        if list(argv) == ["bash", "/opt/orbit/validation/test.sh"]:
             self.files["/logs/verifier/feedback.md"] = feedback
         return result
 
@@ -1228,7 +1228,7 @@ async def test_the_first_round_that_fails_is_kept_and_every_one_leaves_its_logs(
     exec_ = MemorySandbox.exec
 
     async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
-        if list(argv) == ["bash", "test.sh"] and options.get("cwd") == "/opt/orbit/validation":
+        if list(argv) == ["bash", "/opt/orbit/validation/test.sh"]:
             self.files["/logs/verifier/run/check.log"] = f"E   {self.sandbox_id}\n".encode()
             return ExecResult(exit_code=1, stderr="validation crashed")
         return await exec_(self, argv, **options)
@@ -1890,7 +1890,7 @@ async def test_each_round_gets_the_trajectory_of_the_turns_so_far_and_records_it
     exec_ = MemorySandbox.exec
 
     async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
-        if list(argv) == ["bash", "test.sh"] and options.get("cwd") == f"/opt/orbit/{stage}":
+        if list(argv) == ["bash", f"/opt/orbit/{stage}/test.sh"]:
             round_ = self.request.role is SandboxRole.VERIFIER
             data = json.loads(self.files[f"/opt/orbit/{stage}/trajectory.json"])
             said = [step["message"] for step in data["steps"] if step["source"] == "agent"]
@@ -1979,7 +1979,7 @@ async def test_validation_places_the_rounds_of_tests_where_there_is_no_validatio
     assert (validator.snapshot, validator.resources.cpus) == (None, 3)
     assert runs == [
         (SandboxRole.VERIFIER, "/home/user/grade", ["bash", "/opt/orbit/tests/test.sh"]),
-        (SandboxRole.SHARED, "/opt/orbit/tests", ["bash", "test.sh"]),
+        (SandboxRole.SHARED, "/home/user", ["bash", "/opt/orbit/tests/test.sh"]),
     ]
 
 
@@ -2040,7 +2040,7 @@ async def test_the_verifiers_variables_reach_validation(
     exec_ = MemorySandbox.exec
 
     async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
-        if list(argv) == ["bash", "test.sh"] and options.get("cwd") == "/opt/orbit/validation":
+        if list(argv) == ["bash", "/opt/orbit/validation/test.sh"]:
             given.append((options.get("env") or {}).get("ROUND_FLAG"))
         return await exec_(self, argv, **options)
 

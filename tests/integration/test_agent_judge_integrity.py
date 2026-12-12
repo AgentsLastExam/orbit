@@ -169,7 +169,7 @@ async def test_root_agent_judge_repairs_in_place_without_republishing_mutations(
         "#!/usr/bin/env bash\nset -euo pipefail\nprintf baseline > /home/user/output/result.txt\n"
     )
     (task_root / "tests" / "test.sh").write_text(
-        "#!/usr/bin/env bash\nset -euo pipefail\nexec python3 verify.py\n"
+        '#!/usr/bin/env bash\nset -euo pipefail\nexec python3 "$ORBIT_STAGE_DIR/verify.py"\n'
     )
     (task_root / "tests" / "verify.py").write_text(
         "from orbit_verify import judge, write\n"

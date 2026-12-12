@@ -57,10 +57,12 @@ LINUX = {
         "#!/usr/bin/env bash\nset -euo pipefail\npython3 observe.py setup\n"
         'echo "setup stderr: ${SERVICE_TOKEN}" >&2\n'
     ),
-    "solution/solve.sh": ("#!/usr/bin/env bash\nset -euo pipefail\npython3 observe.py oracle\n"),
+    "solution/solve.sh": (
+        '#!/usr/bin/env bash\nset -euo pipefail\npython3 "$ORBIT_STAGE_DIR/observe.py" oracle\n'
+    ),
     "tests/test.sh": (
-        "#!/usr/bin/env bash\nset -euo pipefail\npython3 observe.py verify\n"
-        'exec "$ORBIT_VERIFY_PYTHON" verify.py\n'
+        '#!/usr/bin/env bash\nset -euo pipefail\npython3 "$ORBIT_STAGE_DIR/observe.py" verify\n'
+        'exec "$ORBIT_VERIFY_PYTHON" "$ORBIT_STAGE_DIR/verify.py"\n'
     ),
 }
 WINDOWS = {
@@ -68,10 +70,13 @@ WINDOWS = {
         "python.exe .\\observe.py setup\nif ($LASTEXITCODE) { exit $LASTEXITCODE }\n"
         '[Console]::Error.WriteLine("setup stderr: $env:SERVICE_TOKEN")\n'
     ),
-    "solution/solve.ps1": "python.exe .\\observe.py oracle\nexit $LASTEXITCODE\n",
+    "solution/solve.ps1": (
+        'python.exe "$env:ORBIT_STAGE_DIR\\observe.py" oracle\nexit $LASTEXITCODE\n'
+    ),
     "tests/test.ps1": (
-        "python.exe .\\observe.py verify\nif ($LASTEXITCODE) { exit $LASTEXITCODE }\n"
-        "& $env:ORBIT_VERIFY_PYTHON .\\verify.py\nexit $LASTEXITCODE\n"
+        'python.exe "$env:ORBIT_STAGE_DIR\\observe.py" verify\n'
+        "if ($LASTEXITCODE) { exit $LASTEXITCODE }\n"
+        '& $env:ORBIT_VERIFY_PYTHON "$env:ORBIT_STAGE_DIR\\verify.py"\nexit $LASTEXITCODE\n'
     ),
 }
 ENVIRONMENT = {

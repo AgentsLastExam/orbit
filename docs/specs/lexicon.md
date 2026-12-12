@@ -71,4 +71,4 @@ Normative. Every term below has exactly one meaning.
 | **Native Log** | A Harness's own record of a run, mirrored to the Host while the agent runs and parsed into the trajectory. | not canonical while unparsed, and not a Task artifact |
 | **Run Status Projection** | The rebuildable Run-level view of each Episode's state, rewards and failure. | not an Episode evidence store |
 | **RunLock** | The provenance record, RunLock schema 3, binding a result to its declaration, prepared image, observed Provider, Task, data, agent, framework and effective configuration. | not a qcow2 byte-hash cache |
-| **Workspace** | The image-declared agent home; a relative path in `task.toml` starts at `[agent].workdir` below it. | not a repository or fixed framework directory layout |
+| **Workspace** | The image-declared agent home; a relative `[agent].workdir` is below it. | not a repository or fixed framework directory layout |

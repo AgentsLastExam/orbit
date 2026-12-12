@@ -18,7 +18,13 @@ from orbit.core.episode import Phase
 from orbit.core.errors import ConfigError, TaskDefinitionError
 from orbit.core.sandbox import ExecResult
 from orbit.core.task import ResolvedVariables, Stage
-from orbit.core.taskspec import OperatingSystem, TaskVariables, VerificationMode, VerifySpec
+from orbit.core.taskspec import (
+    OperatingSystem,
+    TaskSpec,
+    TaskVariables,
+    VerificationMode,
+    VerifySpec,
+)
 from orbit.core.trace import read_jsonl
 from orbit.run.cli.main import app
 from orbit.run.episode import run_episode
@@ -327,6 +333,8 @@ def test_lint_refuses_written_credentials_and_explains_embedded_references(
 class _Sandbox:
     """Records each command's environment and answers with the given output."""
 
+    agent_home = "/home/user"
+
     def __init__(self, stdout: str = "") -> None:
         self.stdout = stdout
         self.envs: list[dict[str, str] | None] = []
@@ -337,6 +345,9 @@ class _Sandbox:
             await output_sink("stdout", self.stdout.encode())
         return ExecResult(exit_code=0, stdout=self.stdout)
 
+    async def list_files(self, _path: str) -> tuple[()]:
+        return ()
+
 
 def _context(tmp_path: Path, variables: TaskVariables, *, secrets: tuple[str, ...] = ()) -> Any:
     recording = EpisodeRecording(tmp_path)
@@ -346,8 +357,9 @@ def _context(tmp_path: Path, variables: TaskVariables, *, secrets: tuple[str, ..
         episode_id="episode",
         home="/home/user",
         session=SimpleNamespace(token="episode-token"),
-        spec=SimpleNamespace(
+        spec=TaskSpec.model_construct(
             os=OperatingSystem.LINUX,
+            workdir=None,
             verify=VerifySpec(
                 environment_mode="separate",
                 resources={"cpus": 1, "memory_mb": 512, "storage_mb": 16384, "gpus": 0},

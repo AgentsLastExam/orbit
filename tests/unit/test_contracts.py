@@ -296,6 +296,37 @@ def test_harbor_keys_orbit_does_not_implement_say_so(layer: dict[str, object], k
         config(layer)
 
 
+def test_collect_hooks_load_in_order_and_run_only_in_the_agent_s_sandbox() -> None:
+    hooks = config(
+        {
+            "verifier": {
+                "collect": [
+                    {"command": "git diff > /tmp/agent.patch"},
+                    {"command": "pg_dump > /tmp/db.sql", "timeout_sec": 30, "user": "postgres"},
+                    {"command": "true", "service": "main", "user": 1000},
+                ]
+            }
+        }
+    ).verifier.collect
+    assert [(hook.command, hook.timeout_sec, hook.user) for hook in hooks] == [
+        ("git diff > /tmp/agent.patch", 60, None),
+        ("pg_dump > /tmp/db.sql", 30, "postgres"),
+        ("true", 60, 1000),
+    ]
+    # Harbor's other compose services do not exist here.
+    with pytest.raises(ValidationError, match=r"service 'api'.*no compose services"):
+        config({"verifier": {"collect": [{"command": "true", "service": "api"}]}})
+    with pytest.raises(ValidationError, match="timeout_sec"):
+        config({"verifier": {"collect": [{"command": "true", "timeout_sec": 0}]}})
+    windows = {"environment": {"os": "windows", "image": "/disk.qcow2"}}
+    assert config(windows, {"verifier": {"collect": [{"command": "dir"}]}}).verifier.collect
+    with pytest.raises(ValidationError, match=r"\[\[verifier.collect\]\] user is for Linux"):
+        config(windows, {"verifier": {"collect": [{"command": "dir", "user": "grader"}]}})
+    # They run before every verifier, so validation rounds have none of their own.
+    with pytest.raises(ValidationError, match="Extra inputs"):
+        config({"verifier": {"validation": {"collect": [{"command": "true"}]}}})
+
+
 def test_task_config_rejects_unknown_keys() -> None:
     for layer in (
         {"domain": "demo"},
@@ -882,10 +913,16 @@ def test_artifacts_are_paths_or_tables_and_relative_ones_follow_the_agent() -> N
         workdir="project",
         artifacts=declared,
     )
-    assert spec.start_directory("/home/user") == "/home/user/project"
-    assert spec.artifact_path(declared[0], "/home/user") == "/home/user/project/output"
-    assert spec.artifact_path(declared[1], "/home/user") == "/srv/app"
+    assert spec.start_directory("/home/user", "/app") == "/home/user/project"
+    assert spec.artifact_path(declared[0], "/home/user/project") == "/home/user/project/output"
+    assert spec.artifact_path(declared[1], "/home/user/project") == "/srv/app"
     windows = spec.model_copy(update={"os": OperatingSystem.WINDOWS})
-    assert windows.artifact_path(declared[0], r"C:\Users\user") == (r"C:\Users\user\project\output")
+    assert windows.start_directory(r"C:\Users\user") == r"C:\Users\user\project"
+    assert windows.artifact_path(declared[0], r"C:\Users\user\project") == (
+        r"C:\Users\user\project\output"
+    )
     assert spec.model_copy(update={"workdir": "/srv"}).start_directory("/home/user") == "/srv"
-    assert spec.model_copy(update={"workdir": None}).start_directory("/home/user") == "/home/user"
+    # Without a directory of its own, the agent starts in its image's WORKDIR, if it has one.
+    unnamed = spec.model_copy(update={"workdir": None})
+    assert unnamed.start_directory("/home/user", "/app") == "/app"
+    assert unnamed.start_directory("/home/user") == "/home/user"

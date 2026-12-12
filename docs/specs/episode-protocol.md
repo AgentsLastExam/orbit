@@ -73,8 +73,8 @@ for the agent by the time setup ends ([Task authoring](task-authoring.md#validat
 
 Orbit rejects an unsupported Harness and OS combination before provisioning. It installs
 the selected Harness and its declared resources, checks staged stdio MCP commands, then
-applies the agent's network policy. Autonomous Harnesses launch inside the sandbox, in
-`[agent].workdir` or else the agent's home; Policy Harnesses drive the framework-owned
+applies the agent's network policy. Autonomous Harnesses launch inside the sandbox, [where
+the agent starts](task-authoring.md#tasktoml); Policy Harnesses drive the framework-owned
 `TaskEnv`. The evaluated solver and the oracle, which runs a calibration case, both run as
 the image's agent account.
 
@@ -131,8 +131,11 @@ is a pure function of the copied bytes and runs after the final copy, and after 
 validation round follows; an interrupted run or an incomplete copy yields a trajectory
 marked incomplete.
 
-With separate verification, or when run policy sets `artifacts.collect = "host"`, every
-Task-declared artifact is captured as an immutable snapshot, without following links
+Once the agent's work is done, the Task's
+[collect hooks](task-authoring.md#collecting-runtime-state) run in the solver before
+anything is copied or saved; a failed one is only recorded. With separate
+verification, or when run policy sets `artifacts.collect = "host"`, every Task-declared
+artifact is captured as an immutable snapshot, without following links
 ([Artifact copying](task-authoring.md#artifact-copying)); a volume artifact that a separate
 verifier views is copied only when the Run keeps it. With the default `"none"`, the copy
 lives only as long as the episode. Shared and snapshot verification copy nothing.
@@ -229,8 +232,8 @@ turn that anything else ends is the last, but for one its Sandbox's deadline cut
 agent's last submission, in a solver booted from that round's snapshot, so an edit its time
 cuts short never costs it a state it validated. Each round, whatever the verification mode:
 
-1. copies the agent's logs and converts its trajectory so far, and under separate
-   verification captures the artifacts;
+1. copies the agent's logs and converts its trajectory so far, runs the collect hooks, and
+   under separate verification captures the artifacts;
 2. sanitizes the solver and saves it as a snapshot, which stops it; the previous round's
    snapshot is then released, so the agent's last submission is always kept;
 3. runs `validation/`, or else `tests/`, with that trajectory in the round's verifier, a new

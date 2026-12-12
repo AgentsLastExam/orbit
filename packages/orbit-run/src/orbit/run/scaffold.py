@@ -48,7 +48,7 @@ RUN mkdir -p /home/user/output && chown -R user:user /home/user/output
 TEST_SH = """\
 #!/usr/bin/env bash
 set -euo pipefail
-exec "$ORBIT_VERIFY_PYTHON" verify.py
+exec "$ORBIT_VERIFY_PYTHON" "$ORBIT_STAGE_DIR/verify.py"
 """
 
 VERIFY_PY = """\

@@ -13,14 +13,13 @@ stage that reads them, at these roots of a [Task folder](task-authoring.md):
 | `solution/assets/` | the oracle of the reference solution |
 | `calibration/<case>/assets/` | the oracle of that [case](task-authoring.md#calibration) |
 
-To the runtime they are ordinary files of their stage, uploaded with it and read through
-relative paths such as `assets/reference.json`; `ORBIT_STAGE_DIR` gives a subprocess the
-stage's absolute path. A stage's assets are therefore exactly as visible as the stage:
-tests, validation and calibration assets are absent while the agent works, unless the Task
-makes the stage that validates visible. Setup has no
-asset root: large data it needs is built into the image, at a root-only location when the
-agent must not read it. Running a Task never downloads assets. Source digests leave the
-asset roots out, since assets have their own commit identity.
+To the runtime they are ordinary files of their stage, uploaded with it and read below the
+stage directory `ORBIT_STAGE_DIR` names, such as `$ORBIT_STAGE_DIR/assets/reference.json`. A
+stage's assets are therefore exactly as visible as the stage: tests, validation and
+calibration assets are absent while the agent works, unless the Task makes the stage that
+validates visible. Setup has no asset root: large data it needs is built into the image, at
+a root-only location when the agent must not read it. Running a Task never downloads assets.
+Source digests leave the asset roots out, since assets have their own commit identity.
 
 ## Offline software
 

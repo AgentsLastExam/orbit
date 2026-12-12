@@ -237,7 +237,7 @@ async def test_solution_assets_are_staged_with_the_solution(tmp_path: Path) -> N
     (task / "solution/solve.sh").write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        "cp assets/result.txt /home/user/output/result.txt\n"
+        'cp "$ORBIT_STAGE_DIR/assets/result.txt" /home/user/output/result.txt\n'
     )
     result = await execute(task, tmp_path / "runs")
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
@@ -245,7 +245,7 @@ async def test_solution_assets_are_staged_with_the_solution(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_tests_assets_are_withheld_then_available_by_relative_path(
+async def test_tests_assets_are_withheld_then_available_in_the_stage_directory(
     tmp_path: Path,
 ) -> None:
     _, task = task_repository(tmp_path, "external-reference")
@@ -259,9 +259,11 @@ async def test_tests_assets_are_withheld_then_available_by_relative_path(
     reference.parent.mkdir(parents=True)
     reference.write_text("withheld")
     (task / "tests" / "verify.py").write_text(
+        "import os\n"
         "from orbit_verify import checks, write\n"
         "v = {}\n"
-        "v['reference'] = checks.text_equals('assets/reference.txt', 'withheld')['score']\n"
+        "reference = os.environ['ORBIT_STAGE_DIR'] + '/assets/reference.txt'\n"
+        "v['reference'] = checks.text_equals(reference, 'withheld')['score']\n"
         "v['reward'] = sum(v.values()) / len(v.values())\n"
         "write(v)\n"
     )
@@ -274,10 +276,11 @@ async def test_tests_assets_are_withheld_then_available_by_relative_path(
 async def test_no_assets_verifier_does_not_receive_a_synthetic_asset_root(tmp_path: Path) -> None:
     task = scaffold_task(tmp_path / "no-assets")
     (task / "tests" / "verify.py").write_text(
+        "import os\n"
         "from pathlib import Path\n"
         "from orbit_verify import write\n"
         "v = {}\n"
-        "v['absent'] = float(not Path('assets').exists())\n"
+        "v['absent'] = float(not Path(os.environ['ORBIT_STAGE_DIR'], 'assets').exists())\n"
         "v['reward'] = sum(v.values()) / len(v.values())\n"
         "write(v)\n"
     )
@@ -291,7 +294,8 @@ async def test_missing_requested_verify_asset_is_a_task_error_not_zero(
 ) -> None:
     task = scaffold_task(tmp_path / "missing-asset")
     (task / "tests" / "verify.py").write_text(
-        "from pathlib import Path\nPath('assets/missing.json').read_text()\n"
+        "import os\nfrom pathlib import Path\n"
+        "Path(os.environ['ORBIT_STAGE_DIR'], 'assets/missing.json').read_text()\n"
     )
     result = await execute(task, tmp_path / "runs")
     assert result.verdict.status is Status.TASK_ERROR
@@ -525,7 +529,7 @@ async def test_a_snapshot_verifier_sees_the_solvers_disk_with_its_own_resources(
     )
     (task / "tests/test.sh").write_text(
         "#!/usr/bin/env bash\nset -euo pipefail\n"
-        f'exec "$ORBIT_VERIFY_PYTHON" verify.py {runtime} {2 * memory}\n'
+        f'exec "$ORBIT_VERIFY_PYTHON" "$ORBIT_STAGE_DIR/verify.py" {runtime} {2 * memory}\n'
     )
     (task / "tests/verify.py").write_text(_SNAPSHOT_VERIFY)
 
@@ -653,7 +657,7 @@ async def test_a_snapshot_verifier_boots_a_vm_of_its_own_size_on_the_solvers_dis
             "Set-Content -NoNewline -Value weights C:\\Users\\user\\checkpoints\\step-1000.bin\n"
         )
         (root / "tests/test.ps1").write_text(
-            "& $env:ORBIT_VERIFY_PYTHON .\\verify.py\nexit $LASTEXITCODE\n"
+            '& $env:ORBIT_VERIFY_PYTHON "$env:ORBIT_STAGE_DIR\\verify.py"\nexit $LASTEXITCODE\n'
         )
     else:
         home = "/home/user"

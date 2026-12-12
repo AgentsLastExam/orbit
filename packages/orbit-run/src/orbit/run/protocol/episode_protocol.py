@@ -125,6 +125,7 @@ from orbit.core.trajectory import (
 from orbit.core.verdict import Status, Verdict
 from orbit.run import artifact_files, guestd
 from orbit.run.envs import DEFAULT_MAX_STEPS, DEFAULT_STALL_LIMIT, SandboxEnv
+from orbit.run.framework import WORKDIR_RECORD
 from orbit.run.harnesses import credential_files
 from orbit.run.harnesses.base import redact_invocation_streams
 from orbit.run.harnesses.builtin import NopHarness, OracleHarness, solution_dir
@@ -281,6 +282,17 @@ def _layout(operating_system: OperatingSystem) -> _StageLayout:
     return _StageLayout(root)
 
 
+async def _start_directory(ctx: EpisodeContext, sandbox: Sandbox) -> str:
+    """Where the agent starts in ``sandbox``: the Task's directory, or else the ``WORKDIR``
+    its container image runs its command in, as the framework recorded it when it framed the
+    image, or else the agent's home."""
+    recorded = None
+    linux = ctx.spec.os is OperatingSystem.LINUX
+    if ctx.spec.workdir is None and linux and await sandbox.list_files(WORKDIR_RECORD):
+        recorded = (await sandbox.read_file(WORKDIR_RECORD)).decode().strip() or None
+    return ctx.spec.start_directory(sandbox.agent_home, recorded)
+
+
 def _visible_dir(operating_system: OperatingSystem) -> PurePath:
     """Where the agent finds the copy of the stage that validates, where the Task shows it:
     outside every directory the agent owns, and written by the framework, so the agent
@@ -329,6 +341,25 @@ _VERIFIER_USER_GRANT = """set -eu
 user="$1" framework="$2" stage="$3" verifier="$4"
 chmod -- o+x "$framework"
 chown -R -- "$user" "$stage" "$verifier"
+"""
+
+#: Empties the oracle's stage for the agent's account, which runs it: an earlier case's
+#: files go, and the account may reach the framework's root, whose other entries stay its.
+_POSIX_ORACLE_DIR = """set -eu
+user="$1" framework="$2" solution="$3"
+rm -rf -- "$solution"
+mkdir -- "$solution"
+chown -- "$user" "$solution"
+chmod -- o+x "$framework"
+"""
+
+#: The same on Windows, where the account reaches a directory it may change below one it
+#: may not open.
+_WINDOWS_ORACLE_DIR = """$ErrorActionPreference = 'Stop'
+if (Test-Path -LiteralPath $solution) { Remove-Item -LiteralPath $solution -Recurse -Force }
+New-Item -ItemType Directory -Path $solution | Out-Null
+icacls $solution /grant "${user}:(OI)(CI)(M)" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls exited $LASTEXITCODE" }
 """
 
 #: Runs a command as ``[verifier].user``, by name or uid, as Harbor runs its verifier: the
@@ -823,6 +854,8 @@ class EpisodeProtocol:
                 if ctx.agent_stop is not None:
                     raise ctx.agent_stop
                 try:
+                    with self._traced(ctx, Phase.AGENT):
+                        await self._collect(ctx, solver.sandbox, "final")
                     await self._capture_solver_evidence(ctx, solver.sandbox, logs=logs)
                 except BaseException:
                     ctx.failure_phase = Phase.AGENT
@@ -831,7 +864,10 @@ class EpisodeProtocol:
             if self.validates and not verifying:
                 await self._validation_rounds(task, ctx, solver, logs=logs, budget=budget)
             scored_trajectory: Path | None = None
-            if solver.cut and solver.submitted is not None:
+            # A solver put back to the agent's last submission holds what its round's collect
+            # hooks wrote then, and none of what was running when it was saved.
+            submission = solver.cut and solver.submitted is not None
+            if submission:
                 scored_trajectory = await self._back_to_submission(
                     ctx, solver, logs=logs, budget=budget
                 )
@@ -849,6 +885,9 @@ class EpisodeProtocol:
             handle: str | None = None
             viewed: tuple[str, ...] = ()
             try:
+                if not submission:
+                    with self._traced(ctx, Phase.AGENT):
+                        await self._collect(ctx, solver.sandbox, "final")
                 viewed = await self._viewed(ctx, solver.sandbox, spec.verify, saved=False)
                 await self._capture_solver_evidence(ctx, solver.sandbox, logs=logs, viewed=viewed)
                 if mode is VerificationMode.SNAPSHOT or viewed:
@@ -1296,7 +1335,7 @@ class EpisodeProtocol:
             if ctx.spec.os is OperatingSystem.WINDOWS
             else ["bash", "-c", check.command]
         )
-        cwd = None if ctx.spec.workdir is None else ctx.spec.start_directory(ctx.home)
+        cwd = await _start_directory(ctx, sandbox)
         assert ctx.execution is not None
         assert ctx.blobs is not None
         start_period_end = time.monotonic() + check.start_period_sec
@@ -1430,7 +1469,7 @@ class EpisodeProtocol:
             update={
                 "gateway_url": sandbox.gateway_url or ctx.session.gateway_url,
                 "home": ctx.home,
-                "workdir": None if spec.workdir is None else spec.start_directory(ctx.home),
+                "workdir": await _start_directory(ctx, sandbox),
                 "sandbox_id": sandbox.sandbox_id,
                 "resources_digest": ctx.agent_resources.digest,
             }
@@ -1452,10 +1491,10 @@ class EpisodeProtocol:
                 resources,
             )
             await self._validate_stdio_mcp(ctx, sandbox, resources)
-            if session.workdir is not None and not await self._is_directory(
-                ctx, sandbox, session.workdir
+            if spec.workdir is not None and not await self._is_directory(
+                ctx, sandbox, session.start_dir
             ):
-                raise TaskError(f"[agent].workdir is not a directory: {session.workdir}")
+                raise TaskError(f"[agent].workdir is not a directory: {session.start_dir}")
         except (TaskError, AgentError, ConfigError) as error:
             if first:
                 raise
@@ -2013,6 +2052,7 @@ class EpisodeProtocol:
                 if ctx.agent_started:
                     copied = logs is None or await self._copy_logs(logs)
                     trajectory = self._round_trajectory(ctx, directory, copied=copied)
+                await self._collect(ctx, solver.sandbox, f"round-{index}")
                 if mode is VerificationMode.SEPARATE:
                     # Captured before the save, as for a separate verifier of tests/; volumes
                     # it mounts views of, from the snapshot the round saves anyway, are not.
@@ -2833,6 +2873,79 @@ class EpisodeProtocol:
         target.write_text(text, encoding="utf-8")
         return text
 
+    async def _collect(self, ctx: EpisodeContext, sandbox: Sandbox, label: str) -> None:
+        """Run ``[[verifier.collect]]`` in the solver, in order, where the agent starts, as
+        the framework or the hook's ``user``, just before the agent's work is copied or saved
+        for a verifier. A hook that fails, exits non-zero or runs out of time is logged and the
+        next one runs: a file it did not write is the verifier's to miss, never a reason to
+        fail the Episode."""
+        logger = logging.getLogger("orbit.execution")
+        cwd = await _start_directory(ctx, sandbox)
+        env = dict(ctx.variables.values.environment)
+        assert ctx.execution is not None
+        assert ctx.blobs is not None
+        for index, hook in enumerate(ctx.spec.collect, 1):
+            argv = (
+                ["cmd.exe", "/c", hook.command]
+                if ctx.spec.os is OperatingSystem.WINDOWS
+                else ["bash", "-c", hook.command]
+            )
+            if hook.user is not None:
+                argv = [guestd.PYTHON[ctx.spec.os.value], "-c", _RUN_AS, str(hook.user), *argv]
+            recorder = CommandRecorder(
+                execution=ctx.execution,
+                blobs=cast(BlobStore, ctx.blobs),
+                episode_id=ctx.episode_id,
+                phase=Phase.AGENT.value,
+                component="task-collect",
+                execution_id=f"collect-{label}-{index}",
+                actor="task",
+                argv=argv,
+                cwd=cwd,
+                secrets=ctx.secrets,
+            )
+            started = time.monotonic()
+            try:
+                result = await sandbox.exec(
+                    argv,
+                    cwd=cwd,
+                    env=env,
+                    timeout_sec=hook.timeout_sec,
+                    output_sink=recorder.write,
+                )
+            except asyncio.CancelledError:
+                recorder.finish(
+                    ExecResult(
+                        exit_code=None, duration_ms=int((time.monotonic() - started) * 1000)
+                    ),
+                    outcome="cancelled",
+                )
+                raise
+            except Exception as error:
+                recorder.finish(
+                    ExecResult(
+                        exit_code=None, duration_ms=int((time.monotonic() - started) * 1000)
+                    ),
+                    outcome="failed",
+                )
+                logger.warning(
+                    "collect hook failed",
+                    extra={"orbit_data": {"hook": index, "error": type(error).__name__}},
+                )
+                continue
+            recorder.finish(result)
+            if not result.ok:
+                logger.warning(
+                    "collect hook failed",
+                    extra={
+                        "orbit_data": {
+                            "hook": index,
+                            "exit_code": result.exit_code,
+                            "timed_out": result.timed_out,
+                        }
+                    },
+                )
+
     async def _capture_solver_evidence(
         self,
         ctx: EpisodeContext,
@@ -2944,6 +3057,7 @@ class EpisodeProtocol:
         if not sink.enabled:
             return
         path_type = PureWindowsPath if ctx.spec.os is OperatingSystem.WINDOWS else PurePosixPath
+        start = await _start_directory(ctx, sandbox)
         for index, artifact in enumerate(ctx.spec.artifacts):
             if only is not None and artifact.source not in only:
                 continue
@@ -2951,7 +3065,7 @@ class EpisodeProtocol:
             if view and not sink.retained:
                 # A separate verifier mounts a view of it: only a copy the Run keeps is made.
                 continue
-            path = ctx.spec.artifact_path(artifact, ctx.home)
+            path = ctx.spec.artifact_path(artifact, start)
             name = path_type(path).name or f"artifact-{index}"
             await sink.collect(
                 sandbox, path, name, artifact.exclude, artifact.destination, restored=not view
@@ -3007,6 +3121,8 @@ class EpisodeProtocol:
         # Best-effort interrupted evidence does not replace the primary failure.
         if capture and ctx.agent_started and not ctx.solver_evidence_captured:
             try:
+                if not snapshotted:
+                    await self._collect(ctx, sandbox, "final")
                 await self._capture_solver_evidence(ctx, sandbox, logs=logs)
             except Exception as exc:
                 logging.getLogger("orbit.execution").warning(
@@ -3037,7 +3153,7 @@ class EpisodeProtocol:
                 ctx,
                 sandbox,
                 (
-                    str(solution_dir(ctx.home, ctx.spec.os)),
+                    str(solution_dir(ctx.spec.os)),
                     *(
                         _sandbox_path(ctx.spec.os, ctx.home, *path.split("/"))
                         # A reverification has no Harness of its own.
@@ -3281,12 +3397,19 @@ class EpisodeProtocol:
         assert ctx.execution is not None
         assert ctx.blobs is not None
         execution_id = f"{phase.value}-{len(ctx.phases) + 1}"
-        # Stage code runs in its own directory, unless the Task names Harbor's working
-        # directory for its verifier; its entry is then named by its full path.
-        workdir = None if phase is Phase.SETUP else placed.workdir
-        home = PureWindowsPath if ctx.spec.os is OperatingSystem.WINDOWS else PurePosixPath
-        cwd = str(directory) if workdir is None else str(home(ctx.home) / workdir)
-        script = entry.name if workdir is None else str(entry)
+        # Setup runs in its own directory. A verifier stage runs where the agent starts, or
+        # where a verifier of its own says, since it examines the agent's work as the agent
+        # left it; its entry is then named by its full path.
+        if phase is Phase.SETUP:
+            cwd, script = str(directory), entry.name
+        else:
+            path_type = PureWindowsPath if ctx.spec.os is OperatingSystem.WINDOWS else PurePosixPath
+            cwd = (
+                await _start_directory(ctx, sandbox)
+                if placed.workdir is None
+                else str(path_type(sandbox.agent_home) / placed.workdir)
+            )
+            script = str(entry)
         argv = (
             [
                 "powershell.exe",
@@ -3395,9 +3518,31 @@ class EpisodeProtocol:
             raise TaskError(
                 f"the oracle runs the {case} case, and this task has no solution for it"
             )
+        root = str(solution_dir(ctx.spec.os))
+        prepare = (
+            _powershell(
+                f"$user = {_powershell_literal(sandbox.agent_user)}; "
+                f"$solution = {_powershell_literal(root)}\n" + _WINDOWS_ORACLE_DIR
+            )
+            if ctx.spec.os is OperatingSystem.WINDOWS
+            else [
+                "sh",
+                "-c",
+                _POSIX_ORACLE_DIR,
+                "sh",
+                sandbox.agent_user,
+                str(_layout(ctx.spec.os).root),
+                root,
+            ]
+        )
+        prepared = await sandbox.exec(prepare)
+        if not prepared.ok:
+            raise TaskError(
+                f"could not prepare {root} for the oracle: "
+                + (prepared.stderr.strip() or f"exit {prepared.exit_code}")
+            )
         # As the agent, since the agent is the account that will run it.
-        root = solution_dir(ctx.home, ctx.spec.os)
-        await sandbox.upload_dir(str(source), str(root), identity=Identity.AGENT)
+        await sandbox.upload_dir(str(source), root, identity=Identity.AGENT)
 
     def _verify_timeout(self, ctx: EpisodeContext, *, validation: bool = False) -> float:
         """The limit of ``tests/``'s verifier, or of a validation round's: the Run's verify

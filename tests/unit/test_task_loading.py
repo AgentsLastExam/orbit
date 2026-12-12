@@ -664,17 +664,17 @@ def test_a_snapshot_verifier_refuses_what_only_an_image_takes(
     assert any(message in finding.message for finding in lint_repository(task))
 
 
-def test_harbor_s_workdir_is_where_the_agent_starts_and_verification_runs(tmp_path: Path):
+def test_harbor_s_workdir_is_where_the_agent_starts(tmp_path: Path):
     task = scaffold_task(tmp_path / "demo")
     unset = load_tasks(task)[0].spec
     edit(task, {"environment": {"workdir": "/app"}})
     spec = load_tasks(task)[0].spec
-    assert (spec.workdir, spec.verify.workdir) == ("/app", "/app")
+    # Verification runs where the agent starts, unless a verifier of its own says otherwise.
+    assert (spec.workdir, spec.verify.workdir) == ("/app", None)
     assert spec.start_directory("/home/user") == "/app"
-    # [agent].workdir names the agent's start, and only that.
     edit(task, {"agent": {"workdir": "project"}})
     spec = load_tasks(task)[0].spec
-    assert (spec.workdir, spec.verify.workdir) == ("project", "/app")
+    assert (spec.workdir, spec.verify.workdir) == ("project", None)
     # A verifier of its own runs where its own environment says, as in Harbor.
     edit(task, {"verifier": {"environment": {"cpus": 1, "workdir": "/grade"}}})
     assert load_tasks(task)[0].spec.verify.workdir == "/grade"
@@ -703,6 +703,17 @@ def test_harbor_s_healthcheck_loads_with_docker_s_defaults(tmp_path: Path):
     with pytest.raises(TaskDefinitionError, match="retries"):
         load_tasks(task)
     edit(task, {"environment": {"healthcheck": None}})
+    assert load_tasks(task)[0].spec.spec_hash == unset.spec_hash
+
+
+def test_collect_hooks_reach_the_specification_in_order(tmp_path: Path):
+    task = scaffold_task(tmp_path / "demo")
+    unset = load_tasks(task)[0].spec
+    assert unset.collect == ()
+    commands = ["git diff > /tmp/agent.patch", "cp /tmp/agent.patch /tmp/kept.patch"]
+    edit(task, {"verifier": {"collect": [{"command": command} for command in commands]}})
+    assert [hook.command for hook in load_tasks(task)[0].spec.collect] == commands
+    edit(task, {"verifier": {"collect": None}})
     assert load_tasks(task)[0].spec.spec_hash == unset.spec_hash
 
 

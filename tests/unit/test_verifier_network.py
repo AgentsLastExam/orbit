@@ -73,8 +73,8 @@ def _watch(
     exec_ = MemorySandbox.exec
 
     async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
-        if list(argv) == ["bash", "test.sh"]:
-            seen.append(state(str(options.get("cwd")).rpartition("/")[2], self))
+        if argv[0] == "bash" and str(argv[-1]).endswith("/test.sh"):
+            seen.append(state(str(argv[-1]).split("/")[-2], self))
         return await exec_(self, argv, **options)
 
     monkeypatch.setattr(MemorySandbox, "exec", exec)
