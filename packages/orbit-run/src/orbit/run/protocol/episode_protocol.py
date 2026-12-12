@@ -137,11 +137,13 @@ from orbit.run.protocol.log_mirror import (
 from orbit.run.recording import (
     BlobStore,
     CommandRecorder,
+    RedactingBlobSink,
     Redactor,
     atomic_write_json,
     copy_trajectory,
     execution_logging,
     redact_files,
+    trajectory_text_blobs,
 )
 from orbit.run.verification import (
     install_agent_judge,
@@ -2539,9 +2541,10 @@ class EpisodeProtocol:
             )
         await sandbox.upload_dir(str(stage_dir), str(root))
         if trajectory is not None:
-            await sandbox.write_file(
-                str(layout.path(stage, "trajectory.json")), trajectory.read_bytes()
-            )
+            document = trajectory.read_bytes()
+            for relative, source in trajectory_text_blobs(document, ctx.run_dir):
+                await sandbox.upload_file(str(source), str(root / relative))
+            await sandbox.write_file(str(layout.path(stage, "trajectory.json")), document)
         await sandbox.write_file(
             str(layout.path(stage, "instruction.md")), ctx.spec.instruction.encode("utf-8")
         )
@@ -3133,7 +3136,7 @@ class EpisodeProtocol:
             logs_dir=ctx.run_dir / "logs" / self.harness.name,
             model=ctx.session.model,
             agent_version=ctx.agent_version or self.harness.version(),
-            blobs=ctx.blobs,
+            blobs=RedactingBlobSink(ctx.blobs, Redactor(ctx.secrets, patterns=False)),
             session_id=run.continuation.native_session_id if run and run.continuation else None,
             final_message=run.final_message if run else None,
             incomplete=incomplete_reason is not None,
