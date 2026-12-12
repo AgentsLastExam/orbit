@@ -57,14 +57,18 @@ def test_a_file_that_is_no_trajectory_is_refused(
 
 
 def text_attachment(
-    directory: Path, text: str, suffix: str = ".txt", media_type: str = "text/plain; charset=utf-8"
+    directory: Path,
+    text: str | bytes,
+    suffix: str = ".txt",
+    media_type: str = "text/plain; charset=utf-8",
 ) -> tuple[str, dict[str, Any]]:
-    data = text.encode("utf-8")
+    data = text.encode("utf-8") if isinstance(text, str) else text
     digest = hashlib.sha256(data).hexdigest()
     path = f"blobs/text/sha256-{digest}{suffix}"
     (directory / path).parent.mkdir(parents=True, exist_ok=True)
     (directory / path).write_bytes(data)
-    return f"[large text retained at {path}]", {
+    label = "large text" if media_type == "text/plain; charset=utf-8" else media_type
+    return f"[{label} retained at {path}]", {
         "path": path,
         "media_type": media_type,
         "sha256": f"sha256:{digest}",
@@ -78,6 +82,7 @@ def text_attachment(
     [
         (".json", "application/json", '{"ok": true}'),
         (".xml", "application/xml", "<ok/>"),
+        (".txt", 'text/plain; profile="a[b]"', "profile-specific result"),
         ("", "text/x-example", "plain text"),
     ],
 )
@@ -163,11 +168,16 @@ def test_load_expands_only_referenced_text_in_messages_and_tool_results(
 
 
 @pytest.mark.parametrize("previous_reason", [None, "agent_interrupted"])
-def test_missing_retained_text_marks_the_returned_trajectory_incomplete(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, previous_reason: str | None
+@pytest.mark.parametrize("defect", ["missing", "encoding", "wrong_marker"])
+def test_unresolved_retained_text_marks_the_returned_trajectory_incomplete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, previous_reason: str | None, defect: str
 ) -> None:
-    marker, ref = text_attachment(tmp_path, "missing")
-    (tmp_path / ref["path"]).unlink()
+    data = b"caf\xe9" if defect == "encoding" else b"data"
+    marker, ref = text_attachment(tmp_path, data, ".txt", "text/plain")
+    if defect == "missing":
+        (tmp_path / ref["path"]).unlink()
+    elif defect == "wrong_marker":
+        marker = f"Quoted: [large text retained at {ref['path']}]"
     raw = document(extra=None)
     if previous_reason:
         raw["extra"] = {"orbit": {"incomplete": True, "incomplete_reason": previous_reason}}
@@ -181,7 +191,7 @@ def test_missing_retained_text_marks_the_returned_trajectory_incomplete(
     assert loaded.document["steps"][0]["message"] == marker
 
 
-@pytest.mark.parametrize("references", [1, 2])
+@pytest.mark.parametrize("references", [1, 2, 3])
 def test_a_repeated_marker_must_have_one_attachment_per_occurrence(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, references: int
 ) -> None:

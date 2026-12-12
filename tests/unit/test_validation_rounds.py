@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,7 +57,7 @@ from orbit.core.sandbox import (
     SandboxRequest,
     SandboxRole,
 )
-from orbit.core.task import Stage
+from orbit.core.task import ResolvedVariables, Stage
 from orbit.core.taskspec import NetworkMode, NetworkPolicy, OperatingSystem, Resources, TaskConfig
 from orbit.core.trajectory import AtifAgent, AtifTrajectory, TrajectoryBuilder
 from orbit.core.verdict import Status
@@ -1923,7 +1924,7 @@ async def test_each_round_gets_the_trajectory_of_the_turns_so_far_and_records_it
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("validation_dir", [True, False])
-async def test_each_verifier_receives_large_claude_text_at_its_referenced_paths(
+async def test_each_verifier_receives_redacted_large_claude_text_at_its_referenced_paths(
     tmp_path: Path,
     verifiers: Verifiers,
     monkeypatch: pytest.MonkeyPatch,
@@ -1933,7 +1934,10 @@ async def test_each_verifier_receives_large_claude_text_at_its_referenced_paths(
     from orbit_verify import load_trajectory
 
     assistant = "Analysis:\n" + "computed result\n" * 2048 + "Final conclusion."
-    tool = "Test logs:\n" + "passed check\n" * 2048 + "Final result: 42."
+    secret = "configured-test-credential"
+    tool = "Test logs:\n" + "passed check\n" * 2048 + f"Final result: 42. {secret}"
+    redacted_tool = tool.replace(secret, "[REDACTED]")
+    tool_digest = hashlib.sha256(redacted_tool.encode()).hexdigest()
 
     class LargeTextHarness(TurnsHarness):
         def parse_trajectory(self, context: TrajectoryParseContext) -> AtifTrajectory:
@@ -1973,7 +1977,9 @@ async def test_each_verifier_receives_large_claude_text_at_its_referenced_paths(
             (tool_ref,) = step["observation"]["results"][0]["extra"]["orbit"]["attachments"]
             root = str(Path(path).parent)
             assert self.files[f"{root}/{assistant_ref['path']}"] == assistant.encode()
-            assert self.files[f"{root}/{tool_ref['path']}"] == tool.encode()
+            assert self.files[f"{root}/{tool_ref['path']}"] == redacted_tool.encode()
+            assert tool_ref["sha256"] == f"sha256:{tool_digest}"
+            assert tool_ref["size_bytes"] == len(redacted_tool.encode())
             # Present precisely the staged trajectory and its two referenced files to
             # the public verifier API, using a fresh directory for each invocation.
             directory = tmp_path / "verifier" / str(len(staged))
@@ -1986,15 +1992,20 @@ async def test_each_verifier_receives_large_claude_text_at_its_referenced_paths(
             assert loaded is not None and loaded.incomplete is None
             message = loaded.document["steps"][-1]
             assert message["message"] == assistant
-            assert message["observation"]["results"][0]["content"] == tool
+            assert message["observation"]["results"][0]["content"] == redacted_tool
             staged.append(path)
         return await exec_(self, argv, **options)
 
     monkeypatch.setattr(MemorySandbox, "exec", exec)
     task = _task(tmp_path, rounds=2, validation_dir=validation_dir)
+    task.variables = ResolvedVariables(secrets=(secret,))
     result = await _run(tmp_path, RoundsProvider(), task, LargeTextHarness())
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert all(
+        secret.encode() not in blob.read_bytes()
+        for blob in (result.run_dir / "blobs" / "text").iterdir()
+    )
     stage = "validation" if validation_dir else "tests"
     assert staged == [f"/opt/orbit/{stage}/trajectory.json"] * 2 + [
         "/opt/orbit/tests/trajectory.json"

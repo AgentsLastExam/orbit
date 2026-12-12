@@ -137,6 +137,7 @@ from orbit.run.protocol.log_mirror import (
 from orbit.run.recording import (
     BlobStore,
     CommandRecorder,
+    RedactingBlobSink,
     Redactor,
     atomic_write_json,
     copy_trajectory,
@@ -3135,7 +3136,7 @@ class EpisodeProtocol:
             logs_dir=ctx.run_dir / "logs" / self.harness.name,
             model=ctx.session.model,
             agent_version=ctx.agent_version or self.harness.version(),
-            blobs=ctx.blobs,
+            blobs=RedactingBlobSink(ctx.blobs, Redactor(ctx.secrets, patterns=False)),
             session_id=run.continuation.native_session_id if run and run.continuation else None,
             final_message=run.final_message if run else None,
             incomplete=incomplete_reason is not None,

@@ -22,6 +22,7 @@ from pydantic import BaseModel
 
 from orbit.core.blob import (
     BlobRef,
+    BlobSink,
     BlobText,
     InlineText,
     InlineTextOrBlob,
@@ -48,6 +49,7 @@ __all__ = [
     "CommandRecorder",
     "EpisodeRecording",
     "JsonlWriter",
+    "RedactingBlobSink",
     "Redactor",
     "atomic_write_json",
     "copy_trajectory",
@@ -309,6 +311,28 @@ class Redactor:
         if isinstance(value, list):
             return [self.json(item) for item in value]
         return value
+
+
+class RedactingBlobSink:
+    """Wrap a :class:`BlobSink` so text payloads are redacted before hashing and storage."""
+
+    def __init__(self, blobs: BlobSink, redactor: Redactor) -> None:
+        self._blobs = blobs
+        self._redactor = redactor
+
+    def put(self, data: bytes, *, media_type: str, complete: bool = True) -> BlobRef:
+        if media_class_for(media_type) is MediaClass.TEXT:
+            text = data.decode("utf-8", errors="surrogateescape")
+            redacted = self._redactor(text)
+            if redacted != text:
+                data = redacted.encode("utf-8", errors="surrogateescape")
+        return self._blobs.put(data, media_type=media_type, complete=complete)
+
+    def text(self, text: str, *, complete: bool = True) -> InlineText | BlobRef:
+        return self._blobs.text(self._redactor(text), complete=complete)
+
+    def partial_path(self, execution_id: str, stream: str) -> Path:
+        return self._blobs.partial_path(execution_id, stream)
 
 
 def redact_files(root: Path, redactor: Redactor) -> None:

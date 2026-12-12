@@ -156,9 +156,10 @@ audit = judge("agent", "audit", prompt="Audit the process.", files=["/tmp/proces
 ```
 
 The verifier receives `trajectory.json` with its referenced text blobs at their
-`blobs/text/*` paths beside it. `load_trajectory()` expands retained messages and tool
-results in the returned document, including embedded subagents. If a staged text blob
-is missing or its marker is ambiguous, the helper preserves the marker and reports
+`blobs/text/*` paths beside it. The Host redacts configured credentials before storing
+trajectory text blobs. `load_trajectory()` expands retained messages and tool results in
+the returned document, including embedded subagents. If a blob is missing, is not UTF-8,
+or has a different number of markers and references, the helper preserves its markers and reports
 `unresolved_text_blob` unless the trajectory already has an incomplete reason. Images and
 audio stay in the episode's `blobs/` on the Host for Tasks that need them.
 

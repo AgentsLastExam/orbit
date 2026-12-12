@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -16,11 +17,25 @@ from orbit.run.recording import (
     INLINE_TEXT_LIMIT,
     BlobStore,
     EpisodeRecording,
+    RedactingBlobSink,
+    Redactor,
     copy_trajectory,
     trajectory_text_blobs,
 )
 
 pytestmark = pytest.mark.unit
+
+
+def test_trajectory_blob_sink_redacts_text_bytes_before_addressing_them(tmp_path: Path) -> None:
+    sink = RedactingBlobSink(BlobStore(tmp_path), Redactor(("fixture-token",), patterns=False))
+    data = b"entry\0fixture-token\xff"
+    expected = b"entry\0[REDACTED]\xff"
+    ref = sink.put(data, media_type="text/plain")
+    assert (tmp_path / ref.path).read_bytes() == expected
+    assert ref.sha256 == f"sha256:{hashlib.sha256(expected).hexdigest()}"
+    assert ref.size_bytes == len(expected)
+    binary = sink.put(data, media_type="application/octet-stream")
+    assert (tmp_path / binary.path).read_bytes() == data
 
 
 def test_blob_ref_rejects_unsafe_or_mismatched_paths() -> None:

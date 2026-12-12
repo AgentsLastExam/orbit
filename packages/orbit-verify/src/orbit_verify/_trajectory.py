@@ -13,9 +13,8 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-_RETAINED_TEXT = re.compile(
-    r"\[large text retained at (blobs/text/sha256-([0-9a-f]{64})(?:\.[0-9a-z]{1,9})?)\]"
-)
+_TEXT_PATH = r"(blobs/text/sha256-([0-9a-f]{64})(?:\.[0-9a-z]{1,9})?)"
+_PLAIN_TEXT = "text/plain; charset=utf-8"
 
 
 @dataclass(frozen=True)
@@ -87,19 +86,26 @@ def _inline_retained_text(document: dict[str, Any], root: Path) -> bool:
         data = target.read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"trajectory text blob differs from its reference: {path}")
-        return data.decode("utf-8")
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            unresolved = True
+            return None
 
     for node, field in _text_fields(document):
         orbit = (node.get("extra") or {}).get("orbit") or {}
         attachments = orbit.get("attachments") or []
-        paths = Counter(
-            ref["path"]
-            for ref in attachments
-            if isinstance(ref, dict)
-            and isinstance(ref.get("path"), str)
-            and ref["path"].startswith("blobs/text/")
-        )
-        if paths and not _expand_content(node, field, paths, read_text):
+        references: Counter[tuple[str, str]] = Counter()
+        for ref in attachments:
+            path = ref.get("path") if isinstance(ref, dict) else None
+            if not isinstance(path, str) or not path.startswith("blobs/text/"):
+                continue
+            media_type = ref.get("media_type")
+            if isinstance(media_type, str) and media_type:
+                references[path, media_type] += 1
+            else:
+                unresolved = True
+        if references and not _expand_content(node, field, references, read_text):
             unresolved = True
     return unresolved
 
@@ -107,7 +113,7 @@ def _inline_retained_text(document: dict[str, Any], root: Path) -> bool:
 def _expand_content(
     node: dict[str, Any],
     field: str,
-    paths: Counter[str],
+    references: Counter[tuple[str, str]],
     read_text: Callable[[str, str], str | None],
 ) -> bool:
     content = node.get(field)
@@ -122,17 +128,28 @@ def _expand_content(
             and isinstance(part.get("text"), str)
         ]
     else:
-        return True
-    # Joined text parts can quote the exact marker of a real attachment. When the
-    # record cannot distinguish those occurrences, leave that marker available for audit.
-    counts = Counter(m[1] for obj, key in fields for m in _RETAINED_TEXT.finditer(obj[key]))
-    ambiguous = {path for path in paths if counts[path] > paths[path]}
+        return False
+
+    labels = {mime for _, mime in references}
+    if _PLAIN_TEXT in labels:
+        labels.add("large text")
+    label_pattern = "|".join(re.escape(label) for label in sorted(labels))
+    marker = re.compile(rf"\[({label_pattern}) retained at {_TEXT_PATH}\]")
+
+    def reference(match: re.Match[str]) -> tuple[str, str]:
+        label, path, _ = match.groups()
+        return path, _PLAIN_TEXT if label == "large text" else label
+
+    # Text can quote the exact marker of a real attachment. Count only markers that
+    # agree with the recorded media type, and preserve indistinguishable occurrences.
+    counts = Counter(reference(m) for obj, key in fields for m in marker.finditer(obj[key]))
+    matched = {ref for ref, count in references.items() if counts[ref] == count}
 
     def replace(match: re.Match[str]) -> str:
-        path, digest = match.groups()
-        text = read_text(path, digest) if path in paths and path not in ambiguous else None
+        ref = reference(match)
+        text = read_text(ref[0], match[3]) if ref in matched else None
         return match[0] if text is None else text
 
     for obj, key in fields:
-        obj[key] = _RETAINED_TEXT.sub(replace, obj[key])
-    return not ambiguous
+        obj[key] = marker.sub(replace, obj[key])
+    return len(matched) == len(references)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -448,11 +449,17 @@ def test_stream_json_parser_rejects_orphan_results(tmp_path: Path) -> None:
         ClaudeCodeHarness().parse_trajectory(parse_context(tmp_path))
 
 
-def test_stream_json_parser_externalizes_document_and_binary_results(
+def test_stream_json_parser_externalizes_documents_and_mcp_resources(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from orbit_verify import load_trajectory
+
     document = base64.b64encode(b"%PDF-demo").decode()
     binary = base64.b64encode(b"\x00\x01\x02").decode()
+    json_resource = '{"status":"ready"}'
+    digest = hashlib.sha256(json_resource.encode()).hexdigest()
+    literal = f"Quoted: [large text retained at blobs/text/sha256-{digest}.json]"
     stdout_log(tmp_path).write_text(
         "\n".join(
             [
@@ -490,10 +497,21 @@ def test_stream_json_parser_externalizes_document_and_binary_results(
                                         {
                                             "type": "resource",
                                             "resource": {
+                                                "uri": "demo://reports/binary",
                                                 "mimeType": "application/octet-stream",
                                                 "blob": binary,
                                             },
                                         },
+                                        # The content item from an MCP tools/call response.
+                                        {
+                                            "type": "resource",
+                                            "resource": {
+                                                "uri": "demo://reports/status",
+                                                "mimeType": "application/json",
+                                                "blob": "eyJzdGF0dXMiOiJyZWFkeSJ9",
+                                            },
+                                        },
+                                        {"type": "text", "text": literal},
                                     ],
                                 }
                             ]
@@ -511,10 +529,21 @@ def test_stream_json_parser_externalizes_document_and_binary_results(
     assert [ref["media_type"] for ref in refs] == [
         "application/pdf",
         "application/octet-stream",
+        "application/json",
     ]
     assert all((tmp_path / ref["path"]).is_file() for ref in refs)
     assert document not in parsed.model_dump_json()
     assert binary not in parsed.model_dump_json()
+    assert result.content[2].text == f"[application/json retained at {refs[2]['path']}]"
+
+    path = tmp_path / "trajectory.json"
+    path.write_text(parsed.model_dump_json())
+    monkeypatch.setenv("ORBIT_TRAJECTORY_PATH", str(path))
+    loaded = load_trajectory()
+    assert loaded is not None and loaded.incomplete is None
+    contents = loaded.document["steps"][1]["observation"]["results"][0]["content"]
+    assert contents[2]["text"] == json_resource
+    assert contents[3]["text"] == literal
 
 
 def test_native_root_and_linked_child_are_collected_without_duplicate_stream_messages(
