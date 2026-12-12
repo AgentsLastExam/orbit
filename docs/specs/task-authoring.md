@@ -120,7 +120,7 @@ network_mode = "allowlist"                  # no-network | allowlist | blocklist
 allowed_hosts = ["catalog.example.org"]     # required, and only, for allowlist
 # blocked_hosts = ["github.com"]            # Orbit; required, and only, for blocklist
 sudo = false                                # Orbit; sudo works exactly when true, always for root on Linux and macOS
-# workdir = "project"                       # Orbit; where the agent starts; default its home
+# workdir = "project"                       # Orbit; where the agent starts; default the image's WORKDIR
 validation_rounds = 0                       # Orbit; validation results it gets; default 0
 
 [verifier]
@@ -173,7 +173,8 @@ expect = { reward = [0.4, 0.6] }            # numbers at any depth: exact or [lo
 
 `[agent].workdir`, when relative, is below the agent's home, so a Task need not spell its
 home per OS; it must be a directory when the agent starts, and stages keep their own
-directories. Every destination at which the instruction requires a deliverable file must
+directories. Without it the agent starts where its image runs its command: a container
+image's `WORKDIR`, and a VM's home, since a disk declares none. Every destination at which the instruction requires a deliverable file must
 equal or lie in a declared `artifacts` path, or match a declared glob, and the commands and
 examples in `instruction.md` write to that same destination.
 

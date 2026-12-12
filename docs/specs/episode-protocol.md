@@ -73,8 +73,8 @@ for the agent by the time setup ends ([Task authoring](task-authoring.md#validat
 
 Orbit rejects an unsupported Harness and OS combination before provisioning. It installs
 the selected Harness and its declared resources, checks staged stdio MCP commands, then
-applies the agent's network policy. Autonomous Harnesses launch inside the sandbox, in
-`[agent].workdir` or else the agent's home; Policy Harnesses drive the framework-owned
+applies the agent's network policy. Autonomous Harnesses launch inside the sandbox, [where
+the agent starts](task-authoring.md#tasktoml); Policy Harnesses drive the framework-owned
 `TaskEnv`. The evaluated solver and the oracle, which runs a calibration case, both run as
 the image's agent account.
 

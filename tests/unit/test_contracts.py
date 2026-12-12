@@ -913,10 +913,16 @@ def test_artifacts_are_paths_or_tables_and_relative_ones_follow_the_agent() -> N
         workdir="project",
         artifacts=declared,
     )
-    assert spec.start_directory("/home/user") == "/home/user/project"
-    assert spec.artifact_path(declared[0], "/home/user") == "/home/user/project/output"
-    assert spec.artifact_path(declared[1], "/home/user") == "/srv/app"
+    assert spec.start_directory("/home/user", "/app") == "/home/user/project"
+    assert spec.artifact_path(declared[0], "/home/user/project") == "/home/user/project/output"
+    assert spec.artifact_path(declared[1], "/home/user/project") == "/srv/app"
     windows = spec.model_copy(update={"os": OperatingSystem.WINDOWS})
-    assert windows.artifact_path(declared[0], r"C:\Users\user") == (r"C:\Users\user\project\output")
+    assert windows.start_directory(r"C:\Users\user") == r"C:\Users\user\project"
+    assert windows.artifact_path(declared[0], r"C:\Users\user\project") == (
+        r"C:\Users\user\project\output"
+    )
     assert spec.model_copy(update={"workdir": "/srv"}).start_directory("/home/user") == "/srv"
-    assert spec.model_copy(update={"workdir": None}).start_directory("/home/user") == "/home/user"
+    # Without a directory of its own, the agent starts in its image's WORKDIR, if it has one.
+    unnamed = spec.model_copy(update={"workdir": None})
+    assert unnamed.start_directory("/home/user", "/app") == "/app"
+    assert unnamed.start_directory("/home/user") == "/home/user"

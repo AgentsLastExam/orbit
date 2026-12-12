@@ -950,7 +950,7 @@ class TaskSpec(BaseModel):
     network: NetworkPolicy = NetworkPolicy()
     workdir: str | None = None
     """``[agent].workdir``: where the evaluated agent starts, below its home when relative;
-    ``None`` for its home."""
+    ``None`` for its image's ``WORKDIR``, or its home where the image has none."""
     timeouts: PhaseTimeouts = PhaseTimeouts()
     validation_rounds: int = Field(default=0, ge=0)
     """``[agent].validation_rounds``: how many results of ``validation/``, or else ``tests/``,
@@ -987,9 +987,13 @@ class TaskSpec(BaseModel):
             raise ValueError("a specification is hashed once the kinds of its images are decided")
         return content_hash(self.model_dump(mode="json"))
 
-    def start_directory(self, home: str) -> str:
-        """Where the agent starts, given the agent's ``home``."""
-        return str(_task_path(home, self.os) / (self.workdir or ""))
+    def start_directory(self, home: str, image_workdir: str | None = None) -> str:
+        """Where the agent starts, given the agent's ``home`` and the ``WORKDIR`` its image
+        declares, if it has one: the Task's directory, below ``home`` when relative, or else
+        the image's, or else ``home``."""
+        if self.workdir is not None:
+            return str(_task_path(home, self.os) / self.workdir)
+        return image_workdir or home
 
     @property
     def validation_spec(self) -> VerifySpec:
@@ -1053,9 +1057,9 @@ class TaskSpec(BaseModel):
             )
         )
 
-    def artifact_path(self, artifact: Artifact, home: str) -> str:
-        """Where ``artifact`` is, given the agent's ``home``."""
-        return str(_task_path(self.start_directory(home), self.os) / artifact.source)
+    def artifact_path(self, artifact: Artifact, start: str) -> str:
+        """Where ``artifact`` is, given the directory the agent starts in."""
+        return str(_task_path(start, self.os) / artifact.source)
 
     # --- validation ---
 
