@@ -70,7 +70,7 @@ Set-Content C:\Users\user\Documents\kept\scratch.tmp 'left' -NoNewline
     (task / "solution/solve.ps1").write_text(
         'python.exe -c "import ctypes; assert not ctypes.windll.shell32.IsUserAnAdmin()"\n'
         "if ($LASTEXITCODE) { exit $LASTEXITCODE }\n"
-        "python.exe .\\check.py\nexit $LASTEXITCODE\n"
+        'python.exe "$env:ORBIT_STAGE_DIR\\check.py"\nexit $LASTEXITCODE\n'
     )
     (task / "solution/check.py").write_text(
         "from pathlib import Path\n"
@@ -78,7 +78,9 @@ Set-Content C:\Users\user\Documents\kept\scratch.tmp 'left' -NoNewline
         "except PermissionError: pass\n"
         "else: raise AssertionError('agent could read Administrator-only output')\n"
     )
-    (task / "tests/test.ps1").write_text("python.exe .\\verify.py\nexit $LASTEXITCODE\n")
+    (task / "tests/test.ps1").write_text(
+        'python.exe "$env:ORBIT_STAGE_DIR\\verify.py"\nexit $LASTEXITCODE\n'
+    )
     (task / "tests/verify.py").write_text(
         "import ctypes\n"
         "from pathlib import Path\n"

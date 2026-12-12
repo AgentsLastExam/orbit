@@ -42,7 +42,10 @@ else:
     reward = round(max(0.0, 1 - abs(guess - 5) / 4), 2)
     write({"reward": reward, "guess": guess}, validation_feedback=f"{guess} is {side}.")
 """
-TEST = '#!/usr/bin/env bash\nset -euo pipefail\nexec "$ORBIT_VERIFY_PYTHON" verify.py\n'
+TEST = (
+    "#!/usr/bin/env bash\nset -euo pipefail\n"
+    'exec "$ORBIT_VERIFY_PYTHON" "$ORBIT_STAGE_DIR/verify.py"\n'
+)
 
 
 @pytest.mark.parametrize("agent", sorted(AGENTS))

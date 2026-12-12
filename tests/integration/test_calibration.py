@@ -42,7 +42,7 @@ async def test_calibration_checks_every_case_against_its_expectation(
         "path = Path('/home/user/output/result.txt')\n"
         "text = path.read_text() if path.is_file() else ''\n"
         "reward = 1.0 if text == 'hello world' else 0.5 if text.startswith('hello') else 0.0\n"
-        "staged = Path('/home/user/.orbit-solution/only-in-solution.txt').is_file()\n"
+        "staged = Path('/opt/orbit/solution/only-in-solution.txt').is_file()\n"
         "write({'reward': reward, 'length': len(text), 'solution_only': int(staged)})\n"
     )
     # A partial answer from the case's own asset root, and one that skips reading the input

@@ -194,7 +194,7 @@ async def test_collect_hooks_hand_runtime_state_to_a_separate_verifier(tmp_path:
         },
         dockerfile=DOCKERFILE,
         test=COLLECT_TEST,
-        solve=f"#!/usr/bin/env bash\nset -eu\necho done > {WORK}/out.txt\n",
+        solve="#!/usr/bin/env bash\nset -eu\necho done > out.txt\n",
     )
     setup = task / "environment/setup/setup.sh"
     setup.parent.mkdir(parents=True)
@@ -208,3 +208,42 @@ async def test_collect_hooks_hand_runtime_state_to_a_separate_verifier(tmp_path:
         if '"task-collect"' in line and '"command_finished"' in line
     ]
     assert [('"exit_code":7' in line) for line in finished] == [True, False, False]
+
+
+APP = "/srv/app"
+#: A converted Harbor image: its WORKDIR is where its agent works, and task.toml names none.
+WORKDIR_DOCKERFILE = f"FROM {CONTAINER_BASE}\nRUN install -d -o user -g user {APP}\nWORKDIR {APP}\n"
+#: Both scripts address the agent's work relatively and find their own files in their stage.
+WORKDIR_SOLVE = """#!/usr/bin/env bash
+set -eu
+cp "$ORBIT_STAGE_DIR/answer.txt" out.txt
+"""
+WORKDIR_TEST = f"""#!/usr/bin/env bash
+set -eu
+if [ "$PWD" = {APP} ] && [ "$(cat out.txt)" = "$(cat "$ORBIT_STAGE_DIR/expected.txt")" ] &&
+   [ "$ORBIT_STAGE_DIR" = /opt/orbit/tests ]; then
+  echo 1 > /logs/verifier/reward.txt
+else
+  echo "in $PWD with $ORBIT_STAGE_DIR" >&2
+  echo 0 > /logs/verifier/reward.txt
+fi
+"""
+
+
+@pytest.mark.asyncio
+async def test_the_oracle_and_tests_run_in_the_image_s_workdir(tmp_path: Path) -> None:
+    """Without a directory in task.toml the agent starts in its image's WORKDIR, and the
+    oracle, the verifier and relative artifacts with it."""
+    task = write_task(
+        tmp_path / "workdir",
+        config={"artifacts": [{"source": "out.txt", "destination": "kept/out.txt"}]},
+        dockerfile=WORKDIR_DOCKERFILE,
+        test=WORKDIR_TEST,
+        solve=WORKDIR_SOLVE,
+    )
+    (task / "solution/answer.txt").write_text("done\n")
+    (task / "tests/expected.txt").write_text("done\n")
+    result = await _execute(task, tmp_path / "runs")
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert result.verdict.rewards == {"reward": 1.0}
+    assert (result.run_dir / "artifacts/kept/out.txt").read_text() == "done\n"

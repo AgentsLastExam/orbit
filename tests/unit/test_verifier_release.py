@@ -71,7 +71,7 @@ def slow_destroys_and_tests(monkeypatch: pytest.MonkeyPatch) -> None:
     destroy = MemorySandbox.destroy
 
     async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
-        if list(argv) == ["bash", "test.sh"]:
+        if list(argv) == ["bash", "/opt/orbit/tests/test.sh"]:
             await asyncio.sleep(TESTS_SEC)
             self.files[REWARD] = json.dumps({"reward": 1}).encode()
         return await exec_(self, argv, **options)

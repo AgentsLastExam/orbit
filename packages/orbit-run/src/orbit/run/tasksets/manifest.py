@@ -591,9 +591,9 @@ def _verification(
     ``<stage>/Dockerfile`` builds; a Windows or macOS verifier image is a VM. A snapshot
     verifier boots from the solver's snapshot, so it has resources and no image."""
     mode = verifier.mode
-    # Harbor's working directory: a verifier's own environment's, else the agent's.
-    own = verifier.environment.workdir if verifier.environment is not None else None
-    workdir = own or config.environment.workdir
+    # A verifier of its own may run its stages in a directory of its own; any other runs
+    # them where the agent starts.
+    workdir = verifier.environment.workdir if verifier.environment is not None else None
     if mode is not VerificationMode.SEPARATE and dockerfile is not None:
         raise TaskDefinitionError(f"{stage}/Dockerfile requires separate verification in [{table}]")
     account = None if verifier.user is None else str(verifier.user)

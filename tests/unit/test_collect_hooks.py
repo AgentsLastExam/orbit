@@ -87,8 +87,8 @@ def _events(monkeypatch: pytest.MonkeyPatch, results: dict[str, ExecResult] | No
             events.append(("hook", self.sandbox_id, command[2], account, options.get("cwd")))
             if results and command[2] in results:
                 return results[command[2]]
-        if command == ["bash", "test.sh"]:
-            events.append(("stage", self.sandbox_id, options.get("cwd")))
+        if command[:1] == ["bash"] and command[-1].endswith("/test.sh"):
+            events.append(("stage", self.sandbox_id, command[-1], options.get("cwd")))
         return await exec_(self, argv, **options)
 
     async def snapshotted(self: MemorySandbox, **options: Any) -> Any:
@@ -125,10 +125,10 @@ async def test_hooks_run_in_order_before_each_verifier_receives_the_work(
     ]
     stages = [event for event in events if event[0] in ("hook", "save", "stage")]
     assert stages[:3] == [*hooked, ("save", first)]
-    assert stages[3][:3] == ("stage", stages[3][1], "/opt/orbit/validation")
+    assert stages[3][::2] == ("stage", "/opt/orbit/validation/test.sh")
     assert stages[4:] == [
         *[(kind, second, *rest) for kind, _, *rest in hooked],
-        ("stage", second, "/opt/orbit/tests"),
+        ("stage", second, "/opt/orbit/tests/test.sh", HOME),
     ]
 
 

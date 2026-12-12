@@ -343,6 +343,25 @@ chmod -- o+x "$framework"
 chown -R -- "$user" "$stage" "$verifier"
 """
 
+#: Empties the oracle's stage for the agent's account, which runs it: an earlier case's
+#: files go, and the account may reach the framework's root, whose other entries stay its.
+_POSIX_ORACLE_DIR = """set -eu
+user="$1" framework="$2" solution="$3"
+rm -rf -- "$solution"
+mkdir -- "$solution"
+chown -- "$user" "$solution"
+chmod -- o+x "$framework"
+"""
+
+#: The same on Windows, where the account reaches a directory it may change below one it
+#: may not open.
+_WINDOWS_ORACLE_DIR = """$ErrorActionPreference = 'Stop'
+if (Test-Path -LiteralPath $solution) { Remove-Item -LiteralPath $solution -Recurse -Force }
+New-Item -ItemType Directory -Path $solution | Out-Null
+icacls $solution /grant "${user}:(OI)(CI)(M)" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls exited $LASTEXITCODE" }
+"""
+
 #: Runs a command as ``[verifier].user``, by name or uid, as Harbor runs its verifier: the
 #: framework's own Python drops to the account, with its home, and replaces itself. Its
 #: library is the framework's alone, so everything is found before the drop.
@@ -3134,7 +3153,7 @@ class EpisodeProtocol:
                 ctx,
                 sandbox,
                 (
-                    str(solution_dir(ctx.home, ctx.spec.os)),
+                    str(solution_dir(ctx.spec.os)),
                     *(
                         _sandbox_path(ctx.spec.os, ctx.home, *path.split("/"))
                         # A reverification has no Harness of its own.
@@ -3378,12 +3397,19 @@ class EpisodeProtocol:
         assert ctx.execution is not None
         assert ctx.blobs is not None
         execution_id = f"{phase.value}-{len(ctx.phases) + 1}"
-        # Stage code runs in its own directory, unless the Task names Harbor's working
-        # directory for its verifier; its entry is then named by its full path.
-        workdir = None if phase is Phase.SETUP else placed.workdir
-        home = PureWindowsPath if ctx.spec.os is OperatingSystem.WINDOWS else PurePosixPath
-        cwd = str(directory) if workdir is None else str(home(ctx.home) / workdir)
-        script = entry.name if workdir is None else str(entry)
+        # Setup runs in its own directory. A verifier stage runs where the agent starts, or
+        # where a verifier of its own says, since it examines the agent's work as the agent
+        # left it; its entry is then named by its full path.
+        if phase is Phase.SETUP:
+            cwd, script = str(directory), entry.name
+        else:
+            path_type = PureWindowsPath if ctx.spec.os is OperatingSystem.WINDOWS else PurePosixPath
+            cwd = (
+                await _start_directory(ctx, sandbox)
+                if placed.workdir is None
+                else str(path_type(sandbox.agent_home) / placed.workdir)
+            )
+            script = str(entry)
         argv = (
             [
                 "powershell.exe",
@@ -3492,9 +3518,31 @@ class EpisodeProtocol:
             raise TaskError(
                 f"the oracle runs the {case} case, and this task has no solution for it"
             )
+        root = str(solution_dir(ctx.spec.os))
+        prepare = (
+            _powershell(
+                f"$user = {_powershell_literal(sandbox.agent_user)}; "
+                f"$solution = {_powershell_literal(root)}\n" + _WINDOWS_ORACLE_DIR
+            )
+            if ctx.spec.os is OperatingSystem.WINDOWS
+            else [
+                "sh",
+                "-c",
+                _POSIX_ORACLE_DIR,
+                "sh",
+                sandbox.agent_user,
+                str(_layout(ctx.spec.os).root),
+                root,
+            ]
+        )
+        prepared = await sandbox.exec(prepare)
+        if not prepared.ok:
+            raise TaskError(
+                f"could not prepare {root} for the oracle: "
+                + (prepared.stderr.strip() or f"exit {prepared.exit_code}")
+            )
         # As the agent, since the agent is the account that will run it.
-        root = solution_dir(ctx.home, ctx.spec.os)
-        await sandbox.upload_dir(str(source), str(root), identity=Identity.AGENT)
+        await sandbox.upload_dir(str(source), root, identity=Identity.AGENT)
 
     def _verify_timeout(self, ctx: EpisodeContext, *, validation: bool = False) -> float:
         """The limit of ``tests/``'s verifier, or of a validation round's: the Run's verify

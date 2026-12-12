@@ -627,8 +627,8 @@ class VerifySpec(BaseModel):
     image: ImageSpec | None = None
     resources: VerifierResources | None = None
     workdir: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    """Harbor's working directory for ``tests/`` and ``validation/``, below the agent's home
-    when relative; ``None`` runs each in its own stage directory."""
+    """Where a verifier of its own runs ``tests/`` and ``validation/``, below the agent's
+    home when relative; ``None`` runs them where the agent starts."""
     user: str | None = Field(default=None, exclude_if=lambda value: value is None)
     """``[verifier].user``: the account, by name or uid, ``tests/`` and ``validation/`` run
     as; ``None`` for the framework's identity."""
@@ -1312,8 +1312,7 @@ class EnvironmentTable(BaseModel):
     ``public``, ``false`` ``no-network``."""
     workdir: str | None = Field(default=None, min_length=1)
     """Harbor's working directory: where the agent starts unless ``[agent].workdir`` says
-    otherwise, and where ``tests/`` and ``validation/`` run; below the agent's home when
-    relative."""
+    otherwise; below the agent's home when relative."""
 
     @property
     def network(self) -> NetworkPolicy | None:
@@ -1409,8 +1408,8 @@ class VerifierEnvironmentTable(BaseModel):
     """Orbit's: the machines the verifier's Sandbox spans, each of the size above."""
     env: TaskEnv = Field(default_factory=dict)
     workdir: str | None = Field(default=None, min_length=1)
-    """Where a verifier of its own runs ``tests/`` and ``validation/``, instead of
-    ``[environment].workdir``."""
+    """Where a verifier of its own runs ``tests/`` and ``validation/``, instead of where the
+    agent starts."""
     network_mode: _NetworkModeName | None = None
     """Harbor's baseline for a verifier of its own: its network unless ``[verifier]`` names
     one."""

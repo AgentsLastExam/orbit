@@ -172,11 +172,13 @@ expect = { reward = [0.4, 0.6] }            # numbers at any depth: exact or [lo
 ```
 
 `[agent].workdir`, when relative, is below the agent's home, so a Task need not spell its
-home per OS; it must be a directory when the agent starts, and stages keep their own
-directories. Without it the agent starts where its image runs its command: a container
-image's `WORKDIR`, and a VM's home, since a disk declares none. Every destination at which the instruction requires a deliverable file must
-equal or lie in a declared `artifacts` path, or match a declared glob, and the commands and
-examples in `instruction.md` write to that same destination.
+home per OS; it must be a directory when the agent starts. Without it the agent starts where
+its image runs its command: a container image's `WORKDIR`, and a VM's home, since a disk
+declares none. The oracle, `tests/` and `validation/` run there as well, so they reach the
+agent's work as the agent does; setup runs in its own stage directory. Every destination at
+which the instruction requires a deliverable file must equal or lie in a declared
+`artifacts` path, or match a declared glob, and the commands and examples in
+`instruction.md` write to that same destination.
 
 ### Artifact copying
 
@@ -573,8 +575,10 @@ its value came from, never the value.
 `tests/test.sh` (`tests/test.ps1` on Windows) evaluates the final outcome and writes
 `reward.json` to the verifier directory ([Result](verification.md#result)). The verifier's
 implementation conventionally lives in `tests/verify.py`. Orbit uploads the whole directory
-to a stage directory the agent cannot read and runs the entry there, with `ORBIT_STAGE_DIR`
-naming it: stage code uses relative paths, and solver outputs their literal absolute paths.
+to a stage directory the agent cannot read, `/opt/orbit/tests` (`C:\ProgramData\Orbit\tests`
+on Windows), and runs the entry [where the agent starts](#tasktoml), with `ORBIT_STAGE_DIR`
+naming the stage directory: stage code finds its own files below it, and the agent's work
+where the agent left it.
 
 Before the entry starts, Orbit sets `ORBIT_VERIFY_PYTHON` to a Python 3.12 or later that
 imports `orbit_verify` ([Runtime](verification.md#runtime)): the image's own when it has
@@ -585,13 +589,13 @@ interpreter. The Linux and macOS entry is:
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-exec "$ORBIT_VERIFY_PYTHON" verify.py
+exec "$ORBIT_VERIFY_PYTHON" "$ORBIT_STAGE_DIR/verify.py"
 ```
 
 The Windows entry is:
 
 ```powershell
-& $env:ORBIT_VERIFY_PYTHON .\verify.py
+& $env:ORBIT_VERIFY_PYTHON "$env:ORBIT_STAGE_DIR\verify.py"
 exit $LASTEXITCODE
 ```
 
@@ -699,7 +703,9 @@ baseline earns, as the last entry above does
 `name`, a lowercase slug unique among the entries, is the directory `calibration/<name>/`,
 whose `solve.sh` (`solve.ps1` on Windows) supplies the case's final state, by running a
 solution or by writing that state from reference data it carries. It runs as the oracle,
-with `[solution].env`, and like `tests/` it is absent while an evaluated agent works.
+with `[solution].env`, where the agent starts, and finds its own files below
+`ORBIT_STAGE_DIR`, `/opt/orbit/solution` (`C:\ProgramData\Orbit\solution` on Windows), which
+the agent's account owns; like `tests/` it is absent while an evaluated agent works.
 `calibration/` holds only such directories, and one without an entry fails the Task as it
 loads. To check that the start state earns nothing, declare a case whose `solve.sh` does
 nothing and that expects `{ reward = 0 }`.
@@ -735,8 +741,8 @@ sections above describe.
 - A Harbor Task's agent runs as `root` on Linux unless `[agent].user` names another account.
 - A Harbor Task's containers run `sh -c "sleep infinity"` in place of their image's command.
 - `docker_image` is `image`, in `[environment]` and `[verifier.environment]`.
-- `[environment].workdir` is where the agent starts, unless `[agent].workdir` names another,
-  and where `tests/` and `validation/` run; a verifier's own table's `workdir` replaces it.
+- `[environment].workdir` is where the agent starts unless `[agent].workdir` names another;
+  a verifier's own table's `workdir` is where that verifier runs its stages.
 - `[environment.healthcheck]` runs its `command` after setup with Docker `HEALTHCHECK`'s
   semantics; Orbit's form is a setup that starts the service and waits until it is ready.
 - `network_mode` or `allow_internet` in `[environment]` is both phases' default, and in
@@ -762,6 +768,7 @@ These values differ from Harbor's:
   not `public`; `build_timeout_sec` is 3600, not 600.
 - `os = "windows"` is a VM with `.ps1` entries, where Harbor's is a container with `.bat`.
 - A collect hook without `user` runs as root, not the image's `USER`.
+- `/tests` and `/solution` are `/opt/orbit/tests` and `/opt/orbit/solution`.
 - `artifacts` may be globs, and nothing undeclared is collected, where Harbor always
   collects `/logs/artifacts`.
 - `${NAME}` resolves from the checkout's `.env`, not the process environment, and an empty
