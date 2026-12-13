@@ -131,8 +131,9 @@ PYTHON
         "verifier",
     }
     assert all(item.outcome == "destroyed" for item in result.record.sandboxes)
-    limited = provider.config.sandbox_cgroups != "job"
     assert result.lock and result.lock.resources and result.lock.verification
-    assert result.lock.resources.effective.memory_limited == limited
     assert result.lock.verification.resources
+    # Both ran in the episode's one job, as limited as Orbit could hold them there.
+    limited = result.lock.resources.effective.memory_limited
     assert result.lock.verification.resources.effective.memory_limited == limited
+    print(f"memory_limited = {limited}")

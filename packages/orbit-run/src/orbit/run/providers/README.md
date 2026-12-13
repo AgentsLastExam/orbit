@@ -303,7 +303,7 @@ out.
 |---|---|---|---|---|
 | `docker:runc` | its cgroup on the Host | killed alone | many processes: the OOM killer reaches supervisord; `/dev/shm`, half its memory, is too small to | Docker's `OOMKilled`, which it sets at any OOM kill in the container and keeps after it stops ([Docker](docker/AGENTS.md#a-sandbox-that-runs-out-of-its-memory)) |
 | `docker:gvisor` | its cgroup on the Host, the Sentry's memory included, which the Sentry keeps 16 MiB below | killed alone, by the Sentry | a mounted tmpfs written full: the Sentry ends every process it may choose, guestd among them | the Sentry's `oom_kill`, which a watcher in the sandbox reports, and Docker's `OOMKilled` for the Host's OOM killer ([gVisor](../../../../../../images/runtimes/gvisor/README.md#out-of-memory)) |
-| `slurm`, `pbs`, `lsf` | the Sandbox's step on Slurm, its cgroup on PBS and LSF (the whole job's with `sandbox_cgroups = "job"`), the Sentry's memory included | killed alone, by the Sentry | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports, or the Sandbox's own step counters where available |
+| `slurm`, `pbs`, `lsf` | the Sandbox's step on Slurm, its cgroup on PBS and LSF (the whole job's where Orbit cannot split the job's cgroup), the Sentry's memory included | killed alone, by the Sentry | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports, or the Sandbox's own step counters where available |
 | `podman:gvisor` | none of its own: a cgroup around Orbit that limits memory, for every Sandbox together, else none | killed alone by the Sentry at that limit | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports |
 | `firecracker`, `qemu`, Linux | the VM's memory | killed alone | a tmpfs written full; many processes are killed one by one, guestd at times among them | the kernel's OOM-killer lines on the guest's serial console since it booted ([QEMU](qemu/AGENTS.md#a-vm-that-runs-out-of-its-memory)) |
 | `gce`, Linux | the VM's memory, which may be more than `memory_mb` ([GCE machines](#gce-machines)) | as under `qemu` | as under `qemu` | the same lines, read through GCE's API (`getSerialPortOutput`) |
@@ -1033,13 +1033,13 @@ one-host placement, and its jobs get none of the submit host's environment (`bsu
 none`).
 
 The submit host needs the workload manager's commands. Each compute node needs Python 3.9 or
-newer, setuid `newuidmap` and `newgidmap` with a subordinate UID and GID range for the
-account, and the job's cgroup v2 hierarchy delegated to the job's account, with the memory
-and CPU controllers. Orbit moves its own process into a cgroup of its own below the job's,
-`orbit-engine`, and gives the worker another, `orbit-sandboxes`, where it holds each Sandbox
-to its CPUs, memory and no swap; a job whose cgroup it cannot split so is refused, naming
-why. GPU jobs also need NVIDIA CDI devices and a driver Orbit's gVisor build supports.
-Qualify these in a job of the site's, running the solver and its snapshot verifier:
+newer, and setuid `newuidmap` and `newgidmap` with a subordinate UID and GID range for the
+account. Where the job's cgroup v2 hierarchy is delegated to the job's account, with the
+memory and CPU controllers, Orbit moves its own process into a cgroup of its own below the
+job's, `orbit-engine`, and gives the worker another, `orbit-sandboxes`, where it holds each
+Sandbox to its CPUs, memory and no swap. GPU jobs also need NVIDIA CDI devices and a driver
+Orbit's gVisor build supports. Qualify these in a job of the site's, running the solver and
+its snapshot verifier:
 
 ```sh
 ORBIT_TEST_PBS_CONFIG=run.toml ORBIT_TEST_BATCH_GPUS=1 \
@@ -1049,19 +1049,15 @@ ORBIT_TEST_PBS_CONFIG=run.toml ORBIT_TEST_BATCH_GPUS=1 \
 Use four GPUs to exercise the whole-node queue. For LSF, set `ORBIT_TEST_LSF_CONFIG` to the
 site's Run TOML and select `-m needs_lsf`.
 
-A site that delegates no job's cgroup to the account sets, in `[sandbox.pbs]` or
-`[sandbox.lsf]`:
-
-```toml
-sandbox_cgroups = "job"   # every Sandbox in the job's own cgroup
-```
-
-This pins each Sandbox to CPUs and GPUs of its own, but only the job's limit holds the
-memory of every Sandbox it runs at once. Its RunLock records `memory_limited = false`. The
-job must see only its own CPUs. Its effective cgroup v2 `memory.max` must match the memory
-the queue grants the job. This cap must be on the job's entry cgroup or within a parent
-identifiable by the scheduler job ID. A node with host swap also needs `memory.swap.max = 0`
-on that cgroup for gVisor to monitor its limit.
+Where Orbit cannot split the job's cgroup so, it logs why and runs each Sandbox in the job's
+own cgroup, pinned to CPUs and GPUs of its own. The Sandbox then has no memory limit of its
+own: it shares the job's with Orbit's own process, and can take the 2.5 GiB the job adds for
+Orbit and its worker, leaving them short. Only the Sentry's own OOM evidence explains a lost
+guest, and the RunLock records `memory_limited = false`. This needs a job that sees only its
+own CPUs, and the smallest cgroup v2 `memory.max` on its cgroup or one above it must be the
+memory the queue grants the job; on a node with swap, that cgroup also needs
+`memory.swap.max = 0` for gVisor to watch its limit. A job that allows neither way is
+refused, naming both reasons.
 
 ### Kubernetes
 

@@ -332,11 +332,16 @@ def provider_in_job(config: ClusterProviderConfig | None = None) -> ClusterProvi
         from orbit.run.providers.cluster.delegated import own_cgroup
 
         cpus = len(os.sched_getaffinity(0))
-        limit = (own_cgroup() / "memory.max").read_text().strip()
+        # The job's limit, as a job's worker finds it: the smallest on its cgroup or above.
+        own = own_cgroup()
+        limits = [
+            int(value)
+            for group in (own, *own.parents)
+            if (limit := group / "memory.max").is_file()
+            and (value := limit.read_text().strip()).isdecimal()
+        ]
         memory_mb = (
-            int(limit) >> 20
-            if limit.isdecimal()
-            else max(part.max_memory_mb for part in config.partitions)
+            min(limits) >> 20 if limits else max(part.max_memory_mb for part in config.partitions)
         )
         gpus = int(os.environ.get("ORBIT_TEST_BATCH_GPUS", "0"))
     # The login node has put Podman in the cache before it submits an episode's job.

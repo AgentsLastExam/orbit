@@ -513,11 +513,6 @@ class ClusterProviderConfig(BaseModel):
     podman: str | None = None
     """Podman's absolute path on the compute nodes, which a job runs in place of Orbit's
     static build, which the login node puts in the cache."""
-    sandbox_cgroups: Literal["delegated", "job"] = "delegated"
-    """How a PBS or LSF job holds each Sandbox to its share of the job: in a cgroup of its own,
-    below the job's, which the workload manager must delegate to the account; or, where it
-    delegates none, in the job's own, pinned to CPUs of its own, its memory held only by the
-    job's limit."""
 
     # --- validation ---
 
@@ -529,8 +524,6 @@ class ClusterProviderConfig(BaseModel):
             raise ValueError("shared_fs_dir must resolve to an absolute path")
         if self.podman is not None and not Path(self.podman).is_absolute():
             raise ValueError("podman must be an absolute path on the compute nodes")
-        if self.sandbox_cgroups == "job" and self.workload_manager not in ("pbs", "lsf"):
-            raise ValueError('sandbox_cgroups = "job" serves only PBS and LSF')
         partitions = {partition.name: partition for partition in self.partitions}
         if len(partitions) != len(self.partitions):
             raise ValueError("partition names must be unique within a cluster")

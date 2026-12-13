@@ -225,7 +225,7 @@ container engine's storage is a plain directory of the disk, as an inner engine 
 - A Sandbox's step unmounts its disk as it ends, and `Allocation.end` waits ten minutes:
   Linux 6.12's `inode_switch_wbs` worker can hold every unmount on a Host for minutes, while
   on Linux 6.8 a disk unmounted in under a second.
-- In a PBS or LSF job without a delegated cgroup, a killed step can leave its disk helper
+- In a job whose cgroup Orbit could not split, a killed step can leave its disk helper
   running. The supervisor waits for that step's store commands to finish, then removes its
   containers and unmounts its disk before assigning its CPUs and GPUs again.
 
@@ -346,25 +346,22 @@ ends.
 cgroup, `orbit-engine`, enables the memory, CPU and, where offered, cpuset controllers on
 the job's cgroup, and gives the worker a sibling subtree, `orbit-sandboxes`, rather than
 leave Orbit beside the worker or in its subtree: the job's cgroup then holds no process, and
-nothing the worker kills is Orbit's. A job whose cgroup holds another process, or that the
-account may not write, is refused before any Sandbox starts, naming why, rather than run
-Sandboxes that only the job's limit holds, unless the site chooses that
-([below](#a-pbs-or-lsf-job-whose-cgroup-is-not-delegated)).
+nothing the worker kills is Orbit's. Where the job's cgroup holds another process,
+or the account may not write it, see [below](#a-job-whose-cgroup-is-not-delegated).
 
-## A PBS or LSF job whose cgroup is not delegated
+## A job whose cgroup is not delegated
 
 **Problem.** A PBS site may give the job a cgroup the account cannot write, without the CPU
-controller, so every job there is refused.
+controller, so every job there was refused.
 
-**Decision.** The site's configuration may choose `sandbox_cgroups = "job"`: each Sandbox runs
-in the job's own cgroup, pinned to CPUs and GPUs of its own, and gVisor keeps below the job's
-memory limit (`--enclosing-cgroup`). Sandboxes the job runs at once share that limit, so one
-may take another's memory. Each records `memory_limited = false` and only its own Sentry's
-OOM evidence can explain a guest loss. The job must see exactly its allocated CPUs and its
-effective memory limit must match its grant. A cap on the worker's entry cgroup needs no
-naming convention. A cap inherited from an ancestor must fall inside a cgroup identifiable
-by its scheduler job ID, including the array index when present. Where the node has swap,
-runsc requires `memory.swap.max = 0` on the group it monitors.
+**Decision.** Where Orbit cannot split the job's cgroup, it falls back by itself, with no
+setting, and logs why: each Sandbox runs in the job's own cgroup, pinned to CPUs and GPUs of
+its own, and gVisor keeps below the job's memory limit (`--enclosing-cgroup`). That limit
+also holds Orbit's own process, which a Sandbox that fills it can leave short. Each Sandbox
+records `memory_limited = false`, and only its own Sentry's OOM evidence can explain a guest
+loss. The job must see exactly its allocated CPUs, and the smallest memory limit on its
+cgroup or one above it must equal its grant; where the node has swap, runsc requires
+`memory.swap.max = 0` there. A job that allows neither way is refused with both reasons.
 
 ## Kubernetes Jobs hold one Pod
 

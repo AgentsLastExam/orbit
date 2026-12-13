@@ -398,7 +398,7 @@ class Allocation:
     @property
     def sandbox_memory_limited(self) -> bool:
         """Whether each Sandbox has a memory limit and host OOM counters of its own."""
-        return self.config.sandbox_cgroups != "job"
+        return True
 
     @property
     def running(self) -> bool:

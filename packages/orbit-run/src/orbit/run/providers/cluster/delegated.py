@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -296,7 +297,8 @@ def delegate(group: Path, pid: int) -> Path:
 class DelegatedAllocation(Allocation):
     """The single-node job Orbit runs in, as its Sandboxes' allocation: the worker holds
     each Sandbox to its share of the job in a cgroup of its own below the worker's subtree of
-    the job's (:func:`delegate`), or, with ``sandbox_cgroups = "job"``, in the job's own."""
+    the job's (:func:`delegate`), or, where the job's cgroup cannot be split so, in the job's
+    own, whose memory limit it shares with Orbit's process."""
 
     helpers = (HELPER,)
 
@@ -312,22 +314,35 @@ class DelegatedAllocation(Allocation):
         nodes, *_ = super().held(partition, job, cpus=cpus, memory_mb=memory_mb, gpus=gpus)
         return (nodes, *granted(partition, cpus=cpus, memory_mb=memory_mb, gpus=gpus))
 
+    @property
+    def sandbox_memory_limited(self) -> bool:
+        return self.group is not None
+
     async def open(self, spec: Mapping[str, object]) -> JobReady:
         # Before the worker starts: as Orbit's child, it starts in Orbit's leaf.
-        if self.config.sandbox_cgroups == "delegated":
+        try:
             self.group = delegate(own_cgroup(), os.getpid())
+        except ProviderStartError as undelegated:
+            logging.getLogger("orbit.execution").warning(
+                "%s: %s. Each Sandbox runs in the job's cgroup instead, pinned to CPUs and GPUs "
+                "of its own, and shares the job's memory limit with Orbit's process.",
+                self.job_label,
+                undelegated,
+            )
+            try:
+                return await super().open(spec)
+            except ProviderStartError as exc:
+                raise ProviderStartError(f"{exc}\n{undelegated}") from exc
         return await super().open(spec)
 
     def stage(self, spec: Mapping[str, object]) -> None:
         super().stage(spec)
-        assert self.group is not None or self.config.sandbox_cgroups == "job"
         write(
             self.directory / SPEC,
             json.dumps(
                 {
                     "workload_manager": self.workload_manager,
                     "job_variable": self.JOB_VARIABLE,
-                    "sandbox_cgroups": self.config.sandbox_cgroups,
                     "cpus": self.current.cpus,
                     "memory_mb": self.current.memory_mb,
                     "gpus": self.current.gpus,

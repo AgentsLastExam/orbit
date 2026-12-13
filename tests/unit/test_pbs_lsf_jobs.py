@@ -319,10 +319,11 @@ def _current(**update) -> CurrentAllocation:
 
 @pytest.mark.parametrize("sentry_oom", [False, True])
 async def test_a_shared_jobs_guest_loss_requires_its_own_oom_evidence(tmp_path, sentry_oom):
-    config = job(tmp_path, "pbs").config.model_copy(update={"sandbox_cgroups": "job"})
-    allocation = PBSAllocation(config, _current())
-    allocation.directory.mkdir(parents=True)
-    (allocation.directory / "memory").write_text("oom_kill 1\n")
+    # A job whose cgroup Orbit did not split: its own counter counts any process's kill.
+    allocation = PBSAllocation(job(tmp_path, "pbs").config, _current())
+    counter = allocation.directory / "sandboxes" / "1" / "nodes" / "0" / "memory"
+    counter.parent.mkdir(parents=True)
+    counter.write_text("oom_kill 1\n")
 
     class Watcher:
         async def settled(self, seconds):
@@ -377,13 +378,13 @@ async def test_the_job_orbit_runs_in_gives_its_worker_the_grant_and_the_cgroup(
     assert json.loads((allocation.directory / "delegated.json").read_text()) == {
         "workload_manager": "pbs",
         "job_variable": "PBS_JOBID",
-        "sandbox_cgroups": "delegated",
         "cpus": 16,
         "memory_mb": 65536,
         "gpus": 4,
         "cgroup": str(subtree),
     }
     assert (allocation.directory / "delegated_worker.py").is_file()
+    assert allocation.sandbox_memory_limited
     assert allocation.step("exec", "1", "true", node="cn1")[-3:] == ["exec", "1", "true"]
     with pytest.raises(ProviderStartError, match="hold one node"):
         allocation.step("exec", "1", "true", node="cn2")
@@ -392,35 +393,41 @@ async def test_the_job_orbit_runs_in_gives_its_worker_the_grant_and_the_cgroup(
     assert not subtree.exists() and allocation.group is None
 
 
-async def test_a_job_without_delegation_splits_no_cgroup(tmp_path, monkeypatch):
-    """``sandbox_cgroups = "job"`` splits no cgroup."""
-    base = job(tmp_path, "pbs").config
-    config = base.model_copy(update={"sandbox_cgroups": "job"})
-    allocation = PBSAllocation(config, _current())
+async def test_a_job_whose_cgroup_orbit_cannot_split_holds_sandboxes_in_its_own(
+    tmp_path, monkeypatch, caplog
+):
+    """Orbit says why it could not split the job's cgroup, and the worker holds each Sandbox in
+    the job's, which their allocation records; if the worker cannot either, both reasons
+    refuse the job."""
+    allocation = PBSAllocation(job(tmp_path, "pbs").config, _current())
+    refusal = "/sys/fs/cgroup/pbs/5.server: each Sandbox needs its own of the job's controllers"
 
     def delegate(group, pid):
-        raise AssertionError("a job whose cgroup is not delegated splits none")
+        raise ProviderStartError(refusal)
+
+    worker_error = None
 
     async def open_(self, spec):
         self.stage(spec)
         self._worker = None
+        if worker_error:
+            raise ProviderStartError(worker_error)
         return JobReady(runtime="runsc", node="cn1", nodes=("cn1",))
 
     async def close(self):
         return None
 
+    monkeypatch.setattr(delegated, "own_cgroup", lambda: tmp_path / "group")
     monkeypatch.setattr(delegated, "delegate", delegate)
     monkeypatch.setattr(Allocation, "open", open_)
     monkeypatch.setattr(Allocation, "close", close)
     await allocation.open({"seeds": []})
-    staged = json.loads((allocation.directory / "delegated.json").read_text())
-    assert (staged["sandbox_cgroups"], staged["cgroup"]) == ("job", None)
+    assert json.loads((allocation.directory / "delegated.json").read_text())["cgroup"] is None
+    assert not allocation.sandbox_memory_limited
+    assert refusal in caplog.text and "shares the job's memory limit" in caplog.text
     await allocation.close()
-
-
-def test_job_cgroups_serve_only_pbs_and_lsf(tmp_path):
-    from orbit.core.config import LSFProviderConfig, SlurmProviderConfig
-
-    with pytest.raises(ValueError, match="only PBS and LSF"):
-        SlurmProviderConfig(shared_fs_dir=str(tmp_path), sandbox_cgroups="job")
-    assert LSFProviderConfig(shared_fs_dir=str(tmp_path), sandbox_cgroups="job").sandbox_cgroups
+    worker_error = "pbs job 5.server's worker could not start: needs a memory limit there"
+    allocation = PBSAllocation(job(tmp_path, "pbs").config, _current())
+    with pytest.raises(ProviderStartError) as refused:
+        await allocation.open({"seeds": []})
+    assert worker_error in str(refused.value) and refusal in str(refused.value)

@@ -1585,12 +1585,15 @@ def step_lock(directory: str, index: str) -> Path:
 
 
 def step_command(lock: str, argv: list[str]) -> int:
-    # Keep the lock in this foreground waiter: conmon and ptq must not inherit it.
-    with open(lock, "a") as file:
-        fcntl.flock(file, fcntl.LOCK_SH)
-        if os.fstat(file.fileno()).st_size:
-            return 1  # The supervisor has seen the step exit.
-        return subprocess.call(argv)
+    """Become the step's foreground Podman command ``argv``, which holds the step's lock, as
+    do its processes in Podman's namespace until they end, even when it is killed itself.
+    Podman passes it to neither conmon nor pasta, which outlive the command."""
+    file = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+    fcntl.flock(file, fcntl.LOCK_SH)
+    if os.fstat(file).st_size:
+        return 1  # The supervisor has seen the step exit.
+    os.set_inheritable(file, True)
+    os.execvp(argv[0], argv)
 
 
 def remove_step(directory: str, index: str) -> None:
@@ -1610,7 +1613,7 @@ def finish_step(
     directory: str, index: str, code: int, removals: dict[str, subprocess.Popen]
 ) -> bool:
     if delegated is not None:
-        if delegated.sandbox_cgroups == "job" and code:
+        if delegated.sandboxes_in_job_cgroup and code:
             # A killed step can leave a disk helper finishing its mounts or a snapshot
             # holder being created. Keep its resources until cleanup has finished.
             if index not in removals:
@@ -1844,7 +1847,7 @@ def start(index: str) -> None:
     limit = delegated.join() if delegated is not None else limit_cgroup()
     # A delegated job that pins no CPUs holds each Sandbox to its CPU quota alone.
     pinned = delegated is None or bool(os.environ["ORBIT_BATCH_CPUS"])
-    if delegated is not None and delegated.sandbox_cgroups == "job":
+    if delegated is not None and delegated.sandboxes_in_job_cgroup:
         # No cgroup of its own: its CPUs are pinned, and the job's limit alone holds its memory.
         if len(os.sched_getaffinity(0)) != spec["cpus"]:
             raise RuntimeError(
@@ -1860,7 +1863,7 @@ def start(index: str) -> None:
             f"{this_node()}"
         )
     command = podman(stored["directory"])
-    job_cgroups = delegated is not None and delegated.sandbox_cgroups == "job"
+    job_cgroups = delegated is not None and delegated.sandboxes_in_job_cgroup
     if job_cgroups:
         lock = str(step_lock(stored["directory"], index))
         command = [sys.executable, "-I", __file__, "step-command", lock, *command]
@@ -1969,7 +1972,7 @@ def start(index: str) -> None:
                 raise RuntimeError(f"the sandbox image command exited on {this_node()}")
             time.sleep(1)
     finally:
-        if delegated is None or delegated.sandbox_cgroups == "delegated":
+        if delegated is None or not delegated.sandboxes_in_job_cgroup:
             # Only a private step cgroup can report a host OOM for this Sandbox.
             (own / "memory").write_text((limit / "memory.events").read_text())
         if job_cgroups:

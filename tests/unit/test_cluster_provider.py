@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import time
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -741,54 +742,47 @@ async def test_a_job_whose_worker_ended_starts_nothing_more(monkeypatch):
 
 
 def test_recovery_waits_for_a_killed_steps_disk_helper(tmp_path, monkeypatch):
+    """A step's foreground command keeps its lock where it is killed itself while a process
+    it started still changes the store, as Podman's in its namespace does."""
     disk = tmp_path / worker.DISKS / "1.0"
     sibling = tmp_path / worker.DISKS / "2.0"
     sibling.mkdir(parents=True)
     lock = str(worker.step_lock(str(tmp_path), "1"))
-    started, finish, closed = Event(), Event(), Event()
-
-    def lay(argv):
-        started.set()
-        assert finish.wait(5)
-        disk.mkdir()
-        (disk / "data").write_text("partial volume")
-        return 0
-
-    flock = worker.fcntl.flock
-
-    def locking(fd, flags):
-        if flags == worker.fcntl.LOCK_EX:
-            closed.set()
-        return flock(fd, flags)
-
+    started, finish = tmp_path / "started", tmp_path / "finish"
+    lay = (
+        f"(touch {started}; while [ ! -e {finish} ]; do sleep 0.05; done; "
+        f"mkdir {disk}; echo partial > {disk}/data) & wait"
+    )
+    command = [sys.executable, "-I", worker.__file__, "step-command", lock]
+    laying = subprocess.Popen([*command, "sh", "-c", lay])
+    deadline = time.monotonic() + 10
+    while not started.exists():
+        assert time.monotonic() < deadline and laying.poll() is None
+        time.sleep(0.05)
+    laying.kill()
+    laying.wait()
     removed, detached = [], []
 
     def unshare(command, mode, directory, name):
         assert mode == "unlay"
         worker.unlay(directory, name)
 
-    monkeypatch.setattr(worker.fcntl, "flock", locking)
-    monkeypatch.setattr(worker.subprocess, "call", lay)
     monkeypatch.setattr(worker, "podman", lambda directory: ["podman"])
     monkeypatch.setattr(
         worker, "remove_container", lambda command, name, **kwargs: removed.append(name)
     )
     monkeypatch.setattr(worker, "in_namespace", unshare)
     monkeypatch.setattr(worker, "unmount_below", detached.append)
-    with ThreadPoolExecutor(2) as pool:
-        laying = pool.submit(worker.step_command, lock, ["disk"])
-        assert started.wait(5)
+    with ThreadPoolExecutor(1) as pool:
         removal = pool.submit(worker.remove_step, str(tmp_path), "1")
-        try:
-            assert closed.wait(5)
-            assert not removed
-        finally:
-            finish.set()
-        assert laying.result() == 0
-        removal.result()
+        time.sleep(0.5)
+        assert not removal.done() and not removed
+        finish.touch()
+        removal.result(timeout=10)
     assert removed == ["sandbox-1-saved", "sandbox-1"]
     assert detached == [disk] and not disk.exists() and sibling.exists()
-    assert worker.step_command(lock, ["late-create"]) != 0
+    late = subprocess.run([*command, "touch", str(tmp_path / "late")], check=False)
+    assert late.returncode and not (tmp_path / "late").exists()
 
 
 @pytest.mark.parametrize("status", [0, 1])
@@ -823,7 +817,7 @@ def test_job_step_release_depends_on_cleanup_and_the_store_is_always_released(
             node="node",
             gpu_count=0,
             allocation=allocation,
-            sandbox_cgroups="job",
+            sandboxes_in_job_cgroup=True,
             open=lambda gpus: None,
             runtime_available=lambda cmd: None,
         ),
