@@ -629,3 +629,37 @@ losetup() { touch touched-loop; return 1; }
     assert checked.returncode != 0 and str(external) in checked.stderr
     assert not (root / "detached").exists() and not (tmp_path / "touched-loop").exists()
     assert external.exists() != missing
+
+
+@linux_shell
+def test_an_external_image_a_killed_helper_left_unrecorded_is_removed(tmp_path: Path) -> None:
+    """A helper killed between creating an external image and recording its identity leaves
+    the file empty and no record: cleanup removes it rather than refusing it for ever."""
+    root = tmp_path / "control"
+    root.mkdir()
+    external = tmp_path / "external.img"
+    external.touch()
+    commands = """
+findmnt() { for path do :; done; [ "$path" = / ]; }
+losetup() { :; }
+"""
+    result = subprocess.run(
+        ["sh", "-c", commands + disk._UNMOUNT, "sh", str(root), "loop", str(external)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (root / "detached").exists() and not external.exists()
+    # One that holds data was laid, and so recorded: without its record it is not Orbit's.
+    external.write_text("data")
+    (root / "detached").unlink()
+    refused = subprocess.run(
+        ["sh", "-c", commands + disk._UNMOUNT, "sh", str(root), "loop", str(external)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert refused.returncode != 0 and external.exists()

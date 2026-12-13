@@ -339,7 +339,13 @@ if [ "$kind" = loop ]; then
   # A helper that reopens the disk, or mounts it again for another Sandbox, holds the lock
   # for seconds. Wait for it rather than fail the episode's teardown.
   flock -w 30 9 || fail_disk "$root has an active disk helper; retry cleanup"
-  if [ -e "$image" ] || [ -L "$image" ]; then check_image_identity "$root" "$image"; fi
+  # A helper killed between creating an external image and recording it leaves it empty.
+  if [ "$image" != "$root/disk.img" ] && [ ! -e "$root/image-id" ] &&
+    [ -f "$image" ] && [ ! -L "$image" ] && [ ! -s "$image" ]; then
+    :
+  elif [ -e "$image" ] || [ -L "$image" ]; then
+    check_image_identity "$root" "$image"
+  fi
   if [ $# -eq 0 ]; then : > "$root/retiring"; fi
 fi
 layer=
