@@ -727,6 +727,8 @@ class SandboxConfig(BaseModel):
 
 
 _SCHEDULING_FIELDS = frozenset({"episodes", "episode_retries", "resume", "concurrency"})
+#: Which credential pays for the agent's and the Agent Judge's model calls.
+_CREDENTIAL_FIELDS = {"agent": {"authentication"}, "verification": {"agent": {"authentication"}}}
 
 
 class RunTimeouts(BaseModel):
@@ -791,10 +793,12 @@ class RunConfig(BaseModel):
     def reuse_hash(self) -> str:
         """Identity of the settings one episode runs under, for completed-episode reuse.
 
-        Scheduling settings decide how many episodes run and how, not what any one of them
-        does, so resuming with another count or parallelism reuses completed episodes.
+        Scheduling settings decide how many episodes run and how, and the credential choice
+        who pays for their model calls, not what any one episode does, so resuming with
+        another count, parallelism or credential reuses completed episodes.
         """
-        return content_hash(self.model_dump(mode="json", exclude=set(_SCHEDULING_FIELDS)))
+        exclude = dict.fromkeys(_SCHEDULING_FIELDS, True) | _CREDENTIAL_FIELDS
+        return content_hash(self.model_dump(mode="json", exclude=exclude))
 
     @property
     def preset_name(self) -> str | None:

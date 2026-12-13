@@ -628,13 +628,33 @@ async def test_resume_with_new_scheduling_runs_only_missing_episodes(
     assert len(executed) == 6
 
 
-def test_reuse_hash_ignores_only_scheduling_settings() -> None:
+def test_reuse_hash_ignores_only_scheduling_and_the_credential_choice() -> None:
     base = RunConfig()
     scheduled = RunConfig(episodes=5, concurrency=4, episode_retries=2, resume=False)
     assert scheduled.reuse_hash == base.reuse_hash
     assert scheduled.config_hash != base.config_hash
     assert RunConfig(seed=1).reuse_hash != base.reuse_hash
     assert RunConfig(timeouts={"agent": 60}).reuse_hash != base.reuse_hash
+    # Who pays for the model calls does not change what an episode does.
+    agent = {"name": "codex-cli", "model": "solver"}
+    judge = {
+        "provider": "openai",
+        "adapter": "codex-cli",
+        "version": "0.146.0",
+        "model": "judge",
+        "reasoning_effort": "high",
+    }
+    keyed = RunConfig(agent={**agent, "authentication": "api-key"}, verification={"agent": judge})
+    logged_in = RunConfig(
+        agent={**agent, "authentication": "subscription"},
+        verification={"agent": {**judge, "authentication": "subscription"}},
+    )
+    assert logged_in.reuse_hash == keyed.reuse_hash
+    assert logged_in.config_hash != keyed.config_hash
+    other_judge = {**judge, "model": "another-judge"}
+    assert RunConfig(verification={"agent": other_judge}).reuse_hash != (
+        RunConfig(verification={"agent": judge}).reuse_hash
+    )
 
 
 @pytest.mark.parametrize("command", ["run", "reverify", "calibrate"])
