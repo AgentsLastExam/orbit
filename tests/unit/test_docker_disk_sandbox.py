@@ -187,11 +187,13 @@ async def test_a_sandbox_that_does_not_start_leaves_no_disk(
 async def test_a_disk_whose_container_is_gone_is_removed_by_its_handle(
     monkeypatch: pytest.MonkeyPatch, disks: Disks
 ) -> None:
-    """A container removed without Orbit leaves its disk mounted: destroying the Sandbox by
-    its handle removes it, kept or not."""
+    """A container removed without Orbit leaves its disk mounted and its network: destroying
+    the Sandbox by its handle removes both, kept or not."""
     disks.volumes.add("orbit-disk-e7-abc123")
+    calls: list[tuple[str, ...]] = []
 
     async def gone(*argv: str, **_: object) -> tuple[int, str, str]:
+        calls.append(argv)
         if argv[0] == "inspect":
             return 1, "", "Error: No such object: orbit-e7-abc123"
         return 0, "", ""
@@ -201,6 +203,7 @@ async def test_a_disk_whose_container_is_gone_is_removed_by_its_handle(
     await provider.destroy_retained("docker:orbit-e7-abc123")
     assert not disks.volumes
     assert "umount" in disks.helpers()[-1]
+    assert ("network", "rm", "orbit-net-e7-abc123") in calls
     with pytest.raises(ProviderStartError, match="does not exist"):
         await provider.destroy_retained("docker:orbit-e7-abc123")
     await provider.discard("docker:orbit-e7-abc123")  # gone: nothing to do

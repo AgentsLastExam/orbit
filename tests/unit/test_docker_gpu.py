@@ -306,8 +306,29 @@ async def test_destroy_rejects_non_orbit_container(monkeypatch: pytest.MonkeyPat
         return 0, json.dumps([{"Config": {"Labels": {}}}]), ""
 
     monkeypatch.setattr("orbit.run.providers.docker.provider._docker", docker)
-    with pytest.raises(ProviderCapabilityError, match="not an Orbit-retained"):
+    with pytest.raises(ProviderCapabilityError, match="not an Orbit Docker sandbox"):
         await DockerProvider().destroy_retained("docker:someone-elses-container")
+
+
+@pytest.mark.asyncio
+async def test_the_cleanup_command_of_a_failed_teardown_destroys_its_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Sandbox whose teardown failed is recorded with ``orbit sandbox destroy <handle>``,
+    whatever its retention: a solver beside a separate verifier is labelled destroy."""
+    labels = {"orbit.managed": "true", "orbit.retention": "destroy", "orbit.role": "solver"}
+    record = {"Config": {"Labels": labels}, "NetworkSettings": {"Networks": {"orbit-net-x": {}}}}
+    calls: list[tuple[str, ...]] = []
+
+    async def docker(*args: str, **kwargs: object) -> tuple[int, str, str]:
+        calls.append(args)
+        if args[0] == "inspect":
+            return 0, json.dumps([record]), ""
+        return 0, "", ""
+
+    monkeypatch.setattr("orbit.run.providers.docker.provider._docker", docker)
+    await DockerProvider().destroy_retained("docker:orbit-e1")
+    assert ("rm", "-f", "-v", "orbit-e1") in calls and ("network", "rm", "orbit-net-x") in calls
 
 
 # --- sharing a GPU by memory -----------------------------------------------------------------

@@ -624,7 +624,8 @@ so `/` and every volume share one limit.
   waits up to 30 s for another helper's lock on the disk and about 30 s after unmount for
   the loop's autoclear, which a concurrent helper can delay: failing at once turned an
   episode that had been verified into an environment error, where cleanup a few seconds
-  later succeeded.
+  later succeeded. A disk kept this way is removed by the cleanup command its outcome
+  records, `orbit sandbox destroy`, whatever the Sandbox's retention.
 - Under a rootless daemon a `docker:gvisor` Sandbox's disk is a directory served by
   [ptq](../../../../../../../images/runtimes/gvisor/README.md#ptq), mounted in rootlesskit's
   namespaces where the daemon sees it, and its root and volumes are gVisor's own overlays
