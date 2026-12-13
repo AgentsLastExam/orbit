@@ -25,7 +25,6 @@ from orbit.core.sandbox import ExecResult, PreparedTaskImage
 from orbit.core.verdict import Status
 from orbit.run import guestd
 from orbit.run.episode import _Artifacts, run_episode
-from orbit.run.framework import WORKDIR_RECORD
 from orbit.run.protocol import episode_protocol
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.provenance import ProvenanceInputs
@@ -87,8 +86,8 @@ def _events(monkeypatch: pytest.MonkeyPatch, results: dict[str, ExecResult] | No
             events.append(("hook", self.sandbox_id, command[2], account, options.get("cwd")))
             if results and command[2] in results:
                 return results[command[2]]
-        if command[:1] == ["bash"] and command[-1].endswith("/test.sh"):
-            events.append(("stage", self.sandbox_id, command[-1], options.get("cwd")))
+        if command == ["bash", "test.sh"]:
+            events.append(("stage", self.sandbox_id, options.get("cwd")))
         return await exec_(self, argv, **options)
 
     async def snapshotted(self: MemorySandbox, **options: Any) -> Any:
@@ -125,10 +124,10 @@ async def test_hooks_run_in_order_before_each_verifier_receives_the_work(
     ]
     stages = [event for event in events if event[0] in ("hook", "save", "stage")]
     assert stages[:3] == [*hooked, ("save", first)]
-    assert stages[3][::2] == ("stage", "/opt/orbit/validation/test.sh")
+    assert stages[3][:3] == ("stage", stages[3][1], "/opt/orbit/validation")
     assert stages[4:] == [
         *[(kind, second, *rest) for kind, _, *rest in hooked],
-        ("stage", second, "/opt/orbit/tests/test.sh", HOME),
+        ("stage", second, "/opt/orbit/tests"),
     ]
 
 
@@ -225,46 +224,3 @@ async def test_a_solver_put_back_to_the_last_submission_keeps_what_its_round_col
 
     assert result.verdict.status is Status.AGENT_ERROR
     assert [event[1] for event in events if event[0] == "hook"] == [harness.sandboxes[0]]
-
-
-@pytest.mark.asyncio
-async def test_without_a_directory_of_its_own_the_agent_starts_in_its_image_s_workdir(
-    tmp_path: Path, verifiers: Verifiers, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Where the framework recorded the WORKDIR a container image runs its command in, the
-    agent starts there, and so do its hooks and its relative artifacts."""
-    events = _events(monkeypatch)
-    created = MemorySandbox.__init__
-
-    def framed(self: MemorySandbox, *args: Any, **options: Any) -> None:
-        created(self, *args, **options)
-        self.files[WORKDIR_RECORD] = b"/app\n"
-
-    monkeypatch.setattr(MemorySandbox, "__init__", framed)
-    started: list[str] = []
-    harness = TurnsHarness()
-    turn = harness._turn
-
-    async def recorded(prompt: str, sandbox: Any, session: Any, timeout_sec: float) -> Any:
-        started.append(session.start_dir)
-        return await turn(prompt, sandbox, session, timeout_sec)
-
-    monkeypatch.setattr(harness, "_turn", recorded)
-    task = _task(
-        tmp_path,
-        [{"command": "cp out.txt /tmp/kept.txt"}],
-        rounds=0,
-        validation_dir=False,
-        mode="separate",
-        artifacts=["out.txt"],
-    )
-    result = await _run(tmp_path, RoundsProvider(), task, harness)
-
-    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    (solver,) = harness.sandboxes
-    assert started == ["/app"]
-    moved = [event for event in events if event[0] in ("hook", "copy")]
-    assert moved == [
-        ("hook", solver, "cp out.txt /tmp/kept.txt", None, "/app"),
-        ("copy", solver, "/app/out.txt"),
-    ]

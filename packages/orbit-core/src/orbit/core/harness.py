@@ -109,11 +109,7 @@ class HarnessSession(BaseModel):
         ),
     )
     workdir: str | None = Field(
-        default=None,
-        description=(
-            "Where the agent starts: the Task's directory, or else its image's WORKDIR; "
-            "None for its home."
-        ),
+        default=None, description="Where the agent starts, when the Task names a directory."
     )
 
     @property

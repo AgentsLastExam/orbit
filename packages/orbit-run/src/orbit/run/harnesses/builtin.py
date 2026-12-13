@@ -23,17 +23,18 @@ from ._diagnostics import failure_detail
 __all__ = ["NopHarness", "OracleHarness", "solution_dir"]
 
 
-def solution_dir(operating_system: OperatingSystem = OperatingSystem.LINUX) -> PurePath:
-    """Where the calibration case the oracle runs is staged: beside the framework's other
-    stages, in a directory the agent's account owns, since the oracle stands in for the agent
-    and runs as it.
+def solution_dir(home: str, operating_system: OperatingSystem = OperatingSystem.LINUX) -> PurePath:
+    """Where the calibration case the oracle runs is staged.
+
+    In the agent's home, and deliberately not with the rest of the framework's machinery:
+    the oracle stands in for the agent and runs as the agent, so a root-only directory
+    would make it unreadable by the only account allowed to execute it.
 
     Nothing leaks by putting it there. Under a real agent the oracle is never uploaded at
     all — it is staged only by the harness that exists to run it.
     """
-    if operating_system is OperatingSystem.WINDOWS:
-        return PureWindowsPath("C:/ProgramData/Orbit/solution")
-    return PurePosixPath("/opt/orbit/solution")
+    path_type = PureWindowsPath if operating_system is OperatingSystem.WINDOWS else PurePosixPath
+    return path_type(home) / ".orbit-solution"
 
 
 class NopHarness(AutonomousHarness):
@@ -116,7 +117,7 @@ class OracleHarness(AutonomousHarness):
         *,
         timeout_sec: float | None,
     ) -> AgentRun:
-        root = solution_dir(session.os)
+        root = solution_dir(session.home, session.os)
         entry = root / case_entry(session.os)
         argv = (
             [
@@ -133,8 +134,7 @@ class OracleHarness(AutonomousHarness):
         )
         result = await sandbox.exec(
             argv,
-            # Where the agent would start, since the oracle does its work.
-            cwd=session.start_dir,
+            cwd=str(root),
             # The oracle stands in for an agent, but it is task code and gets the same
             # environment contract a stage does — otherwise a solution that works during
             # authoring fails during calibration for reasons that have nothing to do with it.
