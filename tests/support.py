@@ -201,7 +201,13 @@ class _StandInJob:
         if self.spec.case in self.cluster.lose:
             self.cluster.lose.discard(self.spec.case)
             return
-        await self.cluster.run_job(self.directory)
+        # A job is its own process: the credentials file it points at, and then removes, is
+        # never the dispatcher's.
+        host = os.environ["ORBIT_ENV_FILE"]
+        try:
+            await self.cluster.run_job(self.directory)
+        finally:
+            os.environ["ORBIT_ENV_FILE"] = host
 
     async def state(self) -> str:
         return ""

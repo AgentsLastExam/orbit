@@ -129,8 +129,10 @@ cluster only the Run's dispatcher writes it, since SQLite's write-ahead log does
 across machines. On reopen, stale queued or running rows become interrupted. A resumed Run
 reuses an episode's completed result only when its Task, assets, image, agent and
 `RunConfig.reuse_hash` match; that hash leaves out the scheduling settings `episodes`,
-`concurrency`, `episode_retries` and `resume`, so a resumed Run with a larger count runs
-only the missing episodes. Dirty assets disable reuse.
+`concurrency`, `episode_retries` and `resume`, and the credential choices
+`agent.authentication` and `verification.agent.authentication`, which the RunLock records.
+A resumed Run with a larger count, or that switches between a subscription and an API key,
+runs only the missing episodes. Dirty assets disable reuse.
 
 `episode_retries` (`--episode-retries N`) sets additional attempts for an incomplete
 episode, each in fresh Sandboxes with a new Gateway session and trajectory, keeping the

@@ -14,6 +14,9 @@ Settings: `max_turns` (default `unlimited`), `permission_mode` (default
   model it knows keeps that model's window, and `auto_compact_threshold` still moves its
   compaction. It compacts about 33,000 tokens below `auto_compact_threshold`, which it
   raises to 100,000 at least, and lowers a `max_output_tokens` above 128,000 to 128,000.
+- A subscription's setup token serves only Claude Code: the Messages API answers another
+  client's request with `429 rate_limit_error`. Orbit therefore probes no model with it; an
+  Agent Judge's model access is checked when Claude Code runs in the verifier.
 - Claude Code sends the model every image, an MCP tool's included; it has no setting for a
   model without image input.
 - It defers WebSearch, WebFetch and every MCP tool: the model loads one with `ToolSearch`

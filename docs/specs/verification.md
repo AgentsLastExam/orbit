@@ -94,7 +94,8 @@ Both kinds use the model provider, model and reasoning effort the Run configures
 authentication is the default. An Agent Judge can explicitly select a native subscription
 independently of the solver. Its credential stays on the Host Gateway, and its RunLock
 entry records the authentication mode. An LLM Judge also names its dialect. An Agent Judge
-speaks its CLI's. See [subscription authentication](../guides/subscription-auth.md#agent-judges).
+speaks its CLI's. See
+[subscription authentication](../guides/subscription-auth.md#agent-judges).
 
 ```toml
 [verification.llm]
@@ -197,10 +198,11 @@ would be refused again; Orbit condenses no input, as only the Task knows which p
 so Task code may catch it and ask again with less. An unhandled Judge failure fails
 verification rather than becoming a score.
 
-Before agent work, Orbit scans Task Python for `judge(...)` calls and checks their configured
-credentials. It probes model access for the detected kinds where the provider supports that
-probe. For a subscription restricted to its official CLI, that CLI checks model access in
-the verifier. Code the scan cannot see is still checked when it runs.
+Before agent work, Orbit scans Task Python for `judge(...)` calls and checks the configured
+credentials of the kinds it finds, probing model access where a minimal provider request
+can show it. Each configured Judge gets its Gateway session whatever the scan finds, but a
+stage gets the Agent Judge's program only where the scan sees a call, so an Agent Judge
+call the scan cannot see fails in the verifier.
 
 ## Runtime
 

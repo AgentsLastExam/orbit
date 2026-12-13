@@ -62,22 +62,20 @@ always goes to the provider's own subscription endpoint, never to an
 
 To use the checkout login for an Agent Judge, add `authentication = "subscription"` to its
 `[verification.agent]` section. Use `adapter = "codex-cli"` with `provider = "openai"`, or
-`adapter = "claude-code"` with `provider = "anthropic"`. Set `version` to the exact pin in
-the [Harness index](../../packages/orbit-run/src/orbit/run/harnesses/README.md) and choose
-a model your plan includes. The default is `"api-key"`, even when a login exists or the
-solver uses a subscription. The setting also applies to validation, calibration and
-`orbit reverify`.
+`adapter = "claude-code"` with `provider = "anthropic"`, and choose a model your plan
+includes. The default is `"api-key"`, even when a login exists or the solver uses a
+subscription. The setting also applies to validation, calibration and `orbit reverify`.
 
-Codex preflight makes one small streaming model call against the selected subscription
-when a selected verifier calls the Agent Judge. Claude preflight checks the pin and the
-presence of the setup token. The official Claude Code program first checks token validity
-and model access when it runs in the verifier. A rejection fails verification and the Run
-never substitutes an API key or another model. Judge model calls consume the Judge's plan
-quota and appear as `purpose: judge` in the episode transport trace. Each observed Judge's
-`authentication` is recorded in `lock.json`.
+A missing or unusable login refuses the Run before it starts, whether or not a verifier is
+seen to call the Judge. Where a selected verifier calls it, preflight also makes one small
+streaming call to check that a Codex subscription serves the Judge's model. A Claude Code
+setup token serves only Claude Code itself, which checks the token and the model when it
+runs in the verifier. A rejection fails verification, and the Run never substitutes an API
+key or another model. Judge model calls appear as `purpose: judge` in the episode transport
+trace, and each observed Judge's `authentication` is recorded in `lock.json`.
 
-On a cluster, the Codex login directory must be visible to the trusted Gateway job at the
-same path as on the dispatcher. The profile and refresh lock stay in that directory.
+On a cluster, each episode's job uses and refreshes the dispatcher's `.orbit/auth` in place,
+so that directory must be on the shared file system.
 
 ## Limits
 
@@ -86,7 +84,13 @@ same path as on the dispatcher. The profile and refresh lock stay in that direct
   ([Gateway](../../packages/orbit-run/src/orbit/run/gateway/README.md#provider-failures)).
 - Codex's subscription endpoint takes no `max_output_tokens`: a token ceiling refuses the
   next call but cannot cut the current response short.
+- A Judge and a solver of the same Harness share its one login, and with it the plan's
+  quota and concurrency.
+- Concurrent refreshes of one login take a `flock` on a file beside it. On a cluster whose
+  shared file system does not honor `flock` across nodes, two jobs can spend the same
+  refresh token at once, and one of them may be refused.
 - The Codex and Grok subscription endpoints are private and matched to the CLI version
-  Orbit pins; another `agent.version` may fail with a compatibility error.
+  Orbit pins; another version, for a solver or a Judge, may fail with a compatibility
+  error.
 - Orbit reads only the files above, never a login a CLI keeps in the macOS Keychain or the
   Windows Credential Manager.

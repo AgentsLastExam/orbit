@@ -89,7 +89,6 @@ from orbit.run.verification import (
     judge_endpoints,
     open_judge_sessions,
     resolve_judge_subscription,
-    verification_dirs,
 )
 from orbit_verify import JudgeInvocation
 
@@ -1043,9 +1042,7 @@ async def run_episode(
         task.validations = protocol.validations
     if verification_config is not None and not protocol.skip_verification:
         if judge_subscription is None:
-            judge_subscription = await resolve_judge_subscription(
-                verification_config, verify_dirs=verification_dirs([task])
-            )
+            judge_subscription = await resolve_judge_subscription(verification_config)
         if judge_subscription is not None and gateway is None:
             raise ConfigError("the Agent Judge requires a Host Gateway for its subscription")
     task.asset_observation = observe_task_assets(task)

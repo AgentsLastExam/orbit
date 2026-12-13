@@ -54,6 +54,9 @@ class EpisodeJobSpec(BaseModel):
     """Its content, which the job checks before it runs anything."""
     config: dict[str, Any]
     """The Run's effective configuration."""
+    auth_root: str
+    """The dispatcher's checkout-local subscription logins, which the job's Gateway uses, and
+    refreshes, in place on the shared file system."""
     provenance: dict[str, Any]
     """What the dispatcher observed before the episode: the Task's source, the agent (with
     the preset and authentication its configuration chose), the Gateway's limits; the job

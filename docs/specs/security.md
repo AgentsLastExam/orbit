@@ -142,12 +142,12 @@ subscription endpoint, and replace the episode token only after the Gateway auth
 the session. Framework-authored results, traces and RunLocks contain neither a raw
 credential nor a profile path.
 
-Each Judge has its own provider and credential, including a checkout-local subscription
-where the Run selects one for the Agent Judge. Each episode opens a separate Gateway
-session per configured Judge. The verifier receives only the
-Gateway's address and that session's token, which Orbit redacts from output and revokes
-when the episode ends. This trusts reviewed Task verifier code with the episode's Judge
-sessions; a malicious Task author is outside this threat model.
+Each Judge names its own provider and credential: an API key, or for the Agent Judge where
+the Run selects it, the checkout-local subscription, which a solver of the same Harness
+shares. Each episode opens a separate Gateway session per configured Judge. The verifier
+receives only the Gateway's address and that session's token, which Orbit redacts from
+output and revokes when the episode ends. This trusts reviewed Task verifier code with the
+episode's Judge sessions; a malicious Task author is outside this threat model.
 
 The one credential a Sandbox can receive beyond episode tokens is one its Task declares in
 an `env` table or its Run gives the agent in `[agent.env]`, or either gives an MCP server in

@@ -19,7 +19,6 @@ from orbit.core.verdict import Status
 from orbit.run.harnesses.codex_cli import CodexCliHarness
 from orbit.run.provenance import agent_provenance
 from orbit.run.providers.cluster import episodes
-from orbit.run.secrets import read_env_file
 from orbit.run.subscription import resolve_authentication
 
 pytestmark = pytest.mark.unit
@@ -69,6 +68,7 @@ def _spec(tmp_path: Path, **update) -> episodes.EpisodeJobSpec:
         task=str(tmp_path / "task"),
         task_digest="sha256:" + "0" * 64,
         config=RunConfig().model_dump(mode="json"),
+        auth_root=str(tmp_path / ".orbit" / "auth"),
         provenance={},
         prepared={},
         validation_rounds=0,
@@ -253,8 +253,11 @@ async def test_cluster_gateway_reopens_only_the_dispatched_solver_login(
     job_env.parent.mkdir()
     job_env.write_text(services.secrets)
     assert "refresh-1" not in services.secrets
+    # The job finds the dispatcher's logins where its spec records them, not beside its own
+    # credentials file.
+    shared = Path(str(cli.auth_root().resolve()))
     monkeypatch.setenv("ORBIT_ENV_FILE", str(job_env))
-    shared = Path(bytes.fromhex(read_env_file(job_env)[cli._JOB_AUTH_DIRECTORY]).decode())
+    assert cli.auth_root() != shared
     reopened = cli._job_authentication(settings, observed, shared)
     credential = await cli._solver_subscription(reopened, settings, harness)
     assert (await credential.headers())["ChatGPT-Account-ID"] == "account-1"
