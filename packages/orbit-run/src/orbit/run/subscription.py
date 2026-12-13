@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
-from aiohttp import ClientSession, ClientTimeout
+from aiohttp import ClientError, ClientSession, ClientTimeout
 
 from orbit.core.config import AgentConfig, AgentJudgeConfig
 from orbit.core.errors import (
@@ -69,6 +69,7 @@ _PATHS = {
 }
 _REFRESH_WINDOW = timedelta(minutes=5)
 _HTTP_TIMEOUT = ClientTimeout(total=30)
+_PROBE_TIMEOUT = ClientTimeout(total=60)
 
 
 @dataclass(frozen=True)
@@ -208,6 +209,41 @@ class SubscriptionCredential:
         if self._needs_refresh():
             await self.refresh()
         return dict(self._headers)
+
+    async def probe(self, model: str) -> None:
+        """Check that the subscription serves ``model``, where a minimal request can show it.
+
+        A Claude Code setup token serves only its official client, which checks model access
+        itself when it runs.
+        """
+        harness = self.authentication.harness
+        if harness != "codex-cli":
+            return
+        request = {
+            "model": model,
+            "input": [{"role": "user", "content": "Say OK."}],
+            "store": False,
+            "stream": True,
+        }
+        try:
+            async with (
+                ClientSession(timeout=_PROBE_TIMEOUT) as client,
+                client.post(
+                    self.upstream + self.upstream_path, headers=await self.headers(), json=request
+                ) as response,
+            ):
+                body = await response.read()
+        except (ClientError, TimeoutError) as error:
+            raise SubscriptionAuthenticationError(
+                f"{harness} subscription could not be reached ({type(error).__name__})"
+            ) from error
+        if response.status == 401:
+            raise SubscriptionAuthenticationError(f"{harness} subscription login was rejected")
+        if response.status != 200 or not _stream_completed(body):
+            raise SubscriptionEntitlementError(
+                f"{harness} subscription did not serve {model!r} "
+                f"(HTTP {response.status}{_error_code(body)})"
+            )
 
     async def refresh(self, *, rejected_token: str | None = None) -> bool:
         """Refresh the token that expired or was rejected, reusing a concurrent replacement."""
@@ -415,6 +451,29 @@ def _grok_entry(payload: dict[str, Any]) -> dict[str, Any]:
         if isinstance(value, dict) and isinstance(value.get("key"), str):
             return value
     raise SubscriptionProfileError("isolated Grok profile has no login entry")
+
+
+def _stream_completed(body: bytes) -> bool:
+    """Whether a Responses event stream reached ``response.completed``."""
+    for line in body.splitlines():
+        if line.startswith(b"data:"):
+            try:
+                event = json.loads(line[5:])
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("type") == "response.completed":
+                return True
+    return False
+
+
+def _error_code(body: bytes) -> str:
+    """The provider's error code, which names the refusal without echoing the request."""
+    try:
+        error = json.loads(body).get("error")
+    except (ValueError, AttributeError):
+        return ""
+    code = error.get("code") if isinstance(error, dict) else None
+    return f", {code}" if isinstance(code, str) else ""
 
 
 def _jwt_expiry(token: str) -> datetime | None:

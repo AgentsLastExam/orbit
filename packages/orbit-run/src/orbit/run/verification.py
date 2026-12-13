@@ -8,19 +8,15 @@ import hashlib
 import importlib.metadata
 import importlib.resources
 import os
-import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from aiohttp import ClientError, ClientSession, ClientTimeout
-
 from orbit.core.config import AgentJudgeConfig, VerificationConfig
 from orbit.core.episode import EventSink
-from orbit.core.errors import ConfigError, SubscriptionCompatibilityError, TaskDefinitionError
+from orbit.core.errors import ConfigError, TaskDefinitionError
 from orbit.core.ids import content_hash
 from orbit.core.sandbox import Identity, Sandbox
 from orbit.core.task import Stage, Task
-from orbit.run.gateway import openai_responses
 from orbit.run.gateway.server import REQUEST_PATHS, Gateway
 from orbit.run.gateway.session import GatewaySession, Upstream
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
@@ -178,23 +174,16 @@ def resolved_judges(config: VerificationConfig) -> dict[str, dict[str, str]]:
 
 
 async def resolve_judge_subscription(
-    config: VerificationConfig,
-    *,
-    directory: Path | None = None,
-    verify_dirs: Iterable[Path] | None = None,
+    config: VerificationConfig, *, directory: Path | None = None
 ) -> SubscriptionCredential | None:
-    """Validate a configured Agent Judge's exact CLI and prepare its Host credential."""
+    """The configured Agent Judge's Host subscription credential, checked and current.
+
+    It is prepared whatever the verifier's source shows: a Judge the scan cannot see still
+    gets its session, as an API-key Judge does.
+    """
     judge = config.agent
     if judge is None or judge.authentication == "api-key" or config.skip:
         return None
-    if verify_dirs is not None and "agent" not in judge_kinds(verify_dirs):
-        return None
-    pin = _JUDGE_PROGRAMS[judge.adapter].default_version
-    if judge.version != pin:
-        raise SubscriptionCompatibilityError(
-            f"the Agent Judge's {judge.adapter} subscription requires version {pin}, "
-            f"got {judge.version}"
-        )
     credential = SubscriptionCredential(
         resolve_authentication(judge, directory=directory),
         cli_version=judge.version,
@@ -202,46 +191,6 @@ async def resolve_judge_subscription(
     )
     await credential.preflight()
     return credential
-
-
-async def _probe_codex_subscription(credential: SubscriptionCredential, model: str) -> None:
-    """Check ChatGPT's streaming Responses endpoint through the Judge's actual transport."""
-    gateway = Gateway(host="127.0.0.1")
-    try:
-        url = await gateway.start()
-        session = gateway.open_session(
-            GatewaySession(
-                episode_id="preflight", model=model, purpose="judge", upstream=credential
-            )
-        )
-        async with (
-            ClientSession(timeout=ClientTimeout(total=60)) as client,
-            client.post(
-                url + REQUEST_PATHS[credential.dialect],
-                headers={"Authorization": f"Bearer {session.token}"},
-                json={
-                    "model": model,
-                    "input": [{"role": "user", "content": "Say OK."}],
-                    "instructions": "Reply in one word.",
-                    "store": False,
-                    "stream": True,
-                },
-            ) as response,
-        ):
-            if response.status != 200:
-                raise ConfigError(
-                    f"Agent Judge subscription rejected {model!r} (HTTP {response.status})"
-                )
-            events = [await response.read()]
-            _, status = openai_responses.usage_from_stream(events)
-            if not openai_responses.stream_completed(events) or status != "completed":
-                raise ConfigError(
-                    f"Agent Judge subscription failed to stream a response for {model!r}"
-                )
-    except (ClientError, TimeoutError) as exc:
-        raise ConfigError(f"Agent Judge subscription preflight could not reach {model!r}") from exc
-    finally:
-        await gateway.stop()
 
 
 async def preflight_judges(verify_dirs: Iterable[Path], config: VerificationConfig) -> None:
@@ -254,15 +203,7 @@ async def preflight_judges(verify_dirs: Iterable[Path], config: VerificationConf
                 "is not configured"
             )
         if kind == "agent" and (subscription := await resolve_judge_subscription(config)):
-            if subscription.authentication.harness == "codex-cli":
-                await _probe_codex_subscription(subscription, judges[kind]["model"])
-            else:
-                # A setup token is for the native Claude Code client. A generic Messages
-                # request cannot qualify the subscription for this model.
-                print(
-                    "Agent Judge: Claude Code will check model access in the verifier.",
-                    file=sys.stderr,
-                )
+            await subscription.probe(judges[kind]["model"])
             continue
         try:
             await asyncio.to_thread(probe_judge, kind, judges[kind])
@@ -306,13 +247,6 @@ def open_judge_sessions(
         if section.get("authentication") == "subscription":
             if subscription is None:
                 continue
-            if (
-                subscription.authentication.harness != section["adapter"]
-                or subscription.cli_version != section["version"]
-            ):
-                raise SubscriptionCompatibilityError(
-                    "the Agent Judge requires its configured subscription adapter and version"
-                )
             upstream = subscription
         else:
             if not (key := os.environ.get(section["api_key_env"], "")):
@@ -343,8 +277,6 @@ def verifier_judge_config(
     for kind, section in tuple(payload.items()):
         token = tokens.get(kind)
         if token is None:
-            if section.get("authentication") == "subscription":
-                del payload[kind]
             continue
         if not gateway_url:
             raise ConfigError(

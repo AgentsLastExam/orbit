@@ -124,7 +124,7 @@ def test_preflight_recognizes_aliases_and_ignores_task_owned_methods(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_subscription_judge_preflight_requires_matching_pin_and_native_login_only_when_used(
+async def test_subscription_judge_preflight_needs_the_native_login_only_when_used(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("ORBIT_CLAUDE_CODE_OAUTH_TOKEN", raising=False)
@@ -142,17 +142,15 @@ async def test_subscription_judge_preflight_requires_matching_pin_and_native_log
     with pytest.raises(ValueError):
         VerificationConfig.model_validate({"llm": {**LLM, "authentication": "subscription"}})
     config = VerificationConfig.model_validate({"agent": agent})
-    plain = verifier(tmp_path / "plain", "assert True")
-    await preflight_judges([plain], config)
-    assert await verification.resolve_judge_subscription(config, verify_dirs=[plain]) is None
+    await preflight_judges([verifier(tmp_path / "plain", "assert True")], config)
     dirs = [verifier(tmp_path / "judged", 'from orbit_verify import judge\njudge("agent", "q")')]
     with pytest.raises(ConfigError, match=r"subscription profile .* absent"):
         await preflight_judges(dirs, config)
     monkeypatch.setenv("ORBIT_CLAUDE_CODE_OAUTH_TOKEN", "host-login")
-    with pytest.raises(ConfigError, match=ClaudeCodeHarness.default_version):
-        await preflight_judges(
-            dirs, VerificationConfig.model_validate({"agent": {**agent, "version": "0.0.1"}})
-        )
+    # Any exact CLI version, as for a solver on the same subscription.
+    await preflight_judges(
+        dirs, VerificationConfig.model_validate({"agent": {**agent, "version": "0.0.1"}})
+    )
 
 
 @pytest.mark.asyncio

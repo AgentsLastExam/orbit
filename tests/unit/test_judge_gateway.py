@@ -9,7 +9,7 @@ import pytest
 from aiohttp import ClientSession, web
 
 from orbit.core.config import AgentJudgeConfig, VerificationConfig
-from orbit.core.errors import ConfigError
+from orbit.core.errors import SubscriptionAuthenticationError, SubscriptionEntitlementError
 from orbit.core.trace import read_jsonl
 from orbit.run import subscription
 from orbit.run.gateway.server import REQUEST_PATHS, Gateway
@@ -163,6 +163,42 @@ def test_a_judge_without_its_key_gets_no_session(monkeypatch: pytest.MonkeyPatch
     assert GatewaySession(episode_id="e", model="m").purpose == "agent"
 
 
+@pytest.mark.asyncio
+async def test_a_subscription_judge_gets_its_session_whatever_the_verifier_scan_shows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # No Judge call is visible to the scan, as with getattr(orbit_verify, "judge").
+    monkeypatch.setenv("ORBIT_CLAUDE_CODE_OAUTH_TOKEN", "host-login")
+    config = VerificationConfig.model_validate(
+        {
+            "agent": {
+                "provider": "anthropic",
+                "adapter": "claude-code",
+                "version": "2.0.0",
+                "model": "claude-x",
+                "reasoning_effort": "high",
+                "authentication": "subscription",
+            }
+        }
+    )
+    gateway = Gateway()
+    assert open_judge_sessions(gateway, config, episode_id="e", trace=None) == {}  # type: ignore[arg-type]
+    payload, env = verifier_judge_config(config, {}, "http://gw:1")
+    assert payload["agent"]["base_url"] == "https://api.anthropic.com" and env == {}
+    credential = await resolve_judge_subscription(config)
+    sessions = open_judge_sessions(
+        gateway,
+        config,
+        episode_id="e",
+        trace=None,  # type: ignore[arg-type]
+        subscription=credential,
+    )
+    token = sessions["agent"].token
+    payload, env = verifier_judge_config(config, {"agent": token}, "http://gw:1")
+    assert payload["agent"]["base_url"] == "http://gw:1"
+    assert env == {"ORBIT_AGENT_JUDGE_TOKEN": token}
+
+
 @pytest.mark.parametrize(
     ("harness", "provider"), [(CodexCliHarness, "openai"), (ClaudeCodeHarness, "anthropic")]
 )
@@ -241,7 +277,7 @@ async def test_native_subscription_only_serves_the_agent_judge(
         if codex:
             [(path, headers, body)] = received
             assert path == "/judge/responses"
-            assert body["stream"] and body["store"] is False and body["instructions"]
+            assert body["stream"] and body["store"] is False and "instructions" not in body
             assert headers["ChatGPT-Account-ID"] == "host-account"
             assert headers["Authorization"] == f"Bearer {secret}"
             assert body["model"] == judge.model
@@ -299,13 +335,16 @@ async def test_native_subscription_only_serves_the_agent_judge(
         assert judge_body["model"] == judge.model
         if codex:
             assert "max_output_tokens" not in judge_body
-            with pytest.raises(ConfigError, match="403"):
+            with pytest.raises(SubscriptionEntitlementError, match="HTTP 403"):
                 await preflight_judges([tmp_path], config)
             status = 200
             for terminal in ("incomplete", "failed"):
                 stream_status = terminal
-                with pytest.raises(ConfigError, match="failed to stream"):
+                with pytest.raises(SubscriptionEntitlementError, match="did not serve"):
                     await preflight_judges([tmp_path], config)
+            monkeypatch.setitem(subscription._UPSTREAMS, harness.name, "http://127.0.0.1:9")
+            with pytest.raises(SubscriptionAuthenticationError, match="could not be reached"):
+                await preflight_judges([tmp_path], config)
         calls = read_jsonl(tmp_path / "episode" / "trace.transport.jsonl").records
         assert [row["purpose"] for row in calls] == ["judge", "judge"]
         assert secret not in json.dumps(calls)

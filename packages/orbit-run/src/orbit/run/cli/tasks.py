@@ -1522,9 +1522,7 @@ async def _services(
     host = host or _gateway_host()
     services = _Services(
         judge_subscription=await resolve_judge_subscription(
-            settings.verification,
-            directory=judge_auth_directory,
-            verify_dirs=verification_dirs(tasks),
+            settings.verification, directory=judge_auth_directory
         )
     )
     if settings.agent.name not in {"oracle", "nop"}:
