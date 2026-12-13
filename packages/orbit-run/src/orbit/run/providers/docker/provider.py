@@ -1970,8 +1970,8 @@ class DockerProvider(Provider):
         runtime = RUNTIMES[self.runtime]
         resources = request.resources
         sandbox_id = f"{request.episode_id}-{uuid.uuid4().hex[:6]}"
+        # Its helper checks the backing filesystem again before it attaches a loop.
         sandbox_disk = await self._disk(sandbox_id)
-        await sandbox_disk.preflight()
         candidates: tuple[str, ...] = ()
         if resources.gpus:
             candidates = gpu_sharing.eligible(

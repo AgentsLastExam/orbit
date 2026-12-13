@@ -596,15 +596,15 @@ keep layers as the kernel's overlay (`overlay2`, or containerd's `overlayfs` sna
 for which the Docker CLI must be as new as the daemon). No container names a disk's volume,
 so `docker volume prune -a` would remove a running Sandbox's files.
 
-The backing file must be on local block-backed ext4 or XFS. Orbit checks the actual mount on
-the Docker daemon's Host and refuses file-backed loop devices, including those beneath another
-block device. On a Host where Docker keeps volumes on ZFS, set `[sandbox.docker].disk_dir`
-to an existing, administrator-controlled directory on a supported mount. Use the absolute path
-as seen by the daemon. Both locations need the Host's free-space reserve. Each volume records its backing file so a change to `disk_dir` applies
-to new disks. A snapshot still needs its original directory. Restoring one on unsupported
-storage requires rebuilding it on supported storage. On removal, Orbit waits up to about
-16 seconds after unmount for the loop to release the image. If it stays attached, cleanup
-reports the device and leaves the disk intact for a retry.
+The backing file must not be on ZFS. Orbit checks the actual mount on the Docker daemon's
+Host before it attaches a loop. On a Host where Docker keeps volumes on ZFS, set
+`[sandbox.docker].disk_dir` to an existing, administrator-controlled directory on another
+filesystem. Use the absolute path as seen by the daemon. Both locations need the Host's
+free-space reserve. Each volume records its backing file so a change to `disk_dir` applies
+to new disks. A snapshot still needs its original directory. Restoring one on ZFS requires
+rebuilding it elsewhere. On removal, Orbit waits up to about 16 seconds after unmount for
+the loop to release the image. If it stays attached, cleanup reports the device and leaves
+the disk intact for a retry.
 
 A rootless daemon can mount no loop device, so there a `docker:gvisor` Sandbox's disk is a
 directory of that volume served by ptq, Orbit's quota FUSE server

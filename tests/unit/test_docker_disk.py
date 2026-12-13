@@ -200,79 +200,33 @@ async def test_a_disk_a_snapshot_keeps_a_layer_of_stays_holding_that_alone(
 
 @linux_shell
 @pytest.mark.parametrize(
-    ("filesystem", "topology", "allowed"),
+    ("filesystem", "allowed"),
     [
-        ("ext4", "physical", True),
-        ("xfs", "partition", True),
-        ("xfs", "dm-md", True),
-        ("ext4", "loop", False),
-        ("ext4", "dm-loop-partition", False),
-        ("ext4", "unknown-virtual", False),
-        ("xfs", "unknown-device", False),
-        ("xfs", "empty-md", False),
-        ("zfs", "physical", False),
-        ("btrfs", "physical", False),
-        ("nfs4", "physical", False),
-        ("overlay", "physical", False),
-        ("tmpfs", "physical", False),
+        ("ext4", True),
+        ("xfs", True),
+        ("btrfs", True),
+        ("nfs4", True),
+        ("zfs", False),
+        ("", False),
     ],
 )
-def test_actual_filesystem_and_every_backing_device_must_qualify(
-    tmp_path: Path, filesystem: str, topology: str, allowed: bool
-) -> None:
-    """Synthetic sysfs and mount information: a real disk partition, MD over two leaves
-    behind LVM, or a virtual device. The daemon may bind the image from another filesystem."""
-    sys = tmp_path / "sys"
-    disks = sys / "dev/block"
-    disks.mkdir(parents=True)
-    drive = sys / "devices/pci/nvme0n1"
-    (drive / "device").mkdir(parents=True)
-    partition = drive / "p1"
-    partition.mkdir()
-    (partition / "partition").touch()
-    virtual = sys / "devices/virtual/block"
-    loop = virtual / "loop0"
-    (loop / "loop").mkdir(parents=True)
-    loop_part = loop / "loop0p1"
-    loop_part.mkdir()
-    (loop_part / "partition").touch()
-    raid = virtual / "md0"
-    (raid / "md").mkdir(parents=True)
-    (raid / "slaves").mkdir()
-    if topology != "empty-md":
-        (raid / "slaves/sda1").symlink_to(partition)
-        (raid / "slaves/sdb").symlink_to(loop_part if topology == "dm-loop-partition" else drive)
-    dm = virtual / "dm-0"
-    (dm / "dm").mkdir(parents=True)
-    (dm / "slaves").mkdir()
-    (dm / "slaves/md0").symlink_to(raid)
-    unknown = virtual / "zd0"
-    unknown.mkdir()
-    devices = {
-        "physical": drive,
-        "partition": partition,
-        "loop": loop,
-        "empty-md": raid,
-        "dm-md": dm,
-        "dm-loop-partition": dm,
-        "unknown-virtual": unknown,
-        "unknown-device": disks / "absent",
-    }
-    (disks / "8:1").symlink_to(devices[topology])
+def test_a_disk_image_on_zfs_is_refused(tmp_path: Path, filesystem: str, allowed: bool) -> None:
+    """The mount the image's file is on, as findmnt reads it in the daemon's namespace, where
+    the daemon may bind the image from another filesystem; one findmnt cannot read is
+    refused too."""
     image = tmp_path / "backing image"
     image.touch()
     alias = tmp_path / "disk.img"
     alias.symlink_to(image)
-    probe = disk._CHECK_BACKING.replace("/sys/dev/block", str(disks))
     result = subprocess.run(
         [
             "sh",
             "-c",
             """
 resolved=$2 filesystem=$3
-findmnt() { [ "$5" = "$resolved" ] && echo "$filesystem 8:1 pool/docker"; }
+findmnt() { [ "$5" = "$resolved" ] && [ -n "$filesystem" ] && echo "$filesystem pool/docker"; }
 """
-            + probe
+            + disk._CHECK_BACKING
             + 'check_disk_image "$1"',
             "sh",
             str(alias),
@@ -285,12 +239,10 @@ findmnt() { [ "$5" = "$resolved" ] && echo "$filesystem 8:1 pool/docker"; }
     )
     assert result.returncode == (0 if allowed else 65), result.stderr
     if not allowed:
-        assert (
-            str(alias) in result.stderr
-            and filesystem in result.stderr
-            and "pool/docker" in result.stderr
-            and "disk_dir" in result.stderr
-        )
+        assert str(alias) in result.stderr and "disk_dir" in result.stderr
+        assert (filesystem or "unknown") in result.stderr
+    if filesystem == "zfs":
+        assert "pool/docker" in result.stderr
 
 
 @pytest.mark.asyncio
@@ -572,19 +524,20 @@ def test_checks_all_snapshot_sources_before_mounting_any(tmp_path: Path, problem
     external = tmp_path / "external.img"
     external.touch()
     (control / "image-id").write_text(f"previous-filesystem {external.stat().st_ino}\n")
-    sysdev = tmp_path / "sysdev"
-    (sysdev / "8:1/device").mkdir(parents=True)
     # Neither probe has a mount command available to it. Reaching mount_disk would report
     # a different error. The first source is a legitimate old, in-volume disk.
-    script = """
+    script = (
+        """
 findmnt() {
   case "$2" in UUID) echo current-filesystem; return;; esac
   if [ "$5" = "$external" ] && [ "$problem" = filesystem ]; then
-    echo 'zfs 0:88 pool/subvolume'; else echo 'ext4 8:1 /dev/physical'; fi
+    echo 'zfs pool/subvolume'; else echo 'ext4 /dev/physical'; fi
 }
 mount() { echo 'unexpected mount' >&2; exit 1; }
 losetup() { echo 'unexpected loop' >&2; exit 1; }
-""" + disk._LAY.replace("/sys/dev/block", str(sysdev))
+"""
+        + disk._LAY
+    )
     result = subprocess.run(
         [
             "sh",

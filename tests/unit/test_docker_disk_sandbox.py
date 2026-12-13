@@ -135,6 +135,8 @@ async def test_destroying_a_sandbox_unmounts_and_removes_its_disk(
     sandbox = await DockerProvider().create(_request(Resources(storage_mb=4096)))
     assert sandbox.allocation.storage_mb == 4096
     assert sandbox.disk is not None and sandbox.disk.volume in disks.volumes
+    # The helper that lays the disk checks its backing: no probe of its own per Sandbox.
+    assert not any("--read-only" in call for call in disks.calls)
     await sandbox.destroy()
     assert not disks.volumes
     assert "umount" in disks.helpers()[-1]
@@ -300,9 +302,8 @@ async def test_a_rootless_gvisor_leaf_refuses_volumes_on_a_filesystem_without_a_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["preflight", "create"])
-async def test_unsafe_backing_refuses_the_leaf_before_gpu_admission(
-    monkeypatch: pytest.MonkeyPatch, disks: Disks, entry: str
+async def test_unsafe_backing_refuses_the_leaf_in_its_preflight(
+    monkeypatch: pytest.MonkeyPatch, disks: Disks
 ) -> None:
     daemon = Daemon(monkeypatch, starts=True)
     refusal = "Unsafe Docker loop disk backing at /var/lib/docker/volumes (filesystem zfs)"
@@ -314,10 +315,7 @@ async def test_unsafe_backing_refuses_the_leaf_before_gpu_admission(
     monkeypatch.setattr(disk, "_docker", helper)
     provider = DockerProvider()
     with pytest.raises(ProviderCapabilityError, match="Unsafe Docker loop disk backing"):
-        if entry == "preflight":
-            await provider.preflight()
-        else:
-            await provider.create(_request(Resources(gpus=1)))
+        await provider.preflight()
     assert not disks.volumes and not any(call[0] == "create" for call in daemon.calls)
 
 

@@ -82,9 +82,9 @@ whose GPUs other users' jobs share, raise the margin to what their jobs grow by 
 start ([GPU memory](../../packages/orbit-run/src/orbit/run/providers/README.md#gpu-memory)).
 
 A rootful Docker daemon's Sandbox takes a sparse disk of its own on the Host's disk, which
-takes the Host's blocks as it is written. Its backing file needs local block-backed ext4 or XFS.
-If Docker stores volumes elsewhere, set `disk_dir = "/srv/orbit-disks"` under
-`[sandbox.docker]` to an existing directory on a supported mount on the Docker daemon's Host.
+takes the Host's blocks as it is written. Its backing file must not be on ZFS.
+If Docker stores volumes on ZFS, set `disk_dir = "/srv/orbit-disks"` under
+`[sandbox.docker]` to an existing directory on another filesystem on the Docker daemon's Host.
 Leave room for what each Sandbox writes, up to its `storage_mb`. Orbit refuses a new disk
 when either location has less than 10 GiB free. A rootless
 daemon gives `docker:runc` no disk, so it serves no Task there: list `docker:gvisor` after

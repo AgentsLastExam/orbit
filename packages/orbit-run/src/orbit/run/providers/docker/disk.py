@@ -57,37 +57,25 @@ _DISK_LOCATION = (
 _IMAGE_NAME = re.compile(r"orbit-disk-[0-9a-f]{32}\.img")
 
 
-#: Check the filesystem that will receive loop I/O in the daemon's mount namespace. A bind
-#: mount can have a misleading source name: findmnt's device number identifies the actual
-#: superblock. Follow partitions and stacked devices to every leaf in sysfs. A loop, zvol
-#: or an unrecognised virtual device must not qualify a filesystem as block-backed.
+#: Refuse a filesystem that would receive loop I/O on ZFS, as the daemon's mount namespace
+#: sees it: a loop over a ZFS file coincided with a kernel fault in the Host's loop worker
+#: (AGENTS.md). findmnt reads the mount itself, so a bind's source name cannot hide it.
 _CHECK_BACKING = r"""
-block_backed() (
-  device=$(readlink -e "$1") || return 1
-  if [ -f "$device/partition" ]; then device=${device%/*}; fi
-  if [ -d "$device/dm" ] || [ -d "$device/md" ]; then
-    set -- "$device"/slaves/*
-    [ -e "$1" ] || return 1
-    for slave do block_backed "$slave" || return 1; done
-  else
-    case "$device" in */virtual/*) return 1 ;; esac
-    [ -d "$device/device" ] || return 1
-  fi
-)
 check_backing() (
   display=${2:-$1}
-  actual=$(realpath -e -- "$1") && mount=$(findmnt -rn -o FSTYPE,MAJ:MIN,SOURCE -T "$actual") ||
+  actual=$(realpath -e -- "$1") && mount=$(findmnt -rn -o FSTYPE,SOURCE -T "$actual") ||
     mount=
   # findmnt --raw escapes whitespace in SOURCE. Keep glob characters in that field literal.
-  IFS=' ' read -r fs number source <<EOF
+  IFS=' ' read -r fs source <<EOF
 $mount
 EOF
   case "$fs" in
-    ext4|xfs) if block_backed "/sys/dev/block/$number"; then return 0; fi ;;
+    ''|zfs) ;;
+    *) return 0 ;;
   esac
-  printf 'Unsafe Docker loop disk backing at %s (filesystem %s, source %s, device %s). %s\n' \
-    "$display" "${fs:-unknown}" "${source:-unknown}" "${number:-unknown}" \
-    'Use ext4 or XFS on a non-loop block device; set [sandbox.docker] disk_dir for new disks.' >&2
+  printf 'Unsafe Docker loop disk backing at %s (filesystem %s, source %s). %s\n' \
+    "$display" "${fs:-unknown}" "${source:-unknown}" \
+    'A loop over ZFS faulted the Host kernel; set [sandbox.docker] disk_dir for new disks.' >&2
   return 65
 )
 check_disk_image() {
