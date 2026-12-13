@@ -31,19 +31,6 @@ def native(architecture: str) -> str:
     return "linux/" + arch
 
 
-def subids(command: list[str]) -> None:
-    """The OCI layer's multi-user ownership must survive extraction and Podman builds."""
-    for kind in ("uid", "gid"):
-        data = subprocess.check_output(
-            [*command, "unshare", "cat", f"/proc/self/{kind}_map"], text=True
-        )
-        if sum(int(row.split()[2]) for row in data.splitlines()) < 2:
-            raise RuntimeError(
-                f"rootless Podman needs a subordinate {kind.upper()} range on this compute node "
-                "to preserve image ownership"
-            )
-
-
 def cuda_uuids() -> list[str]:
     """Resolve CUDA ordinals through the driver that interprets CUDA_VISIBLE_DEVICES."""
     driver = ctypes.CDLL("libcuda.so.1")
@@ -301,7 +288,6 @@ class Delegated:
         self.gpu_count = config["gpus"]
         self.cpu_count = config.get("cpus")
         self.memory_mb = config.get("memory_mb")
-        self.podman = config.get("podman") or "podman"
         self.sandbox_cgroups = config.get("sandbox_cgroups", "delegated")
         #: The subtree of the job's cgroup Orbit made for the worker, where it holds an
         #: allocation's Sandboxes; none for an image's preparation.
@@ -311,15 +297,6 @@ class Delegated:
         self.store_owner = None
 
     native = staticmethod(native)
-
-    def podman_argv(self, directory: str) -> list[str]:
-        # Keep site runtime/storage choices while replacing just its injected container
-        # environment. Podman applies CONTAINERS_CONF_OVERRIDE after any CLI modules.
-        original = os.environ.setdefault(
-            "ORBIT_SITE_CONTAINERS_CONF", os.environ.get("CONTAINERS_CONF_OVERRIDE", "")
-        )
-        os.environ["CONTAINERS_CONF_OVERRIDE"] = str(Path(directory) / "environment.conf")
-        return [self.podman, *(["--module", original] if original else [])]
 
     def open(self, visible: list[dict]) -> None:
         gpus = [gpu["id"] for gpu in allocated(visible, self.gpu_count)]
@@ -349,11 +326,6 @@ class Delegated:
 
     def claim(self, owner: Path) -> None:
         # The supervisor holds this lock until its store is cleaned or the job is killed.
-        # Site containers.conf may set env_host=true or name scheduler secrets in env.
-        # A Task keeps its image-defined environment, plus values passed by the engine.
-        owner.with_name("environment.conf").write_text(
-            "[containers]\nenv=[{append=false}]\nenv_host=false\nhttp_proxy=false\n"
-        )
         self.store_owner = owner.open("x")
         fcntl.flock(self.store_owner, fcntl.LOCK_EX)
         self.store_owner.write(self.job)
@@ -375,14 +347,10 @@ class Delegated:
         return stale
 
     def runtime_available(self, command: list[str], *, sandbox: bool = True) -> None:
-        if not shutil.which(self.podman):
-            raise RuntimeError(
-                f"rootless Podman executable {self.podman!r} is missing on {self.node}"
-            )
-        for helper in ("slirp4netns", "nsenter") if sandbox else ():
-            if not shutil.which(helper):
-                raise RuntimeError(f"{helper} is missing on compute node {self.node}")
-        subids(command)
+        if not shutil.which(command[0]):
+            raise RuntimeError(f"rootless Podman {command[0]!r} is missing on {self.node}")
+        if sandbox and not shutil.which("nsenter"):
+            raise RuntimeError(f"nsenter is missing on compute node {self.node}")
 
     def verify_process(self, pid: int, limit: Path) -> None:
         if not process_cgroup(pid).is_relative_to(limit):

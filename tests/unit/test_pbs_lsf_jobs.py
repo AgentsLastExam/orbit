@@ -94,8 +94,8 @@ async def test_submit_records_the_allocation_and_forwards_script_safely(
     assert (spec["cpus"], spec["memory_mb"], spec["gpus"]) == physical
     assert json.loads((submitted.directory / "recipe.json").read_text())["some"] == "input"
     assert sorted(path.name for path in submitted.directory.iterdir()) == [
-        "delegated.json", "delegated_worker.py", "job-id", "recipe.json", "stop",
-        "submission", "submitting", "worker.py",
+        "containers", "delegated.json", "delegated_worker.py", "job-id", "podman.json",
+        "recipe.json", "stop", "submission", "submitting", "worker.py",
     ]  # fmt: skip
     # A retry cannot double-submit after an ambiguous client outcome.
     with pytest.raises(ProviderStartError, match="already submitted"):
@@ -377,7 +377,6 @@ async def test_the_job_orbit_runs_in_gives_its_worker_the_grant_and_the_cgroup(
     assert json.loads((allocation.directory / "delegated.json").read_text()) == {
         "workload_manager": "pbs",
         "job_variable": "PBS_JOBID",
-        "podman": None,
         "sandbox_cgroups": "delegated",
         "cpus": 16,
         "memory_mb": 65536,

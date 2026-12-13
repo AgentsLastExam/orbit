@@ -312,6 +312,7 @@ def provider_in_job(config: ClusterProviderConfig | None = None) -> ClusterProvi
     from the job's CPU affinity and cgroup, and ``$ORBIT_TEST_BATCH_GPUS`` there. Close it
     once done: its worker holds the nodes' stores until then."""
     from orbit.run.providers.cluster import ClusterProvider, managers
+    from orbit.run.providers.cluster.job import fetch_podman
 
     if config is None and "ORBIT_KUBERNETES_JOB" in os.environ:
         path = Path(os.environ["ORBIT_TEST_KUBERNETES_CONFIG"])
@@ -338,6 +339,8 @@ def provider_in_job(config: ClusterProviderConfig | None = None) -> ClusterProvi
             else max(part.max_memory_mb for part in config.partitions)
         )
         gpus = int(os.environ.get("ORBIT_TEST_BATCH_GPUS", "0"))
+    # The login node has put Podman in the cache before it submits an episode's job.
+    fetch_podman(config)
     current = managers.current_allocation(
         config,
         cpus=cpus,

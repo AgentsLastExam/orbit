@@ -18,8 +18,28 @@ LSF and Kubernetes, which start no steps, delegate the job's cgroup, which `dele
 and the worker's `delegated_worker.py` split. A configuration
 names the same common settings whatever its workload manager and adds only its own, such as
 Slurm's `qos` and PBS's `chunk_resources`, so the Provider asks no question of which one it
-serves. Orbit runs `runsc` under rootless Podman, which Ubuntu 24.04's AppArmor lets create
-user namespaces where an unconfined program may not.
+serves. Orbit runs `runsc` under rootless Podman, as Ubuntu 24.04's AppArmor forbids an
+unconfined program a user namespace of its own, and Podman makes one.
+
+## Orbit ships Podman to the nodes
+
+**Problem.** A cluster's compute nodes may have no Podman, and where they have one, its
+version and the site's configuration of it are the site's: Podman 4.9.3 refused a long
+runroot and shared one lock among every Podman of the account
+([`podman/AGENTS.md`](../podman/AGENTS.md)).
+
+**Decision.** The login node downloads the static build the Podman Provider runs
+(`static_podman.py`) into the cache with the engine, and every job runs it with Orbit's own
+configuration of it, which the job's directory holds (`podman.json`): a node then needs only
+the setuid ID mappers and the account's subordinate IDs, which no download gives, and every
+node runs the one Podman Orbit is tested with. A site that must run its own names it
+(`podman`), and a Kubernetes Pod runs the one its worker image carries and configures.
+- The build has no AppArmor profile, so under Ubuntu 24.04's restriction its first command
+  fails to make the user namespace (`failed to reexec`) and the next makes it; the worker
+  runs it again once, as the Podman Provider does.
+- It carries pasta and no slirp4netns, which Podman 6 dropped, so a Sandbox's network is
+  pasta's, with `--no-map-gw`, as the Podman Provider's: the node's loopback stays out of
+  its reach, as slirp4netns's `allow_host_loopback=false` kept it.
 
 ## The episode runs in its job
 

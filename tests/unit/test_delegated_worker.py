@@ -1,7 +1,6 @@
 """The worker's PBS and LSF adapter: each Sandbox held to its share of the job."""
 
 import os
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -29,14 +28,11 @@ def test_job_device_visibility(monkeypatch):
             worker.allocated([cards[0]], 1)
 
 
-def test_image_architecture_and_layer_ownership(monkeypatch):
+def test_image_architecture(monkeypatch):
     monkeypatch.setattr(worker.platform, "machine", lambda: "aarch64")
     assert worker.native("arm64") == "linux/arm64"
     with pytest.raises(RuntimeError, match="native linux/amd64"):
         worker.native("x86_64")
-    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "0 1000 1\n")
-    with pytest.raises(RuntimeError, match="subordinate UID"):
-        worker.subids(["podman"])
 
 
 def test_job_without_delegation_does_not_start_steps(tmp_path):
@@ -106,25 +102,6 @@ def test_killed_jobs_store_is_reclaimed_after_its_lock_drops(tmp_path, monkeypat
     assert context.abandoned(tmp_path) == []
     context.store_owner.close()
     assert context.abandoned(tmp_path) == [store]
-
-
-def test_compute_node_defaults_cannot_inject_scheduler_environment(tmp_path, monkeypatch):
-    monkeypatch.setenv("PBS_JOBID", "4.pbs")
-    monkeypatch.setenv("CONTAINERS_CONF_OVERRIDE", "/site/containers.conf")
-    monkeypatch.delenv("ORBIT_BATCH_SITE_CONTAINERS_CONF", raising=False)
-    context = worker.Delegated({"workload_manager": "pbs", "job_variable": "PBS_JOBID", "gpus": 0})
-    context.claim(tmp_path / "job")
-    try:
-        assert context.podman_argv(str(tmp_path)) == ["podman", "--module", "/site/containers.conf"]
-        path = Path(os.environ["CONTAINERS_CONF_OVERRIDE"])
-        assert path.read_text().splitlines() == [
-            "[containers]",
-            "env=[{append=false}]",
-            "env_host=false",
-            "http_proxy=false",
-        ]
-    finally:
-        context.store_owner.close()
 
 
 def test_a_job_whose_cgroup_is_not_delegated_holds_sandboxes_in_its_own(tmp_path, monkeypatch):

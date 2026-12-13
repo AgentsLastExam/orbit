@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -915,11 +916,118 @@ def test_a_stores_runtime_state_stays_in_it_by_a_short_name_made_again_when_gone
     assert not os.path.lexists(link)
 
 
+def test_a_job_runs_orbits_static_podman_unless_the_site_names_its_own(tmp_path, monkeypatch):
+    """Every Podman command of the job reads Orbit's configuration, never the site's; a
+    site's override of it, which the job's environment may name, is dropped. A Pod runs its
+    worker image's Podman as the image configures it."""
+    config = SlurmProviderConfig(shared_fs_dir=str(tmp_path), architecture="arm64")
+    job_module.stage(config, tmp_path / "job", name="recipe.json")
+    given = json.loads((tmp_path / "job" / "podman.json").read_text())
+    tree = tmp_path / "podman" / "6.2.1" / "arm64" / "podman-linux-arm64"
+    assert given["program"] == str(tree / "usr/local/bin/podman")
+    containers = tmp_path / "job" / "containers"
+    assert given["environment"] == {
+        "CONTAINERS_CONF": str(containers / "containers.conf"),
+        "CONTAINERS_STORAGE_CONF": str(containers / "storage.conf"),
+        "CONTAINERS_REGISTRIES_CONF": str(containers / "registries.conf"),
+        "XDG_CONFIG_HOME": str(tmp_path / "job"),
+    }
+    engine = tomllib.loads((containers / "containers.conf").read_text())["engine"]
+    assert engine["conmon_path"] == [str(tree / "usr/local/lib/podman/conmon")]
+    assert engine["runtimes"]["crun"] == [str(tree / "usr/local/bin/crun")]
+    assert engine["lock_type"] == "file" and (containers / "policy.json").is_file()
+    monkeypatch.setenv("CONTAINERS_CONF_OVERRIDE", "/site/containers.conf")
+    monkeypatch.setenv("PATH", "/usr/bin")
+    monkeypatch.delenv("ORBIT_PODMAN", raising=False)
+    for name in given["environment"]:
+        monkeypatch.delenv(name, raising=False)
+    worker.use_podman(given)
+    assert "CONTAINERS_CONF_OVERRIDE" not in os.environ
+    assert os.environ["CONTAINERS_CONF"] == str(containers / "containers.conf")
+    assert os.environ["PATH"] == f"{tree / 'usr/local/bin'}:/usr/bin"
+    (tmp_path / "store").mkdir()
+    assert worker.podman(str(tmp_path / "store"))[0] == given["program"]
+    site = config.model_copy(update={"podman": "/opt/site/bin/podman"})
+    job_module.stage(site, tmp_path / "site", name="recipe.json")
+    given = json.loads((tmp_path / "site" / "podman.json").read_text())
+    assert given["program"] == "/opt/site/bin/podman"
+    engine = tomllib.loads((tmp_path / "site" / "containers" / "containers.conf").read_text())
+    assert "conmon_path" not in engine["engine"] and engine["engine"]["lock_type"] == "file"
+    pod = KubernetesProviderConfig(
+        namespace="orbit", shared_claim="orbit-shared", shared_fs_dir=str(tmp_path)
+    )
+    job_module.stage(pod, tmp_path / "pod", name="recipe.json")
+    assert not (tmp_path / "pod" / "podman.json").exists()
+    assert not (tmp_path / "pod" / "containers").exists()
+
+
+@pytest.mark.asyncio
+async def test_the_login_node_puts_orbits_podman_in_the_cache_with_the_engine(
+    tmp_path, monkeypatch
+):
+    from orbit.run.providers.cluster import engine as engine_module
+
+    built = []
+    python = tmp_path / "python"
+    (python / "bin").mkdir(parents=True)
+    (python / "bin" / "python3").touch()
+
+    async def install(site, arch):
+        return None
+
+    monkeypatch.setattr(engine_module, "identity", lambda arch: "sha256:" + "a" * 64)
+    monkeypatch.setattr(engine_module, "linux_python", lambda arch: python)
+    monkeypatch.setattr(engine_module, "_install", install)
+    monkeypatch.setattr(
+        job_module.static_podman, "build", lambda root, arch: built.append((root, arch))
+    )
+    config = SlurmProviderConfig(shared_fs_dir=str(tmp_path / "cache"))
+    await engine_module.engine(config)
+    assert built == [(tmp_path / "cache" / "podman", config.architecture)]
+    await engine_module.engine(config.model_copy(update={"podman": "/opt/site/bin/podman"}))
+    pod = KubernetesProviderConfig(
+        namespace="orbit", shared_claim="orbit-shared", shared_fs_dir=str(tmp_path / "cache")
+    )
+    await engine_module.engine(pod)
+    assert len(built) == 1
+
+
+@pytest.mark.parametrize("first", ["failed to reexec: Permission denied", ""])
+def test_the_namespace_is_made_again_once_after_apparmor_refuses_it(tmp_path, monkeypatch, first):
+    results = iter([(1, first), (0, ""), (1, "failed to reexec: Permission denied")])
+    made = []
+
+    def run(argv, **_):
+        made.append(argv)
+        code, error = next(results)
+        return subprocess.CompletedProcess(argv, code, b"", error.encode())
+
+    monkeypatch.setattr(worker.subprocess, "run", run)
+    monkeypatch.setattr(worker, "subids", lambda command: None)
+    monkeypatch.setattr(worker, "stale_stores", lambda node_local_dir: [])
+    if first:
+        worker.hold_namespace(["podman"], tmp_path)
+        assert made == [["podman", "unshare", "true"]] * 2
+    else:
+        with pytest.raises(RuntimeError, match="could not make its user namespace"):
+            worker.hold_namespace(["podman"], tmp_path)
+        assert len(made) == 1
+
+
+def test_a_node_whose_podman_maps_the_account_alone_is_refused(monkeypatch):
+    monkeypatch.setattr(worker.subprocess, "check_output", lambda *a, **kw: "0 1000 1\n")
+    with pytest.raises(RuntimeError, match="subordinate UID"):
+        worker.subids(["podman"])
+
+
 def test_a_store_a_job_removes_takes_its_runtime_states_name_with_it(tmp_path, monkeypatch):
     ended, ours = (tmp_path / f"{worker.STORE_PREFIX}{name}" for name in ("ended", "ours"))
     for store in (ended, ours):
         worker.runroot(str(store))
-    monkeypatch.setattr(worker.subprocess, "run", lambda argv, **_: None)
+    monkeypatch.setattr(
+        worker.subprocess, "run", lambda argv, **_: subprocess.CompletedProcess(argv, 0, b"", b"")
+    )
+    monkeypatch.setattr(worker, "subids", lambda command: None)
     monkeypatch.setattr(worker, "stale_stores", lambda node_local_dir: [ended])
     worker.hold_namespace(["podman"], tmp_path)
     assert not os.path.lexists(worker.runroot_link(str(ended)))
@@ -1978,7 +2086,9 @@ async def test_a_job_runs_its_command_in_its_directory_as_the_account_and_queue_
         SlurmProviderConfig(partitions=(bare,), shared_fs_dir=str(tmp_path)), bare
     )
     plain.stage()
-    assert sorted(path.name for path in plain.directory.iterdir()) == ["stop", "worker.py"]
+    assert sorted(path.name for path in plain.directory.iterdir()) == [
+        "containers", "podman.json", "stop", "worker.py",
+    ]  # fmt: skip
     submitted.clear()
     await plain.submit(cpus=2, memory_mb=1024, gpus=0, minutes=10, argv=argv)
     assert "--account" not in submitted[0][0][-1] and "--constraint" not in submitted[0][0][-1]

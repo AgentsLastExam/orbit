@@ -1,19 +1,14 @@
 """This machine's Podman store, as Orbit keeps it apart from the machine's own: its program,
-found or fetched, its configuration, its directories on the machine's own disk, Orbit's
-runsc in it, and the checks the machine must pass for rootless Podman to run there.
-
-Podman reads its configuration from ``/etc/containers``, the account's ``~/.config`` and the
-variables its environment names, any of which a site may have set for its own use, as a
-cluster's ``storage.conf`` may put the runtime directory where a job cannot write. So every
-Podman command Orbit runs gets Orbit's own files and directories, below the store, and
-nothing else.
+found or fetched, its configuration, Orbit's (``cluster/static_podman.py``), its directories
+on the machine's own disk, Orbit's runsc in it, and the checks the machine must pass for
+rootless Podman to run there. Every Podman command Orbit runs gets the store's own files and
+directories, and nothing else.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import io
 import json
 import os
 import pwd
@@ -21,7 +16,6 @@ import shutil
 import signal
 import stat
 import sys
-import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,13 +25,13 @@ from orbit.core.capability import Arch
 from orbit.core.config import PodmanProviderConfig
 from orbit.core.errors import ProviderCapabilityError, ProviderStartError
 from orbit.run.providers import storage
-from orbit.run.providers.cluster import worker
+from orbit.run.providers.cluster import static_podman, worker
+from orbit.run.providers.cluster.static_podman import CDI_SPEC_DIRS
 from orbit.run.providers.docker import gvisor
-from orbit.run.sources import cache_root, fetched
+from orbit.run.sources import cache_root
 
 __all__ = [
     "CDI_SPEC_DIRS",
-    "STATIC_VERSION",
     "Store",
     "cdi_devices",
     "check_machine",
@@ -46,20 +40,6 @@ __all__ = [
     "store_path",
 ]
 
-#: The static build of Podman Orbit fetches where the machine has none: mgoltzsche's
-#: podman-static, which carries conmon, crun, pasta, netavark and catatonit beside Podman;
-#: each architecture's release asset with its published SHA-256.
-STATIC_VERSION = "6.2.1"
-_STATIC = {
-    Arch.X86_64: (
-        "podman-linux-amd64.tar.gz",
-        "e95435d3ad37be41ec00a6b10ea5063563c9f8b485da47fbb1cbc21eb102464f",
-    ),
-    Arch.ARM64: (
-        "podman-linux-arm64.tar.gz",
-        "8379c337701ec827bc86916478ba8953aca9992d0a08bc6b85a9de72e352f857",
-    ),
-}
 #: The subordinate IDs rootless Podman maps an image's accounts to: an image's own accounts
 #: reach 65535, as ``nobody``'s does.
 SUBORDINATE_IDS = 65536
@@ -70,9 +50,6 @@ _REMOTE = ("nfs", "nfs4", "cifs", "smb3", "smbfs", "ceph", "glusterfs", "lustre"
 _REMOTE_PREFIXES = ("fuse.", "beegfs", "9p", "afs")
 #: What a Sandbox's network seal and its disk need of the machine, beside Podman.
 TOOLS = ("tc", "ip", "nsenter")
-#: Where Podman finds the CDI specs that name the devices a container is given, as the NVIDIA
-#: Container Toolkit writes them: Podman's own default, which the store's configuration names.
-CDI_SPEC_DIRS = ("/etc/cdi", "/var/run/cdi")
 
 
 @dataclass(frozen=True)
@@ -102,12 +79,9 @@ class Store:
             # The program the worker runs, as the store's own commands do.
             "ORBIT_PODMAN": str(self.program),
             "XDG_RUNTIME_DIR": str(self.path / "xdg"),
-            "XDG_CONFIG_HOME": str(self.path / "config"),
             "XDG_DATA_HOME": str(self.path / "data"),
             "TMPDIR": str(self.path),
-            "CONTAINERS_CONF": str(self.config / "containers.conf"),
-            "CONTAINERS_STORAGE_CONF": str(self.config / "storage.conf"),
-            "CONTAINERS_REGISTRIES_CONF": str(self.config / "registries.conf"),
+            **static_podman.environment(self.config),
         }
         for name in (*worker.PROXIES, "no_proxy") if proxies else ():
             for variable in (name, name.upper()):
@@ -166,50 +140,13 @@ class Store:
         self.config.mkdir(parents=True, exist_ok=True)
         (self.path / "xdg").mkdir(mode=0o700, exist_ok=True)
         os.chmod(self.path / "xdg", 0o700)
-        # Locks are files of the store's own, which the kernel releases as their holder
-        # dies, not Podman's one shared-memory segment per account (AGENTS.md).
-        engine = ['cgroup_manager = "cgroupfs"', 'events_logger = "file"', 'lock_type = "file"']
-        if self.tree is not None:
-            helpers = [self.tree / "usr/local/lib/podman", self.tree / "usr/local/libexec/podman"]
-            directories = [*map(str, helpers), str(self.program.parent)]
-            engine += [
-                f"helper_binaries_dir = {json.dumps(directories)}",
-                f"conmon_path = {json.dumps([str(helpers[0] / 'conmon')])}",
-                f"init_path = {json.dumps(str(helpers[0] / 'catatonit'))}",
-                # Its own, never an older one of the machine's, which Podman's default paths
-                # find first.
-                "[engine.runtimes]",
-                *(
-                    f"{name} = {json.dumps([str(self.program.parent / name)])}"
-                    for name in ("crun", "runc")
-                ),
+        files = static_podman.configuration(self.program, self.tree)
+        files["storage.conf"] += "\n" + "\n".join(
+            [
+                f"graphroot = {json.dumps(str(self.path / 'root'))}",
+                f"runroot = {json.dumps(worker.runroot(str(self.path)))}",
             ]
-        files = {
-            # No variable or proxy of Podman's own reaches a container: a Sandbox gets what
-            # its request names.
-            "containers.conf": "\n".join(
-                [
-                    "[containers]",
-                    "env_host = false",
-                    "http_proxy = false",
-                    "[engine]",
-                    f"cdi_spec_dirs = {json.dumps(list(CDI_SPEC_DIRS))}",
-                    *engine,
-                    "[network]",
-                    'default_rootless_network_cmd = "pasta"',
-                ]
-            ),
-            "storage.conf": "\n".join(
-                [
-                    "[storage]",
-                    'driver = "overlay"',
-                    f"graphroot = {json.dumps(str(self.path / 'root'))}",
-                    f"runroot = {json.dumps(worker.runroot(str(self.path)))}",
-                ]
-            ),
-            "registries.conf": 'unqualified-search-registries = ["docker.io"]',
-            "policy.json": json.dumps({"default": [{"type": "insecureAcceptAnything"}]}),
-        }
+        )
         for name, text in files.items():
             target = self.config / name
             if not target.is_file() or target.read_text() != text + "\n":
@@ -310,30 +247,8 @@ def store(config: PodmanProviderConfig, arch: Arch) -> Store:
         return Store(path, Path(shutil.which(named) or named).absolute())
     if found := shutil.which("podman"):
         return Store(path, Path(found))
-    tree = _static(arch)
-    return Store(path, tree / "usr/local/bin/podman", tree)
-
-
-def _static(arch: Arch) -> Path:
-    """Orbit's static build of Podman, fetched once and checked against its published
-    SHA-256: the directory that holds its ``usr``."""
-    asset, sha256 = _STATIC[arch]
-    folder = asset.removesuffix(".tar.gz")
-
-    def unpack(payload: bytes, into: Path) -> None:
-        with tarfile.open(fileobj=io.BytesIO(payload)) as bundle:
-            bundle.extractall(into, filter="data")
-        if not (into / folder / "usr/local/bin/podman").is_file():
-            raise ProviderStartError(f"{asset} holds no usr/local/bin/podman")
-
-    root = fetched(
-        cache_root() / "podman-static" / STATIC_VERSION / arch.value,
-        f"https://github.com/mgoltzsche/podman-static/releases/download/v{STATIC_VERSION}/{asset}",
-        sha256,
-        unpack,
-        what="Podman",
-    )
-    return root / folder
+    tree = static_podman.build(cache_root() / "podman-static", arch)
+    return Store(path, static_podman.program(tree), tree)
 
 
 def check_machine(path: Path) -> None:

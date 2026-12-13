@@ -65,7 +65,8 @@ that share a store.
 **Decision.** Where no Podman is configured or on `PATH`, Orbit downloads podman-static's
 release, pinned with its SHA-256, as it pins its other downloads: no machine then needs an
 administrator for Podman itself, only for the setuid ID mappers and the account's
-subordinate IDs, which no download can give.
+subordinate IDs, which no download can give. A cluster's jobs run the same build with the
+same configuration (`cluster/static_podman.py`).
 
 ## The ID mappers and subordinate IDs are required
 

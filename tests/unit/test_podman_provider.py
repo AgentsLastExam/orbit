@@ -166,7 +166,7 @@ def test_podman_is_given_a_runroot_within_its_limit_however_long_the_stores_path
 
 
 def test_the_podman_used_is_the_configured_then_the_one_on_path_then_orbits(monkeypatch, tmp_path):
-    monkeypatch.setattr(podman_store, "_static", lambda arch: tmp_path / "static")
+    monkeypatch.setattr(podman_store.static_podman, "build", lambda root, arch: tmp_path / "static")
     config = PodmanProviderConfig(store_dir=str(tmp_path / "s"), podman="/opt/podman")
     assert podman_store.store(config, Arch.X86_64).program == Path("/opt/podman")
     monkeypatch.setattr(podman_store.shutil, "which", lambda name: "/usr/bin/podman")

@@ -218,12 +218,22 @@ def podman(directory: str) -> list[str]:
     xdg.mkdir(mode=0o700, exist_ok=True)
     os.environ["XDG_RUNTIME_DIR"] = str(xdg)
     os.environ["TMPDIR"] = directory
-    # A machine's own store names its Podman program, which a node's job finds on its PATH.
-    program = os.environ.get("ORBIT_PODMAN", "podman")
-    return [
-        *(delegated.podman_argv(directory) if delegated is not None else [program]),
-        *store_options(directory),
-    ]
+    # The job's Podman (use_podman), or a machine's own store's.
+    return [os.environ.get("ORBIT_PODMAN", "podman"), *store_options(directory)]
+
+
+def use_podman(given: dict[str, object]) -> None:
+    """Run the Podman a job's ``podman.json`` gives, with Orbit's configuration of it: its
+    ``program`` and the ``environment`` that names the configuration's files, first on
+    ``PATH`` the directory of its helpers. A site's own override of Podman's configuration,
+    which the job's environment may name, is dropped, as what it sets, such as the scheduler's
+    variables, would reach every Sandbox."""
+    program = str(given["program"])
+    os.environ.pop("CONTAINERS_CONF_OVERRIDE", None)
+    os.environ.update(dict(given["environment"]))  # type: ignore[call-overload]
+    os.environ["ORBIT_PODMAN"] = program
+    path = os.environ.get("PATH", "")
+    os.environ["PATH"] = os.pathsep.join([str(Path(program).parent), *path.split(os.pathsep)])
 
 
 def store_options(directory: str) -> list[str]:
@@ -887,12 +897,12 @@ def keep(
 def network(command: list[str], name: str, *, sealed: bool) -> None:
     """Seal or open the network namespace of the container ``name``, which holds a Sandbox
     or, for one of several nodes, its pod's: drop or pass every packet of its interface,
-    slirp4netns's or pasta's, outside gVisor. The group's interface, whose router passes only
-    the group's traffic, stays as it is."""
+    pasta's, outside gVisor. The group's interface, whose router passes only the group's
+    traffic, stays as it is."""
     namespace = output(*command, "inspect", "-f", "{{.NetworkSettings.SandboxKey}}", name)
     net = [*command, "unshare", "nsenter", "--net=" + namespace]
-    # Its network, slirp4netns's or pasta's, gives this container one interface. gVisor has
-    # taken its routes into netstack.
+    # Its network, pasta's, gives this container one interface. gVisor has taken its routes
+    # into netstack.
     interfaces = [
         link["ifname"]
         for link in json.loads(output(*net, "ip", "-j", "link"))
@@ -1055,7 +1065,7 @@ def infra_pid(command: list[str], pod: str) -> int:
 def group_up(command: list[str], box: Path, index: str, rank: int, count: int, shm_mb: int) -> str:
     """Give node ``rank`` of the Sandbox ``index`` its share of the group's network, once
     every node offers its router's key and endpoint, and return the pod whose network
-    namespace the Sandbox joins: one that holds its slirp4netns tap, as a single node's
+    namespace the Sandbox joins: one that holds its pasta tap, as a single node's
     Sandbox has, and the group's interface, whose other end is in the router's namespace.
     A container in a pod gets the pod's ``/dev/shm``, whatever its own ``--shm-size``, so
     the pod has the Sandbox's ``shm_mb``."""
@@ -1080,7 +1090,7 @@ def group_up(command: list[str], box: Path, index: str, rank: int, count: int, s
         raise RuntimeError(f"could not start the group's router: {created.stderr.strip()}")
     subprocess.run(
         [*command, "pod", "create", "--name", pod, "--share", "net", f"--shm-size={shm_mb}m",
-         "--network", "slirp4netns:allow_host_loopback=false",
+         "--network", "pasta:--no-map-gw",
          *(f"--add-host=node{k}:{GROUP}{k + 1}" for k in range(count))],
         check=True, stdout=subprocess.DEVNULL,
     )  # fmt: skip
@@ -1371,8 +1381,20 @@ def store(spec: dict[str, object]) -> tuple[str, list[str], Path]:
 
 def hold_namespace(command: list[str], node_local_dir: Path) -> None:
     """Keep the private rootless user namespace alive until the batch step finishes cleanup,
-    including when Slurm kills every Sandbox's step, and remove the stale stores."""
-    subprocess.run([*command, "unshare", "true"], check=True)
+    including when Slurm kills every Sandbox's step, check that it maps a subordinate range,
+    and remove the stale stores. Under Ubuntu's restriction of unprivileged user namespaces,
+    the first command of a Podman without an AppArmor profile of its own, as Orbit's static
+    build, fails (``failed to reexec``) and the next makes the namespace."""
+    for attempt in range(2):
+        made = subprocess.run(
+            [*command, "unshare", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        )
+        error = made.stderr.decode(errors="replace").strip()
+        if not made.returncode:
+            break
+        if attempt or "failed to reexec" not in error:
+            raise RuntimeError(f"rootless Podman could not make its user namespace: {error}")
+    subids(command)
     for stale in stale_stores(node_local_dir):
         subprocess.run(
             [*command, "unshare", "rm", "-rf", "--one-file-system", "--", str(stale)],
@@ -1383,6 +1405,20 @@ def hold_namespace(command: list[str], node_local_dir: Path) -> None:
         with contextlib.suppress(OSError):
             empty.rmdir()
             forget_runroot(str(empty))
+
+
+def subids(command: list[str]) -> None:
+    """Refuse a node whose Podman maps the account alone: an image's files of other owners
+    would fail to unpack, and a build's."""
+    for kind in ("uid", "gid"):
+        data = subprocess.check_output(
+            [*command, "unshare", "cat", f"/proc/self/{kind}_map"], text=True
+        )
+        if sum(int(row.split()[2]) for row in data.splitlines()) < 2:
+            raise RuntimeError(
+                f"rootless Podman needs a subordinate {kind.upper()} range on this compute node "
+                "to keep an image's owners"
+            )
 
 
 def clean(command: list[str], directory: str) -> None:
@@ -1858,7 +1894,7 @@ def start(index: str) -> None:
     try:
         sealing, hcas = name, []
         if count == 1:
-            flags.append("--network=slirp4netns:allow_host_loopback=false")
+            flags.append("--network=pasta:--no-map-gw")
         else:
             pods = [f"router-{index}", f"group-{index}"]
             pod = group_up(command, box, index, rank, count, spec["shm_mb"])
@@ -2353,6 +2389,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    given = Path(__file__).with_name("podman.json")
+    if given.is_file():
+        use_podman(json.loads(given.read_text()))
     settings = Path(__file__).with_name("delegated.json")
     if settings.is_file():
         helper = runpy.run_path(str(settings.with_name("delegated_worker.py")))

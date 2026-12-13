@@ -511,7 +511,8 @@ class ClusterProviderConfig(BaseModel):
     build_gpus: int = Field(default=0, ge=0)
     """The GPUs an image's preparation asks for, where its partition charges them."""
     podman: str | None = None
-    """Podman's absolute path on the compute nodes, where it is not on a job's ``PATH``."""
+    """Podman's absolute path on the compute nodes, which a job runs in place of Orbit's
+    static build, which the login node puts in the cache."""
     sandbox_cgroups: Literal["delegated", "job"] = "delegated"
     """How a PBS or LSF job holds each Sandbox to its share of the job: in a cgroup of its own,
     below the job's, which the workload manager must delegate to the account; or, where it

@@ -164,7 +164,6 @@ class DelegatedJob(Job):
         spec = {
             "workload_manager": self.workload_manager,
             "job_variable": self.JOB_VARIABLE,
-            "podman": self.config.podman,
             "cpus": held[0],
             "memory_mb": held[1],
             "gpus": held[2],
@@ -328,7 +327,6 @@ class DelegatedAllocation(Allocation):
                 {
                     "workload_manager": self.workload_manager,
                     "job_variable": self.JOB_VARIABLE,
-                    "podman": self.config.podman,
                     "sandbox_cgroups": self.config.sandbox_cgroups,
                     "cpus": self.current.cpus,
                     "memory_mb": self.current.memory_mb,
