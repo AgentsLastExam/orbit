@@ -84,6 +84,11 @@ so that directory must be on the shared file system.
   ([Gateway](../../packages/orbit-run/src/orbit/run/gateway/README.md#provider-failures)).
 - Codex's subscription endpoint takes no `max_output_tokens`: a token ceiling refuses the
   next call but cannot cut the current response short.
+- A Judge and a solver of the same Harness share its one login, and with it the plan's
+  quota and concurrency.
+- Concurrent refreshes of one login take a `flock` on a file beside it. On a cluster whose
+  shared file system does not honor `flock` across nodes, two jobs can spend the same
+  refresh token at once, and one of them may be refused.
 - The Codex and Grok subscription endpoints are private and matched to the CLI version
   Orbit pins; another version, for a solver or a Judge, may fail with a compatibility
   error.
