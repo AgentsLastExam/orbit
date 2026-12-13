@@ -12,6 +12,7 @@ context_window = 1048576
 auto_compact_threshold = "default"
 max_output_tokens = "default"
 input = "default"
+max_request_images = "default"
 catalog = "deepseek"
 
 [gateway]

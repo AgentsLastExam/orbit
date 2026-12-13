@@ -57,6 +57,8 @@ def test_preset_is_complete_and_follows_the_gateway_dialect() -> None:
         {"input": ["text", "pdf"]},
         {"input": ["text", "text"]},
         {"input": []},
+        {"max_request_images": 0},
+        {"max_request_images": True},
         {"catalog": "openai"},
     ],
 )
@@ -111,6 +113,7 @@ async def test_the_gateway_is_the_only_route_and_holds_a_token_reference(
             "context_window": 400000,
             "max_output_tokens": 32000,
             "input": ["text", "image"],
+            "max_request_images": 20,
         },
     )
     await harness.install_resources(sandbox, session(), EffectiveAgentResources())  # type: ignore[arg-type]
@@ -133,6 +136,7 @@ async def test_the_gateway_is_the_only_route_and_holds_a_token_reference(
                             "reasoningEfforts": {"high": "high"},
                         }
                     ],
+                    "maxRequestImages": 20,
                     "reasoning": "high",
                 }
             }
@@ -175,6 +179,7 @@ async def test_defaults_leave_model_limits_reasoning_and_input_to_dsh() -> None:
     route = patch_rows(sandbox)["llm-pi-ai"]["config"]["providers"]["orbit"]  # type: ignore[index]
     assert route["models"] == [{"id": "test-model"}]
     assert "reasoning" not in route
+    assert "maxRequestImages" not in route
     assert "compaction-basic" not in patch_rows(sandbox)
 
 

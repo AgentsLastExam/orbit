@@ -27,6 +27,9 @@ class DshSettings(BaseModel):
     max_output_tokens: PositiveInt | Literal["default"] = "default"
     #: The model's ``input``: what it takes besides text; dsh otherwise takes text only.
     input: tuple[Literal["text", "image"], ...] | Literal["default"] = "default"
+    #: The route's ``maxRequestImages``: how many images one request carries; past it dsh
+    #: replaces the oldest with text placeholders. dsh's default is 50.
+    max_request_images: PositiveInt | Literal["default"] = "default"
     #: The pi-ai catalog the route is named after, whose entry for the model sets its wire
     #: format, reasoning levels and limits; ``default`` is a route of Orbit's own, which
     #: pi-ai treats as a plain OpenAI-compatible endpoint.

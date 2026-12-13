@@ -169,6 +169,8 @@ class DshHarness(CliHarness):
             model["maxTokens"] = self.settings.max_output_tokens
         if self.settings.input != "default":
             model["input"] = list(self.settings.input)
+        if isinstance(self.settings.max_request_images, int):
+            route["maxRequestImages"] = self.settings.max_request_images
         if self.settings.reasoning_effort != "default":
             if not catalog:
                 # A model dsh does not know has no reasoning levels until they are declared.
