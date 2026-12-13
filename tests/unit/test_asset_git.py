@@ -378,6 +378,22 @@ def test_push_publishes_each_case_s_assets_and_status_reports_them(
     assert asset_status([task])[0].dirty
 
 
+def test_a_push_uploads_files_an_ignore_rule_among_the_assets_names(
+    write_task_repo, asset_remote: Path
+) -> None:  # type: ignore[no-untyped-def]
+    task = write_task_repo(asset_roots=("solution/assets",)) / "tasks/demo"
+    output = task / "solution/assets/output"
+    output.mkdir()
+    (output / ".gitignore").write_text("images.tar\n")
+    (output / "images.tar").write_text("part of the recorded output")
+    push_assets([task])
+    published = git(asset_remote, "ls-tree", "-r", "--name-only", "main").splitlines()
+    assert {
+        "tasks/demo/solution/assets/output/.gitignore",
+        "tasks/demo/solution/assets/output/images.tar",
+    } <= set(published)
+
+
 def _lfs_object(remote: Path, revision: str, path: str) -> Path:
     """The file the remote's commit holds at ``path``, behind its LFS pointer."""
     oid = git(remote, "show", f"{revision}:{path}").split("oid sha256:", 1)[1].split()[0]
@@ -568,6 +584,23 @@ def test_checkpoint_rejects_symlinked_stages_before_any_upload(
     with pytest.raises(AssetError, match="real directory"):
         checkpoint_assets(task, workspace=tmp_path / "assets", branch="jobs/demo")
     assert (outside / "assets/secret.txt").read_text() == "must remain outside"
+
+
+def test_a_git_repository_among_the_assets_is_refused_before_any_upload(
+    write_task_repo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # type: ignore[no-untyped-def]
+    task = write_task_repo(asset_roots=("solution/assets",)) / "tasks/demo"
+    history = task / "solution/assets/output/.history/.git"
+    history.mkdir(parents=True)
+    (history / "HEAD").write_text("ref: refs/heads/master\n")
+    monkeypatch.setattr(
+        "orbit.run.asset_git.ensure_asset_repository",
+        lambda *_: pytest.fail("a Task holding a Git repository contacted HF"),
+    )
+    with pytest.raises(AssetError, match="Git repository"):
+        checkpoint_assets(task, workspace=tmp_path / "assets", branch="jobs/demo")
 
 
 def test_publication_retry_does_not_overwrite_an_updated_pr(

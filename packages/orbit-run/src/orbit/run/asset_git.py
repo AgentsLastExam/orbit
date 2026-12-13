@@ -330,7 +330,8 @@ def checkpoint_assets(
         rule = "**/assets/** filter=lfs diff=lfs merge=lfs -text"
         if rule not in existing.splitlines():
             attributes.write_text(existing.rstrip("\n") + "\n" + rule + "\n")
-        _git(workspace, "add", "-A", "--", ".gitattributes", checkpoint.task_path)
+        # Forced, so that no ignore rule, such as a .gitignore among the assets, drops a file.
+        _git(workspace, "add", "-A", "--force", "--", ".gitattributes", checkpoint.task_path)
         if _git(workspace, "diff", "--cached", "--name-only"):
             _git(
                 workspace,
