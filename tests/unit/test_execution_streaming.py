@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,14 +13,7 @@ from orbit.core.episode import Phase
 from orbit.core.errors import PhaseTimeoutError, TaskError, VerifierOutputError
 from orbit.core.sandbox import ExecResult, SandboxFile
 from orbit.core.task import ResolvedVariables, Stage
-from orbit.core.taskspec import (
-    Healthcheck,
-    NetworkMode,
-    NetworkPolicy,
-    OperatingSystem,
-    TaskSpec,
-    VerifySpec,
-)
+from orbit.core.taskspec import Healthcheck, NetworkMode, NetworkPolicy, OperatingSystem, VerifySpec
 from orbit.core.trace import read_jsonl
 from orbit.run.harnesses.builtin import NopHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
@@ -76,17 +68,15 @@ class StageSandbox:
 
 def context(tmp_path: Path):
     recording = EpisodeRecording(tmp_path)
-    spec = SimpleNamespace(
-        network=NetworkPolicy(), os=OperatingSystem.LINUX, verify=VerifySpec(), workdir=None
-    )
-    spec.start_directory = functools.partial(TaskSpec.start_directory, spec)
     return SimpleNamespace(
         execution=recording.execution,
         blobs=recording.blobs,
         episode_id=tmp_path.name,
         home="/home/user",
         session=SimpleNamespace(token=""),
-        spec=spec,
+        spec=SimpleNamespace(
+            network=NetworkPolicy(), os=OperatingSystem.LINUX, verify=VerifySpec()
+        ),
         variables=ResolvedVariables(),
         secrets=(),
         verification_command_env={},
@@ -293,20 +283,11 @@ async def test_a_harbor_workdir_is_where_verification_runs(
 
 
 class CheckedSandbox:
-    """Answers each healthcheck attempt with the next exit code, in an image whose WORKDIR is
-    /app."""
-
-    agent_home = "/home/user"
+    """Answers each healthcheck attempt with the next exit code."""
 
     def __init__(self, *codes: int) -> None:
         self.codes = list(codes)
         self.calls: list[tuple[list[str], str | None]] = []
-
-    async def list_files(self, path):  # type: ignore[no-untyped-def]
-        return (SandboxFile(path=path, size=5),)
-
-    async def read_file(self, path, **_):  # type: ignore[no-untyped-def]
-        return b"/app\n"
 
     async def exec(self, argv, *, cwd=None, output_sink=None, **kwargs):  # type: ignore[no-untyped-def]
         self.calls.append((argv, cwd))
@@ -343,8 +324,7 @@ async def test_the_healthcheck_follows_harbor_s_docker_semantics(
         with pytest.raises(TaskError, match="healthcheck failed after"):
             await protocol._healthcheck(ctx, sandbox)  # type: ignore[arg-type]
     assert len(sandbox.calls) == attempts
-    # Where the agent starts, as Harbor runs it in the image's WORKDIR.
-    assert sandbox.calls[0] == (["bash", "-c", "curl -sf localhost:8080"], "/app")
+    assert sandbox.calls[0] == (["bash", "-c", "curl -sf localhost:8080"], None)
 
 
 @pytest.mark.asyncio

@@ -125,7 +125,6 @@ from orbit.core.trajectory import (
 from orbit.core.verdict import Status, Verdict
 from orbit.run import artifact_files, guestd
 from orbit.run.envs import DEFAULT_MAX_STEPS, DEFAULT_STALL_LIMIT, SandboxEnv
-from orbit.run.framework import WORKDIR_RECORD
 from orbit.run.harnesses import credential_files
 from orbit.run.harnesses.base import redact_invocation_streams
 from orbit.run.harnesses.builtin import NopHarness, OracleHarness, solution_dir
@@ -282,17 +281,6 @@ def _layout(operating_system: OperatingSystem) -> _StageLayout:
         else PurePosixPath("/opt/orbit")
     )
     return _StageLayout(root)
-
-
-async def _start_directory(ctx: EpisodeContext, sandbox: Sandbox) -> str:
-    """Where the agent starts in ``sandbox``: the Task's directory, or else the ``WORKDIR``
-    its container image runs its command in, as the framework recorded it when it framed the
-    image, or else the agent's home."""
-    recorded = None
-    linux = ctx.spec.os is OperatingSystem.LINUX
-    if ctx.spec.workdir is None and linux and await sandbox.list_files(WORKDIR_RECORD):
-        recorded = (await sandbox.read_file(WORKDIR_RECORD)).decode().strip() or None
-    return ctx.spec.start_directory(sandbox.agent_home, recorded)
 
 
 def _visible_dir(operating_system: OperatingSystem) -> PurePath:
@@ -1318,7 +1306,7 @@ class EpisodeProtocol:
             if ctx.spec.os is OperatingSystem.WINDOWS
             else ["bash", "-c", check.command]
         )
-        cwd = await _start_directory(ctx, sandbox)
+        cwd = None if ctx.spec.workdir is None else ctx.spec.start_directory(ctx.home)
         assert ctx.execution is not None
         assert ctx.blobs is not None
         start_period_end = time.monotonic() + check.start_period_sec
@@ -1452,7 +1440,7 @@ class EpisodeProtocol:
             update={
                 "gateway_url": sandbox.gateway_url or ctx.session.gateway_url,
                 "home": ctx.home,
-                "workdir": await _start_directory(ctx, sandbox),
+                "workdir": None if spec.workdir is None else spec.start_directory(ctx.home),
                 "sandbox_id": sandbox.sandbox_id,
                 "resources_digest": ctx.agent_resources.digest,
             }
@@ -1474,10 +1462,10 @@ class EpisodeProtocol:
                 resources,
             )
             await self._validate_stdio_mcp(ctx, sandbox, resources)
-            if spec.workdir is not None and not await self._is_directory(
-                ctx, sandbox, session.start_dir
+            if session.workdir is not None and not await self._is_directory(
+                ctx, sandbox, session.workdir
             ):
-                raise TaskError(f"[agent].workdir is not a directory: {session.start_dir}")
+                raise TaskError(f"[agent].workdir is not a directory: {session.workdir}")
         except (TaskError, AgentError, ConfigError) as error:
             if first:
                 raise
@@ -2865,7 +2853,7 @@ class EpisodeProtocol:
         next one runs: a file it did not write is the verifier's to miss, never a reason to
         fail the Episode."""
         logger = logging.getLogger("orbit.execution")
-        cwd = await _start_directory(ctx, sandbox)
+        cwd = ctx.spec.start_directory(ctx.home)
         env = dict(ctx.variables.values.environment)
         assert ctx.execution is not None
         assert ctx.blobs is not None
@@ -3042,7 +3030,6 @@ class EpisodeProtocol:
         if not sink.enabled:
             return
         path_type = PureWindowsPath if ctx.spec.os is OperatingSystem.WINDOWS else PurePosixPath
-        start = await _start_directory(ctx, sandbox)
         for index, artifact in enumerate(ctx.spec.artifacts):
             if only is not None and artifact.source not in only:
                 continue
@@ -3050,7 +3037,7 @@ class EpisodeProtocol:
             if view and not sink.retained:
                 # A separate verifier mounts a view of it: only a copy the Run keeps is made.
                 continue
-            path = ctx.spec.artifact_path(artifact, start)
+            path = ctx.spec.artifact_path(artifact, ctx.home)
             name = path_type(path).name or f"artifact-{index}"
             await sink.collect(
                 sandbox, path, name, artifact.exclude, artifact.destination, restored=not view
