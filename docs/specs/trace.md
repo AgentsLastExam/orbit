@@ -69,7 +69,8 @@ a timestamp, the episode ID and one of:
 
 An agent's retries are never counted twice. Only a successful response, a stream that
 reached its dialect's terminal event without an in-band error, or a Gateway refusal is
-replayed to a retry of the same request; after a provider error the retry is a new `call`.
+replayed to a retry of the same request; after a provider error the retry is a new `call`,
+and so is a retry of a call the provider has not answered once that call's client has gone.
 The Gateway itself retries an agent's call the provider failed, briefly and before anything
 reached the client
 ([Gateway README](../../packages/orbit-run/src/orbit/run/gateway/README.md#provider-failures)).
