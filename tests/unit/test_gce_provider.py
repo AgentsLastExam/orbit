@@ -1457,10 +1457,11 @@ async def test_a_kept_sandbox_is_listed_attached_and_destroyed_by_its_handle(
 
 
 async def test_a_sandbox_created_to_be_destroyed_is_listed_once_kept(
-    provider: GceProvider, api: Api, guest: Guest
+    provider: GceProvider, api: Api, guest: Guest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """As one a verifier stage failed in is: relabeled kept, so `orbit sandbox list` and
     `destroy` find it."""
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
     sandbox = await started(provider, retention="destroy", role=SandboxRole.VERIFIER)
     assert await provider.list_retained() == []
     retained = await sandbox.retain(roles=("verifier",), reason="kept as tests/ left it")
