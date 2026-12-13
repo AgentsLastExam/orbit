@@ -146,8 +146,11 @@ async def _gone(pid: int, timeout: float = 5.0) -> bool:
         except ProcessLookupError:
             return True
         stat = Path(f"/proc/{pid}/stat")
-        if stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
-            return True
+        # A child may be reaped between kill(0) and the read. Recheck its PID
+        # on the next poll, just as on a Host without procfs.
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            if stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                return True
         await asyncio.sleep(0.05)
     return False
 
