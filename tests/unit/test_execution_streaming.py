@@ -23,7 +23,6 @@ from orbit.core.taskspec import (
     VerifySpec,
 )
 from orbit.core.trace import read_jsonl
-from orbit.run.framework import WORKDIR_RECORD
 from orbit.run.harnesses.builtin import NopHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.recording import EpisodeRecording
@@ -32,8 +31,6 @@ pytestmark = pytest.mark.unit
 
 
 class StageSandbox:
-    agent_home = "/home/user"
-
     def __init__(
         self,
         result: ExecResult,
@@ -68,7 +65,7 @@ class StageSandbox:
         self.egress.append("open")
 
     async def list_files(self, path: str) -> tuple[SandboxFile, ...]:
-        if self.rewards is None or path == WORKDIR_RECORD:
+        if self.rewards is None:
             return ()
         return (SandboxFile(path=f"{path}/reward.json", size=len(self.rewards)),)
 
@@ -280,8 +277,7 @@ async def test_a_harbor_workdir_is_where_verification_runs(
     await protocol._run_stage(
         ctx, sandbox, Path("/opt/orbit/tests"), Phase.VERIFY, stage=Stage.TESTS
     )  # type: ignore[arg-type]
-    # Without a directory of its own, verification runs where the agent starts.
-    assert (sandbox.cwd, sandbox.argv) == ("/home/user", ["bash", "/opt/orbit/tests/test.sh"])
+    assert (sandbox.cwd, sandbox.argv) == ("/opt/orbit/tests", ["bash", "test.sh"])
     ctx.spec.verify = VerifySpec(workdir=workdir)
     await protocol._run_stage(
         ctx, sandbox, Path("/opt/orbit/tests"), Phase.VERIFY, stage=Stage.TESTS
@@ -365,7 +361,7 @@ async def test_harbor_s_verifier_user_runs_verification_and_not_setup(tmp_path: 
         "/opt/orbit-python/bin/python3",
         "-c",
         "1000",
-        ["bash", "/opt/orbit/tests/test.sh"],
+        ["bash", "test.sh"],
     )
     await protocol._run_stage(
         ctx, sandbox, Path("/opt/orbit/setup"), Phase.SETUP, stage=Stage.SETUP
