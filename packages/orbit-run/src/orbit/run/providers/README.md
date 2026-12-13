@@ -498,7 +498,9 @@ the runtime takes when Orbit builds it; under a rootless daemon `docker:runc` fa
 `docker inspect` reports another, so a Host whose daemon defaults to another runtime never
 runs a Sandbox there unnoticed. Orbit's own helper containers always run under `runc`.
 
-When a guestd session ends unasked, the Provider waits up to 30 s for the container to stop
+When guestd fails to start, the Provider reports the session's stderr even if the first
+health request encounters a closed pipe. When a session that answered ends unasked,
+the Provider waits up to 30 s for the container to stop
 and reads its state: a Sandbox in which Docker recorded an OOM kill, or under gVisor its
 watcher counted one, was lost to memory ([Memory](#memory)); another stopped container
 is reported as the sandbox itself dying, killed from outside on exit code 137 or its main

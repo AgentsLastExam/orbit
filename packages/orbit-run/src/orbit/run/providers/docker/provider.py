@@ -917,7 +917,15 @@ class _Session(StdioTransport):
         # Nothing more is asked of a Sandbox Orbit stops, while the stop takes effect.
         if self.stopped is not None:
             raise self.stopped
-        await super().send(data)
+        try:
+            await super().send(data)
+        except ConnectionError:
+            # docker exec can exit before the first health request reaches stdin.
+            # Let the normal EOF path report its stderr, even if the write lost the race.
+            if not self._answered and not self._closing:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(super().recv(), timeout=1)
+            raise
 
     async def recv(self) -> str:
         line = await super().recv()

@@ -343,6 +343,9 @@ the sandbox died.
   so that a short timeout never leaves a death unexplained.
 - Only an end of the stream Orbit did not cause, of a session guestd answered on: Orbit
   closes a session before it destroys, keeps or snapshots the Sandbox.
+- If `docker exec` exits before the first health request, the pipe can break on write
+  before Orbit reads stderr. Allow up to one second for EOF to report the startup
+  failure, without waiting on the still-running container.
 
 ## A sandbox that runs out of its memory
 
