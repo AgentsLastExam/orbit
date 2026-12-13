@@ -51,9 +51,7 @@ CLOSE_TIMEOUT_SEC = 900
 
 def cache(config: ClusterProviderConfig) -> Path:
     """Orbit's directory on the cluster's shared file system."""
-    root = Path(os.path.expandvars(config.shared_fs_dir)).expanduser()
-    # Prepared images and saved snapshots both carry archives specific to their engine.
-    return root / "podman-stand-in-v1" if config.podman_stand_in else root
+    return Path(os.path.expandvars(config.shared_fs_dir)).expanduser()
 
 
 def without_credentials() -> dict[str, str]:
@@ -118,8 +116,7 @@ def stage(
     cache(config).mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.mkdir(mode=0o700)
     (directory / "stop").touch()
-    stand_in = ("podman_stand_in.py",) if config.podman_stand_in else ()
-    for module in ("worker.py", *helpers, *stand_in):
+    for module in ("worker.py", *helpers):
         shutil.copyfile(Path(__file__).with_name(module), directory / module)
     if spec is not None:
         spec = {**spec, "node_local_dir": config.node_local_dir}

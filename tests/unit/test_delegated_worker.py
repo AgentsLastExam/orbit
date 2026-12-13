@@ -263,23 +263,3 @@ def test_a_shared_ancestor_with_the_same_cap_does_not_substitute_for_the_job(
     else:
         with pytest.raises(RuntimeError, match="cannot identify"):
             delegated.open([])
-
-
-def test_the_stand_in_runs_in_place_of_podman(tmp_path, monkeypatch):
-    monkeypatch.setenv("PBS_JOBID", "5.server")
-    delegated = worker.Delegated(
-        {"workload_manager": "pbs", "job_variable": "PBS_JOBID", "gpus": 0, "podman_stand_in": True}
-    )
-    argv = delegated.podman_argv(str(tmp_path))
-    assert argv[:2] == [worker.sys.executable, "-I"]
-    assert Path(argv[2]) == Path(worker.__file__).with_name("podman_stand_in.py")
-    assert Path(argv[2]).is_file()
-    monkeypatch.setattr(
-        worker.shutil, "which", lambda tool: None if tool == "pasta" else "/bin/" + tool
-    )
-    with pytest.raises(RuntimeError, match="pasta is missing"):
-        delegated.runtime_available(["podman"])
-    checked = []
-    monkeypatch.setattr(worker, "subids", lambda command: checked.append(command))
-    delegated.runtime_available(["podman"], sandbox=False)
-    assert checked == [["podman"]]

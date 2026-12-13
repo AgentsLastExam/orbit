@@ -19,8 +19,7 @@ and the worker's `delegated_worker.py` split. A configuration
 names the same common settings whatever its workload manager and adds only its own, such as
 Slurm's `qos` and PBS's `chunk_resources`, so the Provider asks no question of which one it
 serves. Orbit runs `runsc` under rootless Podman, which Ubuntu 24.04's AppArmor lets create
-user namespaces where an unconfined program may not, or, on PBS and LSF nodes without Podman,
-under the worker's stand-in for it ([Compute nodes without Podman](#compute-nodes-without-podman)).
+user namespaces where an unconfined program may not.
 
 ## The episode runs in its job
 
@@ -346,41 +345,6 @@ effective memory limit must match its grant. A cap on the worker's entry cgroup 
 naming convention. A cap inherited from an ancestor must fall inside a cgroup identifiable
 by its scheduler job ID, including the array index when present. Where the node has swap,
 runsc requires `memory.swap.max = 0` on the group it monitors.
-
-## Compute nodes without Podman
-
-**Problem.** A site's compute nodes may have no Podman, which an account cannot install, but
-have what rootless runsc needs: setuid `newuidmap` and `newgidmap` with a subordinate ID range,
-and `crun` and `pasta`.
-
-**Decision.** With `podman_stand_in`, the worker runs `podman_stand_in.py` in place of Podman:
-the commands and options the worker gives, done with the node's tools, and anything else
-refused with Podman's status 125. Standing in for Podman's command line, rather than adding a
-second way for the worker to run runsc, keeps one worker path for every PBS and LSF node; a
-test checks that the stand-in reads every option the worker creates a container with. Its
-saved images are its own archives, which only its `load` reads. OCI layer whiteouts remove
-entries only under the image root, before the layer adds entries of its own.
-
-Removing one Sandbox collects layers in the shared store while another may be committing its
-snapshot. The stand-in builds new layers under private names and publishes them and the
-image record under the collector's lock. A teardown can finish during a long copy.
-
-## GPUs on NUMA nodes past 3
-
-**Problem.** On a GB200 node (NVIDIA driver 610.57.04, Orbit's runsc build `316575b30acc`,
-the stand-in, December 2026), a CUDA process in a Sandbox on one of the four GPUs aborted as it
-exited ("double free or corruption", status 134), in 11 of 12 runs.
-
-**Background.** gVisor prints a process's `Mems_allowed` in `/proc/<pid>/status` as `1`, a
-mask of 4 bits, where Linux prints the kernel's `MAX_NUMNODES` bits, in words of 32 bits. libcuda sizes an array of NUMA nodes from that mask and indexes it with the
-NUMA node of each GPU's memory, which on a GB200 node is 2, 10, 18 or 26; node 26 writes past
-the array's heap block in `cuInit`.
-
-**Decision.** Until Orbit's runsc prints the mask as Linux does, the stand-in preloads into a
-GPU Sandbox on a node with NUMA node IDs past 3 a library, built on the node with its C
-compiler, that rewrites that line as the process reads its own status: none of 22 runs on
-that GPU aborted. Without a compiler the Sandbox starts without it, saying so. Podman's
-Sandboxes run the same runsc but get no workaround.
 
 ## Kubernetes Jobs hold one Pod
 

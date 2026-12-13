@@ -294,12 +294,6 @@ def job_memory_cgroup(own: Path, memory_mb: int, manager: str, job: str) -> Path
     return group
 
 
-#: The worker's stand-in for Podman, staged beside it for ``podman_stand_in``.
-STAND_IN = "podman_stand_in.py"
-#: What the stand-in runs on a node; a Sandbox's network needs pasta and ip too.
-STAND_IN_TOOLS = ("newuidmap", "newgidmap", "nsenter", "mount", "crun", "tar")
-
-
 class Delegated:
     def __init__(self, config: dict):
         self.workload_manager = config["workload_manager"]
@@ -308,7 +302,6 @@ class Delegated:
         self.cpu_count = config.get("cpus")
         self.memory_mb = config.get("memory_mb")
         self.podman = config.get("podman") or "podman"
-        self.stand_in = config.get("podman_stand_in", False)
         self.sandbox_cgroups = config.get("sandbox_cgroups", "delegated")
         #: The subtree of the job's cgroup Orbit made for the worker, where it holds an
         #: allocation's Sandboxes; none for an image's preparation.
@@ -320,8 +313,6 @@ class Delegated:
     native = staticmethod(native)
 
     def podman_argv(self, directory: str) -> list[str]:
-        if self.stand_in:
-            return [sys.executable, "-I", str(Path(__file__).with_name(STAND_IN))]
         # Keep site runtime/storage choices while replacing just its injected container
         # environment. Podman applies CONTAINERS_CONF_OVERRIDE after any CLI modules.
         original = os.environ.setdefault(
@@ -384,12 +375,6 @@ class Delegated:
         return stale
 
     def runtime_available(self, command: list[str], *, sandbox: bool = True) -> None:
-        if self.stand_in:
-            for tool in (*STAND_IN_TOOLS, *(("pasta", "ip") if sandbox else ())):
-                if not shutil.which(tool):
-                    raise RuntimeError(f"{tool} is missing on compute node {self.node}")
-            subids(command)
-            return
         if not shutil.which(self.podman):
             raise RuntimeError(
                 f"rootless Podman executable {self.podman!r} is missing on {self.node}"
