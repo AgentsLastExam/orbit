@@ -620,9 +620,11 @@ so `/` and every volume share one limit.
   itself on a loop, wrote and read back 300 MB intact with no kernel error
   (December 2026). The check runs once in the Provider's preflight and again in the helper
   that lays each disk, not in a container of its own per Sandbox.
-- A concurrent helper can keep the loop alive past unmount. Poll the backing file with
-  backoff for about 16 seconds. If unmounting fails or the loop still references the file,
-  keep it for a later cleanup.
+- Teardown removes the container before the disk, and keeps the disk when either fails. It
+  waits up to 30 s for another helper's lock on the disk and about 30 s after unmount for
+  the loop's autoclear, which a concurrent helper can delay: failing at once turned an
+  episode that had been verified into an environment error, where cleanup a few seconds
+  later succeeded.
 - Under a rootless daemon a `docker:gvisor` Sandbox's disk is a directory served by
   [ptq](../../../../../../../images/runtimes/gvisor/README.md#ptq), mounted in rootlesskit's
   namespaces where the daemon sees it, and its root and volumes are gVisor's own overlays

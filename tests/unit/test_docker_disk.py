@@ -432,17 +432,28 @@ def test_unreadable_mount_table_preserves_the_disk(tmp_path: Path) -> None:
 
 
 @linux_shell
-def test_an_active_helper_excludes_cleanup(tmp_path: Path) -> None:
+def test_cleanup_waits_for_an_active_helper(tmp_path: Path) -> None:
+    """A helper that reopens or remounts the disk holds its lock for seconds: cleanup waits
+    for it rather than failing the episode's teardown, and past its bound keeps the disk."""
     import fcntl
+    import threading
 
+    (tmp_path / "disk.img").touch()
     fd = os.open(tmp_path, os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        result = _cleanup(tmp_path, "")
-        assert result.returncode != 0 and "active disk helper" in result.stderr
-        assert not (tmp_path / "retiring").exists()
-    finally:
-        os.close(fd)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    threading.Timer(0.5, os.close, (fd,)).start()
+    stubs = 'findmnt() { for path do :; done; [ "$path" = / ]; }; losetup() { :; }; '
+    released = _cleanup(tmp_path, stubs)
+    assert released.returncode == 0, released.stderr
+    assert (tmp_path / "detached").exists()
+
+    held = tmp_path / "held"
+    held.mkdir()
+    (held / "disk.img").touch()
+    result = _cleanup(held, 'flock() { echo "$*" > waited; return 1; }; ')
+    assert (held / "waited").read_text().split() == ["-w", "30", "9"]
+    assert result.returncode != 0 and "active disk helper" in result.stderr
+    assert not (held / "retiring").exists()
 
 
 @linux_shell

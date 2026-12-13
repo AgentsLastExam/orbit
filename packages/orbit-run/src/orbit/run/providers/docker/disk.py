@@ -132,7 +132,7 @@ release_image() (
   done
   # Autoclear waits for the last reference, including those in concurrent
   # helpers' mount namespaces. Poll the backing file, never the loop number.
-  for delay in 0 0.1 0.2 0.5 1 2 4 8; do
+  for delay in 0 0.1 0.2 0.5 1 2 4 8 16; do
     sleep "$delay"
     devices=$(associated "$backing" NAME)
     if [ -z "$devices" ]; then exit 0; fi
@@ -336,7 +336,9 @@ unmount() {
 }
 if [ "$kind" = loop ]; then
   exec 9<"$root"
-  flock -n 9 || fail_disk "$root has an active disk helper; retry cleanup"
+  # A helper that reopens the disk, or mounts it again for another Sandbox, holds the lock
+  # for seconds. Wait for it rather than fail the episode's teardown.
+  flock -w 30 9 || fail_disk "$root has an active disk helper; retry cleanup"
   if [ -e "$image" ] || [ -L "$image" ]; then check_image_identity "$root" "$image"; fi
   if [ $# -eq 0 ]; then : > "$root/retiring"; fi
 fi
