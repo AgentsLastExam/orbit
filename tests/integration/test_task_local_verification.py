@@ -15,6 +15,7 @@ from orbit.run.harnesses.builtin import OracleHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.providers.docker import DockerProvider
 from orbit.run.providers.firecracker import FirecrackerProvider
+from orbit.run.providers.qemu import QemuProvider
 from orbit.run.scaffold import scaffold_task
 from orbit.run.task_images import (
     _OciBuild,
@@ -720,4 +721,5 @@ async def test_a_snapshot_verifier_boots_a_vm_of_its_own_size_on_the_solvers_dis
             await provider.destroy_retained(handle)
     assert not {str(item["handle"]) for item in await provider.list_retained()} & set(kept)
     if backend == "qemu":
-        assert not list((tmp_path / "snapshots").iterdir())
+        assert isinstance(provider, QemuProvider)
+        assert not list(provider.snapshot_dir.iterdir())
