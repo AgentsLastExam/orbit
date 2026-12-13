@@ -240,6 +240,25 @@ def _plain(path: Path) -> podman_store.Store:
 
 
 @pytest.mark.asyncio
+async def test_worker_reports_podmans_error_before_a_long_traceback(monkeypatch, tmp_path):
+    async def failed(*args):
+        return (
+            "",
+            "pasta: cannot open network namespace: Permission denied\n"
+            "Traceback (most recent call last):\n"
+            + "  frame\n" * 20
+            + "CalledProcessError: exit 125\n",
+            1,
+        )
+
+    monkeypatch.setattr(podman_store, "_ran", failed)
+    with pytest.raises(
+        ProviderStartError, match=r"boot.*network namespace.*Permission denied.*125"
+    ):
+        await _plain(tmp_path).worker("boot")
+
+
+@pytest.mark.asyncio
 async def test_a_volume_layer_goes_once_no_snapshot_keeps_it_nor_a_sandbox_reads_it(
     monkeypatch, tmp_path
 ):

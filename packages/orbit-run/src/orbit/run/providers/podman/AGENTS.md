@@ -138,6 +138,15 @@ limit, and the conformance suite skips what tests one.
 reached no service that listens on `127.0.0.1` alone, as slirp4netns's
 `allow_host_loopback=false` keeps a cluster node's.
 
+## pasta cannot open a network namespace under the store
+
+**Problem.** On Ubuntu's hosted runner AppArmor denied pasta read access to
+`~/.cache/orbit/podman/xdg/netns/netns-*`. The worker's traceback hid Podman's error.
+
+**Decision.** Keep the engine diagnostic and the final exception together. CI uses the
+existing test store setting under a private directory on the runner's disk-backed
+`/tmp`, which the profile permits. The operator's store and AppArmor policy stay intact.
+
 ## GPU leases are records of the store
 
 **Problem.** A machine without a scheduler gives its GPUs to whoever opens them, several

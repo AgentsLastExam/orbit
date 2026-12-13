@@ -755,6 +755,11 @@ gpus = [0, 1]                  # the GPU indices it may lease; default all
 gpu_memory_margin_mb = 4096    # free beyond a shared Sandbox's gpu_memory_mb; default 4096
 ```
 
+If pasta reports `Couldn't open network namespace ... Permission denied`, check the Host's
+AppArmor log for a denial on `<store>/xdg/netns/`. Set `[sandbox.podman].store_dir` to a
+private directory on a permitted local disk. Changing the store selects a separate set
+of images and retained Sandboxes.
+
 Its suites run with `uv run pytest -m needs_podman tests`, with the store in
 `ORBIT_TEST_PODMAN_STORE_DIR` where Orbit's cache is on a network filesystem; its GPU suite
 also with `ORBIT_TEST_PODMAN_GPU=1` and two GPU indices in `ORBIT_TEST_PODMAN_GPUS`
