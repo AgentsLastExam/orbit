@@ -600,7 +600,9 @@ block device. On a Host where Docker keeps volumes on ZFS, set `[sandbox.docker]
 to an existing, administrator-controlled directory on a supported mount. Use the absolute path
 as seen by the daemon. Both locations need the Host's free-space reserve. Each volume records its backing file so a change to `disk_dir` applies
 to new disks. A snapshot still needs its original directory. Restoring one on unsupported
-storage requires rebuilding it on supported storage.
+storage requires rebuilding it on supported storage. On removal, Orbit waits up to about
+16 seconds after unmount for the loop to release the image. If it stays attached, cleanup
+reports the device and leaves the disk intact for a retry.
 
 A rootless daemon can mount no loop device, so there a `docker:gvisor` Sandbox's disk is a
 directory of that volume served by ptq, Orbit's quota FUSE server

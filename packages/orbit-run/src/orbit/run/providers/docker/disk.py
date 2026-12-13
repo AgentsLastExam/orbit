@@ -142,7 +142,9 @@ release_image() (
     if printf '%s\n' "$current" | grep -Fxq "$device 0"; then losetup --detach "$device"; fi
     exec 7<&-
   done
-  for delay in 0 0.1 0.2 0.5; do
+  # Autoclear waits for the last reference, including those in concurrent
+  # helpers' mount namespaces. Poll the backing file, never the loop number.
+  for delay in 0 0.1 0.2 0.5 1 2 4 8; do
     sleep "$delay"
     devices=$(associated "$backing" NAME)
     if [ -z "$devices" ]; then exit 0; fi

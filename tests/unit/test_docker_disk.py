@@ -407,7 +407,8 @@ def _cleanup(root: Path, commands: str) -> subprocess.CompletedProcess[str]:
 
 @linux_shell
 @pytest.mark.parametrize(
-    "state", ["busy", "unmount_failed", "recycled", "orphaned", "wrong_mount", "io_error"]
+    "state",
+    ["busy", "delayed", "unmount_failed", "recycled", "orphaned", "wrong_mount", "io_error"],
 )
 def test_cleanup_checks_the_backing_file_after_unmount_and_on_retry(
     tmp_path: Path, state: str
@@ -416,7 +417,11 @@ def test_cleanup_checks_the_backing_file_after_unmount_and_on_retry(
     (tmp_path / "disk.img").touch()
     (tmp_path / "loop").touch()
     commands = r"""
-sleep() { :; }
+sleep() {
+  # Simulate another process releasing the last reference after a second.
+  echo "$1" >> delays
+  if awk '{elapsed += $1} END {exit (elapsed < 1)}' delays; then touch expired; fi
+}
 findmnt() {
   for last do :; done
   if [ "$last" = / ]; then return 0; fi
@@ -436,7 +441,8 @@ losetup() {
     orphaned:NAME) if [ ! -e released ]; then echo "$PWD/loop"; fi;;
     orphaned:NAME,AUTOCLEAR) echo "$PWD/loop 0";;
     busy:NAME) echo "$PWD/loop";;
-    busy:NAME,AUTOCLEAR) echo "$PWD/loop 1";;
+    delayed:NAME) if [ ! -e expired ]; then echo "$PWD/loop"; fi;;
+    busy:NAME,AUTOCLEAR|delayed:NAME,AUTOCLEAR) echo "$PWD/loop 1";;
     recycled:NAME)
       if [ ! -e checked ]; then touch checked; echo "$PWD/loop"; fi;;
     io_error:*) return 1;;
@@ -445,7 +451,7 @@ losetup() {
 """
     result = _cleanup(tmp_path, f"state={state}\n" + commands)
     assert (tmp_path / "retiring").exists()
-    released = state in {"recycled", "orphaned"}
+    released = state in {"recycled", "orphaned", "delayed"}
     assert (tmp_path / "detached").exists() == released
     assert (result.returncode == 0) == released, result.stderr
     calls = (tmp_path / "calls").read_text()

@@ -612,7 +612,9 @@ so `/` and every volume share one limit.
   buffered, the Sandbox's page cache is charged twice. A loop-backed Sandbox on ZFS coincided
   with a kernel fault in the Host loop worker. Check the backing mount and its block-device
   ancestry before attaching a new or retained image, and establish direct I/O before mounting
-  ext4. If unmounting fails or the loop still references the file, keep it for a later cleanup.
+  ext4. A concurrent helper can keep the loop alive past unmount. Poll the backing file
+  with backoff for about 16 seconds. If unmounting fails or the loop still references the
+  file, keep it for a later cleanup.
 - Under a rootless daemon a `docker:gvisor` Sandbox's disk is a directory served by
   [ptq](../../../../../../../images/runtimes/gvisor/README.md#ptq), mounted in rootlesskit's
   namespaces where the daemon sees it, and its root and volumes are gVisor's own overlays
