@@ -52,7 +52,7 @@ async def test_credential_exists_only_during_verify_and_is_redacted(
     )
     (task_root / "solution" / "solve.sh").write_text("#!/usr/bin/env bash\nset -euo pipefail\n")
     (task_root / "tests" / "test.sh").write_text(
-        "#!/usr/bin/env bash\nset -euo pipefail\nexec python3 verify.py\n"
+        '#!/usr/bin/env bash\nset -euo pipefail\nexec python3 "$ORBIT_STAGE_DIR/verify.py"\n'
     )
     (task_root / "tests" / "verify.py").write_text(
         "import os, sys\n"
@@ -114,7 +114,7 @@ async def test_record_containing_a_verify_credential_is_not_collected(
     )
     (task_root / "solution" / "solve.sh").write_text("#!/usr/bin/env bash\nset -euo pipefail\n")
     (task_root / "tests" / "test.sh").write_text(
-        "#!/usr/bin/env bash\nset -euo pipefail\nexec python3 verify.py\n"
+        '#!/usr/bin/env bash\nset -euo pipefail\nexec python3 "$ORBIT_STAGE_DIR/verify.py"\n'
     )
     (task_root / "tests" / "verify.py").write_text(
         "import os\n"

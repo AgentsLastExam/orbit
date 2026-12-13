@@ -97,7 +97,7 @@ def verifier_scores_the_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     exec_ = MemorySandbox.exec
 
     async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
-        if list(argv) == ["bash", "test.sh"]:
+        if list(argv) == ["bash", "/opt/orbit/tests/test.sh"]:
             self.files[REWARD] = json.dumps({"reward": int(CHECKPOINT in self.files)}).encode()
         return await exec_(self, argv, **options)
 
@@ -233,7 +233,7 @@ async def test_a_failed_verifier_takes_the_snapshot_with_it_unless_tests_failed_
         exec_ = MemorySandbox.exec
 
         async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
-            if list(argv) == ["bash", "test.sh"]:
+            if list(argv) == ["bash", "/opt/orbit/tests/test.sh"]:
                 self.files["/logs/verifier/run/pytest.log"] = b"E   KeyError: 'weights'\n"
                 if failure == "timeout":
                     return ExecResult(exit_code=None, timed_out=True)
@@ -496,7 +496,7 @@ async def test_a_verifier_timeout_destroys_the_snapshot_its_solver_asked_to_keep
     exec_ = MemorySandbox.exec
 
     async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
-        if list(argv) == ["bash", "test.sh"]:
+        if list(argv) == ["bash", "/opt/orbit/tests/test.sh"]:
             return ExecResult(exit_code=None, timed_out=True)
         return await exec_(self, argv, **options)
 
@@ -516,7 +516,7 @@ async def test_a_cancelled_verifier_takes_its_snapshot_with_it(
     exec_ = MemorySandbox.exec
 
     async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
-        if list(argv) == ["bash", "test.sh"]:
+        if list(argv) == ["bash", "/opt/orbit/tests/test.sh"]:
             started.set()
             await asyncio.sleep(60)
         return await exec_(self, argv, **options)

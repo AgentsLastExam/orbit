@@ -22,7 +22,7 @@ IMAGE = CONTAINER_BASE
 VERIFY_DEFAULT = textwrap.dedent("""
     #!/usr/bin/env bash
     set -euo pipefail
-    exec python3 verify.py
+    exec python3 "$ORBIT_STAGE_DIR/verify.py"
 """).strip()
 
 VERIFY_CHECK = (

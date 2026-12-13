@@ -382,28 +382,35 @@ class _ExecSandbox:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("operating_system", "home", "stage", "entry"),
+    ("operating_system", "home", "start", "entry"),
     [
-        (OperatingSystem.LINUX, "/home/user", "/home/user/.orbit-solution", "solve.sh"),
+        (OperatingSystem.LINUX, "/home/user", "/app", "/opt/orbit/solution/solve.sh"),
         (
             OperatingSystem.WINDOWS,
             "C:\\Users\\user",
-            "C:\\Users\\user\\.orbit-solution",
-            "solve.ps1",
+            "C:\\Users\\user\\project",
+            "C:\\ProgramData\\Orbit\\solution\\solve.ps1",
         ),
     ],
 )
-async def test_the_oracle_runs_its_solution_in_its_stage_directory(
-    operating_system: OperatingSystem, home: str, stage: str, entry: str
+async def test_the_oracle_runs_its_staged_solution_where_the_agent_starts(
+    operating_system: OperatingSystem, home: str, start: str, entry: str
 ) -> None:
     sandbox = _ExecSandbox()
     session = HarnessSession(
-        episode_id="e", gateway_url="", token="t", model="", os=operating_system, home=home
+        episode_id="e",
+        gateway_url="",
+        token="t",
+        model="",
+        os=operating_system,
+        home=home,
+        workdir=start,
     )
     await OracleHarness("partial").launch("", sandbox, session, timeout_sec=5)  # type: ignore[arg-type]
     ((argv, kwargs),) = sandbox.calls
-    assert argv[-1].endswith(entry) and argv[-1].startswith(stage)
-    assert kwargs["cwd"] == stage
+    assert argv[-1] == entry
+    assert kwargs["cwd"] == start
+    stage = entry.rsplit("/" if operating_system is OperatingSystem.LINUX else "\\", 1)[0]
     assert kwargs["env"] == {"ORBIT_HOME": home, "ORBIT_STAGE_DIR": stage}
 
 

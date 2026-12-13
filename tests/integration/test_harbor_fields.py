@@ -149,3 +149,101 @@ async def test_a_service_that_never_becomes_healthy_is_the_task_s_error(tmp_path
     assert result.verdict.status is Status.TASK_ERROR
     assert result.verdict.failure is not None
     assert "healthcheck failed after 2 consecutive retries" in str(result.verdict.failure)
+
+
+#: A service setup starts, whose state lives only while the Sandbox runs.
+COLLECT_SETUP = """#!/usr/bin/env bash
+set -eu
+nohup sh -c 'echo $$ > /tmp/service.pid; exec sleep 600' >/dev/null 2>&1 &
+"""
+#: A verifier of its own Sandbox, which receives only what the collect hooks wrote.
+COLLECT_TEST = f"""#!/usr/bin/env bash
+set -eu
+if [ "$(cat /tmp/collected.txt)" = "$(printf 'done\\nroot\\n{WORK}')" ] &&
+   [ "$(cat /tmp/service.txt)" = "$(printf 'running\\nuser')" ]; then
+  echo 1 > /logs/verifier/reward.txt
+else
+  cat /tmp/collected.txt /tmp/service.txt >&2 || true
+  echo 0 > /logs/verifier/reward.txt
+fi
+"""
+
+
+@pytest.mark.asyncio
+async def test_collect_hooks_hand_runtime_state_to_a_separate_verifier(tmp_path: Path) -> None:
+    """They run after the agent, where it starts, as the account each names, while setup's
+    service still runs; one that fails is logged and the next one runs."""
+    task = write_task(
+        tmp_path / "collect",
+        config={
+            "environment": {"workdir": WORK},
+            "verifier": {
+                "environment_mode": "separate",
+                "collect": [
+                    {"command": "exit 7"},
+                    {"command": "{ cat out.txt; id -un; pwd; } > /tmp/collected.txt"},
+                    {
+                        "command": 'test -d "/proc/$(cat /tmp/service.pid)" '
+                        "&& { echo running; id -un; } > /tmp/service.txt",
+                        "timeout_sec": 30,
+                        "user": "user",
+                    },
+                ],
+            },
+            "artifacts": ["/tmp/collected.txt", "/tmp/service.txt"],
+        },
+        dockerfile=DOCKERFILE,
+        test=COLLECT_TEST,
+        solve="#!/usr/bin/env bash\nset -eu\necho done > out.txt\n",
+    )
+    setup = task / "environment/setup/setup.sh"
+    setup.parent.mkdir(parents=True)
+    setup.write_text(COLLECT_SETUP)
+    result = await _execute(task, tmp_path / "runs")
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert result.verdict.rewards == {"reward": 1.0}
+    finished = [
+        line
+        for line in (result.run_dir / "trace.execution.jsonl").read_text().splitlines()
+        if '"task-collect"' in line and '"command_finished"' in line
+    ]
+    assert [('"exit_code":7' in line) for line in finished] == [True, False, False]
+
+
+APP = "/srv/app"
+#: A converted Harbor image: its WORKDIR is where its agent works, and task.toml names none.
+WORKDIR_DOCKERFILE = f"FROM {CONTAINER_BASE}\nRUN install -d -o user -g user {APP}\nWORKDIR {APP}\n"
+#: Both scripts address the agent's work relatively and find their own files in their stage.
+WORKDIR_SOLVE = """#!/usr/bin/env bash
+set -eu
+cp "$ORBIT_STAGE_DIR/answer.txt" out.txt
+"""
+WORKDIR_TEST = f"""#!/usr/bin/env bash
+set -eu
+if [ "$PWD" = {APP} ] && [ "$(cat out.txt)" = "$(cat "$ORBIT_STAGE_DIR/expected.txt")" ] &&
+   [ "$ORBIT_STAGE_DIR" = /opt/orbit/tests ]; then
+  echo 1 > /logs/verifier/reward.txt
+else
+  echo "in $PWD with $ORBIT_STAGE_DIR" >&2
+  echo 0 > /logs/verifier/reward.txt
+fi
+"""
+
+
+@pytest.mark.asyncio
+async def test_the_oracle_and_tests_run_in_the_image_s_workdir(tmp_path: Path) -> None:
+    """Without a directory in task.toml the agent starts in its image's WORKDIR, and the
+    oracle, the verifier and relative artifacts with it."""
+    task = write_task(
+        tmp_path / "workdir",
+        config={"artifacts": [{"source": "out.txt", "destination": "kept/out.txt"}]},
+        dockerfile=WORKDIR_DOCKERFILE,
+        test=WORKDIR_TEST,
+        solve=WORKDIR_SOLVE,
+    )
+    (task / "solution/answer.txt").write_text("done\n")
+    (task / "tests/expected.txt").write_text("done\n")
+    result = await _execute(task, tmp_path / "runs")
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert result.verdict.rewards == {"reward": 1.0}
+    assert (result.run_dir / "artifacts/kept/out.txt").read_text() == "done\n"

@@ -67,7 +67,7 @@ def _write_task(root: Path, image: str, user: str, *, policy: bool) -> Path:
         },
         dockerfile=None,
         instruction=instruction + "\n",
-        test='#!/bin/sh\nset -eu\nexec "$ORBIT_VERIFY_PYTHON" verify.py\n',
+        test='#!/bin/sh\nset -eu\nexec "$ORBIT_VERIFY_PYTHON" "$ORBIT_STAGE_DIR/verify.py"\n',
         solve=f"#!/bin/sh\nset -eu\nprintf 'Orbit macOS verified\\n' > {output}/result.txt\n",
     )
     (task / "environment" / "setup").mkdir(parents=True)

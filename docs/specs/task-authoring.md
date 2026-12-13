@@ -23,6 +23,7 @@ fails as it loads instead of being read with a different meaning.
 my-task/
 ├── task.toml                  # Task configuration
 ├── instruction.md             # instruction shown to the evaluated agent
+├── README.md                  # optional; describes the Task to people
 ├── environment/               # the machine the agent starts on
 │   ├── Dockerfile             # Linux container image; context environment/ without setup/
 │   ├── build.sh               # Linux or macOS VM image on [environment].image, same context
@@ -46,7 +47,9 @@ my-task/
 Required files are `task.toml`, `instruction.md`, `tests/test.sh` and `solution/solve.sh`
 (`test.ps1` and `solve.ps1` on Windows); every further [calibration case](#calibration)'s
 directory holds the same `solve` entry, and [`validation/`](#validation), when there is one,
-the `test` entry. `[environment].image` and `environment/` decide the solver's image:
+the `test` entry. No episode reads `README.md`, so it is in no identity of the Task and
+editing it changes nothing a run records. `[environment].image` and `environment/` decide
+the solver's image:
 
 - `environment/Dockerfile` builds a Linux container. It names its base in `FROM`, so an
   `image` beside it fails, and any `build.sh` beside it is only a file in its context.
@@ -120,7 +123,7 @@ network_mode = "allowlist"                  # no-network | allowlist | blocklist
 allowed_hosts = ["catalog.example.org"]     # required, and only, for allowlist
 # blocked_hosts = ["github.com"]            # Orbit; required, and only, for blocklist
 sudo = false                                # Orbit; sudo works exactly when true, always for root on Linux and macOS
-# workdir = "project"                       # Orbit; where the agent starts; default its home
+# workdir = "project"                       # Orbit; where the agent starts; default the image's WORKDIR
 validation_rounds = 0                       # Orbit; validation results it gets; default 0
 
 [verifier]
@@ -131,6 +134,11 @@ env = { REFERENCE_DB = "${REFERENCE_DB}" }  # the verifier only
 # network_mode = "no-network"               # default public
 # allowed_hosts = ["pypi.org"]              # with allowlist, as in [agent]
 # blocked_hosts = ["github.com"]            # Orbit; with blocklist, as in [agent]
+
+[[verifier.collect]]                        # one per command; see Collecting runtime state
+command = "pg_dump shop > /tmp/shop.sql"    # run where the agent starts, before verification
+timeout_sec = 60                            # positive seconds; default 60
+# user = "postgres"                         # account it runs as on Linux and macOS; default root
 
 [verifier.environment]                      # a separate or snapshot verifier's own sandbox
 # image = "registry.example/verifier:tag"   # Orbit; separate only; not with tests/Dockerfile
@@ -146,7 +154,7 @@ container_features = []                     # Orbit; default none
 env = {}                                    # replaces [environment].env
 
 [verifier.validation]                       # Orbit; the rounds' verifier; default [verifier]
-timeout_sec = 300                           # every [verifier] key, each over [verifier]'s
+timeout_sec = 300                           # every [verifier] key but collect, over its
 environment_mode = "snapshot"               # shared | separate | snapshot
 env = { SPLIT = "validation" }              # over [verifier].env, by variable
 # network_mode = "public"                   # with its hosts, replaces [verifier]'s whole
@@ -167,10 +175,13 @@ expect = { reward = [0.4, 0.6] }            # numbers at any depth: exact or [lo
 ```
 
 `[agent].workdir`, when relative, is below the agent's home, so a Task need not spell its
-home per OS; it must be a directory when the agent starts, and stages keep their own
-directories. Every destination at which the instruction requires a deliverable file must
-equal or lie in a declared `artifacts` path, or match a declared glob, and the commands and
-examples in `instruction.md` write to that same destination.
+home per OS; it must be a directory when the agent starts. Without it the agent starts where
+its image runs its command: a container image's `WORKDIR`, and a VM's home, since a disk
+declares none. The oracle, `tests/` and `validation/` run there as well, so they reach the
+agent's work as the agent does; setup runs in its own stage directory. Every destination at
+which the instruction requires a deliverable file must equal or lie in a declared
+`artifacts` path, or match a declared glob, and the commands and examples in
+`instruction.md` write to that same destination.
 
 ### Artifact copying
 
@@ -192,7 +203,21 @@ shared or snapshot verifier reads them where the agent left them. Run-level
 `artifacts.collect`, `"none"` by default or `"host"`, decides only whether the episode keeps
 a copy. A separate verifier's image holds no candidate answers. A Task that grades links as
 the agent left them uses shared or snapshot verification, and one that grades live state,
-such as a running service, shared verification.
+such as a running service, shared verification or
+[collect hooks](#collecting-runtime-state).
+
+### Collecting runtime state
+
+State that lives only while the solver runs, such as a database's contents or a service's
+counters, reaches any verifier through `[[verifier.collect]]`: hooks, commands that write it
+into files an artifact declares or a shared or snapshot verifier reads. They run in the
+solver, in the order written, where the agent starts, with `[environment].env`, as root or
+`user`, each time the agent's work is about to be verified: after each turn a validation
+round follows and after the last, before artifacts are copied or the solver is saved. A hook
+that fails, exits non-zero or runs past `timeout_sec` is recorded and the next one runs; a
+file it did not write is the verifier's to score, so the Episode never fails for it. A
+solver put back to the agent's last submission keeps what that round's hooks wrote, and they
+do not run again.
 
 ### Volumes
 
@@ -250,9 +275,10 @@ as `pip`, `git` over HTTPS and a browser, and never plain HTTP, raw TCP, UDP or 
 allowlist admits names, never the addresses they resolve to. A blocklist also refuses a name
 that resolves to a blocked, private or Host address, so a host on a private network takes
 an allowlist, and it does not block a mirror of what its hosts serve
-([Security](security.md#2-egress-is-a-decision-made-in-our-code)). `orbit lint` requires
-`[metadata].network_justification` when the agent's network is `public` or `blocklist`; the
-quality standard owns network-policy selection.
+([Security](security.md#2-egress-is-a-decision-made-in-our-code)). An open network can hand
+the agent its answer, so `orbit lint` warns when the agent's network is `public` or
+`blocklist` and `[metadata].network_justification` gives no reason, for whoever reviews the
+Task to check; the quality standard owns network-policy selection.
 
 `[verifier].network_mode` and its hosts are the verifier's network, and
 `[verifier.validation]`'s that of [validation rounds](#validation), in every topology. The
@@ -553,8 +579,10 @@ its value came from, never the value.
 `tests/test.sh` (`tests/test.ps1` on Windows) evaluates the final outcome and writes
 `reward.json` to the verifier directory ([Result](verification.md#result)). The verifier's
 implementation conventionally lives in `tests/verify.py`. Orbit uploads the whole directory
-to a stage directory the agent cannot read and runs the entry there, with `ORBIT_STAGE_DIR`
-naming it: stage code uses relative paths, and solver outputs their literal absolute paths.
+to a stage directory the agent cannot read, `/opt/orbit/tests` (`C:\ProgramData\Orbit\tests`
+on Windows), and runs the entry [where the agent starts](#tasktoml), with `ORBIT_STAGE_DIR`
+naming the stage directory: stage code finds its own files below it, and the agent's work
+where the agent left it.
 
 Before the entry starts, Orbit sets `ORBIT_VERIFY_PYTHON` to a Python 3.12 or later that
 imports `orbit_verify` ([Runtime](verification.md#runtime)): the image's own when it has
@@ -565,13 +593,13 @@ interpreter. The Linux and macOS entry is:
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-exec "$ORBIT_VERIFY_PYTHON" verify.py
+exec "$ORBIT_VERIFY_PYTHON" "$ORBIT_STAGE_DIR/verify.py"
 ```
 
 The Windows entry is:
 
 ```powershell
-& $env:ORBIT_VERIFY_PYTHON .\verify.py
+& $env:ORBIT_VERIFY_PYTHON "$env:ORBIT_STAGE_DIR\verify.py"
 exit $LASTEXITCODE
 ```
 
@@ -609,11 +637,11 @@ protocol](episode-protocol.md#validation-rounds)).
 
 Rounds run in `[verifier]`'s verifier unless Orbit's `[verifier.validation]` says otherwise,
 since a round often needs less, or other things, than the final score: a shorter limit, a
-smaller Sandbox, a sealed network. That table takes every key of `[verifier]`, each over
-`[verifier]`'s: a key replaces, a table merges key by key and `env` variable by variable,
-and a network replaces the inherited one whole. A placement drops what it cannot use, so a
-shared one takes no environment and a snapshot one no image, and an environment declared
-over a shared verifier makes it separate. A separate one runs the image
+smaller Sandbox, a sealed network. That table takes every key of `[verifier]` but `collect`,
+each over `[verifier]`'s: a key replaces, a table merges key by key and `env` variable by
+variable, and a network replaces the inherited one whole. A placement drops what it cannot
+use, so a shared one takes no environment and a snapshot one no image, and an environment
+declared over a shared verifier makes it separate. A separate one runs the image
 `[verifier.validation.environment].image` names, one `validation/Dockerfile` builds, or the
 one it inherits ([Verifier images](sandbox-image.md#verifier-images)). A shared round runs
 in a Sandbox booted from the agent's snapshot, without sudo, since the agent goes on from
@@ -679,7 +707,9 @@ baseline earns, as the last entry above does
 `name`, a lowercase slug unique among the entries, is the directory `calibration/<name>/`,
 whose `solve.sh` (`solve.ps1` on Windows) supplies the case's final state, by running a
 solution or by writing that state from reference data it carries. It runs as the oracle,
-with `[solution].env`, and like `tests/` it is absent while an evaluated agent works.
+with `[solution].env`, where the agent starts, and finds its own files below
+`ORBIT_STAGE_DIR`, `/opt/orbit/solution` (`C:\ProgramData\Orbit\solution` on Windows), which
+the agent's account owns; like `tests/` it is absent while an evaluated agent works.
 `calibration/` holds only such directories, and one without an entry fails the Task as it
 loads. To check that the start state earns nothing, declare a case whose `solve.sh` does
 nothing and that expects `{ reward = 0 }`.
@@ -715,23 +745,24 @@ sections above describe.
 - A Harbor Task's agent runs as `root` on Linux unless `[agent].user` names another account.
 - A Harbor Task's containers run `sh -c "sleep infinity"` in place of their image's command.
 - `docker_image` is `image`, in `[environment]` and `[verifier.environment]`.
-- `[environment].workdir` is where the agent starts, unless `[agent].workdir` names another,
-  and where `tests/` and `validation/` run; a verifier's own table's `workdir` replaces it.
+- `[environment].workdir` is where the agent starts unless `[agent].workdir` names another;
+  a verifier's own table's `workdir` is where that verifier runs its stages.
 - `[environment.healthcheck]` runs its `command` after setup with Docker `HEALTHCHECK`'s
   semantics; Orbit's form is a setup that starts the service and waits until it is ready.
 - `network_mode` or `allow_internet` in `[environment]` is both phases' default, and in
   `[verifier.environment]` that of a verifier of its own; a phase's own mode wins.
 - Harbor's names for GKE accelerators, such as `nvidia-tesla-t4`, are `gpu_types` names.
 - `reward.txt`, holding one number, is read as a `reward.json` of `reward` if there is none.
+- A `[[verifier.collect]]` entry's `service` may be `main`, the agent's Sandbox.
 - An MCP server's `transport` may be `sse`, the default when omitted, with
   `streamable-http`'s rules, and `http` means `streamable-http`
   ([Harnesses](../../packages/orbit-run/src/orbit/run/harnesses/README.md#mcp-transports)).
 
 Nothing in Orbit replaces Harbor's multi-step Tasks (`steps`, `multi_step_reward_strategy`),
-compose sidecars (an artifact's `service`, `[[verifier.collect]]`) or TPU selection (`tpu`):
-a Task that sets one of these keys fails to load, and `orbit lint` refuses a
-`docker-compose.yaml`. An origin belongs in `[metadata]`, so there is no root-level
-`source`.
+compose sidecars (an artifact's `service`, a collect hook's other than `main`) or TPU
+selection (`tpu`): a Task that sets one of these keys fails to load, and `orbit lint`
+refuses a `docker-compose.yaml`. An origin belongs in `[metadata]`, so there is no
+root-level `source`.
 
 These values differ from Harbor's:
 
@@ -740,6 +771,8 @@ These values differ from Harbor's:
 - `[agent].user` is `user`, not the image's `USER`; `[agent].network_mode` is `no-network`,
   not `public`; `build_timeout_sec` is 3600, not 600.
 - `os = "windows"` is a VM with `.ps1` entries, where Harbor's is a container with `.bat`.
+- A collect hook without `user` runs as root, not the image's `USER`.
+- `/tests` and `/solution` are `/opt/orbit/tests` and `/opt/orbit/solution`.
 - `artifacts` may be globs, and nothing undeclared is collected, where Harbor always
   collects `/logs/artifacts`.
 - `${NAME}` resolves from the checkout's `.env`, not the process environment, and an empty

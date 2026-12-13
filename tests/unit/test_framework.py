@@ -130,7 +130,8 @@ async def test_the_layer_is_built_on_the_task_image(
     assert "COPY guestd/ /opt/orbit/guestd/" in dockerfile
     assert "COPY --chmod=0755 cua-driver /usr/local/bin/cua-driver" in dockerfile
     identity = framework_identity(user="app", vm=False)
-    setup = ["/bin/sh", "/opt/orbit/setup.sh", "app", identity, "/tmp/python"]
+    # Run in the image's WORKDIR, which a container's setup records.
+    setup = ["/bin/sh", "/opt/orbit/setup.sh", "app", identity, "/tmp/python", "container"]
     # The Python is mounted for the setup to install, never copied into the layer twice.
     assert (
         "RUN --mount=type=bind,from=python,target=/tmp/python " + json.dumps(setup)

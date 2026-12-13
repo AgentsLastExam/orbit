@@ -1315,19 +1315,22 @@ class Verifiers:
         self.envs: list[dict[str, str]] = []
 
     async def __call__(self, sandbox: MemorySandbox, argv: Any, options: dict[str, Any]) -> bool:
-        cwd = options.get("cwd")
-        if list(argv) != ["bash", "test.sh"] or cwd not in self.feedback:
+        command = list(argv)
+        if len(command) != 2 or command[0] != "bash" or not command[1].endswith("/test.sh"):
             return True
-        self.runs.append((cwd, sandbox.sandbox_id))
+        stage = str(PurePosixPath(command[1]).parent)
+        if stage not in self.feedback:
+            return True
+        self.runs.append((stage, sandbox.sandbox_id))
         self.envs.append(dict(options.get("env") or {}))
-        if cwd == "/opt/orbit/validation":
+        if stage == "/opt/orbit/validation":
             self.seen(sandbox)
-            if sum(stage == cwd for stage, _ in self.runs) in self.failing:
+            if sum(run == stage for run, _ in self.runs) in self.failing:
                 return False
         lines = sandbox.files.get(ROUNDS_WORK, b"").count(b"\n")
         reward = round(min(1.0, lines / 3), 2)
         sandbox.files["/logs/verifier/reward.json"] = json.dumps({"reward": reward}).encode()
-        text = self.feedback[cwd].format(lines=lines)
+        text = self.feedback[stage].format(lines=lines)
         sandbox.files["/logs/verifier/feedback.md"] = text.encode()
         return True
 

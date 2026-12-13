@@ -52,6 +52,7 @@ def host_room(monkeypatch: pytest.MonkeyPatch) -> None:
 
 IMAGE = "registry.invalid/macos@sha256:" + "a" * 64
 OUTPUT = "/Users/user/output/result.txt"
+SOLUTION = "/opt/orbit/solution"
 
 
 class MemoryGuest:
@@ -150,7 +151,7 @@ class MemoryGuest:
             self._chunk(req_id, "chunk", content)
         elif op == "put_tree":
             self._upload = req_id, params["path"]
-            if params["path"] == "/Users/user/.orbit-solution":
+            if params["path"] == "/opt/orbit/solution":
                 assert params["run_as"] == "user"
             elif params["path"].startswith("/opt/orbit/"):
                 assert "run_as" not in params
@@ -234,16 +235,21 @@ class MemoryGuest:
             assert "run_as" not in params
             # A 52 GB disk with 18 GB free beyond the image's 34.
             return 0, json.dumps({"disk": 52 * 10**9, "free": 18 * 10**9}).encode()
+        if argv[:2] == ["sh", "-c"] and 'solution="$3"' in argv[2]:
+            # The oracle's stage: owned by the agent, below a traversable framework root.
+            assert "run_as" not in params and argv[-3:] == [self.user, "/opt/orbit", SOLUTION]
+            return 0, b""
         if argv[:2] == ["sh", "-c"] and "$(id -u)" in argv[2]:
             return 0, b"501 no" if params.get("run_as") == self.user else b"0 yes"
         if argv == ["bash", "setup.sh"] and cwd == "/opt/orbit/setup":
             assert not any(path.startswith("/opt/orbit/tests/") for path in self.files)
-            assert not any(".orbit-solution" in path for path in self.files)
+            assert not any(path.startswith(f"{SOLUTION}/") for path in self.files)
             assert env["ORBIT_HOME"] == "/Users/user"
             self._stage("setup")
             return (17 if self.fail_setup else 0), b""
-        if argv == ["bash", "/Users/user/.orbit-solution/solve.sh"]:
-            assert params["run_as"] == "user"
+        if argv == ["bash", f"{SOLUTION}/solve.sh"]:
+            # Where the agent would start: a VM's home.
+            assert params["run_as"] == "user" and cwd == "/Users/user"
             assert argv[1] in self.files
             assert not any(path.startswith("/opt/orbit/tests/") for path in self.files)
             self._stage("oracle")
@@ -253,7 +259,7 @@ class MemoryGuest:
             if self.wait_oracle:
                 return None
             return 0, b"oracle finished\n"
-        if argv == ["bash", "test.sh"] and cwd == "/opt/orbit/tests":
+        if argv == ["bash", "/opt/orbit/tests/test.sh"] and cwd == "/Users/user":
             assert "run_as" not in params
             self._stage("verify")
             assert not any(path.startswith("/opt/orbit/logs/verifier/") for path in self.files)
@@ -573,7 +579,7 @@ async def test_orchard_separate_verifier_restores_solver_artifacts_and_modes(
     assert solver.files[OUTPUT] == b"hello macOS"
     assert verifier.files[OUTPUT] == b"modified by verifier"
     assert (result.run_dir / "artifacts/0000/result.txt").read_bytes() == b"hello macOS"
-    assert not any(".orbit-solution" in path for path in verifier.files)
+    assert not any(path.startswith(f"{SOLUTION}/") for path in verifier.files)
     assert not any(path.startswith("/opt/orbit/setup/") for path in verifier.files)
     restored = [
         args for op, args in verifier.operations if op == "write_file" and args["path"] == OUTPUT
@@ -582,7 +588,7 @@ async def test_orchard_separate_verifier_restores_solver_artifacts_and_modes(
     verification = [
         args
         for op, args in verifier.operations
-        if op == "exec" and args.get("cwd") == "/opt/orbit/tests"
+        if op == "exec" and args["argv"] == ["bash", "/opt/orbit/tests/test.sh"]
     ]
     assert len(verification) == 1 and "run_as" not in verification[0]
     for controller in (solver_controller, verifier_controller):

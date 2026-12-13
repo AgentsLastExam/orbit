@@ -93,7 +93,7 @@ def judged_task(root: Path) -> Path:
         "#!/usr/bin/env bash\nset -euo pipefail\nprintf blue > /home/user/output/answer.txt\n"
     )
     (task / "tests" / "test.sh").write_text(
-        "#!/usr/bin/env bash\nset -euo pipefail\nexec python3 verify.py\n"
+        '#!/usr/bin/env bash\nset -euo pipefail\nexec python3 "$ORBIT_STAGE_DIR/verify.py"\n'
     )
     (task / "tests" / "verify.py").write_text(
         "import os\n"

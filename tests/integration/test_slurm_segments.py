@@ -72,7 +72,8 @@ def _task(root: Path) -> Path:
         },
     )
     (root / "tests" / "test.sh").write_text(
-        '#!/usr/bin/env bash\nset -euo pipefail\nexec "$ORBIT_VERIFY_PYTHON" verify.py\n'
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        'exec "$ORBIT_VERIFY_PYTHON" "$ORBIT_STAGE_DIR/verify.py"\n'
     )
     (root / "tests" / "verify.py").write_text(VERIFY)
     (root / "instruction.md").write_text(INSTRUCTION)

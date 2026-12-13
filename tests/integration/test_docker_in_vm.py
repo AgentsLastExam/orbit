@@ -83,7 +83,10 @@ def _task(root: Path) -> Path:
         dockerfile=None,
         instruction="Run the nested container workload and leave its evidence in the declared "
         "output file.\n",
-        test='#!/usr/bin/env bash\nset -euo pipefail\nexec "$ORBIT_VERIFY_PYTHON" verify.py\n',
+        test=(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            'exec "$ORBIT_VERIFY_PYTHON" "$ORBIT_STAGE_DIR/verify.py"\n'
+        ),
         solve=SOLVE,
     )
     setup = root / "environment/setup/setup.sh"

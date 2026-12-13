@@ -60,7 +60,10 @@ result = {"reward": round(min(1.0, len(lines) / 3), 2), "lines": lines, "seen": 
           "leaked": leaked}
 write(result, validation_feedback=f"{len(lines)} of 3 lines")
 """
-TEST = '#!/usr/bin/env bash\nset -euo pipefail\nexec "$ORBIT_VERIFY_PYTHON" verify.py\n'
+TEST = (
+    "#!/usr/bin/env bash\nset -euo pipefail\n"
+    'exec "$ORBIT_VERIFY_PYTHON" "$ORBIT_STAGE_DIR/verify.py"\n'
+)
 #: The image's home holds what copying never carries, which no separate verifier's view may
 #: show.
 MAKE = (
@@ -180,7 +183,7 @@ reward = round(min(1.0, len(turns) / 3), 2)
 result = {"reward": reward, "turns": turns, "leaked": leaked}
 write(result, validation_feedback=f"{len(turns)} of 3")
 """
-WINDOWS_TEST = "& $env:ORBIT_VERIFY_PYTHON .\\verify.py\nexit $LASTEXITCODE\n"
+WINDOWS_TEST = '& $env:ORBIT_VERIFY_PYTHON "$env:ORBIT_STAGE_DIR\\verify.py"\nexit $LASTEXITCODE\n'
 
 
 @pytest.mark.asyncio

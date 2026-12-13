@@ -433,7 +433,7 @@ async def test_retention_removes_every_task_stage_and_names_the_agents_episode(
     assert {
         "/opt/orbit/setup",
         "/opt/orbit/tests",
-        "/home/user/.orbit-solution",
+        "/opt/orbit/solution",
         "/logs/verifier",
     } <= arguments
     assert written == ({"/opt/orbit/agent-episode": b"episode"} if marked else {})
@@ -465,7 +465,7 @@ async def test_windows_retention_empties_the_bases_stage_directories() -> None:
     # The base made these directories with their own ACL; only what is in them goes.
     assert r"'C:\ProgramData\Orbit\setup','C:\ProgramData\Orbit\tests'" in stages
     assert "Get-ChildItem -LiteralPath $stage" in stages
-    assert r"'C:\Users\user\.orbit-solution'" in others
+    assert r"'C:\ProgramData\Orbit\solution'" in others
     # A missing path is skipped like `rm -rf` does, not silenced into a failing exit.
     assert "Test-Path -LiteralPath $path" in others
     assert "SilentlyContinue" not in stages + others

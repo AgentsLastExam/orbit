@@ -103,6 +103,7 @@ __all__ = [
     "MULTINODE_SSH_IMAGE",
     "QEMU_WINDOWS_PLATFORM",
     "WINDOWS_MARKER",
+    "WORKDIR_RECORD",
     "SudoGrantSource",
     "WindowsVmPlatform",
     "container_framework",
@@ -128,6 +129,9 @@ KEEP_ALIVE = ("sh", "-c", "sleep infinity")
 MARKER = "/opt/orbit/framework"
 #: The same for a Windows disk, as libguestfs names ``C:\ProgramData\Orbit\framework``.
 WINDOWS_MARKER = "/ProgramData/Orbit/framework"
+#: Where a framed container image records its ``WORKDIR``, the directory its command runs
+#: in, which a VM disk does not have.
+WORKDIR_RECORD = "/opt/orbit/workdir"
 #: The VM builder: its libguestfs installs the framework into a Linux or Windows qcow2 and
 #: discards a build layer's free space. Orbit's Linux base disk is made with it as well.
 MATERIALIZER_IMAGE = os.environ.get("ORBIT_VM_MATERIALIZER", orbit_image("orbit-vm-materializer"))
@@ -305,6 +309,11 @@ if ! command -v sudo >/dev/null 2>&1; then
     elif command -v yum >/dev/null 2>&1; then yum install -y sudo && yum clean all
     elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive install sudo
     fi
+fi
+# A container image's build runs this in its WORKDIR, where the image runs its command and
+# so where its agent starts unless the Task names a directory; a VM disk has none.
+if [ "${4:-}" = container ]; then
+    pwd > /opt/orbit/workdir
 fi
 printf '%s\n' "$identity" > /opt/orbit/framework
 """
@@ -676,7 +685,9 @@ def container_framework(
         # Mounted, not copied: a copy would land in the layer once more when setup takes it
         # into /opt/orbit-python.
         "RUN --mount=type=bind,from=python,target=/tmp/python "
-        + json.dumps(["/bin/sh", "/opt/orbit/setup.sh", user, identity, "/tmp/python"]),
+        + json.dumps(
+            ["/bin/sh", "/opt/orbit/setup.sh", user, identity, "/tmp/python", "container"]
+        ),
     ]
     tail = [f"CMD {json.dumps(list(KEEP_ALIVE))}"] if keep_alive else []
     return body, [*tail, f"LABEL {LABEL}={json.dumps(identity)}"]

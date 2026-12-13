@@ -471,7 +471,8 @@ async def test_a_task_trains_on_two_nodes_and_a_separate_verifier_checks_its_wor
     (root / "solution" / "solve.sh").write_text(SOLVE)
     (root / "solution" / "train.py").write_text(TRAIN)
     (root / "tests" / "test.sh").write_text(
-        '#!/usr/bin/env bash\nset -euo pipefail\nexec "$ORBIT_VERIFY_PYTHON" verify.py\n'
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        'exec "$ORBIT_VERIFY_PYTHON" "$ORBIT_STAGE_DIR/verify.py"\n'
     )
     (root / "tests" / "verify.py").write_text(VERIFY)
     (root / "instruction.md").write_text("Train the model on both nodes.\n")
