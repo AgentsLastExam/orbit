@@ -74,8 +74,8 @@ runs in the verifier. A rejection fails verification, and the Run never substitu
 key or another model. Judge model calls appear as `purpose: judge` in the episode transport
 trace, and each observed Judge's `authentication` is recorded in `lock.json`.
 
-On a cluster, the Codex login directory must be visible to the trusted Gateway job at the
-same path as on the dispatcher. The profile and refresh lock stay in that directory.
+On a cluster, each episode's job uses and refreshes the dispatcher's `.orbit/auth` in place,
+so that directory must be on the shared file system.
 
 ## Limits
 

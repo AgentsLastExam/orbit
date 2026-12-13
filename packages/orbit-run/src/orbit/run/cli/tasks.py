@@ -164,7 +164,6 @@ from orbit.run.verification import preflight_judges, resolve_judge_subscription,
 EXIT_SOME_FAILED = 2
 EXIT_BAD_REFERENCE = 3
 PRESET_DIR = Path(__file__).resolve().parents[1] / "presets"
-_JOB_AUTH_DIRECTORY = "ORBIT_JOB_AUTH_DIRECTORY"
 
 # --- internals ---
 
@@ -1489,22 +1488,9 @@ async def _episode_services(
             base_url=settings.gateway.base_url,
             key_var=settings.gateway.api_key_env,
         )
-    held = host_credentials(_protected(settings))
-    judge = settings.verification.agent
-    judge_profile = (
-        not settings.verification.skip
-        and judge
-        and judge.authentication == "subscription"
-        and judge.adapter == "codex-cli"
-    )
-    if authentication.profile is not None or judge_profile:
-        # Only its location travels in the trusted job's private credential file. The
-        # shared profile and refresh lock stay in place. Hex preserves any filesystem path
-        # in the line-oriented .env file.
-        held[_JOB_AUTH_DIRECTORY] = os.fsencode(auth_root().resolve()).hex()
     return _Services(
         dispatcher=Dispatcher(site, await engine(site)),
-        secrets=credentials(find_env_file(), held),
+        secrets=credentials(find_env_file(), host_credentials(_protected(settings))),
     )
 
 
@@ -1515,14 +1501,14 @@ async def _services(
     tasks: list[ManifestTask],
     *,
     host: str | None = None,
-    judge_auth_directory: Path | None = None,
+    auth_directory: Path | None = None,
 ) -> _Services:
     """Start the Gateway the Run's agent or Judges call through, bound at ``host``, and the
     egress proxy its Tasks' networks need."""
     host = host or _gateway_host()
     services = _Services(
         judge_subscription=await resolve_judge_subscription(
-            settings.verification, directory=judge_auth_directory
+            settings.verification, directory=auth_directory
         )
     )
     if settings.agent.name not in {"oracle", "nop"}:
@@ -1557,7 +1543,6 @@ def _protected(settings: RunConfig) -> tuple[str | None, ...]:
     return (
         settings.gateway.api_key_env,
         settings.sandbox.daytona.api_key_env,
-        _JOB_AUTH_DIRECTORY,
     )
 
 
@@ -1783,6 +1768,7 @@ async def _dispatched(
         task=str(task.folder.root.resolve()),
         task_digest=task.task_digest,
         config=settings.model_dump(mode="json"),
+        auth_root=str(auth_root().resolve()),
         provenance={
             "source": inputs.source.model_dump(mode="json"),
             "agent": inputs.agent.model_dump(mode="json"),
@@ -1888,9 +1874,7 @@ async def episode_job(directory: Path) -> int:
                     "belong on the cluster's shared file system"
                 )
         observed_agent = AgentProvenance.model_validate(spec.provenance["agent"])
-        encoded = os.environ.get(_JOB_AUTH_DIRECTORY)
-        directory_hint = Path(os.fsdecode(bytes.fromhex(encoded))) if encoded else None
-        authentication = _job_authentication(settings, observed_agent, directory_hint)
+        authentication = _job_authentication(settings, observed_agent, Path(spec.auth_root))
         harness = _harness(settings)
         subscription = await _solver_subscription(authentication, settings, harness)
         (task,) = [each for each in _load(Path(spec.task)) if each.task_digest == spec.task_digest]
@@ -1904,7 +1888,6 @@ async def episode_job(directory: Path) -> int:
         task.prepared_validation_image = images.get("validation")
         oracle = settings.agent.name == "oracle"
         _resolve_variables([task], settings, oracle=oracle, agent=not oracle)
-        os.environ.pop(_JOB_AUTH_DIRECTORY, None)
         # Everything the file holds is in this process now; it lies on a shared file system.
         env_file.unlink(missing_ok=True)
         source = TaskSource.model_validate(spec.provenance["source"])
@@ -1951,7 +1934,7 @@ async def episode_job(directory: Path) -> int:
             subscription,
             [task],
             host="127.0.0.1",
-            judge_auth_directory=directory_hint,
+            auth_directory=Path(spec.auth_root),
         )
         continuation = (
             EpisodeContinuation.model_validate_json((directory / spec.continuation).read_text())
