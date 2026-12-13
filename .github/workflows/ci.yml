@@ -122,6 +122,9 @@ jobs:
       # docker:gvisor needs Orbit's runsc, which the runner lacks. On main the images
       # workflow of the same push publishes a changed build, which this waits for.
       - run: images/runtimes/gvisor/install.sh ${{ github.ref == 'refs/heads/main' && '--wait' || '' }}
+      # Ubuntu's pasta AppArmor profile can open network namespaces under /tmp,
+      # but not under ~/.cache. Keep both test stores on the runner's local disk.
+      - run: echo "ORBIT_TEST_PODMAN_STORE_DIR=$(mktemp -d /tmp/orbit-podman.XXXXXXXX)/store" >> "$GITHUB_ENV"
       # One -m, not two: a second `-m` replaces the first rather than intersecting, so
       # the earlier form silently ran every non-KVM test including the unit suite.
       # The desktop image is tens of gigabytes, so it stays out of hosted CI. Four workers,

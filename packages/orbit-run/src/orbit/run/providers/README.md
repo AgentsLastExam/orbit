@@ -498,7 +498,9 @@ the runtime takes when Orbit builds it; under a rootless daemon `docker:runc` fa
 `docker inspect` reports another, so a Host whose daemon defaults to another runtime never
 runs a Sandbox there unnoticed. Orbit's own helper containers always run under `runc`.
 
-When a guestd session ends unasked, the Provider waits up to 30 s for the container to stop
+When guestd fails to start, the Provider reports the session's stderr even if the first
+health request encounters a closed pipe. When a session that answered ends unasked,
+the Provider waits up to 30 s for the container to stop
 and reads its state: a Sandbox in which Docker recorded an OOM kill, or under gVisor its
 watcher counted one, was lost to memory ([Memory](#memory)); another stopped container
 is reported as the sandbox itself dying, killed from outside on exit code 137 or its main
@@ -594,13 +596,15 @@ keep layers as the kernel's overlay (`overlay2`, or containerd's `overlayfs` sna
 for which the Docker CLI must be as new as the daemon). No container names a disk's volume,
 so `docker volume prune -a` would remove a running Sandbox's files.
 
-The backing file must be on local block-backed ext4 or XFS. Orbit checks the actual mount on
-the Docker daemon's Host and refuses file-backed loop devices, including those beneath another
-block device. On a Host where Docker keeps volumes on ZFS, set `[sandbox.docker].disk_dir`
-to an existing, administrator-controlled directory on a supported mount. Use the absolute path
-as seen by the daemon. Both locations need the Host's free-space reserve. Each volume records its backing file so a change to `disk_dir` applies
-to new disks. A snapshot still needs its original directory. Restoring one on unsupported
-storage requires rebuilding it on supported storage.
+The backing file must not be on ZFS. Orbit checks the actual mount on the Docker daemon's
+Host before it attaches a loop. On a Host where Docker keeps volumes on ZFS, set
+`[sandbox.docker].disk_dir` to an existing, administrator-controlled directory on another
+filesystem. Use the absolute path as seen by the daemon. Both locations need the Host's
+free-space reserve. Each volume records its backing file so a change to `disk_dir` applies
+to new disks. A snapshot still needs its original directory. Restoring one on ZFS requires
+rebuilding it elsewhere. On removal, Orbit waits up to 30 seconds for another helper's lock
+on the disk and about 30 seconds after unmount for the loop to release the image. If either
+stays held, cleanup reports it and leaves the disk intact for a retry.
 
 A rootless daemon can mount no loop device, so there a `docker:gvisor` Sandbox's disk is a
 directory of that volume served by ptq, Orbit's quota FUSE server
@@ -752,6 +756,11 @@ podman = "/usr/bin/podman"     # by default the first on PATH, else Orbit's stat
 gpus = [0, 1]                  # the GPU indices it may lease; default all
 gpu_memory_margin_mb = 4096    # free beyond a shared Sandbox's gpu_memory_mb; default 4096
 ```
+
+If pasta reports `Couldn't open network namespace ... Permission denied`, check the Host's
+AppArmor log for a denial on `<store>/xdg/netns/`. Set `[sandbox.podman].store_dir` to a
+private directory on a permitted local disk. Changing the store selects a separate set
+of images and retained Sandboxes.
 
 Its suites run with `uv run pytest -m needs_podman tests`, with the store in
 `ORBIT_TEST_PODMAN_STORE_DIR` where Orbit's cache is on a network filesystem; its GPU suite

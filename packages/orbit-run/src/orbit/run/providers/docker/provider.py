@@ -917,7 +917,15 @@ class _Session(StdioTransport):
         # Nothing more is asked of a Sandbox Orbit stops, while the stop takes effect.
         if self.stopped is not None:
             raise self.stopped
-        await super().send(data)
+        try:
+            await super().send(data)
+        except ConnectionError:
+            # docker exec can exit before the first health request reaches stdin.
+            # Let the normal EOF path report its stderr, even if the write lost the race.
+            if not self._answered and not self._closing:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(super().recv(), timeout=1)
+            raise
 
     async def recv(self) -> str:
         line = await super().recv()
@@ -1962,8 +1970,8 @@ class DockerProvider(Provider):
         runtime = RUNTIMES[self.runtime]
         resources = request.resources
         sandbox_id = f"{request.episode_id}-{uuid.uuid4().hex[:6]}"
+        # Its helper checks the backing filesystem again before it attaches a loop.
         sandbox_disk = await self._disk(sandbox_id)
-        await sandbox_disk.preflight()
         candidates: tuple[str, ...] = ()
         if resources.gpus:
             candidates = gpu_sharing.eligible(
@@ -2630,25 +2638,28 @@ class DockerProvider(Provider):
         await self._destroy(handle, retained=False)
 
     async def _destroy(self, handle: str, *, retained: bool) -> None:
-        """Remove an Orbit container and its network by its handle. ``retained`` requires a
-        kept one; otherwise one that is already gone needs nothing."""
+        """Remove an Orbit container and its network by its handle, kept or left behind by a
+        teardown that failed. ``retained`` requires one that exists; otherwise one that is
+        already gone needs nothing."""
         if handle.startswith(SNAPSHOT_PREFIX) or not handle.startswith(HANDLE_PREFIX):
             raise ProviderCapabilityError(f"{handle!r} is not a Docker sandbox handle")
         container = handle.removeprefix(HANDLE_PREFIX)
+        sandbox_id = container.removeprefix("orbit-")
         code, raw, stderr = await _docker("inspect", container, timeout=30)
         if code != 0:
             if not only_vanished(stderr):
                 raise ProviderStartError(f"could not inspect {handle}: {stderr.strip()}")
-            # Its disk outlives a container removed without Orbit, or one never made.
-            if not await self._remove_disk(container.removeprefix("orbit-")) and retained:
+            # Its disk and network outlive a container removed without Orbit, or one never
+            # made.
+            found = await self._remove_disk(sandbox_id)
+            await _remove_network(f"orbit-net-{sandbox_id}")
+            if not found and retained:
                 raise ProviderStartError(f"sandbox {handle!r} does not exist")
             return
         record = json.loads(raw)[0]
         labels = record.get("Config", {}).get("Labels", {}) or {}
-        kept = labels.get(RETENTION_LABEL) == "keep"
-        if labels.get(MANAGED_LABEL) != "true" or (retained and not kept):
-            kind = "Orbit-retained" if retained else "Orbit"
-            raise ProviderCapabilityError(f"{handle!r} is not an {kind} Docker sandbox")
+        if labels.get(MANAGED_LABEL) != "true":
+            raise ProviderCapabilityError(f"{handle!r} is not an Orbit Docker sandbox")
         networks = tuple(
             name
             for name in (record.get("NetworkSettings", {}).get("Networks", {}) or {})
@@ -2656,7 +2667,7 @@ class DockerProvider(Provider):
         )
         await _remove_container(container)
         freed = await volumes.remove(volumes.from_label(labels.get(volumes.MOUNTS_LABEL)))
-        for owner in {container.removeprefix("orbit-"), *freed}:
+        for owner in {sandbox_id, *freed}:
             await self._remove_disk(owner)
         for network in networks:
             await _remove_network(network)

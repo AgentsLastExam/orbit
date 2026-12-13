@@ -57,37 +57,25 @@ _DISK_LOCATION = (
 _IMAGE_NAME = re.compile(r"orbit-disk-[0-9a-f]{32}\.img")
 
 
-#: Check the filesystem that will receive loop I/O in the daemon's mount namespace. A bind
-#: mount can have a misleading source name: findmnt's device number identifies the actual
-#: superblock. Follow partitions and stacked devices to every leaf in sysfs. A loop, zvol
-#: or an unrecognised virtual device must not qualify a filesystem as block-backed.
+#: Refuse a filesystem that would receive loop I/O on ZFS, as the daemon's mount namespace
+#: sees it: a loop over a ZFS file coincided with a kernel fault in the Host's loop worker
+#: (AGENTS.md). findmnt reads the mount itself, so a bind's source name cannot hide it.
 _CHECK_BACKING = r"""
-block_backed() (
-  device=$(readlink -e "$1") || return 1
-  if [ -f "$device/partition" ]; then device=${device%/*}; fi
-  if [ -d "$device/dm" ] || [ -d "$device/md" ]; then
-    set -- "$device"/slaves/*
-    [ -e "$1" ] || return 1
-    for slave do block_backed "$slave" || return 1; done
-  else
-    case "$device" in */virtual/*) return 1 ;; esac
-    [ -d "$device/device" ] || return 1
-  fi
-)
 check_backing() (
   display=${2:-$1}
-  actual=$(realpath -e -- "$1") && mount=$(findmnt -rn -o FSTYPE,MAJ:MIN,SOURCE -T "$actual") ||
+  actual=$(realpath -e -- "$1") && mount=$(findmnt -rn -o FSTYPE,SOURCE -T "$actual") ||
     mount=
   # findmnt --raw escapes whitespace in SOURCE. Keep glob characters in that field literal.
-  IFS=' ' read -r fs number source <<EOF
+  IFS=' ' read -r fs source <<EOF
 $mount
 EOF
   case "$fs" in
-    ext4|xfs) if block_backed "/sys/dev/block/$number"; then return 0; fi ;;
+    ''|zfs) ;;
+    *) return 0 ;;
   esac
-  printf 'Unsafe Docker loop disk backing at %s (filesystem %s, source %s, device %s). %s\n' \
-    "$display" "${fs:-unknown}" "${source:-unknown}" "${number:-unknown}" \
-    'Use ext4 or XFS on a non-loop block device; set [sandbox.docker] disk_dir for new disks.' >&2
+  printf 'Unsafe Docker loop disk backing at %s (filesystem %s, source %s). %s\n' \
+    "$display" "${fs:-unknown}" "${source:-unknown}" \
+    'A loop over ZFS faulted the Host kernel; set [sandbox.docker] disk_dir for new disks.' >&2
   return 65
 )
 check_disk_image() {
@@ -142,7 +130,9 @@ release_image() (
     if printf '%s\n' "$current" | grep -Fxq "$device 0"; then losetup --detach "$device"; fi
     exec 7<&-
   done
-  for delay in 0 0.1 0.2 0.5; do
+  # Autoclear waits for the last reference, including those in concurrent
+  # helpers' mount namespaces. Poll the backing file, never the loop number.
+  for delay in 0 0.1 0.2 0.5 1 2 4 8 16; do
     sleep "$delay"
     devices=$(associated "$backing" NAME)
     if [ -z "$devices" ]; then exit 0; fi
@@ -346,8 +336,16 @@ unmount() {
 }
 if [ "$kind" = loop ]; then
   exec 9<"$root"
-  flock -n 9 || fail_disk "$root has an active disk helper; retry cleanup"
-  if [ -e "$image" ] || [ -L "$image" ]; then check_image_identity "$root" "$image"; fi
+  # A helper that reopens the disk, or mounts it again for another Sandbox, holds the lock
+  # for seconds. Wait for it rather than fail the episode's teardown.
+  flock -w 30 9 || fail_disk "$root has an active disk helper; retry cleanup"
+  # A helper killed between creating an external image and recording it leaves it empty.
+  if [ "$image" != "$root/disk.img" ] && [ ! -e "$root/image-id" ] &&
+    [ -f "$image" ] && [ ! -L "$image" ] && [ ! -s "$image" ]; then
+    :
+  elif [ -e "$image" ] || [ -L "$image" ]; then
+    check_image_identity "$root" "$image"
+  fi
   if [ $# -eq 0 ]; then : > "$root/retiring"; fi
 fi
 layer=

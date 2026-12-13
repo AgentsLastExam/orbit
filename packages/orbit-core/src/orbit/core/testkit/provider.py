@@ -606,9 +606,12 @@ class ProviderConformance:
             )
             assert free.ok, free.stderr
             assert int(free.stdout) >= resources.storage_mb, f"{free.stdout} MiB free"
-            assert int(free.stdout) <= allotted + 1, f"{free.stdout} MiB free of {allotted}"
-            # What the guest writes after it is ready takes from the 64 MiB, not from more; a
-            # window of one of gVisor's 4 MiB reservation blocks.
+            # gVisor can return a 4 MiB reservation block between the ready
+            # measurement and the agent's read. Keep both within the same ceiling.
+            ceiling = allotted + 1
+            if (sandbox.allocation.runtime or "").startswith("runsc"):
+                ceiling = min(allotted + 4, resources.storage_mb + 68)
+            assert int(free.stdout) <= ceiling, f"{free.stdout} MiB free of {allotted}"
             assert resources.storage_mb + 60 <= allotted <= resources.storage_mb + 68, allotted
             result = await sandbox.exec(
                 ["python3", "-c", _FILL, fill, str(int(free.stdout) + 64)],

@@ -153,6 +153,10 @@ class Store:
             f"podman's {mode}",
         )
         if code:
+            # Podman writes the cause before the worker's (often long) Python traceback.
+            diagnostic, _, traceback = err.partition("Traceback (most recent call last):")
+            if diagnostic.strip() and traceback.strip():
+                err = diagnostic + "\n" + traceback.strip().splitlines()[-1]
             said = [line for line in err.strip().splitlines() if line.strip()]
             raise ProviderStartError(f"podman's {mode} failed: {' / '.join(said[-12:])}")
         return out.strip()

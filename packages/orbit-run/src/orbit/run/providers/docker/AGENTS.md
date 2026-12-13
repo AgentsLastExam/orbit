@@ -343,6 +343,9 @@ the sandbox died.
   so that a short timeout never leaves a death unexplained.
 - Only an end of the stream Orbit did not cause, of a session guestd answered on: Orbit
   closes a session before it destroys, keeps or snapshots the Sandbox.
+- If `docker exec` exits before the first health request, the pipe can break on write
+  before Orbit reads stderr. Allow up to one second for EOF to report the startup
+  failure, without waiting on the still-running container.
 
 ## A sandbox that runs out of its memory
 
@@ -609,10 +612,20 @@ script makes and sizes between `docker create` and `docker start` ([`disk.py`](d
 and, under a rootful daemon, lays over its writable layer. Its volumes are on the same disk,
 so `/` and every volume share one limit.
 - Under a rootful daemon the disk is a sparse ext4 image on a loop device with direct I/O:
-  buffered, the Sandbox's page cache is charged twice. A loop-backed Sandbox on ZFS coincided
-  with a kernel fault in the Host loop worker. Check the backing mount and its block-device
-  ancestry before attaching a new or retained image, and establish direct I/O before mounting
-  ext4. If unmounting fails or the loop still references the file, keep it for a later cleanup.
+  buffered, the Sandbox's page cache is charged twice. Direct I/O and autoclear are set
+  before ext4 is mounted.
+- A loop-backed Sandbox on ZFS coincided with a kernel fault in the Host loop worker, so an
+  image on ZFS is refused, checked in the daemon's mount namespace before a new or retained
+  image is attached. Only ZFS: loops with direct I/O over files on btrfs, XFS and ext4, each
+  itself on a loop, wrote and read back 300 MB intact with no kernel error
+  (December 2026). The check runs once in the Provider's preflight and again in the helper
+  that lays each disk, not in a container of its own per Sandbox.
+- Teardown removes the container before the disk, and keeps the disk when either fails. It
+  waits up to 30 s for another helper's lock on the disk and about 30 s after unmount for
+  the loop's autoclear, which a concurrent helper can delay: failing at once turned an
+  episode that had been verified into an environment error, where cleanup a few seconds
+  later succeeded. A disk kept this way is removed by the cleanup command its outcome
+  records, `orbit sandbox destroy`, whatever the Sandbox's retention.
 - Under a rootless daemon a `docker:gvisor` Sandbox's disk is a directory served by
   [ptq](../../../../../../../images/runtimes/gvisor/README.md#ptq), mounted in rootlesskit's
   namespaces where the daemon sees it, and its root and volumes are gVisor's own overlays

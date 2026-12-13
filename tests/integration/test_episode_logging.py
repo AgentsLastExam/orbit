@@ -93,6 +93,7 @@ class LoggedProtocol:
         assert ctx.transport is not None
         assert ctx.trajectory is not None
         assert ctx.blobs is not None
+        ctx.started_image = task.prepared_image
         ctx.image_digest = DIGEST
         ctx.resolved_image = ResolvedImage(
             kind=ImageKind.CONTAINER,
@@ -266,7 +267,7 @@ async def test_complete_episode_has_one_authoritative_home_per_fact(
         trajectory_id="trajectory",
     )
 
-    assert episode.record.status.value == "completed"
+    assert episode.record.status.value == "completed", episode.verdict.failure
     expected = {
         "trajectory.json",
         "trace.transport.jsonl",

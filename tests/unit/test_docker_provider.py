@@ -1696,8 +1696,10 @@ async def test_a_death_is_explained_whatever_the_timeout_of_the_call_it_ended(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exit_before_write", [True, False])
 async def test_a_guestd_that_fails_to_start_says_why_at_once(
     monkeypatch: pytest.MonkeyPatch,
+    exit_before_write: bool,
 ) -> None:
     """Its session ends before it ever answers while the container runs on: its stderr is
     the reason, at once, with no wait on the container."""
@@ -1710,8 +1712,14 @@ async def test_a_guestd_that_fails_to_start_says_why_at_once(
 
     class Failing(_Session):
         def __init__(self, _argv: list[str], container: str, *args: Any) -> None:
-            argv = ["sh", "-c", "echo 'guestd: bad interpreter' >&2; exit 1"]
+            wait = "" if exit_before_write else "read -r request; "
+            argv = ["sh", "-c", wait + "echo 'guestd: bad interpreter' >&2; exit 1"]
             super().__init__(argv, container, *args)
+
+        async def start(self) -> None:
+            await super().start()
+            if exit_before_write:
+                await self._require().wait()
 
     monkeypatch.setattr("orbit.run.providers.docker.provider._docker", docker)
     monkeypatch.setattr("orbit.run.providers.docker.provider._Session", Failing)

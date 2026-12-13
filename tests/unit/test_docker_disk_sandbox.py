@@ -135,6 +135,8 @@ async def test_destroying_a_sandbox_unmounts_and_removes_its_disk(
     sandbox = await DockerProvider().create(_request(Resources(storage_mb=4096)))
     assert sandbox.allocation.storage_mb == 4096
     assert sandbox.disk is not None and sandbox.disk.volume in disks.volumes
+    # The helper that lays the disk checks its backing: no probe of its own per Sandbox.
+    assert not any("--read-only" in call for call in disks.calls)
     await sandbox.destroy()
     assert not disks.volumes
     assert "umount" in disks.helpers()[-1]
@@ -185,11 +187,13 @@ async def test_a_sandbox_that_does_not_start_leaves_no_disk(
 async def test_a_disk_whose_container_is_gone_is_removed_by_its_handle(
     monkeypatch: pytest.MonkeyPatch, disks: Disks
 ) -> None:
-    """A container removed without Orbit leaves its disk mounted: destroying the Sandbox by
-    its handle removes it, kept or not."""
+    """A container removed without Orbit leaves its disk mounted and its network: destroying
+    the Sandbox by its handle removes both, kept or not."""
     disks.volumes.add("orbit-disk-e7-abc123")
+    calls: list[tuple[str, ...]] = []
 
     async def gone(*argv: str, **_: object) -> tuple[int, str, str]:
+        calls.append(argv)
         if argv[0] == "inspect":
             return 1, "", "Error: No such object: orbit-e7-abc123"
         return 0, "", ""
@@ -199,6 +203,7 @@ async def test_a_disk_whose_container_is_gone_is_removed_by_its_handle(
     await provider.destroy_retained("docker:orbit-e7-abc123")
     assert not disks.volumes
     assert "umount" in disks.helpers()[-1]
+    assert ("network", "rm", "orbit-net-e7-abc123") in calls
     with pytest.raises(ProviderStartError, match="does not exist"):
         await provider.destroy_retained("docker:orbit-e7-abc123")
     await provider.discard("docker:orbit-e7-abc123")  # gone: nothing to do
@@ -300,9 +305,8 @@ async def test_a_rootless_gvisor_leaf_refuses_volumes_on_a_filesystem_without_a_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["preflight", "create"])
-async def test_unsafe_backing_refuses_the_leaf_before_gpu_admission(
-    monkeypatch: pytest.MonkeyPatch, disks: Disks, entry: str
+async def test_unsafe_backing_refuses_the_leaf_in_its_preflight(
+    monkeypatch: pytest.MonkeyPatch, disks: Disks
 ) -> None:
     daemon = Daemon(monkeypatch, starts=True)
     refusal = "Unsafe Docker loop disk backing at /var/lib/docker/volumes (filesystem zfs)"
@@ -314,10 +318,7 @@ async def test_unsafe_backing_refuses_the_leaf_before_gpu_admission(
     monkeypatch.setattr(disk, "_docker", helper)
     provider = DockerProvider()
     with pytest.raises(ProviderCapabilityError, match="Unsafe Docker loop disk backing"):
-        if entry == "preflight":
-            await provider.preflight()
-        else:
-            await provider.create(_request(Resources(gpus=1)))
+        await provider.preflight()
     assert not disks.volumes and not any(call[0] == "create" for call in daemon.calls)
 
 

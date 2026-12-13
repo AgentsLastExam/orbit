@@ -219,6 +219,8 @@ async def _chain(
         request.getfixturevalue("docker_buildx")
     if backend == "qemu":
         request.getfixturevalue("kvm_host")
+        # sandbox save opens a fresh Provider. Give it the chain's private disk store.
+        monkeypatch.setattr("orbit.run.providers.qemu.provider.cache_root", lambda: tmp_path)
     registry = ProviderRegistry(RunConfig())
     provider: Provider = DockerProvider()
     image = ""

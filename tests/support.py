@@ -264,13 +264,14 @@ def vm_provider(name: str, tmp_path: Path, *, windows: bool = False) -> tuple[Pr
         return GceProvider(gce_config()), WINDOWS_BASE if windows else VM_BASE
     from orbit.run.providers.qemu import QemuProvider
 
-    disks = {"overlay_dir": tmp_path / "qemu", "snapshot_dir": tmp_path / "snapshots"}
+    # Let QEMU derive the snapshot directory as it does for a fresh CLI process.
+    overlay = tmp_path / "qemu"
     if not windows:
-        return QemuProvider(**disks), VM_BASE
+        return QemuProvider(overlay_dir=overlay), VM_BASE
     image = Path(os.environ.get("ORBIT_TEST_WINDOWS_IMAGE", ""))
     if not image.is_file():
         pytest.skip("set ORBIT_TEST_WINDOWS_IMAGE to the Windows base qcow2")
-    return QemuProvider(image=image, **disks), "local/windows-base"
+    return QemuProvider(image=image, overlay_dir=overlay), "local/windows-base"
 
 
 async def vm_base_image(
