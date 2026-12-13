@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import os
@@ -32,7 +33,9 @@ def cached(root: Path, fill: Callable[[Path], None]) -> Path:
     """``root``, made once: ``fill`` writes a fresh directory, which then takes its name.
 
     Processes wait on one lock beside ``root``, so each entry is made once, and a fill that
-    fails leaves nothing behind.
+    fails leaves nothing behind. On a cache that machines share over NFS, the lock's next
+    holder may not yet see the entry another machine just made, since its client trusts its
+    cached lookup; it fills one again, and then keeps the entry it finds in place.
     """
     if root.is_dir():
         return root
@@ -47,7 +50,14 @@ def cached(root: Path, fill: Callable[[Path], None]) -> Path:
         except BaseException:
             shutil.rmtree(partial, ignore_errors=True)
             raise
-        partial.rename(root)
+        try:
+            partial.rename(root)
+        except OSError as exc:
+            shutil.rmtree(partial, ignore_errors=True)
+            # A directory renamed onto another fails so only where that one holds files,
+            # and only complete entries are renamed into place.
+            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
     return root
 
 
