@@ -217,7 +217,9 @@ async def test_retained_episode_is_reverified_without_rerunning_agent(
     # The agent's history carries a payload of its own, as a screenshot would.
     trajectory_path = first.run_dir / "trajectory.json"
     trajectory = AtifTrajectory.model_validate_json(trajectory_path.read_text())
-    screenshot = BlobStore(first.run_dir).put(b"\x89PNG\r\n\x1a\n", media_type="image/png")
+    blobs = BlobStore(first.run_dir)
+    screenshot = blobs.put(b"\x89PNG\r\n\x1a\n", media_type="image/png")
+    log = blobs.put(b"measured\n" * 2048, media_type="text/plain; charset=utf-8")
     shown = AtifStep(
         step_id=len(trajectory.steps) + 1,
         source="user",
@@ -225,8 +227,10 @@ async def test_retained_episode_is_reverified_without_rerunning_agent(
             AtifContentPart(
                 type="image",
                 source=AtifImageSource(media_type="image/png", path=screenshot.path),
-            )
+            ),
+            AtifContentPart(type="text", text=f"[large text retained at {log.path}]"),
         ],
+        extra={"orbit": {"attachments": [log.model_dump()]}},
     )
     atomic_write_json(
         trajectory_path, trajectory.model_copy(update={"steps": [*trajectory.steps, shown]})
@@ -236,8 +240,10 @@ async def test_retained_episode_is_reverified_without_rerunning_agent(
     (task_path / "tests/verify.py").write_text(
         "from orbit_verify import checks, load_trajectory, write\n"
         "v = {}\n"
-        "agent = load_trajectory().document['agent']['name']\n"
-        "v['source_trajectory'] = float(agent == 'oracle')\n"
+        "trajectory = load_trajectory().document\n"
+        "log = trajectory['steps'][-1]['message'][1]['text']\n"
+        "v['source_log'] = float(log == 'measured\\n' * 2048)\n"
+        "v['source_trajectory'] = float(trajectory['agent']['name'] == 'oracle')\n"
         "v['reverified'] = checks.text_equals('/home/user/output/result.tx"
         "t', 'hello\\n')['score']\n"
         "v['stale_removed'] = checks.file_missing('/opt/orbit/tests/stale.txt')['score']\n"

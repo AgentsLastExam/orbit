@@ -12,7 +12,10 @@ import os
 import re
 import shutil
 import threading
+from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from email.message import Message
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import Any, Literal
@@ -21,6 +24,7 @@ from pydantic import BaseModel
 
 from orbit.core.blob import (
     BlobRef,
+    BlobSink,
     BlobText,
     InlineText,
     InlineTextOrBlob,
@@ -47,12 +51,16 @@ __all__ = [
     "CommandRecorder",
     "EpisodeRecording",
     "JsonlWriter",
+    "RedactingBlobSink",
     "Redactor",
+    "allows_utf8_charset",
     "atomic_write_json",
     "copy_trajectory",
     "execution_logging",
     "install_execution_handler",
     "redact_files",
+    "trajectory_text_blobs",
+    "valid_trajectory_text",
 ]
 
 INLINE_TEXT_LIMIT = 16 * 1024
@@ -242,6 +250,79 @@ def copy_trajectory(source: Path, destination: Path) -> None:
     shutil.copy2(trajectory, destination / "trajectory.json")
 
 
+def _trajectory_text_refs(document: dict[str, Any]) -> Iterator[BlobRef]:
+    for step in document["steps"]:
+        results = (step.get("observation") or {}).get("results") or ()
+        for node in (step, *results):
+            orbit = (node.get("extra") or {}).get("orbit") or {}
+            for ref in orbit.get("attachments") or ():
+                path = ref.get("path") if isinstance(ref, dict) else None
+                if isinstance(path, str) and path.startswith("blobs/text/"):
+                    yield BlobRef.model_validate(ref)
+    for child in document.get("subagent_trajectories") or ():
+        yield from _trajectory_text_refs(child)
+
+
+def allows_utf8_charset(media_type: str) -> bool:
+    """An absent charset uses UTF-8. Every explicit charset must agree."""
+    if ";" not in media_type:
+        return True
+    header = Message()
+    header["Content-Type"] = media_type
+    return all(
+        isinstance(value, str) and value.lower() in {"utf-8", "utf8"}
+        for key, value in header.get_params()[1:]
+        if key == "charset"
+    )
+
+
+def valid_trajectory_text(chunks: Iterable[bytes], *, secrets: tuple[str, ...] = ()) -> bool:
+    """Check UTF-8 and any configured credentials, including across chunk boundaries."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    overlap = max(map(len, secrets), default=0)
+    tail = ""
+    try:
+        for chunk in chunks:
+            text = tail + decoder.decode(chunk)
+            if any(secret and secret in text for secret in secrets):
+                return False
+            if overlap:
+                tail = text[-overlap:]
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def trajectory_text_blobs(
+    trajectory: bytes, episode_dir: Path, *, secrets: tuple[str, ...] = ()
+) -> Iterator[tuple[str, Path]]:
+    """Locate verified UTF-8 text in the episode, including nested validation records."""
+    root = episode_dir.resolve()
+    references: dict[str, list[BlobRef]] = defaultdict(list)
+    for ref in _trajectory_text_refs(json.loads(trajectory)):
+        references[ref.path].append(ref)
+
+    for path, refs in references.items():
+        target = (root / path).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise ValueError(f"missing or unsafe trajectory text blob: {path}")
+        with target.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+            if any(size != ref.size_bytes or digest != ref.sha256 for ref in refs):
+                raise ValueError(f"trajectory text blob differs from its reference: {path}")
+            if not all(allows_utf8_charset(ref.media_type) for ref in refs):
+                continue
+            # Withhold older blobs that still contain credentials. Editing them would
+            # invalidate the digest in the recorded trajectory.
+            stream.seek(0)
+            chunks = iter(lambda: stream.read(256 * 1024), b"")
+            if not valid_trajectory_text(chunks, secrets=secrets):
+                continue
+        yield path, target
+
+
 class Redactor:
     """Remove framework-managed credentials before execution text reaches disk.
 
@@ -274,6 +355,28 @@ class Redactor:
         if isinstance(value, list):
             return [self.json(item) for item in value]
         return value
+
+
+class RedactingBlobSink:
+    """Wrap a :class:`BlobSink` so text payloads are redacted before hashing and storage."""
+
+    def __init__(self, blobs: BlobSink, redactor: Redactor) -> None:
+        self._blobs = blobs
+        self._redactor = redactor
+
+    def put(self, data: bytes, *, media_type: str, complete: bool = True) -> BlobRef:
+        if media_class_for(media_type) is MediaClass.TEXT:
+            text = data.decode("utf-8", errors="surrogateescape")
+            redacted = self._redactor(text)
+            if redacted != text:
+                data = redacted.encode("utf-8", errors="surrogateescape")
+        return self._blobs.put(data, media_type=media_type, complete=complete)
+
+    def text(self, text: str, *, complete: bool = True) -> InlineText | BlobRef:
+        return self._blobs.text(self._redactor(text), complete=complete)
+
+    def partial_path(self, execution_id: str, stream: str) -> Path:
+        return self._blobs.partial_path(execution_id, stream)
 
 
 def redact_files(root: Path, redactor: Redactor) -> None:

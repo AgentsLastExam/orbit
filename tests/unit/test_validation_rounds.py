@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +45,7 @@ from orbit.core.harness import (
     AutonomousHarness,
     HarnessSession,
     ResumeSupport,
+    TrajectoryParseContext,
 )
 from orbit.core.lock import LimitTermination
 from orbit.core.result import ResultRecord
@@ -55,7 +57,7 @@ from orbit.core.sandbox import (
     SandboxRequest,
     SandboxRole,
 )
-from orbit.core.task import Stage
+from orbit.core.task import ResolvedVariables, Stage
 from orbit.core.taskspec import NetworkMode, NetworkPolicy, OperatingSystem, Resources, TaskConfig
 from orbit.core.trajectory import AtifAgent, AtifTrajectory, TrajectoryBuilder
 from orbit.core.verdict import Status
@@ -1918,6 +1920,52 @@ async def test_each_round_gets_the_trajectory_of_the_turns_so_far_and_records_it
     assert not (kept.extra or {}).get("orbit", {}).get("incomplete")
     assert result.lock is not None
     assert [judge.placement for judge in result.lock.judges] == ["validate", "validate"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("validation_dir", [True, False])
+async def test_each_verifier_receives_redacted_large_claude_text(
+    tmp_path: Path, verifiers: Verifiers, validation_dir: bool
+) -> None:
+    from tests.unit.test_claude_code import stdout_log
+
+    secret = "configured-test-credential"
+    assistant = "computed result\n" * 2048
+    output = "passed check\n" * 2048 + secret
+    expected = output.replace(secret, "[REDACTED]").encode()
+
+    class LargeTextHarness(TurnsHarness):
+        def parse_trajectory(self, context: TrajectoryParseContext) -> AtifTrajectory:
+            call = {"type": "tool_use", "id": "check", "name": "Bash", "input": {}}
+            reply = {"type": "tool_result", "tool_use_id": "check", "content": output}
+            parts = [{"type": "text", "text": assistant}, call]
+            events = [
+                {"type": "assistant", "message": {"content": parts}},
+                {"type": "user", "message": {"content": [reply]}},
+            ]
+            stdout_log(context.logs_dir).write_text("".join(json.dumps(e) + "\n" for e in events))
+            return ClaudeCodeHarness().parse_trajectory(context)
+
+    provider = RoundsProvider()
+    task = _task(tmp_path, rounds=2, validation_dir=validation_dir)
+    task.variables = ResolvedVariables(secrets=(secret,))
+    result = await _run(tmp_path, provider, task, LargeTextHarness())
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert all(
+        secret.encode() not in p.read_bytes() for p in (result.run_dir / "blobs/text").iterdir()
+    )
+
+    files = {box.sandbox_id: box.files for box in provider.sandboxes}
+    assert len(verifiers.runs) == 3
+    for root, sandbox_id in verifiers.runs:
+        staged = files[sandbox_id]
+        step = json.loads(staged[f"{root}/trajectory.json"])["steps"][-1]
+        [message] = step["extra"]["orbit"]["attachments"]
+        [tool] = step["observation"]["results"][0]["extra"]["orbit"]["attachments"]
+        assert staged[f"{root}/{message['path']}"] == assistant.encode()
+        assert staged[f"{root}/{tool['path']}"] == expected
+        assert tool["sha256"] == f"sha256:{hashlib.sha256(expected).hexdigest()}"
+        assert tool["size_bytes"] == len(expected)
 
 
 @pytest.mark.asyncio

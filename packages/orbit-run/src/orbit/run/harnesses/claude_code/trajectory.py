@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from orbit.core.blob import InlineText
+from orbit.core.blob import InlineText, MediaClass, media_class_for
 from orbit.core.errors import (
     TrajectoryReferenceError,
 )
@@ -45,6 +45,7 @@ from orbit.run.harnesses.base import (
     token_count,
     unconverted,
 )
+from orbit.run.recording import allows_utf8_charset, valid_trajectory_text
 from orbit.run.tools import CUA_DESKTOP_NAME
 
 PROJECTS = ".claude-config/projects"
@@ -266,7 +267,6 @@ def _parse_events(
             version=context.agent_version,
             model_name=context.model or None,
         ),
-        extra={"orbit": root_extra} if root_extra else None,
     )
     instruction_added = False
 
@@ -285,6 +285,7 @@ def _parse_events(
             message, attachments = _atif_content(
                 event.get("message") or event.get("content") or "",
                 context,
+                root_extra,
             )
             if message:
                 builder.add(
@@ -300,7 +301,7 @@ def _parse_events(
                 isinstance(part, dict) and part.get("type") == "tool_result" for part in content
             ):
                 continue
-            message, attachments = _atif_content(content or "", context)
+            message, attachments = _atif_content(content or "", context, root_extra)
             if message:
                 if instruction is not None and _content_text(message) == instruction:
                     if instruction_added:
@@ -331,7 +332,7 @@ def _parse_events(
                     continue
                 part_type = part.get("type")
                 if part_type == "text":
-                    rendered, refs = _atif_content(str(part.get("text") or ""), context)
+                    rendered, refs = _atif_content(str(part.get("text") or ""), context, root_extra)
                     text_parts.append(rendered if isinstance(rendered, str) else "")
                     attachments.extend(refs)
                     continue
@@ -359,7 +360,7 @@ def _parse_events(
                 )
                 if call_id in results:
                     value, is_error = results[call_id]
-                    rendered, refs = _atif_content(value, context)
+                    rendered, refs = _atif_content(value, context, root_extra)
                     result_extra: dict[str, Any] = {}
                     if refs:
                         result_extra["attachments"] = refs
@@ -417,7 +418,15 @@ def _parse_events(
         trajectory = trajectory.model_copy(update={"session_id": native_session_id})
     if sidechains:
         trajectory = _embed_sidechains(trajectory, sidechains, context, usage)
-        return AtifTrajectory.model_validate(trajectory.model_dump())
+        trajectory = AtifTrajectory.model_validate(trajectory.model_dump())
+        for child in trajectory.subagent_trajectories or ():
+            child_orbit = (child.extra or {}).get("orbit", {})
+            if child_orbit.get("incomplete"):
+                root_extra["incomplete"] = True
+                root_extra.setdefault("incomplete_reason", child_orbit["incomplete_reason"])
+                break
+    if root_extra:
+        trajectory = trajectory.model_copy(update={"extra": {"orbit": root_extra}})
     return trajectory
 
 
@@ -594,7 +603,7 @@ def _native_error(transcript: str) -> str | None:
 
 
 def _atif_content(
-    value: Any, context: TrajectoryParseContext
+    value: Any, context: TrajectoryParseContext, root_extra: dict[str, Any]
 ) -> tuple[str | list[AtifContentPart], list[dict[str, Any]]]:
     attachments: list[dict[str, Any]] = []
     if isinstance(value, str):
@@ -612,7 +621,7 @@ def _atif_content(
                 parts.append(AtifContentPart(type="text", text=str(part)))
                 continue
             if part.get("type") == "text":
-                text, refs = _atif_content(str(part.get("text") or ""), context)
+                text, refs = _atif_content(str(part.get("text") or ""), context, root_extra)
                 attachments.extend(refs)
                 if isinstance(text, str):
                     parts.append(AtifContentPart(type="text", text=text))
@@ -653,6 +662,17 @@ def _atif_content(
             )
             if isinstance(encoded, str):
                 data = _decode_base64(encoded, str(part.get("type") or "attachment"))
+                if media_class_for(media_type) is MediaClass.TEXT and (
+                    not allows_utf8_charset(media_type) or not valid_trajectory_text((data,))
+                ):
+                    root_extra["incomplete"] = True
+                    root_extra.setdefault("incomplete_reason", "unresolved_text_blob")
+                    parts.append(
+                        AtifContentPart(
+                            type="text", text=f"[{media_type} omitted: unsupported text encoding]"
+                        )
+                    )
+                    continue
                 ref = context.blobs.put(data, media_type=media_type)
                 if media_type.startswith("image/"):
                     parts.append(
@@ -674,7 +694,7 @@ def _atif_content(
                     )
                 continue
             rendered = json.dumps(part, ensure_ascii=False, sort_keys=True)
-            text, refs = _atif_content(rendered, context)
+            text, refs = _atif_content(rendered, context, root_extra)
             attachments.extend(refs)
             parts.append(
                 AtifContentPart(
@@ -684,7 +704,7 @@ def _atif_content(
             )
         return parts, attachments
     rendered = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-    return _atif_content(rendered, context)
+    return _atif_content(rendered, context, root_extra)
 
 
 def _step_extra(

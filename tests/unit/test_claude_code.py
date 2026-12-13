@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -732,7 +733,9 @@ def test_tool_result_is_what_the_model_saw(tmp_path: Path, native: bool) -> None
 CHILD_LOG = ".claude-config/projects/project/parent-1/subagents/agent-child-1"
 
 
-def delegated_run(tmp_path: Path) -> TrajectoryParseContext:
+def delegated_run(
+    tmp_path: Path, *, child_tool: str = "Bash", child_output: str | list[dict[str, object]] = ""
+) -> TrajectoryParseContext:
     """Session ``parent-1``, whose ``Agent`` call ``spawn-1`` ran one subagent.
 
     Only the subagent's ``.meta.json`` names that call, and stdout stops at its last call.
@@ -756,11 +759,11 @@ def delegated_run(tmp_path: Path) -> TrajectoryParseContext:
     }
     child_call = {
         "id": "child-message-1",
-        "content": [{"type": "tool_use", "id": "child-call", "name": "Bash", "input": {}}],
+        "content": [{"type": "tool_use", "id": "child-call", "name": child_tool, "input": {}}],
     }
     child_result = {
         "role": "user",
-        "content": [{"type": "tool_result", "tool_use_id": "child-call", "content": ""}],
+        "content": [{"type": "tool_result", "tool_use_id": "child-call", "content": child_output}],
     }
     child_reply = {"id": "child-message-2", "content": [{"type": "text", "text": "DONE"}]}
 
@@ -801,6 +804,74 @@ def delegated_run(tmp_path: Path) -> TrajectoryParseContext:
         )
     )
     return replace(parse_context(tmp_path), session_id="parent-1")
+
+
+def mcp_resource(name: str, mime: str, data: bytes) -> dict[str, object]:
+    """Reproduce a resource from the local FastMCP tools/call responses."""
+    blob = base64.b64encode(data).decode()
+    return {
+        "type": "resource",
+        "resource": {"uri": f"demo://reports/{name}", "mimeType": mime, "blob": blob},
+    }
+
+
+def load_child_result(
+    ctx: TrajectoryParseContext, monkeypatch: pytest.MonkeyPatch
+) -> tuple[list[str], str | None]:
+    from orbit_verify import load_trajectory
+
+    path = ctx.logs_dir / "trajectory.json"
+    parsed = ClaudeCodeHarness().parse_trajectory(ctx)
+    path.write_text(parsed.model_dump_json(exclude_none=True))
+    monkeypatch.setenv("ORBIT_TRAJECTORY_PATH", str(path))
+    loaded = load_trajectory()
+    assert loaded is not None
+    [child] = loaded.document["subagent_trajectories"]
+    [result] = child["steps"][1]["observation"]["results"]
+    child_orbit = child.get("extra", {}).get("orbit", {})
+    assert child_orbit.get("incomplete_reason") == loaded.incomplete
+    return [part["text"] for part in result["content"]], loaded.incomplete
+
+
+def test_mcp_json_preserves_quoted_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    report = b'{"status":"ready"}'
+    path = f"blobs/text/sha256-{hashlib.sha256(report).hexdigest()}.json"
+    quote = f"Quoted: [large text retained at {path}]"
+    content = [mcp_resource("status", "application/json", report), {"type": "text", "text": quote}]
+    ctx = delegated_run(tmp_path, child_tool="mcp__demo__get_report", child_output=content)
+
+    texts, reason = load_child_result(ctx, monkeypatch)
+    assert f"[application/json retained at {path}]" in (tmp_path / "trajectory.json").read_text()
+    assert texts == [report.decode(), quote]
+    assert reason is None
+
+
+@pytest.mark.parametrize("previous_reason", [None, "collection_failed"])
+def test_unsupported_mcp_text_omits_only_that_resource(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, previous_reason: str | None
+) -> None:
+    from dataclasses import replace
+
+    log = "step passed\n" * 1500
+    content = [
+        {"type": "text", "text": log},
+        mcp_resource("utf16", "text/plain; charset=utf-16le", "OK".encode("utf-16le")),
+        mcp_resource("invalid", "application/json", b"\xff"),
+        mcp_resource("utf8", 'text/plain; Charset="UTF-8"', "après".encode()),
+    ]
+    ctx = delegated_run(tmp_path, child_tool="mcp__demo__get_mixed", child_output=content)
+    ctx = replace(ctx, incomplete=previous_reason is not None, incomplete_reason=previous_reason)
+
+    texts, reason = load_child_result(ctx, monkeypatch)
+    assert reason == (previous_reason or "unresolved_text_blob")
+    assert texts == [
+        log,
+        "[text/plain; charset=utf-16le omitted: unsupported text encoding]",
+        "[application/json omitted: unsupported text encoding]",
+        "après",
+    ]
+    stored = {p.read_bytes() for p in (tmp_path / "blobs/text").iterdir()}
+    assert stored == {log.encode(), "après".encode()}
 
 
 def test_native_subagent_is_linked_through_its_meta_file(tmp_path: Path) -> None:
