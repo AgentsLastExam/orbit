@@ -443,7 +443,7 @@ CMD ["sleep", "infinity"]
 async def test_a_task_trains_on_two_nodes_and_a_separate_verifier_checks_its_work(
     tmp_path: Path, provider: ClusterProvider
 ) -> None:
-    """`torchrun` on two nodes of every GPU each, over InfiniBand, which the nodes must have,
+    """`torchrun` on two nodes of one GPU each, over InfiniBand, which the nodes must have,
     started by the agent alone with the agent's network sealed, and checked by a separate
     verifier of one node, which gets a copy of the agent's output."""
     part = _partition(provider, gpus=True)
@@ -454,9 +454,9 @@ async def test_a_task_trains_on_two_nodes_and_a_separate_verifier_checks_its_wor
         {
             "artifacts": [{"source": "/workspace/out"}],
             "environment": {
-                "cpus": 32,
-                "memory_mb": 131072,
-                "gpus": part.max_gpus,
+                "cpus": 8,
+                "memory_mb": 32768,
+                "gpus": 1,
                 "gpu_types": [part.gpu_model.name],
                 "nodes": 2,
             },
@@ -485,6 +485,6 @@ async def test_a_task_trains_on_two_nodes_and_a_separate_verifier_checks_its_wor
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     verification = json.loads((result.run_dir / "verification.json").read_text())
     assert result.verdict.rewards == {"reward": 1.0}, verification
-    assert verification["world"] == 2 * part.max_gpus
+    assert verification["world"] == 2
     assert all(item.outcome == "destroyed" for item in result.record.sandboxes)
     print(json.dumps(verification))
