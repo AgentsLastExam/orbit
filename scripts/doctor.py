@@ -243,19 +243,12 @@ def check_sandbox_backends() -> list[Result]:
         # Docker's daemon opens it for the VM containers; this account needs no access.
         results.append(Result(OK, "kvm", "/dev/kvm present"))
 
-    for tool in ("qemu-system-x86_64", "qemu-img"):
-        found = shutil.which(tool)
-        if found is None:
-            results.append(
-                Result(
-                    WARN,
-                    tool,
-                    "not found — qemu backend unavailable",
-                    "sudo apt install qemu-system-x86 qemu-utils",
-                )
-            )
-        else:
-            results.append(Result(OK, tool, found))
+    # The runner container supplies QEMU. Only the disk tool runs on the Host.
+    tool = shutil.which("qemu-img")
+    if tool:
+        results.append(Result(OK, "qemu-img", tool))
+    else:
+        results.append(Result(WARN, "qemu-img", "missing for QEMU", "sudo apt install qemu-utils"))
     return results
 
 
@@ -263,7 +256,7 @@ def check_worktree(root: Path, main: Path) -> list[Result]:
     if root == main:
         return [Result(OK, "worktree", f"main checkout at {root}")]
     expected_parent = main.parent / "orbit-worktrees"
-    if root.parent != expected_parent:
+    if not root.is_relative_to(expected_parent):
         return [
             Result(
                 WARN,

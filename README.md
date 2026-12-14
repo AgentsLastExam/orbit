@@ -5,17 +5,27 @@ needed to reproduce every result.
 
 ## Quickstart
 
+Use a Linux x86-64 host with Git, [uv](https://docs.astral.sh/uv/), and
+[just](https://just.systems/). The example needs a rootful Docker Engine with Buildx.
+See [host requirements](docs/guides/development.md#host-prerequisites) for other backends.
+
 ```bash
-git clone git@github.com:AgentsLastExam/orbit.git
+git clone https://github.com/AgentsLastExam/orbit.git
 cd orbit
 just bootstrap
-uv run orbit --help
+uv run orbit run tests/fixtures/tasks/subagent-smoke --agent oracle
+uv run orbit run tests/fixtures/tasks/subagent-smoke --agent nop
 ```
 
-Copy `.env.example` to `.env` and fill the key of the provider you use. Each Harness
-calls its preset's provider with `ORBIT_<PROVIDER>_API_KEY`, at `ORBIT_<PROVIDER>_BASE_URL`
-when set and the provider's own API otherwise, unless a
-[subscription login](docs/guides/subscription-auth.md) is set up for it:
+Both runs should complete. The reference solution (`oracle`) earns 1 and doing
+nothing (`nop`) earns 0. Neither calls a model. Each run prints the directory
+containing its result (`result.json`) and the inputs it used (`lock.json`).
+
+## Run an agent
+
+Copy [`.env.example`](.env.example) to `.env` and fill in your provider's key, or
+set up a [subscription login](docs/guides/subscription-auth.md). Point Orbit at a Task
+folder from your benchmark.
 
 ```bash
 uv run orbit run /path/to/task --agent claude-code --model claude-sonnet-5
@@ -28,13 +38,6 @@ uv run orbit run /path/to/task --agent claude-code --auth api-key \
   --model qwen3.7-max \
   --base-url https://dashscope.aliyuncs.com/apps/anthropic \
   --api-key-env ORBIT_QWEN_API_KEY
-```
-
-Or exercise the complete pipeline without a model credential, for a Task without Judges:
-
-```bash
-uv run orbit run /path/to/task --agent oracle
-uv run orbit run /path/to/task --agent nop
 ```
 
 ## Start here

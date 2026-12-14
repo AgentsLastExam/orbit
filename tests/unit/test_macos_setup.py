@@ -405,8 +405,8 @@ def test_services_another_orchard_started_are_stopped_unless_they_hold_vms(
 
 
 def test_a_started_service_records_the_orchard_it_runs(tmp_path, monkeypatch):
-    real = subprocess.Popen
-    monkeypatch.setattr(setup.subprocess, "Popen", lambda argv, **kwargs: real(["true"]))
+    running = SimpleNamespace(pid=123, poll=lambda: None)
+    monkeypatch.setattr(setup.subprocess, "Popen", lambda argv, **kwargs: running)
     monkeypatch.setattr(setup, "process_info", lambda pid: ("", ""))
     state = {"owner": setup.OWNER, "processes": {}}
     setup.start_process(tmp_path, state, "worker", ["worker"], {})

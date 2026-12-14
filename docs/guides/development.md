@@ -2,27 +2,17 @@
 
 ## Set up
 
-```bash
-just bootstrap        # uv sync --frozen --all-groups, then the pre-commit hooks
-uv run pytest -m unit
-uv run orbit --help
-```
-
-Every command runs through `uv run`; [`AGENTS.md`](../../AGENTS.md) holds the working rules
-and the checks to run before merging.
-
-## Worktrees
+Start with the [Quickstart](../../README.md#quickstart). For a change, work in a dedicated
+checkout with its own environment. From the main checkout, run
 
 ```bash
-just wt my-change     # ../orbit-worktrees/my-change, its branch and its own .venv
-cd ../orbit-worktrees/my-change
+just wt fix/example
+cd ../orbit-worktrees/fix/example
 just doctor
 ```
 
-Each tree has its own `.venv`: workspace members are installed as editables at absolute
-paths, so a shared one would import another tree's source. A new tree still installs in
-seconds, because uv hardlinks the wheels from its cache, which must therefore be on the
-checkout's filesystem; `just doctor` checks that.
+Run Python commands through `uv run`. Each tree installs its own editable packages into
+`.venv`, so it imports its own code. The uv cache can share the installed dependencies.
 
 ### Shared state, by default
 
@@ -119,44 +109,36 @@ daemon gives `docker:runc` no disk, so it serves no Task there: list `docker:gvi
 it or in its place
 ([Docker writable storage](../../packages/orbit-run/src/orbit/run/providers/README.md#docker-writable-storage)).
 
-| Provider id | Starts |
-|---|---|
-| `docker:runc` | Linux containers in local Docker |
-| `pbs`, `lsf` | Linux containers in the single-node batch job each episode runs in, on PBS Professional or Spectrum LSF ([queue configuration](../../packages/orbit-run/src/orbit/run/providers/README.md#pbs-professional-and-spectrum-lsf)) |
-| `kubernetes` | Linux containers in the Job of one Pod each episode runs in, on a Kubernetes cluster ([cluster requirements](../../packages/orbit-run/src/orbit/run/providers/README.md#kubernetes)) |
-| `slurm` | Linux containers, on one node or several, in the batch job each episode runs in, submitted from the login node Orbit runs on ([configure partitions](../../packages/orbit-run/src/orbit/run/providers/README.md#clusters)) |
-| `docker:gvisor` | each Linux container on gVisor's kernel in user space, in local Docker |
-| `podman:gvisor` | each Linux container on gVisor's kernel, in rootless Podman on this machine, without root or Docker |
-| `firecracker` | each Linux container as a Firecracker microVM |
-| `qemu` | Linux and Windows VMs |
-| `gce` | Linux and Windows VMs on Google Compute Engine; see [GCE](gce.md) |
-| `orchard` | macOS VMs on this Mac's local Orchard |
-| `daytona` | Linux containers on Daytona's cloud; see [Daytona](daytona.md) |
-| `fleet` | any Sandbox, on the Nodes of a Fleet; see [Fleet](fleet.md) |
+See [Provider capabilities](../../packages/orbit-run/src/orbit/run/providers/README.md#provider-ids-and-profiles)
+for the full list. For example, add `firecracker` after `docker:runc` for Tasks that need
+`perf`. Run `uv run orbit prepare TASK` to check selection and prepare the images.
+If none of the listed Providers can serve a Sandbox, Orbit explains why before preparation.
 
-What each one gives, [container features](../specs/task-authoring.md#container-features)
-included, is in
-[Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#provider-ids-and-profiles).
-With `["docker:runc", "firecracker", "qemu", "orchard"]`, a Task that needs a feature runc
-lacks, such as `perf`, runs on Firecracker while every other container Task stays on runc.
-`--set 'sandbox.providers=["docker:gvisor", "qemu"]'` replaces the list for one command.
+## Before merging
 
-A Run with a Sandbox that no listed Provider serves is refused before anything is
-prepared, with each Provider's reason. `orbit prepare` prints the Provider chosen for each
-image.
+1. Describe the user-visible change. Fix a bug with a test that fails on the original
+   code. Exercise the public contract, including the relevant failure or cleanup path.
+2. Keep the change in its owner. A new abstraction should replace duplicated behavior
+   in concrete callers. Update the [owning spec](../README.md) for contract changes.
+3. Run the [checks](../../tests/README.md#checks) on the final revision. For a behavior
+   change, exercise the affected path end to end. For example, after changing resume,
+   interrupt a Run and repeat its command with the same `--run-id`. Check that only
+   missing episodes run and that the results and scores match the requested sample.
+4. Review the full diff. In the pull request, include the commands, platform, expected
+   and observed results, and relevant skips. Exclude secrets and raw session logs.
+   Resolve failures and obtain missing evidence for the affected path before merging.
 
-## Workflow
+[CI](../../.github/workflows/ci.yml) runs fast checks on pull requests, plus a Docker
+smoke test for code changes. The full backend jobs run on code pushes to `main` or on
+manual dispatch. Check VM and desktop results individually because those jobs may fail
+without failing the workflow.
 
-This repository is developed primarily by one maintainer, so the process is light:
+## Build a release
 
-- **Commit straight to `main`.** No pull request is required for your own work; CI is the
-  safety net. A pull request runs lint and the unit suites; a push to `main` that changes
-  code also runs the container, VM and desktop suites, and
-  `gh workflow run ci.yml --ref BRANCH` runs them on demand.
-- Use a worktree (`just wt <name>`) for parallel tracks or a risky change.
-- A commit that adds an abstraction says what it buys and what it replaces; one that borrows
-  from an existing implementation says what it changed deliberately.
-- Run the checks [`AGENTS.md`](../../AGENTS.md#checks) lists before pushing.
+Run `just dist` to build all packages into `dist/` from the committed revision.
+It embeds that revision so installed copies can identify the engine. Install the
+wheels together outside the checkout and run the Quickstart's reference solution
+with `--require-reportable`. Check that the recorded framework commit matches `git rev-parse HEAD`.
 
 ## Task repository CI
 

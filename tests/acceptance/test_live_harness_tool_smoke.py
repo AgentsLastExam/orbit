@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -8,7 +9,6 @@ import pytest
 from .trajectory import (
     LIVE,
     MODELS,
-    WORKSPACE_ROOT,
     artifact,
     jsonl,
     llm_audit_evidence,
@@ -82,7 +82,7 @@ def test_real_harness_exercises_its_visible_tool_surface(
 ) -> None:
     task = task_path(
         "ORBIT_LIVE_TOOL_SMOKE_TASK",
-        WORKSPACE_ROOT / "ale-tasks-base/tasks/demo/tool_smoke",
+        Path(__file__).parent / "tool-smoke",
     )
     episode = run_task(
         task,
