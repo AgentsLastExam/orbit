@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import shutil
 import sqlite3
@@ -16,6 +17,7 @@ from tests.unit.test_cli_harnesses import FakeSandbox, resources, session
 from orbit.core.config import load_run_config
 from orbit.core.errors import AgentError, ConfigError
 from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, TrajectoryParseContext
+from orbit.core.lock import AuthenticationProvenance
 from orbit.core.taskspec import OperatingSystem, StreamableHttpMcpServer
 from orbit.core.testkit import AutonomousHarnessConformance
 from orbit.core.trajectory import AtifMetrics
@@ -23,7 +25,7 @@ from orbit.run import guestd
 from orbit.run.cli.tasks import PRESET_DIR, _harness
 from orbit.run.framework import MACOS_PYTHON
 from orbit.run.harnesses._install import release_identity
-from orbit.run.harnesses.antigravity_cli import AntigravityCliHarness
+from orbit.run.harnesses.antigravity_cli import AntigravityCliHarness, _acp_client
 from orbit.run.harnesses.antigravity_cli import adapter as agy
 from orbit.run.provenance import agent_provenance
 from orbit.run.recording import BlobStore
@@ -173,6 +175,211 @@ async def test_a_hook_denies_search_web_unless_the_task_network_is_open(
     assert config + "/hooks.json" not in opened.files
 
 
+async def test_subscription_resources_leave_native_consumer_mode_enabled() -> None:
+    sandbox = FakeSandbox()
+    harness = AntigravityCliHarness()
+    await harness.install_resources(
+        sandbox,  # type: ignore[arg-type]
+        session(model="gemini-4-neon", authentication="subscription"),
+        EffectiveAgentResources(),
+    )
+    assert json.loads(sandbox.files[SETTINGS]) == {}
+    assert not any("oauth-token" in path for path in sandbox.files)
+    assert harness.credentials == (".gemini/antigravity-cli/antigravity-oauth-token",)
+
+
+@pytest.mark.parametrize("native_session_id", [None, ROOT])
+async def test_subscription_command_uses_native_acp_in_the_sandbox(
+    native_session_id: str | None,
+) -> None:
+    sandbox = FakeSandbox()
+    command = await AntigravityCliHarness().prepare_command(
+        "/home/agent/.orbit-harness/prompt.md",
+        sandbox,  # type: ignore[arg-type]
+        session(model="gemini-4-neon", authentication="subscription"),
+        native_session_id=native_session_id,
+    )
+    argv = shlex.split(command.script.split("; exec ", 1)[1])
+    assert argv[1] == "-I"
+    assert argv[2] == "/home/agent/.orbit-harness/agy-acp-client.py"
+    assert argv[3:] == [
+        "/home/agent/.local/bin/agy",
+        "/home/agent/.orbit-harness/prompt.md",
+        "http://gateway",
+        "gemini-4-neon-high",
+        native_session_id or "",
+    ]
+    assert command.env["ORBIT_GATEWAY_TOKEN"] == "token"
+    assert "GEMINI_API_KEY" not in command.env
+    assert "GOOGLE_GEMINI_BASE_URL" not in command.env
+    assert b"cloud_code_endpoint" in sandbox.files[argv[2]]
+    assert command.session_id == native_session_id
+
+
+async def test_subscription_refuses_unsupported_output_ceiling() -> None:
+    with pytest.raises(ConfigError, match=r"catalog.*output ceiling"):
+        await AntigravityCliHarness(settings={"max_output_tokens": 100}).prepare_command(
+            "/home/agent/.orbit-harness/prompt.md",
+            FakeSandbox(),  # type: ignore[arg-type]
+            session(model="gemini-4-neon", authentication="subscription"),
+            native_session_id=None,
+        )
+
+
+# A protocol peer, not an agent fixture: it checks the exact requests and leaves
+# effects only in the Sandbox. The adapter's real-binary acceptance covers agy's own loop.
+_ACP_PEER = """
+import json
+import os
+from pathlib import Path
+import sys
+
+assert sys.argv[1:5] == ["acp", "--cloud_code_endpoint", "http://gateway", "--stdio"]
+assert "--dangerously-skip-permissions" in sys.argv
+assert "ORBIT_GATEWAY_TOKEN" not in os.environ
+home = Path(os.environ["HOME"])
+profile_path = home / ".gemini/antigravity-cli/antigravity-oauth-token"
+profile = json.loads(profile_path.read_text())
+assert profile["token"]["access_token"] == "episode-only"
+assert profile_path.stat().st_mode & 0o777 == 0o600
+scenario = os.environ["ACP_SCENARIO"]
+session = "requested" if scenario in ("resume", "wrong_resume") else "created"
+
+def send(value):
+    print(json.dumps({"jsonrpc": "2.0", **value}), flush=True)
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method, params = request["method"], request["params"]
+    result = {}
+    if method == "initialize":
+        assert params["clientCapabilities"]["terminal"] is False
+        assert params["clientCapabilities"]["fs"]["readTextFile"] is False
+        result = {"agentCapabilities": {"loadSession": True}}
+    elif method in ("session/new", "session/load"):
+        assert params["cwd"] == str(Path.cwd())
+        if scenario in ("resume", "wrong_resume"):
+            assert method == "session/load" and params["sessionId"] == "requested"
+        else:
+            assert method == "session/new"
+        result = {
+            "sessionId": "wrong" if scenario == "wrong_resume" else session,
+            "models": {"availableModels": [{"modelId": "gemini-4-neon-high"}]},
+        }
+        if scenario == "missing_model":
+            result["models"]["availableModels"] = [{"modelId": "gemini-4-neon-low"}]
+    elif method == "session/set_model":
+        assert params == {"sessionId": session, "modelId": "gemini-4-neon-high"}
+    elif method == "session/prompt":
+        assert params["prompt"] == [{"type": "text", "text": "line one\\n$HOME `verbatim`\\n"}]
+        assert params["sessionId"] == session
+        if scenario == "closed":
+            sys.exit(0)
+        if scenario == "rpc_error":
+            send({"id": request["id"], "error": {"code": -32603, "message": "failed upstream"}})
+            continue
+        if scenario == "permission":
+            send({
+                "id": "tool-permission", "method": "session/request_permission",
+                "params": {
+                    "sessionId": session,
+                    "options": [
+                        {"kind": "reject_once", "optionId": "reject"},
+                        {"kind": "allow_once", "optionId": "allow"},
+                    ],
+                },
+            })
+            permission = json.loads(sys.stdin.readline())
+            assert permission["result"] == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+            Path("tool-proof.txt").write_text("executed in the Sandbox")
+        send({"method": "session/update", "params": {
+            "sessionId": session,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": (
+                        "\\n\\u26a0 FAILED_PRECONDITION (code 400): limit reached\\n"
+                        if scenario == "failed_call"
+                        else "OK"
+                    ),
+                },
+            },
+        }})
+        result = {"stopReason": "max_tokens" if scenario == "incomplete" else "end_turn"}
+    else:
+        raise AssertionError(method)
+    send({"id": request["id"], "result": result})
+"""
+
+
+@pytest.mark.parametrize("scenario", ["new", "resume", "permission"])
+def test_subscription_acp_client_delivers_native_turns_in_the_sandbox(
+    tmp_path: Path, scenario: str
+) -> None:
+    result = _run_acp_peer(tmp_path, scenario)
+    assert result.returncode == 0, result.stderr
+    native = AntigravityCliHarness().read_result(result.stdout)
+    assert native.error is None
+    assert native.session_id == ("requested" if scenario == "resume" else "created")
+    assert native.final_message == "OK"
+    assert "episode-only" not in result.stdout + result.stderr
+    if scenario == "permission":
+        assert (tmp_path / "tool-proof.txt").read_text() == "executed in the Sandbox"
+
+
+@pytest.mark.parametrize(
+    ("scenario", "error"),
+    [
+        ("missing_model", "offers no"),
+        ("rpc_error", "failed upstream"),
+        ("closed", "closed ACP stdout"),
+        ("incomplete", "max_tokens"),
+        ("wrong_resume", "loaded a different ACP session"),
+        ("failed_call", "FAILED_PRECONDITION (code 400): limit reached"),
+    ],
+)
+def test_subscription_acp_client_reports_failed_or_incomplete_turns(
+    tmp_path: Path, scenario: str, error: str
+) -> None:
+    result = _run_acp_peer(tmp_path, scenario)
+    assert result.returncode == 1
+    native = AntigravityCliHarness().read_result(result.stdout)
+    assert native.session_id == ("requested" if scenario == "wrong_resume" else "created")
+    assert native.error is not None and error in native.error
+
+
+def _run_acp_peer(tmp_path: Path, scenario: str) -> subprocess.CompletedProcess[str]:
+    binary = tmp_path / "agy"
+    binary.write_text(f"#!{sys.executable}\n{_ACP_PEER}")
+    binary.chmod(0o700)
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_bytes(b"line one\n$HOME `verbatim`\n")
+    (tmp_path / ".orbit-harness").mkdir()
+    return subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(Path(_acp_client.__file__)),
+            str(binary),
+            str(prompt),
+            "http://gateway",
+            "gemini-4-neon-high",
+            "requested" if scenario in ("resume", "wrong_resume") else "",
+        ],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "HOME": str(tmp_path),
+            "ORBIT_GATEWAY_TOKEN": "episode-only",
+            "ACP_SCENARIO": scenario,
+        },
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+
+
 async def test_http_mcp_servers_use_the_native_url_form() -> None:
     sandbox = FakeSandbox()
     remote = ResolvedMcpServer(
@@ -220,6 +427,27 @@ async def test_agy_is_told_a_name_it_runs_and_the_lock_records_it(model: str, na
     agent = agent_provenance(harness, model)
     assert (agent.model, agent.native_model) == (model, None if named == model else named)
     assert ("native_model" in agent.model_dump()) is (named != model)
+
+
+@pytest.mark.parametrize(("effort", "named"), [("high", "gemini-4-neon-high"), ("default", None)])
+async def test_a_personal_login_names_the_catalog_entry_at_the_configured_effort(
+    effort: str, named: str | None
+) -> None:
+    harness = AntigravityCliHarness(settings={"effort": effort})
+    command = await harness.prepare_command(
+        "/home/agent/.orbit-harness/prompt.md",
+        FakeSandbox(),  # type: ignore[arg-type]
+        session(model="gemini-4-neon", authentication="subscription"),
+        native_session_id=None,
+    )
+
+    assert shlex.split(command.script.split("; exec ", 1)[1])[6] == (named or "gemini-4-neon")
+    agent = agent_provenance(
+        harness,
+        "gemini-4-neon",
+        authentication=AuthenticationProvenance(requested="subscription", effective="subscription"),
+    )
+    assert agent.native_model == named
 
 
 @pytest.mark.parametrize("effort", ["low", "xhigh", "max", "unknown"])

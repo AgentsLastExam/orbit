@@ -251,10 +251,12 @@ class Harness(ABC):
         """What pins that build: an image digest, package hash, or commit."""
         return "unpinned"
 
-    def native_model(self, model: str) -> str | None:
+    def native_model(
+        self, model: str, authentication: Literal["api-key", "subscription"]
+    ) -> str | None:
         """The model the program is told to run as for the run's ``model``, where that is
         another name, such as one from the program's own catalog; recorded in provenance.
-        The Gateway sends ``model`` upstream either way."""
+        The Gateway holds every call upstream to ``model`` either way."""
         return None
 
     def validate_resources(self, resources: EffectiveAgentResources) -> None:
