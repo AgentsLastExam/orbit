@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator,
 from orbit.core.capability import Arch, GpuModel
 from orbit.core.errors import ConfigError
 from orbit.core.ids import content_hash
+from orbit.core.judges import AgentJudgeSpec, LLMJudgeConfig, ModelProvider
 from orbit.core.sandbox import DesktopResolution
 from orbit.core.taskspec import McpSource, SkillSource, TaskEnv, TaskSpec, env_problem
 
@@ -205,14 +206,8 @@ class AgentConfig(BaseModel):
         return env
 
 
-#: The model vendor whose API the Gateway or a Judge calls. Not a sandbox Provider.
-ModelProvider = Literal[
-    "anthropic", "deepseek", "gemini", "meta", "moonshot", "openai", "qwen", "xai", "zai"
-]
 #: A protocol the Gateway serves to the Sandbox and speaks to the provider.
 Dialect = Literal["anthropic", "gemini", "openai-chat-completions", "openai-responses"]
-#: The protocols an LLM Judge client speaks; it has no Gemini client.
-JudgeDialect = Literal["anthropic", "openai-chat-completions", "openai-responses"]
 
 
 class GatewayConfig(BaseModel):
@@ -242,38 +237,8 @@ class GatewayConfig(BaseModel):
     )
 
 
-class _JudgeConfig(BaseModel):
-    """Fields every Judge names; ``provider`` selects its key and endpoint as for the Gateway."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    provider: ModelProvider
-    model: str = Field(min_length=1)
-    reasoning_effort: str = Field(min_length=1)
-
-    # --- validation ---
-
-    @field_validator("model", "reasoning_effort")
-    @classmethod
-    def _not_blank(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("value must not be blank")
-        return value
-
-
-class LLMJudgeConfig(_JudgeConfig):
-    dialect: JudgeDialect = Field(description="The protocol the Judge speaks to its provider.")
-
-
-class AgentJudgeConfig(_JudgeConfig):
-    adapter: Literal["codex-cli", "claude-code"]
-    version: str = Field(min_length=1)
+class AgentJudgeConfig(AgentJudgeSpec):
     authentication: Literal["api-key", "subscription"] = "api-key"
-
-    @property
-    def dialect(self) -> JudgeDialect:
-        """The protocol the Judge's CLI speaks."""
-        return "openai-responses" if self.adapter == "codex-cli" else "anthropic"
 
     # --- validation ---
 
@@ -283,14 +248,6 @@ class AgentJudgeConfig(_JudgeConfig):
         if self.authentication == "subscription" and self.provider != native:
             raise ValueError(f"{self.adapter} subscription requires provider={native!r}")
         return self
-
-    @field_validator("version")
-    @classmethod
-    def _exact_version(cls, value: str) -> str:
-        parts = value.split(".")
-        if len(parts) != 3 or any(not part.isdigit() for part in parts):
-            raise ValueError("version must be an exact numeric semver such as 1.2.3")
-        return value
 
 
 class VerificationConfig(BaseModel):
