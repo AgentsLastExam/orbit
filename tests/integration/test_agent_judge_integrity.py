@@ -17,7 +17,7 @@ from orbit.run.providers.docker import DockerProvider
 from orbit.run.scaffold import scaffold_task
 from orbit.run.tasksets.manifest import load_tasks
 from orbit_verify import JudgeAttempt, JudgeInvocation, judge, write
-from tests.support import CONTAINER_BASE, provider_registry
+from tests.support import CONTAINER_BASE, edit_task_config, provider_registry
 
 pytestmark = pytest.mark.integration
 
@@ -182,6 +182,19 @@ async def test_root_agent_judge_repairs_in_place_without_republishing_mutations(
         "v['reward'] = sum(v.values()) / len(v.values())\n"
         "write(v)\n"
     )
+    agent = AgentJudgeConfig(
+        provider=model_provider,  # type: ignore[arg-type]
+        adapter=adapter,  # type: ignore[arg-type]
+        version=version,
+        authentication=authentication,  # type: ignore[arg-type]
+        model=model,
+        reasoning_effort="high",
+    )
+    default = agent.model_dump(exclude={"authentication"})
+    override = authentication == "subscription"
+    if override:
+        default["model"] = "overridden"
+    edit_task_config(task_root, {"verifier": {"judges": {"agent": default}}})
     task = load_tasks(task_root)[0]
 
     async def preinstalled(*args: object, **kwargs: object) -> str:
@@ -200,16 +213,7 @@ async def test_root_agent_judge_repairs_in_place_without_republishing_mutations(
             gateway=gateway,
             gateway_url=gateway_url,
             collect_artifacts=True,
-            verification_config=VerificationConfig(
-                agent=AgentJudgeConfig(
-                    provider=model_provider,  # type: ignore[arg-type]
-                    adapter=adapter,  # type: ignore[arg-type]
-                    version=version,
-                    authentication=authentication,  # type: ignore[arg-type]
-                    model=model,
-                    reasoning_effort="high",
-                )
-            ),
+            verification_config=VerificationConfig(agent=agent) if override else None,
         )
     finally:
         await gateway.stop()
@@ -225,6 +229,7 @@ async def test_root_agent_judge_repairs_in_place_without_republishing_mutations(
         "completed",
     ]
     assert invocation["adapter"] == adapter
+    assert invocation["attempts"][0]["model"] == model
     assert invocation["attempts"][0]["request_id"]
     assert invocation["attempts"][1]["request_id"] == invocation["attempts"][0]["request_id"]
     assert (result.run_dir / "agent-judge.jsonl").is_file()

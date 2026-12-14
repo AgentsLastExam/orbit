@@ -10,6 +10,7 @@ from aiohttp import web
 from orbit.core.config import LLMJudgeConfig, VerificationConfig
 from orbit.core.trace import read_jsonl
 from orbit.core.verdict import Status
+from orbit.run.cli.tasks import _calibrate
 from orbit.run.episode import run_episode
 from orbit.run.gateway.server import Gateway
 from orbit.run.harnesses.builtin import OracleHarness
@@ -17,7 +18,13 @@ from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.providers.docker import DockerProvider
 from orbit.run.tasksets.manifest import load_tasks
 from orbit_verify import _llm
-from tests.support import CONTAINER_BASE, provider_registry, write_task
+from tests.support import (
+    CONTAINER_BASE,
+    edit_task_config,
+    oracle_config,
+    provider_registry,
+    write_task,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -70,10 +77,10 @@ async def test_direct_llm_call_uses_provider_without_gateway(
     assert "secret" not in json.dumps(invocation, default=str)
 
 
-def judged_task(root: Path) -> Path:
+def judged_task(root: Path, name: str = "judged") -> Path:
     task = write_task(
-        root / "tasks" / "judged",
-        name="agentslastexam/judged",
+        root / "tasks" / name,
+        name=f"agentslastexam/{name}",
         config={"artifacts": ["/home/user/output"], "agent": {"timeout_sec": 60}},
         dockerfile=(
             f"FROM {CONTAINER_BASE}\n"
@@ -112,6 +119,53 @@ def judged_task(root: Path) -> Path:
         'write({"reward": sum(v.values()) / len(v), **v})\n'
     )
     return task
+
+
+@pytest.mark.needs_docker
+@pytest.mark.asyncio
+async def test_calibration_uses_each_tasks_own_judge_and_records_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, runs = tmp_path / "repo", tmp_path / "runs"
+    expected = {"first": "medium", "second": "high"}
+    for model, effort in expected.items():
+        llm = {
+            "provider": "openai",
+            "dialect": "openai-responses",
+            "model": model,
+            "reasoning_effort": effort,
+        }
+        edit_task_config(judged_task(root, model), {"verifier": {"judges": {"llm": llm}}})
+
+    seen = []
+
+    async def respond(request: web.Request) -> web.Response:
+        payload = await request.json()
+        seen.append((payload["model"], payload["reasoning"]["effort"]))
+        return web.json_response(
+            {"id": "response-1", "output_text": '{"choice":"yes","reasoning":"OK"}'}
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/responses", respond)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        monkeypatch.setenv("ORBIT_OPENAI_BASE_URL", f"http://127.0.0.1:{runner.addresses[0][1]}")
+        monkeypatch.setenv("ORBIT_OPENAI_API_KEY", "host-only")
+        assert await _calibrate(str(root), oracle_config(concurrency=2), runs) == 0
+    finally:
+        await runner.cleanup()
+
+    # One probe and one verdict per model, even with both Tasks sharing a Gateway.
+    assert sorted(seen) == sorted(list(expected.items()) * 2)
+    locks = [json.loads(path.read_text()) for path in runs.glob("*/*/lock.json")]
+    assert len(locks) == 2
+    for lock in locks:
+        model = lock["task"]["name"].split("/")[-1]
+        (judge,) = lock["judges"]
+        assert (judge["model"], judge["reasoning_effort"]) == (model, expected[model])
 
 
 #: The model provider and dialect each mock endpoint path stands for.
