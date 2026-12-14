@@ -51,6 +51,26 @@ def test_cli_then_run_then_preset_precedence(tmp_path: Path) -> None:
     assert settings.agent.settings["permission_mode"] == "bypassPermissions"
 
 
+def test_run_uses_configured_episode_count_but_requires_explicit_parallelism(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "run.toml"
+    config.write_text("episodes = 3\nconcurrency = 2\n")
+    observed = []
+
+    async def workflow(_path: str, settings: RunConfig, *_args: object) -> int:
+        observed.append((settings.episodes, settings.concurrency))
+        return 0
+
+    monkeypatch.setattr(main, "_run_one", workflow)
+    argv = ["run", "task", "--config", str(config)]
+    overrides = ["--set", "episodes=5"]
+    for options in ([], overrides, [*overrides, "-n", "1", "--concurrency", "2"]):
+        result = CliRunner().invoke(main.app, [*argv, *options])
+        assert result.exit_code == 0, result.output
+    assert observed == [(3, 1), (5, 1), (1, 2)]
+
+
 def test_resource_collections_are_additive(tmp_path: Path) -> None:
     run = tmp_path / "run.toml"
     run.write_text("[agent]\nskills=[{path='run-skill'}]\n")

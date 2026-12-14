@@ -48,7 +48,9 @@ Configuration is layered as CLI overrides, run TOML, Harness preset and model de
 For `run`, `calibrate`, `prepare`, and `reverify`, `ORBIT_RUN_CONFIG` selects the default
 run TOML when `--config` is absent. An explicit `--config` replaces that default file;
 `--set` overrides values from the selected file. Use `--set section.key=value` for any
-setting without a dedicated flag. `sandbox.providers` lists the Providers that start a Run's
+setting without a dedicated flag. `run` uses the configured `episodes` unless `-n` overrides
+it. Only `--concurrency` raises parallelism above one in `run` and `calibrate`.
+`sandbox.providers` lists the Providers that start a Run's
 Sandboxes ([Choose Providers](../../docs/guides/development.md#choose-providers)).
 `agent.instruction_prefix` and `agent.instruction_suffix` put the Run's text around every
 Task's instruction in the agent's first prompt

@@ -3,12 +3,13 @@ from __future__ import annotations
 import re
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from tests.support import edit_task_config as edit
 from tests.support import write_task
 
-from orbit.core.errors import TaskDefinitionError
+from orbit.core.errors import TaskDefinitionError, TaskError
 from orbit.core.task import Stage
 from orbit.core.taskspec import (
     SCHEMA_VERSION,
@@ -57,6 +58,14 @@ def test_copy_preserves_effective_spec_and_digests(tmp_path: Path) -> None:
     assert one.spec == two.spec
     assert one.task_digest == two.task_digest
     assert one.image_source_digest == two.image_source_digest
+
+
+async def test_a_changed_verifier_cannot_score_under_the_original_digest(tmp_path: Path) -> None:
+    root = scaffold_task(tmp_path / "demo")
+    task = load_tasks(root)[0]
+    (root / "tests" / "test.sh").write_text("exit 1\n")
+    with pytest.raises(TaskError, match="changed"):
+        await task.score(SimpleNamespace(verified_rewards={"reward": 1.0}))  # type: ignore[arg-type]
 
 
 def test_configuration_maps_onto_the_runtime_spec(tmp_path: Path) -> None:

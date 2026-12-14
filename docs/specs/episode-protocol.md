@@ -313,9 +313,10 @@ changed. Orbit attaches the retained solver under the source RunLock's exact ima
 without building or resolving it again, prepares only a separate verifier image when
 needed, removes previously staged verifier files, and runs the current `tests/` as the
 episode would.
-The Harness, setup and agent phases do not run again. The new episode copies the source
-trajectory and records its own verification, result, execution trace and RunLock, with the
-source's seed. Each such episode takes the path every Run's episode takes, on a cluster a
+The Harness, setup and agent phases do not run again. The new episode copies the trajectory
+of the retained work, up to [the scored round](trace.md#result-and-run-status) when the
+last turn was interrupted. It records its own verification, result, execution trace and
+RunLock, with the source's seed. Each episode follows the Run's path, on a cluster a
 batch job of its own, as a [calibration](#calibration) case's does: only the agent step
 differs.
 

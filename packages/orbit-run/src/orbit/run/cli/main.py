@@ -123,7 +123,7 @@ def run(
     config: Annotated[Path | None, typer.Option("--config", help="Run configuration TOML")] = None,
     overrides: Annotated[list[str] | None, typer.Option("--set", help="key.path=value")] = None,
     runs_dir: Annotated[Path, typer.Option("--runs-dir")] = Path("runs"),
-    episodes: Annotated[int, typer.Option("-n", "--episodes", min=1)] = 1,
+    episodes: Annotated[int | None, typer.Option("-n", "--episodes", min=1)] = None,
     episode_retries: Annotated[
         int | None,
         typer.Option("--episode-retries", min=0, help="Extra attempts for incomplete episodes"),
@@ -212,7 +212,9 @@ def run(
         raise typer.BadParameter("needs --continue-from", param_hint=hint)
     if restore_native_logs and continue_from is None:
         raise typer.BadParameter("needs --continue-from", param_hint="'--restore-native-logs'")
-    flags = [*(overrides or []), f"episodes={episodes}", f"concurrency={concurrency}"]
+    flags = [*(overrides or []), f"concurrency={concurrency}"]
+    if episodes is not None:
+        flags.append(f"episodes={episodes}")
     if episode_retries is not None:
         flags.append(f"episode_retries={episode_retries}")
     if no_resume:

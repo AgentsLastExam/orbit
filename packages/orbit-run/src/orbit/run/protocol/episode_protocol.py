@@ -143,6 +143,7 @@ from orbit.run.recording import (
     copy_trajectory,
     execution_logging,
     redact_files,
+    scoring_trajectory,
     trajectory_text_blobs,
 )
 from orbit.run.verification import (
@@ -834,14 +835,11 @@ class EpisodeProtocol:
                 return Verdict.unverified(metrics=ctx.metrics)
             if self.validates and not verifying:
                 await self._validation_rounds(task, ctx, solver, logs=logs, budget=budget)
-            scored_trajectory: Path | None = None
             # A solver put back to the agent's last submission holds what its round's collect
             # hooks wrote then, and none of what was running when it was saved.
-            submission = solver.cut and solver.submitted is not None
-            if submission:
-                scored_trajectory = await self._back_to_submission(
-                    ctx, solver, logs=logs, budget=budget
-                )
+            if solver.cut and solver.submitted is not None:
+                await self._back_to_submission(ctx, solver, logs=logs, budget=budget)
+            if ctx.scored_round is not None:
                 # Its logs are copied: the solver booted from the submission has older ones.
                 logs = None
             self._segment_ends(ctx, solver, budget, "verifying")
@@ -856,7 +854,7 @@ class EpisodeProtocol:
             handle: str | None = None
             viewed: tuple[str, ...] = ()
             try:
-                if not submission:
+                if ctx.scored_round is None:
                     with self._traced(ctx, Phase.AGENT):
                         await self._collect(ctx, solver.sandbox, "final")
                 viewed = await self._viewed(ctx, solver.sandbox, spec.verify, saved=False)
@@ -876,7 +874,7 @@ class EpisodeProtocol:
             async def verify() -> dict[str, float]:
                 nonlocal verifier
                 if mode is VerificationMode.SHARED:
-                    return await self._verify(task, ctx, sandbox, trajectory=scored_trajectory)
+                    return await self._verify(task, ctx, sandbox)
                 separate = mode is VerificationMode.SEPARATE
                 views: tuple[str, ...] = ()
                 if viewed:
@@ -899,7 +897,7 @@ class EpisodeProtocol:
                 if separate:
                     await ctx.artifacts.restore(verifier)
                     await self._prune_views(ctx, verifier, views)
-                return await self._verify(task, ctx, verifier, trajectory=scored_trajectory)
+                return await self._verify(task, ctx, verifier)
 
             # A solver that was not saved goes, as its retention says, before a verifier of
             # its own boots.
@@ -1917,12 +1915,12 @@ class EpisodeProtocol:
 
     async def _back_to_submission(
         self, ctx: EpisodeContext, solver: _Solver, *, logs: LogMirror | None, budget: _AgentTime
-    ) -> Path | None:
+    ) -> None:
         """Where the agent's last turn did not end by itself, put the solver back to the
         agent's last submission, booted from the snapshot the last validation round saved,
-        for ``tests/`` to score, and return the trajectory up to that submission, which the
-        round converted. The cut turn's logs and trajectory are kept as evidence; its
-        Sandbox is destroyed, whatever the Run's retention, as its state is not scored."""
+        for ``tests/`` to score with that submission's trajectory. Keep the interrupted
+        turn's logs and trajectory as evidence. Destroy its unscored Sandbox regardless
+        of the Run's retention policy."""
         handle = solver.submitted
         assert handle is not None
         index = len(ctx.validation_rounds)
@@ -1934,6 +1932,7 @@ class EpisodeProtocol:
             )
             await self._capture_agent_logs(ctx, logs)
             await ctx.sandboxes.discard(solver.sandbox)
+        ctx.scored_round = index
 
         async def boot() -> Sandbox:
             try:
@@ -1948,8 +1947,6 @@ class EpisodeProtocol:
                 ctx, solver, budget, handed, TurnCursor(began="verifying")
             ) from handed
         solver.sandbox, solver.saved, solver.booted_from, solver.cut = booted, False, handle, False
-        trajectory = ctx.run_dir / "validation" / str(index) / "trajectory.json"
-        return trajectory if trajectory.is_file() else None
 
     async def _validation_rounds(
         self,
@@ -2489,18 +2486,13 @@ class EpisodeProtocol:
             command = ["test", "-d", path]
         return (await sandbox.exec(command, identity=Identity.AGENT)).ok
 
-    async def _verify(
-        self, task: Task, ctx: EpisodeContext, sandbox: Sandbox, *, trajectory: Path | None = None
-    ) -> dict[str, float]:
-        """Score the episode using the task's own tests, with ``trajectory``, or else the
-        episode's, where there is one.
+    async def _verify(self, task: Task, ctx: EpisodeContext, sandbox: Sandbox) -> dict[str, float]:
+        """Score the work and its trajectory using the task's own tests.
 
         A crash or malformed output here is a task defect, reported as ``task_error``:
         deliberately distinguishable from an agent that simply scored zero.
         """
-        if trajectory is None:
-            episode = ctx.run_dir / "trajectory.json"
-            trajectory = episode if episode.is_file() else None
+        trajectory = scoring_trajectory(ctx.run_dir, ctx.scored_round)
         try:
             reward, _ = await self._score(
                 task, ctx, sandbox, Stage.TESTS, ctx.run_dir, trajectory=trajectory
@@ -3625,10 +3617,12 @@ class ReverificationProtocol(EpisodeProtocol):
         source_run_dir: Path,
         sandbox_identity: SandboxProvenance | None,
         *,
+        scored_round: int | None = None,
         timeouts: RunTimeouts | None = None,
     ) -> None:
         self.solver = solver
         self.source_run_dir = source_run_dir
+        self.scored_round = scored_round
         self.sandbox_identity = sandbox_identity
         self.harness = None  # type: ignore[assignment]
         self.max_steps = 0
@@ -3642,6 +3636,7 @@ class ReverificationProtocol(EpisodeProtocol):
         self.skip_verification = False
 
     async def run(self, task: Task, ctx: EpisodeContext) -> Verdict:
+        copy_trajectory(self.source_run_dir, ctx.run_dir, scored_round=self.scored_round)
         if isinstance(self.solver, SolverSnapshot):
             return await self._from_snapshot(task, ctx, self.solver)
         # Reconnected for this episode: a shared verifier's relay presents its egress session.
@@ -3654,7 +3649,6 @@ class ReverificationProtocol(EpisodeProtocol):
         ctx.resource_allocation = solver.allocation
         ctx.sandbox_identity = self.sandbox_identity
         ctx.home = solver.agent_home
-        copy_trajectory(self.source_run_dir, ctx.run_dir)
 
         if ctx.spec.verify.environment_mode is VerificationMode.SHARED:
             try:
@@ -3704,7 +3698,6 @@ class ReverificationProtocol(EpisodeProtocol):
         ctx.resolved_image = source.resolved_image
         ctx.resource_allocation = source.allocation
         ctx.sandbox_identity = self.sandbox_identity
-        copy_trajectory(self.source_run_dir, ctx.run_dir)
 
         verifier: Sandbox | None = None
 

@@ -10,7 +10,8 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import Callable, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -442,6 +443,11 @@ async def _run_one(
         )
 
     try:
+        completed: dict[str, list[Path]] = defaultdict(list)
+        if settings.resume:
+            for row in ledger.episodes(run_id):
+                if row.succeeded:
+                    completed[row.identity].append(run_dir / row.episode_path)
         pending = []
         for task in tasks:
             agent_resources = resolve_agent_resources(
@@ -487,26 +493,15 @@ async def _run_one(
                 assets=task.asset_observation,
                 resumed_from=resume.source if resume is not None else None,
             )
-            done = (
-                sum(
-                    1
-                    for row in ledger.episodes(run_id)
-                    if row.identity == identity and row.succeeded
-                )
-                if settings.resume
-                and (
-                    task.asset_observation is None
-                    or (
-                        not task.asset_observation.dirty
-                        and task.asset_observation.commit is not None
-                    )
-                )
-                else 0
-            )
-            for index in range(settings.episodes):
-                if index < done:
-                    typer.echo(f"skip  {task.spec.name}: episode {index + 1} already complete")
-                    continue
+            done = 0
+            for previous in _reusable_results(task, completed.get(identity, ())):
+                done += 1
+                typer.echo(f"skip  {task.spec.name}: {previous.episode_id} already complete")
+                if not _check_reportable(previous) and require_reportable:
+                    failures += 1
+                if done == settings.episodes:
+                    break
+            for _ in range(settings.episodes - done):
                 episode_id = f"{task_component(task.spec.name)}-{uuid.uuid4().hex[:8]}"
                 ledger.queue_episode(
                     episode_id=episode_id,
@@ -833,13 +828,12 @@ class _Retained:
         providers: ProviderRegistry,
         gateway_url: str,
     ) -> ReverificationProtocol:
-        """``task``'s current verification of the kept solver: in a Sandbox booted from its
-        snapshot for a snapshot verifier, else in or beside the solver, reattached through
-        the Provider that kept it."""
+        """Verify the solver as its source episode kept it. A separate verifier can
+        take artifacts from either a snapshot or a running solver."""
         handle, allocation = self.solver.handle, self.lock.resources
         assert handle is not None and allocation is not None
         solver: KeptSolver | SolverSnapshot
-        if task.spec.verify.environment_mode is VerificationMode.SNAPSHOT:
+        if self.solver.outcome == "snapshotted":
             solver = SolverSnapshot(
                 handle=handle,
                 episode_id=self.result.episode_id,
@@ -867,7 +861,11 @@ class _Retained:
                 request, partial(_attach_retained, handle, lock=self.lock, providers=providers)
             )
         return ReverificationProtocol(
-            solver, self.directory, self.lock.sandbox, timeouts=settings.timeouts
+            solver,
+            self.directory,
+            self.lock.sandbox,
+            scored_round=self.result.scored_round,
+            timeouts=settings.timeouts,
         )
 
 
@@ -1223,6 +1221,21 @@ def _same_assets(recorded: AssetProvenance | None, current: TaskAssetObservation
         and (recorded.repository, recorded.task_path, recorded.commit)
         == (current.repository, current.task_path, current.commit)
     )
+
+
+def _reusable_results(task: ManifestTask, paths: Sequence[Path]) -> Iterator[EpisodeResult]:
+    """The ledger indexes candidates. The episode files decide whether they count."""
+    assets = task.asset_observation
+    if assets is not None and (assets.dirty or assets.commit is None):
+        return
+    for path in paths:
+        try:
+            result = _recorded(path)
+        except (OSError, ValueError):
+            typer.echo(f"cannot reuse {path}: missing or invalid episode records", err=True)
+            continue
+        if result.episode_id == path.name and result.verdict.status is Status.COMPLETED:
+            yield result
 
 
 def _check_reportable(result: EpisodeResult) -> bool:

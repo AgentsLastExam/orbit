@@ -623,9 +623,17 @@ async def test_resume_with_new_scheduling_runs_only_missing_episodes(
 
     assert len(executed) == 3
     assert len(list((runs / "run").glob("*/result.json"))) == 3
+    # Reuse must meet the same reporting requirement as a fresh attempt.
+    assert await task_cli._run_one(str(task_path), more, runs, "run", require_reportable=True) == 2
+    assert len(executed) == 3
+    # The index alone cannot prove an episode is complete.
+    (runs / "run" / executed[0] / "result.json").unlink()
+    (runs / "run" / executed[1] / "result.json").write_text("{")
+    assert await task_cli._run_one(str(task_path), more, runs, "run") == 0
+    assert len(executed) == 5
     other_model = RunConfig(episodes=3, agent={"name": "nop", "model": "another-model"})
     assert await task_cli._run_one(str(task_path), other_model, runs, "run") == 0
-    assert len(executed) == 6
+    assert len(executed) == 8
 
 
 def test_reuse_hash_ignores_only_scheduling_and_the_credential_choice() -> None:

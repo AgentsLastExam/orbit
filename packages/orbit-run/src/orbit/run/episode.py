@@ -1410,6 +1410,7 @@ async def run_episode(
         sandboxes=tuple(lease.outcomes),
         continuation=ctx.agent_run.continuation if ctx.agent_run is not None else None,
         validation_rounds=tuple(ctx.validation_rounds),
+        scored_round=ctx.scored_round,
         segments=tuple(ctx.segments),
         verification_skipped=verdict.verification_skipped,
     )
@@ -1483,6 +1484,7 @@ def _continuation(
         phases=tuple(ctx.phases),
         segments=tuple(ctx.segments),
         validation_rounds=tuple(ctx.validation_rounds),
+        scored_round=ctx.scored_round,
         validation_prompts=dict(ctx.validation_prompts),
         move_prompts=dict(ctx.move_prompts),
         # As JSON holds them, which the next process reads.
@@ -1520,6 +1522,7 @@ def _continue(ctx: EpisodeContext, continuation: EpisodeContinuation) -> None:
     ctx.phases = list(continuation.phases)
     ctx.segments = list(continuation.segments)
     ctx.validation_rounds = list(continuation.validation_rounds)
+    ctx.scored_round = continuation.scored_round
     ctx.validation_prompts = dict(continuation.validation_prompts)
     ctx.move_prompts = dict(continuation.move_prompts)
     ctx.validation_judge_invocations = tuple(

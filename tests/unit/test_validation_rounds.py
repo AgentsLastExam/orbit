@@ -852,6 +852,52 @@ async def test_snapshot_validation_boots_from_the_rounds_snapshot_with_the_verif
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["snapshot", "separate"])
+async def test_reverification_scores_only_the_trajectory_of_the_retained_submission(
+    tmp_path: Path, verifiers: Verifiers, mode: str
+) -> None:
+    provider = RoundsProvider()
+    task = _task(tmp_path, rounds=2, mode=mode)
+    harness = TurnsHarness(stops={2: AgentError("second turn failed")})
+    result = await _run(tmp_path, provider, task, harness, solver="snapshot")
+    (source,) = _retained_source_episodes(result.run_dir)
+    registry = provider_registry(provider)
+    protocol = source.protocol(task, RunConfig(), registry, "")
+    again = await run_episode(task, protocol, registry, run_dir=tmp_path / "reverify")
+    assert again.record.status is Status.COMPLETED, again.record.failure
+    submitted = result.run_dir / "validation/1/trajectory.json"
+    assert (again.run_dir / "trajectory.json").read_bytes() == submitted.read_bytes()
+    assert (result.run_dir / "trajectory.json").read_bytes() != submitted.read_bytes()
+
+    submitted.unlink()
+    missing = await run_episode(task, protocol, registry, run_dir=tmp_path / "missing")
+    assert missing.record.rewards is None
+    assert missing.record.failure is not None
+    assert "trajectory.json" in missing.record.failure.message
+
+
+@pytest.mark.asyncio
+async def test_separate_reverification_reads_the_retained_solver_snapshot(
+    tmp_path: Path, verifiers: Verifiers
+) -> None:
+    provider = RoundsProvider()
+    task = _task(tmp_path, rounds=1, mode="separate")
+    result = await _run(tmp_path, provider, task, TurnsHarness(), solver="snapshot")
+    assert result.record.rewards == {"reward": 0.67}
+    (source,) = _retained_source_episodes(result.run_dir)
+
+    registry = provider_registry(provider)
+    protocol = source.protocol(task, RunConfig(), registry, "")
+    again = await run_episode(task, protocol, registry, run_dir=tmp_path / "reverify")
+    assert again.record.status is Status.COMPLETED, again.record.failure
+    assert again.record.rewards == result.record.rewards
+    assert (again.run_dir / "trajectory.json").read_bytes() == (
+        result.run_dir / "trajectory.json"
+    ).read_bytes()
+    assert source.solver.handle in provider.snapshots
+
+
+@pytest.mark.asyncio
 async def test_retention_concerns_only_the_final_solver_and_verifier(
     tmp_path: Path, verifiers: Verifiers
 ) -> None:

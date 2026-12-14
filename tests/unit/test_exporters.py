@@ -228,6 +228,20 @@ def test_the_agents_own_outcome_without_rewards_scores_zero(status: Status) -> N
     assert scalar_reward(lost, lambda rewards: rewards["correctness"]) == 0.0
 
 
+@pytest.mark.parametrize("phase", ["setup", "validate", "verify"])
+def test_a_timeout_outside_the_agent_has_no_score(phase: str) -> None:
+    _, completed = fixture()
+    failed = completed.model_copy(
+        update={
+            "status": Status.TIMEOUT,
+            "rewards": None,
+            "failure": FailureInfo(error_type="PhaseTimeoutError", message="late", phase=phase),
+        }
+    )
+    with pytest.raises(ValueError, match="timeout episode has no score"):
+        scalar_reward(failed, lambda rewards: rewards["correctness"])
+
+
 def test_an_environment_failure_has_no_score() -> None:
     _, completed = fixture()
     failed = completed.model_copy(
