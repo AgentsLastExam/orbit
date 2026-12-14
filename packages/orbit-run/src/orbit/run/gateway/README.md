@@ -5,7 +5,9 @@ gets a short-lived bearer token and a URL; the Host Gateway selects the upstream
 authenticates to it, enforces limits, records usage and writes the Transport Trace. API-key
 and subscription modes share the Sandbox-side protocol; only the upstream authentication
 differs, which `orbit.run.subscription` loads and refreshes
-([Subscription authentication](../../../../../../docs/guides/subscription-auth.md)). The
+([Subscription authentication](../../../../../../docs/guides/subscription-auth.md)). A
+personal Antigravity login is the exception: it serves only agy's native protocol, the
+`antigravity` dialect. The
 rules the Gateway follows are in [Security](../../../../../../docs/specs/security.md) and
 [Trace](../../../../../../docs/specs/trace.md#transport-trace); this file records how each
 dialect meets them.
@@ -18,6 +20,7 @@ dialect meets them.
 | `openai-chat-completions` | `POST /v1/chat/completions` | `Authorization: Bearer` or `x-api-key` | body `model` | `[DONE]` | 512 MiB |
 | `openai-responses` | `POST /v1/responses` | `Authorization: Bearer` or `x-api-key` | body `model` | `response.completed` or `response.incomplete` | 512 MiB |
 | `gemini` | `POST {prefix}/v1beta/models/{model}:{method}` ([Gemini](#gemini)) | `x-goog-api-key` or `?key=` | the `{model}` path segment | a candidate's `finishReason` or the prompt's `blockReason` | 100 MiB |
+| `antigravity` | `POST /v1internal:{method}` ([Antigravity](#antigravity)) | `Authorization: Bearer` | body `model` | as `gemini`, inside the envelope's `response` | 100 MiB |
 
 - A `GET` at any path ending in `/models`, such as `/v1/models` or `/muse-code/models`,
   lists only the imposed model, so a CLI that fetches a catalog first sees what its calls
@@ -117,6 +120,7 @@ unchanged. What each dialect refuses, as the providers Orbit ships document it:
 | `openai-responses` | a tool whose `type` starts with `web_search` (OpenAI's, Meta's, xAI's and Qwen's, `external_web_access: false` included); `mcp`; xAI's `x_search`; Qwen's `web_extractor` and `image_search`; DeepSeek's `deepseek_web_search` and `deepseek_read_url`; a hosted `shell` or `code_interpreter` whose `network_policy` names a type other than `disabled`; any of these in an input item's `tools`; an `input_image` with an `http(s)` URL and an `input_file` with a `file_url` |
 | `openai-chat-completions` | `web_search_options` (OpenAI); `enable_search` when true (DashScope); `search_parameters` unless its `mode` is `off` (xAI); a `web_search` tool (Z.ai) and a `builtin_function` such as `$web_search` (Moonshot); DeepSeek's `deepseek_web_search` and `deepseek_read_url`; an `image_url` or `video_url` part with an `http(s)` URL |
 | `gemini` | `googleSearch`, `googleSearchRetrieval`, `urlContext`, `googleMaps` and `mcpServers`, in either JSON spelling; a `fileData` whose URI is `http(s)` |
+| `antigravity` | as `gemini`, in the envelope's `request` |
 
 Client tools pass whatever their name, as do provider tools documented to have no network,
 such as code execution, `file_search`, tool search and image generation, and data given
@@ -135,3 +139,19 @@ inline, such as a base64 image. A model that searches by itself, such as
   and files would store state with Google, `embedContent` would run another model, and the
   `models` listing would name models the run cannot use.
 - The body's `model` field is dropped, since the path names the model.
+
+## Antigravity
+
+agy's native RPCs, which a personal Google login serves through its ACP mode.
+
+- `generateContent`, `streamGenerateContent` and `countTokens` are forwarded as for
+  `gemini`. The Gateway rebuilds each envelope with the account's project and the run's
+  model. The native catalog names a model at an effort `<model>-<effort>`; the effort the
+  client names is kept, as other dialects keep a request's reasoning effort.
+- Six read-only startup calls run no model and are relayed without being recorded or
+  counted: `loadCodeAssist`, which names the account's project, `fetchAvailableModels`,
+  answered with only the run's model's entries, `fetchAdminControls`, `fetchUserInfo`,
+  `retrieveUserQuotaSummary` and `listExperiments`. A call before `loadCodeAssist` is
+  refused. Every other method is refused as `unsupported_method`.
+- Upstream gets only the CLI's `user-agent`, `content-type` and `accept` beside the Host's
+  authorization, and a redirect is not followed.
