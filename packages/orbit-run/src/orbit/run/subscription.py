@@ -37,9 +37,14 @@ __all__ = [
     "subscription_endpoint",
 ]
 
-Provider = Literal["anthropic", "openai", "xai"]
+Provider = Literal["anthropic", "openai", "xai", "gemini"]
 
 _PROVIDERS: dict[str, tuple[Provider, str | None, str]] = {
+    "antigravity-cli": (
+        "gemini",
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+        "run agy with HOME=$PWD/.orbit/auth/antigravity-cli and sign in with Google",
+    ),
     "claude-code": (
         "anthropic",
         None,
@@ -58,15 +63,22 @@ _PROVIDERS: dict[str, tuple[Provider, str | None, str]] = {
     ),
 }
 _UPSTREAMS = {
+    "antigravity-cli": "https://daily-cloudcode-pa.googleapis.com",
     "claude-code": "https://api.anthropic.com",
     "codex-cli": "https://chatgpt.com/backend-api/codex",
     "grok-build": "https://cli-chat-proxy.grok.com",
 }
 _PATHS = {
+    "antigravity": "/v1internal:streamGenerateContent",
     "anthropic": "/v1/messages",
     "openai-chat-completions": "/v1/chat/completions",
     "openai-responses": "/v1/responses",
 }
+#: agy's own Google OAuth client, whose login the profile holds. Google treats an installed
+#: application's client secret as public.
+_ANTIGRAVITY_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+_ANTIGRAVITY_CLIENT_SECRET = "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"
+_GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 _REFRESH_WINDOW = timedelta(minutes=5)
 _HTTP_TIMEOUT = ClientTimeout(total=30)
 _PROBE_TIMEOUT = ClientTimeout(total=60)
@@ -178,6 +190,11 @@ class SubscriptionCredential:
             raise SubscriptionCompatibilityError("claude-code requires the anthropic dialect")
         if authentication.harness == "codex-cli" and dialect != "openai-responses":
             raise SubscriptionCompatibilityError("codex-cli requires the openai-responses dialect")
+        if authentication.harness == "antigravity-cli":
+            if dialect != "gemini":
+                raise SubscriptionCompatibilityError("antigravity-cli requires the gemini dialect")
+            # A personal Google login serves agy's native RPCs, not the public Gemini API.
+            dialect = "antigravity"
         if dialect not in _PATHS:
             raise SubscriptionCompatibilityError(f"unsupported subscription dialect {dialect!r}")
         self.authentication = authentication
@@ -297,7 +314,12 @@ class SubscriptionCredential:
         self._apply(self._read_profile(profile))
 
     def _apply(self, payload: dict[str, Any]) -> None:
-        if self.authentication.harness == "codex-cli":
+        if self.authentication.harness == "antigravity-cli":
+            token, expiry = _antigravity_token(payload)
+            self._token = token["access_token"]
+            self._headers = {}
+            self._expires_at = expiry
+        elif self.authentication.harness == "codex-cli":
             if payload.get("auth_mode") != "chatgpt" or not isinstance(
                 tokens := payload.get("tokens"), dict
             ):
@@ -319,9 +341,36 @@ class SubscriptionCredential:
         )
 
     async def _refresh_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.authentication.harness == "antigravity-cli":
+            return await self._refresh_antigravity(payload)
         if self.authentication.harness == "codex-cli":
             return await self._refresh_codex(payload)
         return await self._refresh_grok(payload)
+
+    async def _refresh_antigravity(self, payload: dict[str, Any]) -> dict[str, Any]:
+        token = payload["token"]
+        form = {
+            "grant_type": "refresh_token",
+            "refresh_token": _required_string(token, "refresh_token", "Antigravity"),
+            "client_id": _ANTIGRAVITY_CLIENT_ID,
+            "client_secret": _ANTIGRAVITY_CLIENT_SECRET,
+        }
+        async with (
+            ClientSession(timeout=_HTTP_TIMEOUT) as client,
+            client.post(_GOOGLE_TOKEN_URL, data=form) as response,
+        ):
+            if response.status >= 400:
+                raise SubscriptionAuthenticationError(
+                    f"Antigravity token refresh returned HTTP {response.status}"
+                )
+            refreshed = await response.json()
+        token["access_token"] = _required_string(refreshed, "access_token", "Google OAuth")
+        if isinstance(refreshed.get("refresh_token"), str) and refreshed["refresh_token"]:
+            token["refresh_token"] = refreshed["refresh_token"]
+        if isinstance(refreshed.get("expires_in"), int):
+            expires = datetime.now(UTC) + timedelta(seconds=refreshed["expires_in"])
+            token["expiry"] = expires.isoformat().replace("+00:00", "Z")
+        return payload
 
     async def _refresh_codex(self, payload: dict[str, Any]) -> dict[str, Any]:
         tokens = payload["tokens"]
@@ -444,6 +493,20 @@ def _required_string(payload: dict[str, Any], key: str, owner: str) -> str:
     if not isinstance(value, str) or not value:
         raise SubscriptionProfileError(f"{owner} subscription profile has no {key}")
     return value
+
+
+def _antigravity_token(payload: dict[str, Any]) -> tuple[dict[str, Any], datetime]:
+    token = payload.get("token")
+    if payload.get("auth_method") != "consumer" or not isinstance(token, dict):
+        raise SubscriptionProfileError("isolated Antigravity profile is not a personal login")
+    _required_string(token, "access_token", "Antigravity")
+    token_type = token.get("token_type", "Bearer")
+    if not isinstance(token_type, str) or token_type.lower() != "bearer":
+        raise SubscriptionProfileError("Antigravity subscription requires a Bearer token")
+    expiry = _timestamp(token.get("expiry"))
+    if expiry is None or expiry.tzinfo is None:
+        raise SubscriptionProfileError("Antigravity subscription profile has no valid expiry")
+    return token, expiry
 
 
 def _grok_entry(payload: dict[str, Any]) -> dict[str, Any]:

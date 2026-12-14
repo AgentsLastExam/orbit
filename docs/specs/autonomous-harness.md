@@ -72,7 +72,7 @@ resume at its pinned version, except for a limit its README names. Support follo
 pinned program's verified behaviour, so a new pin updates its checks and acceptance
 together.
 
-Claude Code, Codex CLI and Grok Build also support `agent.authentication =
+Claude Code, Codex CLI, Grok Build and Antigravity CLI also support `agent.authentication =
 "subscription"` (or `"auto"`); every other Harness rejects it. Credentials stay on the Host
 ([subscription guide](../guides/subscription-auth.md)), and every Sandbox receives only its
 episode Gateway token.

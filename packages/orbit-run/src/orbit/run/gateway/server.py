@@ -34,7 +34,13 @@ from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, w
 from orbit.core.episode import EventSink
 from orbit.core.errors import ConfigError
 from orbit.core.trace import TransportCall, TransportReplay, UpstreamError
-from orbit.run.gateway import anthropic, gemini, openai_chat_completions, openai_responses
+from orbit.run.gateway import (
+    anthropic,
+    antigravity,
+    gemini,
+    openai_chat_completions,
+    openai_responses,
+)
 from orbit.run.gateway.session import (
     CallUsage,
     GatewayReservation,
@@ -91,10 +97,14 @@ _STRIP = frozenset(
 )
 _DIALECTS = {
     "anthropic": anthropic,
+    "antigravity": antigravity,
     "gemini": gemini,
     "openai-chat-completions": openai_chat_completions,
     "openai-responses": openai_responses,
 }
+#: Dialects with Gemini's wire format: errors are `google.rpc` statuses, and a stream holds
+#: nothing but the provider's events.
+_GEMINI_WIRE = frozenset({"gemini", "antigravity"})
 #: Fixed request paths. Gemini's carry the model and method instead; see ``_GEMINI_ROUTE``.
 REQUEST_PATHS = {
     "anthropic": "/v1/messages",
@@ -144,6 +154,7 @@ class Gateway:
         self.outage_retry_sec = outage_retry_sec
         self.sessions = SessionRegistry()
         self._traces: dict[str, EventSink] = {}
+        self._antigravity_projects: dict[str, str] = {}
         self._app = self._build_app()
         self._runner: web.AppRunner | None = None
         self._client: ClientSession | None = None
@@ -187,6 +198,7 @@ class Gateway:
     def close_session(self, session: GatewaySession) -> None:
         self.sessions.close(session)
         self._traces.pop(session.token, None)
+        self._antigravity_projects.pop(session.token, None)
 
     # --- routes ---
 
@@ -194,6 +206,7 @@ class Gateway:
         # Request bodies are read by _read_body, under the ceiling of each session's dialect.
         app = web.Application()
         app.router.add_get("/healthz", self._healthz)
+        app.router.add_route("*", "/v1internal:{method}", self._antigravity)
         # First, so every `v1beta` path is Gemini's, its model listing included.
         app.router.add_route("*", _GEMINI_ROUTE, self._gemini)
         # `/models`, `/v1/models`, and a CLI's own catalog path such as `/muse-code/models`.
@@ -295,6 +308,134 @@ class Gateway:
             request, session, payload, started=started, streaming=streaming, path=path
         )
 
+    async def _antigravity(self, request: web.Request) -> web.StreamResponse:
+        """Serve a native Antigravity RPC, the CLI holding only its episode token."""
+        started = asyncio.get_running_loop().time()
+        token = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        session = self.sessions.resolve(token)
+        if session is None:
+            if self._refuse_suspended(token, request):
+                return _google_error(
+                    403,
+                    "PERMISSION_DENIED",
+                    "this Orbit session is suspended",
+                    "ORBIT_SESSION_SUSPENDED",
+                )
+            return _google_error(
+                401, "UNAUTHENTICATED", "unknown Orbit episode token", "ORBIT_UNKNOWN_SESSION"
+            )
+        if self._dialect_name(session) != "antigravity":
+            return _google_error(
+                404,
+                "NOT_FOUND",
+                f"this episode's Gateway dialect is {self._dialect_name(session)}, not antigravity",
+                "ORBIT_WRONG_DIALECT",
+            )
+        method = request.match_info["method"]
+        if (
+            request.method != "POST"
+            or method not in antigravity.BOOTSTRAP_METHODS | antigravity.METHODS.keys()
+        ):
+            self._record(
+                session,
+                call_id=f"call_{uuid.uuid4().hex}",
+                request_digest=_request_digest({}, f"{request.method} {request.path}"),
+                refused="unsupported_method",
+            )
+            return _google_error(
+                404, "NOT_FOUND", "unsupported Antigravity RPC", "ORBIT_UNSUPPORTED_METHOD"
+            )
+        body = await _read_body(request, antigravity.MAX_REQUEST_BYTES)
+        if isinstance(body, _Oversized):
+            return self._refused_size(session, body)
+        payload = _json_object(body)
+        if not payload:
+            return _google_error(
+                400,
+                "INVALID_ARGUMENT",
+                "request body must be a nonempty JSON object",
+                "ORBIT_INVALID_BODY",
+            )
+        project = self._antigravity_projects.get(session.token)
+        if method in antigravity.BOOTSTRAP_METHODS:
+            if method != "loadCodeAssist" and project is None:
+                return _not_initialized()
+            return await self._antigravity_bootstrap(
+                request, session, antigravity.bootstrap_request(method, payload, project), method
+            )
+        if project is None:
+            return _not_initialized()
+        # Helper calls get the same imposed model, project and budget as the conversation.
+        forwarded = antigravity.inference_request(payload, model=session.model, project=project)
+        if forwarded is None:
+            return _google_error(
+                400,
+                "INVALID_ARGUMENT",
+                "native request field must be an object",
+                "ORBIT_INVALID_BODY",
+            )
+        streaming = antigravity.METHODS[method]
+        if streaming and request.query.get("alt", "sse") != "sse":
+            return _google_error(
+                400,
+                "INVALID_ARGUMENT",
+                "the Gateway streams only server-sent events",
+                "ORBIT_UNSUPPORTED_METHOD",
+            )
+        path = f"/v1internal:{method}" + ("?alt=sse" if streaming else "")
+        if (refused := self._refused_web_tools(session, forwarded, path)) is not None:
+            return refused
+        return await self._call(
+            request, session, forwarded, started=started, streaming=streaming, path=path
+        )
+
+    async def _antigravity_bootstrap(
+        self, request: web.Request, session: GatewaySession, payload: dict[str, Any], method: str
+    ) -> web.Response:
+        """Relay a read-only startup call. It runs no model, so it is neither recorded nor
+        counted, and it neither marks nor clears a provider outage; a rejected token is
+        refreshed as for a model call."""
+        path = f"/v1internal:{method}"
+        upstream = await self._send(request, payload, session, path)
+        if upstream.status == 401:
+            subscription = self._subscription(session)
+            assert subscription is not None
+            rejected = upstream.request_info.headers.get("authorization", "")
+            try:
+                refreshed = await subscription.refresh(
+                    rejected_token=rejected.removeprefix("Bearer ")
+                )
+            except BaseException:
+                upstream.release()
+                raise
+            if refreshed:
+                upstream.release()
+                upstream = await self._send(request, payload, session, path)
+        try:
+            parts: list[bytes] = []
+            size = 0
+            async for chunk in upstream.content.iter_chunked(65536):
+                size += len(chunk)
+                if size > antigravity.MAX_BOOTSTRAP_BYTES:
+                    return _google_error(
+                        502,
+                        "INTERNAL",
+                        "native account response exceeds its size limit",
+                        "ORBIT_ACCOUNT_RESPONSE_INVALID",
+                    )
+                parts.append(chunk)
+            raw = _hide_secrets(b"".join(parts), _sent_subscription_secrets(upstream))
+            if not 200 <= upstream.status < 300:
+                return web.Response(
+                    body=raw, status=upstream.status, content_type="application/json"
+                )
+            reply = _json_object(raw)
+            if method == "loadCodeAssist" and (project := antigravity.project(reply)):
+                self._antigravity_projects[session.token] = project
+            return web.json_response(antigravity.bootstrap_reply(method, reply, session.model))
+        finally:
+            upstream.release()
+
     async def _call(
         self,
         request: web.Request,
@@ -381,7 +522,7 @@ class Gateway:
             self._retain_payload(session, call_id, payload, raw)
             cached = {
                 "status": (
-                    gemini.REFUSAL_STATUS if self._dialect_name(session) == "gemini" else 429
+                    gemini.REFUSAL_STATUS if self._dialect_name(session) in _GEMINI_WIRE else 429
                 ),
                 "body": raw,
                 "streaming": False,
@@ -537,7 +678,7 @@ class Gateway:
             downstream_open = False
         # Antigravity CLI rejects an SSE comment as an invalid chunk and fails the turn
         # without retrying, so a Gemini stream carries the provider's bytes and nothing else.
-        keepalive = None if self._dialect_name(session) == "gemini" else self.sse_keepalive_sec
+        keepalive = None if self._dialect_name(session) in _GEMINI_WIRE else self.sse_keepalive_sec
         incoming = _iter_chunks(upstream, keepalive_sec=keepalive)
         async for chunk in _redacted_events(incoming, secrets) if secrets else incoming:
             if chunk is None:
@@ -651,7 +792,7 @@ class Gateway:
         )
         return web.json_response(
             dialect.policy_body("request_bytes", message),
-            status=gemini.REFUSAL_STATUS if self._dialect_name(session) == "gemini" else 413,
+            status=(gemini.REFUSAL_STATUS if self._dialect_name(session) in _GEMINI_WIRE else 413),
             # A body does not shrink by waiting; SDKs that honor this stop retrying.
             headers={"x-should-retry": "false"},
         )
@@ -826,7 +967,8 @@ class Gateway:
             name: value for name, value in request.headers.items() if name.lower() not in _STRIP
         }
         if (subscription := self._subscription(session)) is not None:
-            endpoint = subscription.upstream + subscription.upstream_path
+            # Gemini names the imposed model and method in the Gateway-built path.
+            endpoint = subscription.upstream + (path or subscription.upstream_path)
             headers.update(await subscription.headers())
         else:
             own = session.upstream
@@ -842,6 +984,17 @@ class Gateway:
                 headers.setdefault("anthropic-version", "2023-06-01")
             else:
                 headers["authorization"] = f"Bearer {key}"
+        if self._dialect_name(session) == "antigravity":
+            # The CLI's own identification only: a Sandbox cannot send cookies, routing
+            # overrides or a second credential to the native service.
+            headers = {
+                name: value
+                for name, value in headers.items()
+                if name.lower() in antigravity.FORWARDED_HEADERS or name.lower() == "authorization"
+            }
+            return await self._client.post(
+                endpoint, json=payload, headers=headers, allow_redirects=False
+            )
         return await self._client.post(endpoint, json=payload, headers=headers)
 
     def _retry_wait(
@@ -1219,6 +1372,15 @@ def _stream_response_id(chunks: list[bytes]) -> str | None:
         if isinstance(event, dict) and (found := _response_id(event)) is not None:
             return found
     return None
+
+
+def _not_initialized() -> web.Response:
+    return _google_error(
+        400,
+        "FAILED_PRECONDITION",
+        "initialize this session with loadCodeAssist first",
+        "ORBIT_ACCOUNT_NOT_INITIALIZED",
+    )
 
 
 def _google_error(code: int, status: str, message: str, reason: str) -> web.Response:

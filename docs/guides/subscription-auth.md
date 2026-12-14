@@ -1,10 +1,11 @@
 # Subscription authentication
 
-Claude Code, Codex CLI and Grok Build can run Tasks on an existing consumer subscription
-instead of an API key; no other Harness can. Orbit uses a login of its own, kept in
+Claude Code, Codex CLI, Grok Build and Antigravity CLI can run Tasks on an existing consumer
+subscription instead of an API key. Orbit uses a login of its own, kept in
 `.orbit/auth/<harness>/` beside the `.env` it reads (the checkout's, or the one
 `ORBIT_ENV_FILE` names), and never reads or changes your ordinary `~/.claude`, `~/.codex`
-or `~/.grok` profile. `.orbit/` and `.env` are gitignored.
+or `~/.grok` profile, or Antigravity's ordinary `~/.gemini` login. `.orbit/` and `.env` are
+gitignored.
 
 ## Log in once
 
@@ -33,8 +34,16 @@ GROK_HOME="$PWD/.orbit/auth/grok-build" grok login
 chmod 0600 .orbit/auth/codex-cli/auth.json .orbit/auth/grok-build/auth.json
 ```
 
-Orbit refuses an `auth.json` that is a symbolic link, belongs to another user, or gives the
-group or others any access. It refreshes the Codex and Grok tokens in that file when they
+Antigravity CLI, with a personal Google login: start `agy` with a home of its own, choose
+Google OAuth, paste the code the browser shows, and quit once it is signed in.
+
+```bash
+mkdir -p .orbit/auth/antigravity-cli
+HOME="$PWD/.orbit/auth/antigravity-cli" agy
+```
+
+Orbit refuses a credential file that is a symbolic link, belongs to another user, or gives
+the group or others any access. It refreshes Codex, Grok and Antigravity tokens when they
 near expiry or are rejected, so concurrent episodes and Runs can share one login. A Claude
 Code setup token is not refreshed: make a new one when it is revoked or expires.
 
@@ -43,6 +52,7 @@ Code setup token is not refreshed: make a new one when it is revoked or expires.
 ```bash
 uv run orbit run TASK --agent claude-code --auth subscription
 uv run orbit run TASK --agent codex-cli --auth subscription -n 4 --concurrency 4
+uv run orbit run TASK --agent antigravity-cli --auth subscription --model gemini-4-neon
 ```
 
 `--auth` sets `agent.authentication`, which is `auto` by default: the subscription when its
@@ -89,8 +99,8 @@ so that directory must be on the shared file system.
 - Concurrent refreshes of one login take a `flock` on a file beside it. On a cluster whose
   shared file system does not honor `flock` across nodes, two jobs can spend the same
   refresh token at once, and one of them may be refused.
-- The Codex and Grok subscription endpoints are private and matched to the CLI version
-  Orbit pins; another version, for a solver or a Judge, may fail with a compatibility
-  error.
+- The Codex, Grok and Antigravity subscription endpoints are private and matched to the CLI
+  version Orbit pins; another version, for a solver or a Judge, may fail with a
+  compatibility error.
 - Orbit reads only the files above, never a login a CLI keeps in the macOS Keychain or the
   Windows Credential Manager.

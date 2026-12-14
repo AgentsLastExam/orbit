@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import shlex
-from pathlib import PurePosixPath
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal
 
 from orbit.core.errors import ConfigError
 from orbit.core.harness import EffectiveAgentResources, HarnessSession, TrajectoryParseContext
@@ -97,7 +97,7 @@ _DENY_SEARCH = "print({!r})\n".format(
 
 
 class AntigravityCliHarness(CliHarness):
-    """Runs Google's Antigravity CLI headless, with Gemini API-key mode aimed at the Gateway."""
+    """Runs Google's Antigravity CLI in the Sandbox, with model traffic through the Gateway."""
 
     name = "antigravity-cli"
     package = "https://antigravity.google/cli"
@@ -106,6 +106,7 @@ class AntigravityCliHarness(CliHarness):
     release_assets = RELEASE_ASSETS
     settings_type = AntigravityCliSettings
     settings: AntigravityCliSettings
+    credentials = (f"{trajectory.NATIVE}/antigravity-oauth-token",)
     logs = (
         LOG_ROOT,
         trajectory.BRAIN,
@@ -125,10 +126,12 @@ class AntigravityCliHarness(CliHarness):
         await sandbox.exec(
             ["mkdir", "-p", str(skills_root), str(gemini / "config")], identity=Identity.AGENT
         )
-        # API-key mode, documented: the key comes from GEMINI_API_KEY at launch.
+        # Native subscription mode gets an episode-token placeholder at launch. The
+        # real Google login and refresh token remain on the Host Gateway.
+        settings = {} if session.authentication == "subscription" else {"modelProvider": "gemini"}
         await sandbox.write_file(
             gemini / "antigravity-cli" / "settings.json",
-            (json.dumps({"modelProvider": "gemini"}, indent=2) + "\n").encode(),
+            (json.dumps(settings, indent=2) + "\n").encode(),
             identity=Identity.AGENT,
         )
         await install_skills(sandbox, session, resources, skills_root)
@@ -183,6 +186,10 @@ class AntigravityCliHarness(CliHarness):
         *,
         native_session_id: str | None,
     ) -> CliCommand:
+        if session.authentication == "subscription":
+            return await self._subscription_command(
+                prompt_path, sandbox, session, native_session_id=native_session_id
+            )
         if isinstance(self.settings.max_output_tokens, int) and session.model in CATALOG:
             raise ConfigError(
                 f"agy keeps its catalog's output ceiling for {session.model!r}; "
@@ -199,7 +206,7 @@ class AntigravityCliHarness(CliHarness):
             "--output-format",
             "stream-json",
             "--model",
-            self.native_model(session.model) or session.model,
+            self.native_model(session.model, session.authentication) or session.model,
         ]
         if self.settings.effort != "default":
             argv.extend(["--effort", self.settings.effort])
@@ -226,6 +233,50 @@ class AntigravityCliHarness(CliHarness):
                 env[variable] = str(value)
         return CliCommand(script, env, native_session_id)
 
+    async def _subscription_command(
+        self,
+        prompt_path: str,
+        sandbox: Sandbox,
+        session: HarnessSession,
+        *,
+        native_session_id: str | None,
+    ) -> CliCommand:
+        if isinstance(self.settings.max_output_tokens, int):
+            raise ConfigError(
+                "agy subscription models use their native catalog's output ceiling; "
+                "max_output_tokens must be default"
+            )
+        home = agent_path(session.home)
+        client_path = home / LOG_ROOT / "agy-acp-client.py"
+        await sandbox.write_file(
+            client_path,
+            Path(__file__).with_name("_acp_client.py").read_bytes(),
+            identity=Identity.AGENT,
+        )
+        argv = [
+            agent_python(session.os),
+            "-I",
+            str(client_path),
+            _binary(session.home),
+            prompt_path,
+            session.gateway_url,
+            self.native_model(session.model, session.authentication) or session.model,
+            native_session_id or "",
+        ]
+        script = (
+            f"unset {' '.join((*_AMBIENT, 'GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL'))}; "
+            f"exec {shlex.join(argv)}"
+        )
+        env = {
+            **await agent_env(sandbox, session.home),
+            "HOME": str(home),
+            "ORBIT_GATEWAY_TOKEN": session.token,
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        }
+        if isinstance(self.settings.auto_compact_threshold, int):
+            env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = str(self.settings.auto_compact_threshold)
+        return CliCommand(script, env, native_session_id)
+
     def read_result(self, stdout: str) -> NativeResult:
         return trajectory.read_result(stdout)
 
@@ -235,10 +286,15 @@ class AntigravityCliHarness(CliHarness):
     def parse_trajectory(self, context: TrajectoryParseContext) -> AtifTrajectory:
         return trajectory.parse_trajectory(context)
 
-    def native_model(self, model: str) -> str | None:
-        """agy runs only a model it can name: the run's model's catalog entry or, outside
-        the catalog, agy's custom model of that name. The Gateway sends the run's model
-        upstream whatever agy names."""
+    def native_model(
+        self, model: str, authentication: Literal["api-key", "subscription"]
+    ) -> str | None:
+        """agy runs only a model it can name. With an API key that is the run's model's
+        catalog entry or, outside the catalog, agy's custom model of that name; a personal
+        login's catalog names each model at each effort, ``<model>-<effort>``."""
+        if authentication == "subscription":
+            effort = self.settings.effort
+            return None if effort == "default" else f"{model}-{effort}"
         name = CATALOG.get(model, f"gemini-api://{model}")
         return None if name == model else name
 
