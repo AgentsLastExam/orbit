@@ -4,13 +4,11 @@ time it has left, and it is all one episode."""
 
 from __future__ import annotations
 
-import asyncio
 import json
-import math
 import re
 import shlex
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +22,7 @@ from tests.support import (
     ScriptedCliHarness,
     TurnsHarness,
     Verifiers,
+    VirtualClock,
     edit_task_config,
     provider_registry,
     rounds_task,
@@ -55,25 +54,40 @@ IMAGE = PreparedTaskImage(
 
 
 #: What the last turn keeps of its Sandbox for a shared verifier, which this module's tests
-#: of moves do without: its limit is minutes, their Sandboxes last seconds.
+#: of moves do without: its limit, minutes, outlasts most of their Sandboxes.
 KEEPS = EpisodeProtocol._kept_for_verification
 
 
 @pytest.fixture(autouse=True)
 def margins(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Seconds where an episode has minutes."""
+    """A move that takes none of the clock's time and a turn that starts with seconds left."""
     monkeypatch.setattr(episode_protocol, "MOVE_MARGIN_SEC", 0.0)
-    monkeypatch.setattr(episode_protocol, "MIN_TURN_SEC", 0.05)
+    monkeypatch.setattr(episode_protocol, "MIN_TURN_SEC", 5.0)
     monkeypatch.setattr(EpisodeProtocol, "_kept_for_verification", lambda self, ctx, sandbox: 0.0)
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch: pytest.MonkeyPatch) -> VirtualClock:
+    """The episode's clock, which only the agent's work and the Provider's boots move: every
+    deadline and every second of the agent's below is the test's, however long the machine
+    takes."""
+    clock = VirtualClock().install(monkeypatch)
+    for fake in (DeadlineProvider, WorkHarness):
+        monkeypatch.setattr(fake, "clock", clock, raising=False)
+    return clock
 
 
 class DeadlineProvider(RoundsProvider):
     """Holds each Sandbox it starts for the next of ``held`` seconds, the last for every one
-    after, as a scheduler holds an allocation for its wall time."""
+    after, as a scheduler holds an allocation for its wall time, once it waited ``boot``
+    seconds for it, as for a queue."""
+
+    clock: VirtualClock
 
     def __init__(self, *held: float) -> None:
         super().__init__()
         self.held = list(held)
+        self.boot = 0.0
         #: ``progress.json`` as each Sandbox booted from a snapshot was asked for.
         self.progress: list[dict[str, Any]] = []
         self.run_dir: Path | None = None
@@ -82,9 +96,10 @@ class DeadlineProvider(RoundsProvider):
         if request.snapshot is not None and self.run_dir is not None:
             for found in self.run_dir.rglob("progress.json"):
                 self.progress.append(json.loads(found.read_text()))
+        await self.clock.sleep(self.boot)
         sandbox = await super().create(request)
         held = self.held.pop(0) if len(self.held) > 1 else self.held[0]
-        sandbox.deadline = datetime.now(UTC) + timedelta(seconds=held)
+        sandbox.deadline = self.clock.now(UTC) + timedelta(seconds=held)
         return sandbox
 
 
@@ -93,29 +108,23 @@ class WorkHarness(TurnsHarness):
     work as each turn ends; a run its limit cuts reports the session it left, unless
     ``reports`` is false, and the turn goes on when the session resumes."""
 
+    clock: VirtualClock
+
     def __init__(self, *works: float, reports: bool = True) -> None:
         super().__init__()
         self.works = list(works)
         self.done = 0.0
         self.reports = reports
-        #: What each run's Sandbox had left of its deadline as the run began (inf without
-        #: one), which a run's limit is measured against: setting a Sandbox up takes a slow
-        #: runner a while.
-        self.left: list[float] = []
 
     async def _turn(
         self, prompt: str, sandbox: Any, session: HarnessSession, timeout_sec: float
     ) -> AgentRun:
         self.prompts.append(prompt)
         self.timeouts.append(timeout_sec)
-        deadline = sandbox.deadline
-        self.left.append(
-            math.inf if deadline is None else (deadline - datetime.now(UTC)).total_seconds()
-        )
         self.sandboxes.append(sandbox.sandbox_id)
         left = self.works[0] - self.done
         spent = min(timeout_sec, left)
-        await asyncio.sleep(spent)
+        await self.clock.sleep(spent)
         self.done += spent
         log = await _read(sandbox, TURNS_LOG)
         event = {"user": prompt, "agent": f"run {len(self.prompts)}"}
@@ -199,10 +208,10 @@ def _moved(prompts: Sequence[str]) -> list[bool]:
 async def test_a_turn_that_outlasts_its_sandbox_goes_on_in_one_episode(
     tmp_path: Path, verifiers: Verifiers
 ) -> None:
-    """Each Sandbox lasts 0.4 s of a turn of 1 s: the turn is cut twice, and goes on each
+    """Each Sandbox lasts 40 s of a turn of 100 s: the turn is cut twice, and goes on each
     time in a solver booted from the one before, resumed in the same session with what is
     left of the agent's time; tests/ scores the one line the turn wrote."""
-    provider, harness = DeadlineProvider(0.4), WorkHarness(1.0)
+    provider, harness = DeadlineProvider(40.0), WorkHarness(100.0)
     result = await _run(tmp_path, provider, _task(tmp_path), harness)
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
@@ -218,10 +227,9 @@ async def test_a_turn_that_outlasts_its_sandbox_goes_on_in_one_episode(
         ("moved", solvers[1].sandbox_id),
         ("moved", solvers[2].sandbox_id),
     ]
-    assert sum(item.agent_sec for item in segments) == pytest.approx(1.0, abs=0.15)
+    assert sum(item.agent_sec for item in segments) == pytest.approx(100.0)
     # Each run had what its Sandbox had left, less than the agent's time.
-    assert harness.timeouts == pytest.approx(harness.left, abs=0.05)
-    assert all(timeout <= 0.4 for timeout in harness.timeouts)
+    assert harness.timeouts == pytest.approx([40.0, 40.0, 40.0])
     # One trajectory, the prompts that resumed it marked where each segment began.
     assert _marked(result, "moved") == [None, 2, 3]
     agent = [item.outcome for item in result.record.phases if item.phase == "agent"]
@@ -236,7 +244,7 @@ async def test_a_moved_solver_kept_is_kept_as_a_snapshot(
 ) -> None:
     """Kept running, it would hold the snapshot of the agent's state in the middle of its
     episode it booted from, which goes with the episode: its disk is kept instead."""
-    provider, harness = DeadlineProvider(0.4), WorkHarness(1.0)
+    provider, harness = DeadlineProvider(40.0), WorkHarness(100.0)
     retention = SandboxRetentionConfig(solver="keep")
     result = await _run(tmp_path, provider, _task(tmp_path), harness, retention=retention)
 
@@ -251,16 +259,16 @@ async def test_the_time_a_move_takes_is_not_the_agents(
 ) -> None:
     """A boot that waits, as for a queue, spends none of the agent's time: the segments
     spend what the agent's runs did, and the record says so as it goes."""
-    provider, harness = DeadlineProvider(0.3), WorkHarness(0.5)
-    provider.create_delay = 0.4
+    provider, harness = DeadlineProvider(30.0), WorkHarness(50.0)
+    provider.boot = 40.0
     result = await _run(tmp_path, provider, _task(tmp_path), harness)
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     first, second = result.record.segments[:2]
     assert first.ended_at is not None
-    assert (second.started_at - first.ended_at).total_seconds() >= 0.4
+    assert (second.started_at - first.ended_at).total_seconds() >= 40.0
     spent = sum(item.agent_sec for item in result.record.segments)
-    assert spent == pytest.approx(0.5, abs=0.1)
+    assert spent == pytest.approx(50.0)
     # As the moved solver boots: moving, in the session the cut run left.
     moving = provider.progress[0]
     assert moving["phase"] == "moving"
@@ -277,7 +285,7 @@ async def test_rounds_and_moves_share_the_turns_of_one_session(
 ) -> None:
     """A move cuts the first turn, which ends in the moved solver; its round validates that
     and boots the next turn's solver, which knows of no move."""
-    provider, harness = DeadlineProvider(0.3, 5.0), WorkHarness(0.5, 0.1)
+    provider, harness = DeadlineProvider(30.0, 500.0), WorkHarness(50.0, 10.0)
     result = await _run(tmp_path, provider, _task(tmp_path, rounds=1), harness)
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
@@ -311,11 +319,11 @@ async def test_a_submission_outlives_the_moves_of_the_turn_after_it(
             await sandbox.write_file(RUN_MARK, str(len(self.prompts) + 1).encode())
             return await super()._turn(prompt, sandbox, session, timeout_sec)
 
-    # The first solver and round 1's Sandboxes, then the solver it boots, which the
+    # The first solver and round 1's verifier, then the solver the round boots, which the
     # deadline cuts, and every one after.
-    provider, harness = DeadlineProvider(5.0, 5.0, 5.0, 0.3, 5.0), Marking(0.1, 5.0)
+    provider, harness = DeadlineProvider(500.0, 500.0, 30.0, 500.0), Marking(10.0, 500.0)
     result = await _run(
-        tmp_path, provider, _task(tmp_path, rounds=1), harness, RunTimeouts(agent=1.0)
+        tmp_path, provider, _task(tmp_path, rounds=1), harness, RunTimeouts(agent=100.0)
     )
 
     assert result.verdict.status is Status.TIMEOUT, result.verdict.failure
@@ -336,7 +344,7 @@ async def test_a_turn_with_no_time_left_in_its_sandbox_starts_in_the_next(
 ) -> None:
     """Too little is left of the first Sandbox to start a turn in: the solver moves first,
     and the agent receives its instruction, as it was to, where it lasts."""
-    provider, harness = DeadlineProvider(0.01, 5.0), WorkHarness(0.1)
+    provider, harness = DeadlineProvider(1.0, 500.0), WorkHarness(10.0)
     result = await _run(tmp_path, provider, _task(tmp_path), harness)
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
@@ -352,7 +360,7 @@ async def test_sandboxes_too_brief_for_any_turn_end_the_episode(
 ) -> None:
     """A solver that moves and still has no time to start a turn ends the episode, as its
     Provider's, rather than moving forever."""
-    provider, harness = DeadlineProvider(0.01), WorkHarness(0.1)
+    provider, harness = DeadlineProvider(1.0), WorkHarness(10.0)
     result = await _run(tmp_path, provider, _task(tmp_path), harness)
 
     assert result.verdict.status is not Status.COMPLETED
@@ -367,7 +375,7 @@ async def test_a_run_cut_with_no_session_to_resume_ends_the_episode_as_the_provi
 ) -> None:
     """A run that reports no session cannot go on, and the agent did not run out of its
     time: the episode ends with an error of the environment's, not the agent's, unscored."""
-    provider, harness = DeadlineProvider(0.2, 5.0), WorkHarness(1.0, reports=False)
+    provider, harness = DeadlineProvider(20.0, 500.0), WorkHarness(100.0, reports=False)
     result = await _run(tmp_path, provider, _task(tmp_path), harness)
 
     assert result.verdict.status is Status.ENV_ERROR, result.verdict.failure
@@ -385,7 +393,7 @@ async def test_a_shared_verifier_that_would_not_last_moves_its_solver_where_it_d
 ) -> None:
     """tests/ runs in the solver, so the solver moves first, to a Sandbox asked to last the
     verifier's limit; that move is no segment of the agent's work."""
-    provider, harness = DeadlineProvider(0.3), WorkHarness(0.05)
+    provider, harness = DeadlineProvider(30.0), WorkHarness(5.0)
     task = _task(tmp_path)
     result = await _run(tmp_path, provider, task, harness)
 
@@ -407,14 +415,14 @@ async def test_the_last_turn_keeps_its_sandbox_for_a_shared_verifier(
     runs end the verifier's limit before the Sandbox's deadline, so the run cut there moves,
     and tests/ runs where the turn ended, in no solver a move stopped them in."""
     monkeypatch.setattr(EpisodeProtocol, "_kept_for_verification", KEEPS)
-    provider, harness = DeadlineProvider(0.8), WorkHarness(0.7)
+    provider, harness = DeadlineProvider(80.0), WorkHarness(70.0)
     task = _task(tmp_path)
-    result = await _run(tmp_path, provider, task, harness, RunTimeouts(verify=0.3))
+    result = await _run(tmp_path, provider, task, harness, RunTimeouts(verify=30.0))
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    # Each run had what its Sandbox had left of 0.8 s less the 0.3 s kept, so the work took
+    # Each run had what its Sandbox had left of 80 s less the 30 s kept, so the work took
     # two of them.
-    assert harness.timeouts[0] == pytest.approx(harness.left[0] - 0.3, abs=0.05)
+    assert harness.timeouts == pytest.approx([50.0, 50.0])
     assert [item.began for item in result.record.segments] == ["provisioned", "moved"]
     tested = [sandbox for stage, sandbox in verifiers.runs if stage == "/opt/orbit/tests"]
     solvers = _solvers(provider)
@@ -436,15 +444,15 @@ async def test_only_a_shared_verifier_keeps_its_sandbox_from_the_agent(
     the last, leaves its Sandbox that verifier's limit; every other verifier, a round's
     included, boots from a snapshot, so the agent may work until the deadline."""
     monkeypatch.setattr(EpisodeProtocol, "_kept_for_verification", KEEPS)
-    provider, harness = DeadlineProvider(0.8), WorkHarness(*[0.05] * (rounds + 1))
+    provider, harness = DeadlineProvider(80.0), WorkHarness(*[5.0] * (rounds + 1))
     task = _task(tmp_path, rounds=rounds, mode=mode)
-    timeouts = task.spec.timeouts.model_copy(update={"verify": 0.3, "validation": 0.4})
+    timeouts = task.spec.timeouts.model_copy(update={"verify": 30.0, "validation": 40.0})
     task.spec = task.spec.model_copy(update={"timeouts": timeouts})
     result = await _run(tmp_path, provider, task, harness)
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    kept = 0.3 if mode == "shared" else 0.0
-    assert harness.timeouts == pytest.approx([left - kept for left in harness.left], abs=0.05)
+    kept = 30.0 if mode == "shared" else 0.0
+    assert harness.timeouts == pytest.approx([80.0 - kept] * (rounds + 1))
 
 
 @pytest.mark.asyncio
@@ -454,15 +462,15 @@ async def test_a_snapshot_verifier_the_sandbox_would_not_last_moves_the_solver_f
     """The agent worked until near its Sandbox's deadline, which would not last the verifier:
     the solver moves first to a Sandbox that does, and the verifier boots from it there."""
     monkeypatch.setattr(EpisodeProtocol, "_kept_for_verification", KEEPS)
-    provider, harness = DeadlineProvider(0.8, 5.0), WorkHarness(0.7)
+    provider, harness = DeadlineProvider(80.0, 500.0), WorkHarness(70.0)
     task = _task(tmp_path, mode="snapshot")
-    result = await _run(tmp_path, provider, task, harness, RunTimeouts(verify=0.3))
+    result = await _run(tmp_path, provider, task, harness, RunTimeouts(verify=30.0))
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    assert harness.timeouts[0] == pytest.approx(harness.left[0], abs=0.05)
+    assert harness.timeouts == pytest.approx([80.0])
     assert [item.began for item in result.record.segments] == ["provisioned"]
     solvers = _solvers(provider)
-    assert len(solvers) == 2 and solvers[1].request.duration_sec == 0.3
+    assert len(solvers) == 2 and solvers[1].request.duration_sec == 30.0
     verifier = next(box for box in provider.sandboxes if box.request.role is SandboxRole.VERIFIER)
     assert verifier.request.snapshot is not None
 
@@ -472,7 +480,7 @@ async def test_a_verifier_of_its_own_asks_to_last_its_time_limit(
     tmp_path: Path, verifiers: Verifiers
 ) -> None:
     """Where its Provider holds Sandboxes only so long, a verifier starts where it lasts."""
-    provider, harness = DeadlineProvider(5.0), WorkHarness(0.1)
+    provider, harness = DeadlineProvider(500.0), WorkHarness(10.0)
     task = _task(tmp_path, mode="snapshot")
     edit_task_config(task.folder.root, {"verifier": {"timeout_sec": 120}})
     task.spec = task.spec.model_copy(
@@ -493,7 +501,7 @@ async def test_a_round_whose_verifier_lost_its_allocation_runs_again_on_its_snap
 ) -> None:
     """Not the agent's doing, and no verifier changed the snapshot: the round is the second
     attempt's, scored, and the agent receives one result."""
-    provider, harness = RoundsProvider(), WorkHarness(0.05, 0.05)
+    provider, harness = RoundsProvider(), WorkHarness(5.0, 5.0)
     lost: list[str] = []
 
     def seen(sandbox: MemorySandbox) -> None:
@@ -552,7 +560,7 @@ async def test_a_cli_whose_run_its_sandboxs_deadline_cut_resumes_its_session(
         return ExecResult(exit_code=0)
 
     monkeypatch.setattr(MemorySandbox, "exec", exec)
-    provider = DeadlineProvider(0.3, 5.0)
+    provider = DeadlineProvider(30.0, 500.0)
     result = await _run(tmp_path, provider, _task(tmp_path), CutCli())
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
