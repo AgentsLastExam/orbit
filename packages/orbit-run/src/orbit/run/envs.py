@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from hashlib import sha256
+from itertools import count
 
 from orbit.core.blob import BlobSink
 from orbit.core.env import Observation, StepResult, TaskEnv
@@ -70,6 +71,8 @@ class SandboxEnv(TaskEnv):
         self._previous_actions: str | None = None
         self._stalled = 0
         self._closed = False
+        self._done = False
+        self._batches = count(1)
         self._last = Observation(step=0)
 
     @property
@@ -81,6 +84,9 @@ class SandboxEnv(TaskEnv):
 
         An agent that wants to see the screen asks for it, on this step like any other.
         """
+        if self._closed:
+            raise RuntimeError("cannot reset a closed environment")
+        self._done = False
         self.step_index = 0
         self._previous = None
         self._previous_actions = None
@@ -89,9 +95,12 @@ class SandboxEnv(TaskEnv):
         return self._last
 
     async def step(self, actions: Sequence[DesktopAction]) -> StepResult:
+        if self._closed or self._done:
+            raise RuntimeError("cannot step a finished environment")
         # An empty batch is how an agent says it is finished. It is answering the
         # observation it was just given, so that is what the terminal result carries.
         if not actions:
+            self._done = True
             return StepResult(
                 observation=self._last,
                 terminated=True,
@@ -116,8 +125,10 @@ class SandboxEnv(TaskEnv):
         if wants_screenshot:
             png = await self._sandbox.screenshot()  # type: ignore[attr-defined]
             screenshot_ref = self._blobs.put(png, media_type="image/png")
+        # Reset restarts the step budget, but the trajectory still contains earlier calls.
+        batch = next(self._batches)
         for action in actions:
-            call_id = f"policy-{self.step_index + 1}-{len(calls) + 1}"
+            call_id = f"policy-{batch}-{len(calls) + 1}"
             if action.type == "screenshot":
                 accepted, rejection = True, None
             else:
@@ -166,12 +177,14 @@ class SandboxEnv(TaskEnv):
         self._note_progress(actions, observation)
 
         if self.step_index >= self.max_steps:
+            self._done = True
             return StepResult(
                 observation=observation,
                 truncated=True,
                 info={"reason": f"reached the {self.max_steps}-step ceiling"},
             )
         if self._stalled >= self.stall_limit:
+            self._done = True
             return StepResult(
                 observation=observation,
                 truncated=True,

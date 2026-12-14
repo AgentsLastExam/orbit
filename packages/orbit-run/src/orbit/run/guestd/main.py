@@ -252,7 +252,16 @@ class Handler:
                 open_streams -= 1
                 continue
             self._emit(event(req_id, name, b64=base64.b64encode(block).decode("ascii")))
-        proc.wait()
+        # A command can redirect both streams and keep running.
+        remaining = None
+        if deadline is not None and not timed_out:
+            remaining = max(0.0, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _terminate(proc)
+            proc.wait()
         return timed_out
 
     def _stream_acknowledged_process(
