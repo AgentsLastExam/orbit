@@ -70,11 +70,19 @@ always goes to the provider's own subscription endpoint, never to an
 
 ## Agent Judges
 
-To use the checkout login for an Agent Judge, add `authentication = "subscription"` to its
-`[verification.agent]` section. Use `adapter = "codex-cli"` with `provider = "openai"`, or
-`adapter = "claude-code"` with `provider = "anthropic"`, and choose a model your plan
-includes. The default is `"api-key"`, even when a login exists or the solver uses a
-subscription. The setting also applies to validation, calibration and `orbit reverify`.
+To use the checkout login with each [Task's Agent Judge](../specs/verification.md#judge-tools),
+put this in the Run configuration or pass `--set verification.agent.authentication=subscription`.
+
+```toml
+[verification.agent]
+authentication = "subscription"
+```
+
+To supply the Judge yourself, include its full declaration in the same table. Use
+`adapter = "codex-cli"` with `provider = "openai"`, or `adapter = "claude-code"` with
+`provider = "anthropic"`, and choose a model your plan includes. The default is `"api-key"`,
+even when a login exists or the solver uses a subscription. The setting also applies to
+validation, calibration and `orbit reverify`.
 
 A missing or unusable login refuses the Run before it starts, whether or not a verifier is
 seen to call the Judge. Where a selected verifier calls it, preflight also makes one small

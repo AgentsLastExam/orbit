@@ -81,7 +81,10 @@ def test_multiple_agent_judges_allow_later_checks_without_touching_solver_trajec
 
 
 @pytest.mark.needs_docker
-@pytest.mark.parametrize("authentication", ["api-key", "subscription"])
+@pytest.mark.parametrize(
+    ("authentication", "override"),
+    [("api-key", False), ("subscription", True), ("subscription", False)],
+)
 @pytest.mark.parametrize(
     ("adapter", "binary_name", "model", "model_provider"),
     (
@@ -98,6 +101,7 @@ async def test_root_agent_judge_repairs_in_place_without_republishing_mutations(
     model: str,
     model_provider: str,
     authentication: str,
+    override: bool,
 ) -> None:
     secret = "agent-direct-secret"
     harness = CodexCliHarness if adapter == "codex-cli" else ClaudeCodeHarness
@@ -191,9 +195,14 @@ async def test_root_agent_judge_repairs_in_place_without_republishing_mutations(
         reasoning_effort="high",
     )
     default = agent.model_dump(exclude={"authentication"})
-    override = authentication == "subscription"
+    verification = None
     if override:
         default["model"] = "overridden"
+        verification = VerificationConfig(agent=agent)
+    elif authentication == "subscription":
+        verification = VerificationConfig.model_validate(
+            {"agent": {"authentication": authentication}}
+        )
     edit_task_config(task_root, {"verifier": {"judges": {"agent": default}}})
     task = load_tasks(task_root)[0]
 
@@ -213,7 +222,7 @@ async def test_root_agent_judge_repairs_in_place_without_republishing_mutations(
             gateway=gateway,
             gateway_url=gateway_url,
             collect_artifacts=True,
-            verification_config=VerificationConfig(agent=agent) if override else None,
+            verification_config=verification,
         )
     finally:
         await gateway.stop()

@@ -141,7 +141,7 @@ def resolved_judges(config: VerificationConfig) -> dict[str, dict[str, str]]:
     """
     resolved: dict[str, dict[str, str]] = {}
     for kind in _JUDGE_KINDS:
-        section = getattr(config, kind)
+        section = config.llm if kind == "llm" else config.agent_judge
         if section is None:
             continue
         if isinstance(section, AgentJudgeConfig) and section.authentication == "subscription":
@@ -168,7 +168,7 @@ async def resolve_judge_subscription(
     It is prepared whatever the verifier's source shows: a Judge the scan cannot see still
     gets its session, as an API-key Judge does.
     """
-    judge = config.agent
+    judge = config.agent_judge
     if judge is None or judge.authentication == "api-key" or config.skip:
         return None
     credential = SubscriptionCredential(
@@ -193,7 +193,7 @@ async def preflight_judges(tasks: Iterable[Task], config: VerificationConfig) ->
             stages.append(task.folder.root / Stage.VALIDATION)
         effective = config.for_task(task.spec)
         for kind in sorted(judge_kinds(stages)):
-            judge = effective.llm if kind == "llm" else effective.agent
+            judge = effective.llm if kind == "llm" else effective.agent_judge
             if judge is None:
                 raise ConfigError(
                     f"{task.spec.name} calls the {kind} Judge, but verification.{kind} "

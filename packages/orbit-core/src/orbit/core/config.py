@@ -22,12 +22,20 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from orbit.core.capability import Arch, GpuModel
 from orbit.core.errors import ConfigError
 from orbit.core.ids import content_hash
-from orbit.core.judges import AgentJudgeSpec, LLMJudgeConfig, ModelProvider
+from orbit.core.judges import AgentJudgeSpec, JudgeDefaults, LLMJudgeConfig, ModelProvider
 from orbit.core.sandbox import DesktopResolution
 from orbit.core.taskspec import McpSource, SkillSource, TaskEnv, TaskSpec, env_problem
 
@@ -237,6 +245,14 @@ class GatewayConfig(BaseModel):
     )
 
 
+class _JudgeAuthentication(BaseModel):
+    """The Run chooses how to pay for the Agent Judge the Task names."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    authentication: Literal["api-key", "subscription"]
+
+
 class AgentJudgeConfig(AgentJudgeSpec):
     authentication: Literal["api-key", "subscription"] = "api-key"
 
@@ -257,20 +273,32 @@ class VerificationConfig(BaseModel):
     """End each episode once the agent's evidence is captured, with no verifier, validation
     round or reward, where there is nothing to verify."""
     llm: LLMJudgeConfig | None = None
-    agent: AgentJudgeConfig | None = None
+    agent: AgentJudgeConfig | _JudgeAuthentication | None = None
+
+    @property
+    def agent_judge(self) -> AgentJudgeConfig | None:
+        """A credential choice alone defines no Judge."""
+        return self.agent if isinstance(self.agent, AgentJudgeConfig) else None
 
     @property
     def needs_gateway(self) -> bool:
-        return not self.skip and (self.llm is not None or self.agent is not None)
+        return not self.skip and (self.llm is not None or self.agent_judge is not None)
 
     def for_task(self, spec: TaskSpec) -> VerificationConfig:
-        """A Run replaces a Task's Judge as a whole, independently for each kind."""
-        if self.skip or spec.judges is None:
+        """A full Run Judge replaces its Task default. Authentication alone keeps it."""
+        if self.skip:
             return self
-        agent = self.agent
-        if agent is None and spec.judges.agent is not None:
-            agent = AgentJudgeConfig(**spec.judges.agent.model_dump())
-        return VerificationConfig(llm=self.llm or spec.judges.llm, agent=agent)
+        defaults = spec.judges or JudgeDefaults()
+        agent = self.agent_judge
+        if agent is None and defaults.agent is not None:
+            auth = self.agent.authentication if self.agent else "api-key"
+            try:
+                agent = AgentJudgeConfig(**defaults.agent.model_dump(), authentication=auth)
+            except ValidationError as error:
+                raise ConfigError(
+                    f"{spec.name}: [verifier.judges.agent] {error.errors()[0]['msg']}"
+                ) from error
+        return VerificationConfig(llm=self.llm or defaults.llm, agent=agent)
 
 
 class SandboxRetentionConfig(BaseModel):
@@ -768,7 +796,11 @@ class RunConfig(BaseModel):
         another count, parallelism or credential reuses completed episodes.
         """
         exclude = dict.fromkeys(_SCHEDULING_FIELDS, True) | _CREDENTIAL_FIELDS
-        return content_hash(self.model_dump(mode="json", exclude=exclude))
+        settings = self.model_dump(mode="json", exclude=exclude)
+        if isinstance(self.verification.agent, _JudgeAuthentication):
+            # Omitting the credential choice leaves the same Task default as no override.
+            settings["verification"]["agent"] = None
+        return content_hash(settings)
 
     @property
     def preset_name(self) -> str | None:

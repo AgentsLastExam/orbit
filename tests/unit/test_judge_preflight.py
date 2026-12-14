@@ -169,6 +169,18 @@ def test_preflight_recognizes_aliases_and_ignores_task_owned_methods(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_authentication_alone_requires_a_default_only_for_agent_judge_calls(
+    tmp_path: Path,
+) -> None:
+    config = VerificationConfig.model_validate({"agent": {"authentication": "subscription"}})
+    plain = load_tasks(scaffold_task(tmp_path / "plain"))
+    await preflight_judges(plain, config)
+    assert not config.for_task(plain[0].spec).needs_gateway
+    with pytest.raises(ConfigError, match=r"missing.*verifier\.judges\.agent"):
+        await preflight_judges([judged(tmp_path / "missing", "agent")], config)
+
+
+@pytest.mark.asyncio
 async def test_subscription_judge_preflight_needs_the_native_login_only_when_used(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

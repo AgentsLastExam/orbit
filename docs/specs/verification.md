@@ -92,13 +92,15 @@ does all further scoring, and may call Judges repeatedly, between ordinary check
 
 A Task can declare either or both Judges in `task.toml`. The Run can override each
 independently with the same fields in `[verification.llm]` or `[verification.agent]`.
-An override replaces the whole Judge so a change of provider cannot inherit another
+A model override replaces the whole Judge so a change of provider cannot inherit another
 provider's settings. Validation and scoring use the same Judges for that Task.
 
-Only the Run can select [subscription authentication](../guides/subscription-auth.md#agent-judges)
-for an Agent Judge. Otherwise Judges use API keys. Credentials and endpoints stay under
-Host control. Compare the observed Judges in the RunLocks before comparing scores across
-Runs.
+A Run setting only `[verification.agent].authentication` keeps each Task's Agent Judge,
+including its CLI version. A Task that calls the Agent Judge still needs a complete
+declaration in the Task or the Run. Only the Run can select
+[subscription authentication](../guides/subscription-auth.md#agent-judges).
+Otherwise Judges use API keys. Credentials and endpoints stay under Host control.
+Compare the observed Judges in the RunLocks before comparing scores across Runs.
 
 ```toml
 # task.toml

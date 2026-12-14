@@ -7,17 +7,20 @@ from pathlib import Path
 
 import pytest
 from aiohttp import ClientSession, web
-from tests.unit.test_judge_preflight import judged
+from tests.support import oracle_config, write_task
+from tests.unit.test_subscription_auth import codex_profile
 
 from orbit.core.config import AgentJudgeConfig, VerificationConfig
 from orbit.core.errors import SubscriptionAuthenticationError, SubscriptionEntitlementError
 from orbit.core.trace import read_jsonl
 from orbit.run import subscription
+from orbit.run.cli.tasks import _services
 from orbit.run.gateway.server import REQUEST_PATHS, Gateway
 from orbit.run.gateway.session import GatewaySession
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.harnesses.codex_cli import CodexCliHarness
 from orbit.run.recording import EpisodeRecording
+from orbit.run.tasksets.manifest import load_tasks
 from orbit.run.verification import (
     judge_endpoints,
     open_judge_sessions,
@@ -200,6 +203,49 @@ async def test_a_subscription_judge_gets_its_session_whatever_the_verifier_scan_
     assert env == {"ORBIT_AGENT_JUDGE_TOKEN": token}
 
 
+@pytest.mark.asyncio
+async def test_task_judges_share_only_their_own_cli_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    auth = tmp_path / "dispatcher"
+    codex_profile(auth / "codex-cli/auth.json")
+    monkeypatch.setenv("ORBIT_CLAUDE_CODE_OAUTH_TOKEN", "test-login")
+    root = tmp_path / "tasks"
+    for name, adapter, provider in (
+        ("a", "codex-cli", "openai"),
+        ("b", "claude-code", "anthropic"),
+        ("c", "codex-cli", "openai"),
+    ):
+        agent = {
+            "adapter": adapter,
+            "version": "1.2.3",
+            "provider": provider,
+            "model": name,
+            "reasoning_effort": "high",
+        }
+        write_task(
+            root / name, name=f"org/{name}", config={"verifier": {"judges": {"agent": agent}}}
+        )
+    write_task(root / "plain", name="org/plain")
+    run = oracle_config(verification={"agent": {"authentication": "subscription"}})
+    services = await _services(
+        run,
+        subscription.resolve_authentication(run.agent),
+        None,
+        load_tasks(root),
+        host="127.0.0.1",
+        auth_directory=auth,
+    )
+    try:
+        logins = services.judge_subscriptions
+        assert logins["org/a"].authentication.profile == auth / "codex-cli/auth.json"
+        assert logins["org/b"].authentication.harness == "claude-code"
+        assert logins["org/c"] is logins["org/a"]
+        assert "org/plain" not in logins
+    finally:
+        await services.stop()
+
+
 @pytest.mark.parametrize(
     ("harness", "provider"), [(CodexCliHarness, "openai"), (ClaudeCodeHarness, "anthropic")]
 )
@@ -273,8 +319,15 @@ async def test_native_subscription_only_serves_the_agent_judge(
     )
     try:
         url = await gateway.start()
-        tasks = [judged(tmp_path / "task", "agent")]
-        await preflight_judges(tasks, config)
+        default = judge.model_dump(exclude={"authentication"})
+        task = write_task(tmp_path / "task", config={"verifier": {"judges": {"agent": default}}})
+        (task / "tests/verify.py").write_text(
+            'from orbit_verify import judge\njudge("agent", "q")\n'
+        )
+        tasks = load_tasks(task)
+        inherited = VerificationConfig.model_validate({"agent": {"authentication": "subscription"}})
+        await preflight_judges(tasks, inherited)
+        assert inherited.for_task(tasks[0].spec) == config
         if codex:
             [(path, headers, body)] = received
             assert path == "/judge/responses"

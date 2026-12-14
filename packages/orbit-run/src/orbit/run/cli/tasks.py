@@ -11,7 +11,7 @@ import logging
 import os
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -1454,7 +1454,7 @@ class _Services:
 
     gateway: Gateway | None = None
     gateway_url: str = ""
-    judge_subscription: SubscriptionCredential | None = None
+    judge_subscriptions: dict[str, SubscriptionCredential] = field(default_factory=dict)
     limits: Limits | None = None
     proxy: EgressProxy | None = None
     sessions: SessionRegistry | None = None
@@ -1505,11 +1505,22 @@ async def _services(
     """Start the Gateway the Run's agent or Judges call through, bound at ``host``, and the
     egress proxy its Tasks' networks need."""
     host = host or _gateway_host()
-    services = _Services(
-        judge_subscription=await resolve_judge_subscription(
-            settings.verification, directory=auth_directory
-        )
-    )
+    services = _Services()
+    # Tasks can name different Agent Judges. Only the same CLI and version share a login.
+    logins: dict[tuple[str, str], SubscriptionCredential] = {}
+    needs_gateway = False
+    for task in tasks:
+        verification = settings.verification.for_task(task.spec)
+        needs_gateway |= verification.needs_gateway
+        judge = verification.agent_judge
+        if verification.skip or judge is None or judge.authentication != "subscription":
+            continue
+        key = (judge.adapter, judge.version)
+        if key not in logins:
+            login = await resolve_judge_subscription(verification, directory=auth_directory)
+            assert login is not None
+            logins[key] = login
+        services.judge_subscriptions[task.id] = logins[key]
     if settings.agent.name not in {"oracle", "nop"}:
         if authentication.mode == "subscription":
             assert subscription is not None
@@ -1531,7 +1542,7 @@ async def _services(
                 for key, value in settings.gateway.limits.model_dump().items()
             }
         )
-    elif any(settings.verification.for_task(task.spec).needs_gateway for task in tasks):
+    elif needs_gateway:
         # An oracle or a reverification can need a Gateway for the Judges alone.
         services.gateway = Gateway(host=host)
         services.gateway_url = await services.gateway.start()
@@ -1618,7 +1629,7 @@ async def _episode(
         phase_callback=phase_callback,
         logging_policy=settings.logging,
         verification_config=settings.verification,
-        judge_subscription=services.judge_subscription,
+        judge_subscription=services.judge_subscriptions.get(task.id),
         sandbox_retention=settings.sandbox_retention if reverifies is None else _REVERIFIED,
         desktop_resolution=settings.desktop_resolution,
         destroy_failed_sandboxes=settings.episode_retries > 0 or reverifies is not None,
