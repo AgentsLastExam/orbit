@@ -396,13 +396,13 @@ def macos_framework_identity(*, user: str) -> str:
     )
 
 
-def station_framework_identity(platform: str, program: Path) -> str:
+def station_framework_identity(platform: str, program: Path, *, driver: bool = True) -> str:
     """The identity of the framework a Station of ``platform`` installs (``station_framework``),
     without making it."""
     return content_hash(
         {
             "guestd": _guestd_digests(),
-            "cua_driver": _CUA_DRIVER[platform][1],
+            "cua_driver": _CUA_DRIVER[platform][1] if driver else None,
             "python": _PYTHON[platform][1],
             "program": hashlib.sha256(program.read_bytes()).hexdigest(),
             **({"git": _PORTABLE_GIT[2]} if platform == "windows" else {}),
@@ -418,23 +418,23 @@ def station_framework_identity(platform: str, program: Path) -> str:
     )
 
 
-def station_framework(platform: str, program: Path) -> tuple[str, Path]:
+def station_framework(platform: str, program: Path, *, driver: bool = True) -> tuple[str, Path]:
     """The framework a Station of ``platform`` installs into one directory, as its identity
     and a gzipped tar of that directory, made once per identity: the framework's Python in
-    ``python/``, Cua Driver (on Windows its whole release in ``cua-driver/``, as on every
-    Windows Sandbox; on Linux in ``libexec/``, run from ``bin/`` with the X11 libraries of
-    ``x11/`` where the machine lacks them), on x86-64 Linux Orbit's X11 in ``x11/``
-    (``STATION_X11_IMAGE``), on Windows Git for Windows' portable archive as ``git.7z.exe``,
-    which the Station unpacks itself, guestd in ``guestd/``, and ``program`` (the Station's own
-    control program) at its top."""
-    identity = station_framework_identity(platform, program)
+    ``python/``, Cua Driver unless the Station drives its desktops otherwise (on Windows its
+    whole release in ``cua-driver/``, as on every Windows Sandbox; on Linux in ``libexec/``,
+    run from ``bin/`` with the X11 libraries of ``x11/`` where the machine lacks them), on
+    x86-64 Linux Orbit's X11 in ``x11/`` (``STATION_X11_IMAGE``), on Windows Git for Windows'
+    portable archive as ``git.7z.exe``, which the Station unpacks itself, guestd in
+    ``guestd/``, and ``program`` (the Station's own control program) at its top."""
+    identity = station_framework_identity(platform, program, driver=driver)
 
     def fill(into: Path) -> None:
         with tarfile.open(into / "framework.tar.gz", "w:gz", compresslevel=6) as bundle:
             bundle.add(_python(platform), arcname="python")
-            if platform == "windows":
+            if driver and platform == "windows":
                 bundle.add(_cua_driver(platform), arcname="cua-driver")
-            else:
+            elif driver:
                 binary = _cua_driver(platform) / _CUA_DRIVER_BINARY[platform]
                 bundle.add(binary, arcname=f"libexec/{binary.name}")
                 wrapper = tarfile.TarInfo(f"bin/{binary.name}")

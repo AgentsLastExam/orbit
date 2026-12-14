@@ -13,12 +13,15 @@ the engine's, since it runs on the machine rather than on the Host.
   is left, removes every version and puts back what the machine's record says.
 * **Record.** The first install notes, in ``STATION/state``, which only the administrator
   reads, everything the framework and its Lanes change that is not a Lane's alone
-  (``record_linux``, ``record_windows``): on Linux the account databases' backup copies, the
-  system services that run, the names in the system's state directories and the counters a
-  Lane advances; on Windows LogonUI's last account, what Remote Desktop makes per session and
-  the services a sign-in changes, and, at the first install alone, whether Remote Desktop was
-  on and which of the engine's directories the machine had. It is taken again whenever a Run
-  begins with no Lane on the machine, so it is the machine as its owner last left it.
+  (``record_linux``, ``record_windows``, ``record_macos``): on Linux the account databases'
+  backup copies, the system services that run, the names in the system's state directories
+  and the counters a Lane advances; on Windows LogonUI's last account, what Remote Desktop
+  makes per session and the services a sign-in changes, and, at the first install alone,
+  whether Remote Desktop was on and which of the engine's directories the machine had; on
+  macOS the login window's preferences, the first-login marker, the console's owner and at's
+  counter, and, at the first install alone, whether Screen Sharing was on. It is taken again
+  whenever a Run begins with no Lane on the machine, so it is the machine as its owner last
+  left it.
 * **Runs.** Every Run that uses the machine registers a token and holds a lock on it for as
   long as it runs (``hold``); a token nobody holds, older than ``RUN_GRACE_SEC``, is a Run
   that ended without saying so. A Run's beginning (``begin``) and end (``leave``) remove the
@@ -27,27 +30,34 @@ the engine's, since it runs on the machine rather than on the Host.
 * **Lanes.** ``create`` waits in the machine's queue, first come first served, until its
   request is at the head and the machine has room: fewer Lanes than ``--lanes``, its CPUs
   beside the open Lanes', and its memory beside the open Lanes' and what the machine's own
-  programs use now (``admits``). It then makes a fresh account and what its system's Lanes
-  need beside it: on Linux its runtime directory, X cookie, cgroup slice and mount
-  namespace; on Windows Remote Desktop access, a password, a loopback address and a guestd
-  port and token. ``teardown`` removes one and everything it left, in an order each step of
-  which exists because a residue was measured.
+  programs use now (``admits``). It then makes a fresh account, or on macOS takes one of the
+  Mac's kept Lane accounts (``claim_macos``), and what its system's Lanes need beside it: on
+  Linux its runtime directory, X cookie, cgroup slice and mount namespace; on Windows Remote
+  Desktop access, a password, a loopback address and a guestd port and token; on macOS a
+  Python of its own and a loopback alias. ``teardown`` removes one and everything it left, or
+  on macOS puts its account back as its baseline has it, in an order each step of which
+  exists because a residue was measured.
 
 Every deletion goes through a descriptor or ``lstat``, and a link is removed, never followed;
 what a Lane may have left where other accounts write is removed only where its uid or SID owns
 it. What an operating system does differently lives in the functions named for it
-(``*_linux``, ``*_windows``), so another system's Station adds its own beside them.
+(``*_linux``, ``*_windows``, ``*_macos``), so another system's Station adds its own beside
+them.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+import errno
 import hashlib
 import json
 import os
+import plistlib
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -64,7 +74,6 @@ from typing import Any
 
 if sys.platform == "win32":
     import _winapi
-    import ctypes
     import msvcrt
     import ntpath
     import traceback
@@ -98,6 +107,8 @@ RUN_GRACE_SEC = 300
 #: journald writes what such a uid logs into the system journal rather than a file of its
 #: own, so a Lane leaves no journal file a later account of the same uid could read.
 FIRST_UID, LAST_UID = 61184, 65519
+#: A Mac's Lane uids: above the accounts macOS hands out from 501, below 1000.
+MACOS_FIRST_UID, MACOS_LAST_UID = 600, 999
 #: The first X display number a Lane may take.
 FIRST_DISPLAY = 90
 #: The paths every Linux Sandbox has, which the engine names whatever the machine. Each Lane
@@ -387,7 +398,11 @@ def install(identity: str, token: str, made_parent: str | None) -> dict[str, Any
         os.chmod(ROOT / "guestd", 0o700)
         if first:
             record_machine()
-        LANE_DIRS.mkdir(mode=0o700, exist_ok=True)
+        if sys.platform == "darwin":
+            # Each Lane's directory is its group's to enter: its own Python and its screen relay.
+            LANE_DIRS.mkdir(mode=0o711, exist_ok=True)
+        else:
+            LANE_DIRS.mkdir(mode=0o700, exist_ok=True)
     IDENTITY.write_text(identity + "\n")
     return begin(identity, token)
 
@@ -404,12 +419,16 @@ def begin(identity: str, token: str) -> dict[str, Any]:
     done.extend(remove_unused_versions())
     if sys.platform.startswith("linux"):
         install_linux()
+    elif sys.platform == "darwin":
+        done.extend(install_macos())
     if not lanes():
         done.extend(sweep())
         if sys.platform.startswith("linux"):
             record_linux()
         elif sys.platform == "win32":
             record_windows()
+        elif sys.platform == "darwin":
+            record_macos()
     return {**status(), "done": done}
 
 
@@ -505,9 +524,11 @@ def purelibs() -> list[str]:
 
 def record_machine() -> None:
     """What the framework and its Lanes will change that is not a Lane's alone
-    (``record_linux``, ``record_windows``), at the machine's first install."""
+    (``record_linux``, ``record_windows``, ``record_macos``), at the machine's first install."""
     if sys.platform.startswith("linux"):
         record_linux()
+    elif sys.platform == "darwin":
+        record_macos()
     elif sys.platform == "win32":
         record_windows()
     (STATE / "installed-epoch").write_text(f"{int(time.time())}\n")
@@ -559,6 +580,8 @@ def uninstall(teardown_left: bool = True) -> list[str]:
         return done + uninstall_windows()
     if sys.platform.startswith("linux"):
         done.extend(sweep_linux())
+    elif sys.platform == "darwin":
+        done.extend(restore_macos())
     for path in sorted(read_json(STATE / "mountpoints"), key=len, reverse=True):
         with contextlib.suppress(OSError):
             os.rmdir(path)
@@ -577,9 +600,11 @@ def uninstall(teardown_left: bool = True) -> list[str]:
 
 def sweep() -> list[str]:
     """What system services wrote for Lanes after them, once no Lane is on the machine
-    (``sweep_linux``, ``sweep_windows``)."""
+    (``sweep_linux``, ``sweep_windows``, ``sweep_macos``)."""
     if sys.platform == "win32":
         return sweep_windows()
+    if sys.platform == "darwin":
+        return sweep_macos()
     return sweep_linux() if sys.platform.startswith("linux") else []
 
 
@@ -849,7 +874,12 @@ def machine() -> tuple[int, int]:
     if sys.platform == "win32":
         return machine_windows()
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
-    return int(cpus or 1), meminfo()["MemTotal"] >> 10
+    memory = 0
+    if sys.platform == "darwin":
+        memory = int(run("sysctl", "-n", "hw.memsize").stdout.strip() or 0) >> 20
+    else:
+        memory = meminfo()["MemTotal"] >> 10
+    return int(cpus or 1), memory
 
 
 def admits(
@@ -862,7 +892,8 @@ def admits(
     is the machine's physical memory less what its programs outside Lanes use now
     (``outside_lanes_mb``) and what the open Lanes hold, each its Task's memory and its
     desktop's. With no Lane open, a Lane that fits the machine's memory is always admitted,
-    so a machine that is short of memory still runs one."""
+    so a machine that is short of memory still runs one; with one open, none is while macOS
+    reports memory pressure (``pressure_macos``)."""
     total_cpus, total_mb = machine()
     if len(present) >= most:
         return f"the most Lanes it runs at once ({most}) are open"
@@ -872,6 +903,8 @@ def admits(
     needed = memory_mb + desktop_mb
     if not present:
         return None if needed <= total_mb else f"it needs {needed} MiB of its {total_mb}"
+    if sys.platform == "darwin" and (pressure := pressure_macos()):
+        return f"the system reports {pressure} memory pressure"
     held = sum(int(each["memory_mb"]) + int(each["desktop_mb"]) for each in present)
     outside = outside_lanes_mb(present)
     free = total_mb - outside - held
@@ -885,9 +918,11 @@ def admits(
 
 def outside_lanes_mb(present: list[dict[str, Any]]) -> int:
     """What the machine's programs outside its Lanes use now, in MiB
-    (``outside_lanes_mb_linux``, ``outside_lanes_mb_windows``)."""
+    (``outside_lanes_mb_linux``, ``outside_lanes_mb_windows``, ``outside_lanes_mb_macos``)."""
     if sys.platform == "win32":
         return outside_lanes_mb_windows(present)
+    if sys.platform == "darwin":
+        return outside_lanes_mb_macos(present)
     return outside_lanes_mb_linux(present)
 
 
@@ -904,6 +939,13 @@ def outside_lanes_mb_windows(present: list[dict[str, Any]]) -> int:
     own processes hold of it (``lane_usage_mb_windows``)."""
     used = machine_windows()[1] - available_mb_windows()
     return max(0, used - sum(lane_usage_mb_windows(each) for each in present))
+
+
+def outside_lanes_mb_macos(present: list[dict[str, Any]]) -> int:
+    """The memory the Mac's programs use, as Activity Monitor counts it (``memory_used_macos``),
+    less the physical footprint of the Lanes' own processes (``uid_footprint_mb``)."""
+    lanes_mb = sum(uid_footprint_mb(int(each["uid"])) for each in present)
+    return max(0, memory_used_macos() - lanes_mb)
 
 
 def meminfo() -> dict[str, int]:
@@ -946,22 +988,23 @@ def measure(lane_id: str) -> dict[str, Any]:
     if record is None:
         raise Refused(f"no Lane {lane_id} on this machine")
     used = desktop_usage_mb(record)
-    if used is None:
-        return {"desktop_mb": None}
     with machine_lock(False):
         largest = max(used, desktop_mb(0))
         (STATE / "desktop-mb").write_text(f"{largest}\n")
     return {"desktop_mb": used, "largest": largest}
 
 
-def desktop_usage_mb(record: dict[str, Any]) -> int | None:
-    """What a Lane uses with its desktop up, in MiB, where its system counts a Lane's use: on
-    Linux its slice's, on Windows its processes' commit (``lane_usage_mb_windows``)."""
+def desktop_usage_mb(record: dict[str, Any]) -> int:
+    """What a Lane uses with its desktop up, in MiB: on Linux its slice's, on Windows its
+    processes' commit (``lane_usage_mb_windows``), on macOS its uid's processes' physical
+    footprint (``uid_footprint_mb``)."""
     if sys.platform == "win32":
         # Its commit: guestd's job, which the desktop's shell is in, limits commit, so a
         # desktop's cost that is not less than it leaves the Task its memory.
         return lane_usage_mb_windows(record, committed=True)
-    return lane_usage_mb(record) if sys.platform.startswith("linux") else None
+    if sys.platform == "darwin":
+        return uid_footprint_mb(int(record["uid"]))
+    return lane_usage_mb(record)
 
 
 def next_uid(
@@ -979,10 +1022,10 @@ def next_uid(
     raise Refused("every Lane uid is an account's or a Lane's not yet swept")
 
 
-def gateway_address(uid: int) -> str:
+def gateway_address(uid: int, first: int = FIRST_UID) -> str:
     """The Lane's own loopback address, where its Gateway is: Lanes share the machine's
     network, so each takes the Gateway's port on an address of its own."""
-    offset = uid - FIRST_UID
+    offset = uid - first
     return f"127.79.{offset // 254}.{offset % 254 + 1}"
 
 
@@ -1069,11 +1112,18 @@ def create(
                     if ahead
                     else admits(present, cpus=cpus, memory_mb=memory_mb, desktop_mb=cost, most=most)
                 )
+                made: dict[str, Any] | None = None
                 if why is None:
                     if sys.platform == "win32":
-                        record = create_windows(lane_id, present)
+                        made = create_windows(lane_id, present)
+                    elif sys.platform == "darwin":
+                        made = claim_macos(lane_id, most)
+                        if made is None:
+                            why = "each of the Mac's Lane accounts it may use serves a Lane"
                     else:
-                        record = create_linux(lane_id, present)
+                        made = create_linux(lane_id, present)
+                if made is not None:
+                    record = made
                     record.update(
                         run=token,
                         episode=episode,
@@ -1097,7 +1147,9 @@ def create(
         path.unlink(missing_ok=True)
         os.close(descriptor)
     try:
-        if sys.platform != "win32":
+        if sys.platform == "darwin":
+            prepare_macos(record)
+        elif sys.platform != "win32":
             prepare_linux(record, tasks_max=tasks_max)
     except BaseException:
         teardown(lane_id)
@@ -1273,13 +1325,15 @@ def keep(lane_id: str) -> dict[str, Any]:
 
 
 def teardown(lane_id: str) -> list[str]:
-    """Remove one Lane and everything it left (``teardown_linux``, ``teardown_windows``),
-    then its own directory and its record."""
+    """Remove one Lane and everything it left (``teardown_linux``, ``teardown_windows``,
+    ``teardown_macos``), then its own directory and its record."""
     record = lane(lane_id)
     if record is None:
         return [f"no Lane {lane_id} recorded"]
     if sys.platform == "win32":
         done = teardown_windows(record)
+    elif sys.platform == "darwin":
+        done = teardown_macos(record)
     else:
         done = teardown_linux(record)
     own = LANE_DIRS / lane_id
@@ -4037,6 +4091,1762 @@ def cleaned(kind: str, name: str, sid: str, sessions_named: str = "") -> str:
     return said[-1000:]
 
 
+# --- macOS ------------------------------------------------------------------------------------
+
+#: The macOS programs a Lane's lifecycle runs, by full path: nothing found on ``PATH``.
+_SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
+#: Where a Mac keeps what a Lane's teardown must remove by uid: everything on the Data volume.
+DATA_VOLUME = "/System/Volumes/Data"
+#: Where the framework's Python is for every Sandbox, which the engine names on every Mac: on a
+#: Station a link to the Python of the version the latest Run began, made where nothing is.
+MACOS_FRAMEWORK_PYTHON = "/opt/orbit-python"
+#: The parent of the verifier directory Tasks name on a Mac, which the Lanes' verifications
+#: share in turn: made at install where it is absent, and removed at uninstall.
+MACOS_VERIFIER_PARENT = "/opt/orbit/logs"
+#: Apple's Trial store adopts assets a Lane's ``triald`` fetched, under the Lane's uid, and
+#: shares them with every account: kept, given to root, never left to a deleted uid.
+_TRIAL = f"{DATA_VOLUME}/Library/Trial/"
+#: What launchd and loginwindow keep of an account's logins, by uid and by name.
+_LAUNCHD_DB = "/private/var/db/com.apple.xpc.launchd"
+_LOGINWINDOW = "/Library/Preferences/com.apple.loginwindow"
+#: The marker macOS writes at a Mac's first login after setup, which a Lane's may write.
+_MINI_SETUP = "/private/tmp/.AppleMiniSetupDidRun"
+#: Where ``at`` queues jobs; a Lane's first job there creates its counter and lock.
+_AT_JOBS = "/usr/lib/cron/jobs"
+_AT_FILES = (".SEQ", ".lockfile")
+#: How long after an account's removal system daemons were measured to bring back launchd's file
+#: of it and files of its uid (``distnoted``, ``mds``): the uninstall passes over the removed
+#: accounts' uids again that long after it removed them.
+SETTLE_SEC = 120
+#: A Mac's Lane accounts, kept between Sandboxes: ``<name>.json`` for each, beside a directory of
+#: its own, root's alone, with its password, its home's baseline and what else teardown puts back.
+ACCOUNTS = STATE / "accounts"
+#: The display Screen Sharing gives a session of its own, at which a Lane account's first login
+#: clicks through Setup Assistant, as the Host's relay serves every later one.
+_SESSION_SIZE = (1920, 1080)
+#: Where macOS keeps the programs of its own daemons, agents and frameworks: on the sealed system
+#: volume, in Apple's cryptexes below it and in ``/Library/Apple``, none of which an account may
+#: write. The Data volume's path below ``/System`` is an account's to write.
+_APPLE_DAEMONS = ("/System/", "/usr/libexec/", "/usr/sbin/", "/Library/Apple/")
+_DATA_PATH = f"{DATA_VOLUME}/"
+#: Where macOS keeps each account's temporary and cache folders.
+_FOLDERS = "/private/var/folders"
+#: containermanagerd's own records of accounts' containers, those of removed accounts among them,
+#: which no sweep touches.
+_CONTAINER_RECORDS = "/private/var/root/Library/Caches/com.apple.containermanagerd"
+#: How an account's commands start outside its desktop, as a process's responsible program: the
+#: SSH server, by which guestd and an SSH login of its own run, cron and at.
+_ENTRY_POINTS = (
+    "/usr/libexec/sshd-keygen-wrapper", "/usr/libexec/sshd-session", "/usr/sbin/sshd",
+    "/usr/sbin/cron", "/usr/libexec/atrun",
+)  # fmt: skip
+#: Screen Sharing's launchd job, which opens each Lane's login session, and its definition,
+#: whose ``Disabled`` launchd's own record of the job overrides.
+_SCREEN_SHARING = "com.apple.screensharing"
+_SCREEN_SHARING_JOB = f"/System/Library/LaunchDaemons/{_SCREEN_SHARING}.plist"
+#: The group Screen Sharing admits where its access is "Only these users"; without it, every
+#: account may sign in.
+_SCREEN_SHARING_GROUP = "com.apple.access_screensharing"
+#: macOS's memory pressure, ``kern.memorystatus_vm_pressure_level``: 1 normal, 2 warn, 4
+#: critical.
+_PRESSURE = {2: "warn", 4: "critical"}
+#: Apple's library of the Secure Enclave's key store, which holds a user key bag for each login
+#: session from its login until its loginwindow logs it out.
+_KEY_STORE = "/System/Library/PrivateFrameworks/AppleKeyStore.framework/Versions/A/AppleKeyStore"
+#: ``aks_get_lock_state``'s answer for a uid whose key bag the key store does not hold.
+_NO_KEY_BAG = 0xE00002F0
+#: The most key bags of sessions that did not log out a Mac may hold before it opens no more
+#: Lanes until it restarts: about half of the 42 a Mac held when its Secure Enclave panicked at
+#: the next login.
+KEY_BAG_LIMIT = 20
+#: How long a Lane's loginwindow may take to log its session out.
+LOGOUT_SEC = 60
+#: After a logout, how long the session's own processes are given to end, and how long none may
+#: have ended for them to count as ended: the background domain's daemons stay (measured: 19 to
+#: 23 of them until the next login), while the session's apps and helpers ended within 40 s.
+SESSION_END_SEC, SESSION_QUIET_SEC = 60.0, 10.0
+#: How long the uninstall waits for CoreMediaIO's register assistant to wait on no query before
+#: it removes an account (``assistant_waiting``).
+ASSISTANT_WAIT_SEC = 300
+#: Where securityd keeps, from an account's first login, a key to its login keychain, named
+#: by the salt of the keychain's database blob: 20 bytes, 44 bytes past the blob's magic.
+_SYSTEM_KEYS = "/private/var/db/SystemKeys"
+_DB_BLOB = b"\xfa\xde\x07\x11"
+#: Setup Assistant's pages a Lane would otherwise show at its first login, and the versions
+#: that say it saw the rest; the Apple Account page shows anyway and is clicked through.
+_SEEN = (
+    "DidSeeAccessibility", "DidSeeActivationLock", "DidSeeAppearanceSetup", "DidSeeApplePaySetup",
+    "DidSeeAppStore", "DidSeeCloudSetup", "DidSeeiCloudLoginForStorageServices",
+    "DidSeeLockdownMode", "DidSeePrivacy", "DidSeeScreenTime", "DidSeeSiriSetup",
+    "DidSeeSyncSetup", "DidSeeSyncSetup2", "DidSeeTermsOfAddress", "DidSeeTouchIDSetup",
+    "DidSeeIntelligence", "GPOnboardingHasShown", "SkipFirstLoginOptimization",
+)  # fmt: skip
+_SEEN_VERSIONS = (
+    "LastSeenAgeRangeSelectionProductVersion", "LastSeenCloudProductVersion",
+    "LastSeenDiagnosticsProductVersion", "LastSeeniCloudStorageServicesProductVersion",
+    "LastSeenIntelligenceProductVersion", "LastSeenSiriProductVersion",
+    "LastSeenSyncProductVersion", "LastSeenGlassTintUpsellProductVersion",
+)  # fmt: skip
+
+
+def system(*argv: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+    """A macOS program, by its full path from the system's own directories."""
+    program = shutil.which(argv[0], path=_SYSTEM) or argv[0]
+    return run(program, *argv[1:], check=check)
+
+
+class _VmStatistics64(ctypes.Structure):
+    """``vm_statistics64``, as ``host_statistics64(HOST_VM_INFO64)`` fills it."""
+
+    _fields_ = [
+        *((name, ctypes.c_uint32) for name in ("free", "active", "inactive", "wire")),
+        *((name, ctypes.c_uint64) for name in (
+            "zero_fill", "reactivations", "pageins", "pageouts", "faults", "cow_faults",
+            "lookups", "hits", "purges")),
+        *((name, ctypes.c_uint32) for name in ("purgeable", "speculative")),
+        *((name, ctypes.c_uint64) for name in (
+            "decompressions", "compressions", "swapins", "swapouts")),
+        *((name, ctypes.c_uint32) for name in ("compressor", "throttled", "external", "internal")),
+        ("uncompressed_in_compressor", ctypes.c_uint64),
+    ]  # fmt: skip
+
+
+def libsystem() -> Any:
+    return ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+
+
+def memory_used_macos() -> int:
+    """The Mac's memory in use, in MiB, as Activity Monitor counts "Memory Used": its programs'
+    own memory (anonymous pages, less what they let the system purge), the kernel's wired
+    memory and what the compressor occupies. File cache, which macOS gives up first, counts
+    as free, as ``MemAvailable`` counts it on Linux."""
+    libc = libsystem()
+    libc.mach_host_self.restype = ctypes.c_uint32
+    host = libc.mach_host_self()
+    counts = _VmStatistics64()
+    size = ctypes.c_uint32(ctypes.sizeof(counts) // 4)
+    if libc.host_statistics64(host, 4, ctypes.byref(counts), ctypes.byref(size)) != 0:
+        raise Refused("host_statistics64 did not answer")
+    page = ctypes.c_size_t()
+    libc.host_page_size(host, ctypes.byref(page))
+    used = counts.internal - counts.purgeable + counts.wire + counts.compressor
+    return used * page.value >> 20
+
+
+def uid_footprint_mb(uid: int) -> int:
+    """The physical footprint of the processes ``uid`` runs, effective or real, in MiB, as
+    macOS counts a process's memory: its resident and compressed pages of its own."""
+    libc = libsystem()
+    libc.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+    libc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    pids: set[int] = set()
+    for kind in (4, 5):  # PROC_UID_ONLY, PROC_RUID_ONLY
+        listed = (ctypes.c_int * 8192)()
+        size = libc.proc_listpids(kind, uid, listed, ctypes.sizeof(listed))
+        pids.update(pid for pid in listed[: max(0, size) // 4] if pid > 0)
+    total = 0
+    for pid in pids:
+        usage = ctypes.create_string_buffer(96)  # struct rusage_info_v0
+        if libc.proc_pid_rusage(pid, 0, usage) == 0:
+            total += struct.unpack_from("Q", usage.raw, 72)[0]  # ri_phys_footprint
+    return -(-total >> 20)
+
+
+def pressure_macos() -> str | None:
+    """The memory pressure macOS reports, "warn" or "critical"; None while it is normal."""
+    level = system("sysctl", "-n", "kern.memorystatus_vm_pressure_level").stdout.strip()
+    return _PRESSURE.get(int(level)) if level.isdigit() else None
+
+
+def install_macos() -> list[str]:
+    """At every Run's beginning: the framework's Python where the engine names it, a link to
+    this version's, unless something else is there; the verifier directory's parents where
+    they are absent; and Screen Sharing on (``screen_sharing_on``). What it made is recorded
+    for the uninstall."""
+    links = STATE / "links"
+    made: list[str] = read_json(links) if links.exists() else []
+    python = ROOT / "python"
+    if not os.path.lexists(MACOS_FRAMEWORK_PYTHON):
+        os.symlink(python, MACOS_FRAMEWORK_PYTHON)
+        made.append(MACOS_FRAMEWORK_PYTHON)
+    elif MACOS_FRAMEWORK_PYTHON not in made or not os.path.islink(MACOS_FRAMEWORK_PYTHON):
+        if os.path.realpath(MACOS_FRAMEWORK_PYTHON) != str(python):
+            raise Refused(f"{MACOS_FRAMEWORK_PYTHON} exists and is not Orbit's link")
+    elif os.readlink(MACOS_FRAMEWORK_PYTHON) != str(python):
+        # Another version's: replaced at once, as a Lane's tools may start meanwhile.
+        swapped = f"{MACOS_FRAMEWORK_PYTHON}.{os.getpid()}"
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(swapped)
+        os.symlink(python, swapped)
+        os.replace(swapped, MACOS_FRAMEWORK_PYTHON)
+    write_json(links, made)
+    made_file = STATE / "mountpoints"
+    created: list[str] = read_json(made_file) if made_file.exists() else []
+    for path in (Path(MACOS_VERIFIER_PARENT).parent, Path(MACOS_VERIFIER_PARENT)):
+        if not os.path.lexists(path):
+            path.mkdir(mode=0o755)
+            created.append(str(path))
+    write_json(made_file, created)
+    return screen_sharing_on()
+
+
+def screen_sharing_enabled() -> bool:
+    """Whether launchd's own record of Screen Sharing's job says it is on, as System Settings
+    sets it; without a record its definition's ``Disabled`` holds, and it is off."""
+    listed = system("launchctl", "print-disabled", "system").stdout
+    found = re.search(rf'"{re.escape(_SCREEN_SHARING)}" => (\w+)', listed)
+    return found is not None and found[1] in ("enabled", "false")
+
+
+def screen_sharing_on() -> list[str]:
+    """Screen Sharing on, which opens each Lane's login session: where it is off, enabled in
+    launchd's record and loaded, as System Settings does; whether it was on is recorded once,
+    before the first install turns it on, for the uninstall."""
+    record = STATE / "screen-sharing"
+    enabled = screen_sharing_enabled()
+    if not record.exists():
+        record.write_text("on\n" if enabled else "off\n")
+    loaded = system("launchctl", "print", f"system/{_SCREEN_SHARING}").returncode == 0
+    if enabled and loaded:
+        return []
+    system("launchctl", "enable", f"system/{_SCREEN_SHARING}", check=True)
+    if not loaded:
+        system("launchctl", "bootstrap", "system", _SCREEN_SHARING_JOB, check=True)
+    if not screen_sharing_enabled():
+        raise Refused("Screen Sharing stays off after launchctl enabled and loaded it")
+    return ["turned Screen Sharing on, which opens each Lane's login session"]
+
+
+def screen_sharing_back() -> list[str]:
+    """Screen Sharing off again where the first install found it off."""
+    record = STATE / "screen-sharing"
+    if not record.exists() or record.read_text().strip() != "off":
+        return []
+    system("launchctl", "disable", f"system/{_SCREEN_SHARING}")
+    system("launchctl", "bootout", f"system/{_SCREEN_SHARING}")
+    return ["turned Screen Sharing off, as it was before Orbit"]
+
+
+def record_macos() -> None:
+    """What a Lane changes outside the Lane: the login window's last user and its count of
+    sessions, the first-login marker, the console's owner, ``at``'s counter and lock. Taken at
+    the first install and again whenever a Run begins with no Lane on the machine, once the
+    sweep has put back what Lanes changed."""
+    exported = STATE / "loginwindow.plist"
+    system("defaults", "export", _LOGINWINDOW, str(exported))
+    seq = Path(_AT_JOBS) / ".SEQ"
+    (STATE / "at.SEQ").unlink(missing_ok=True)
+    if seq.exists():
+        shutil.copy2(seq, STATE / "at.SEQ")
+    owner = os.stat("/dev/console").st_uid
+    if owner and not dscl_uid_exists(owner) and (STATE / "macos").exists():
+        # A removed Lane's, which the sweep could not give back: the record's stays.
+        owner = int(read_json(STATE / "macos").get("console_owner", 0))
+    write_json(
+        STATE / "macos",
+        {
+            "mini_setup": os.path.lexists(_MINI_SETUP),
+            "console_owner": owner,
+            "at_files": [name for name in _AT_FILES if os.path.lexists(f"{_AT_JOBS}/{name}")],
+        },
+    )
+
+
+def sweep_macos() -> list[str]:
+    """Put back what Lanes changed outside their accounts, once no Lane is on the machine: the
+    login window's preferences, the first-login marker, the console's owner, at's counter and
+    lock as recorded; the verifier directory and Lanes' loopback addresses go."""
+    done = restore_loginwindow()
+    recorded = read_json(STATE / "macos")
+    if not recorded.get("mini_setup") and os.path.lexists(_MINI_SETUP):
+        os.unlink(_MINI_SETUP)
+        done.append(f"removed {_MINI_SETUP} (absent before the Run)")
+    done.extend(console_back(int(recorded.get("console_owner", 0))))
+    done.extend(restore_at(recorded.get("at_files", list(_AT_FILES))))
+    verifier = Path(MACOS_VERIFIER_PARENT) / "verifier"
+    if verifier.is_dir() and not verifier.is_symlink():
+        shutil.rmtree(verifier)
+        done.append(f"removed {verifier}")
+    for address in re.findall(r"inet (127\.79\.\d+\.\d+)", system("ifconfig", "lo0").stdout):
+        system("ifconfig", "lo0", "-alias", address)
+        done.append(f"removed loopback address {address}")
+    return done
+
+
+def restore_macos() -> list[str]:
+    """At the uninstall: every Lane account removed (``remove_account_macos``); once daemons had
+    their time to bring back files of the removed accounts (``SETTLE_SEC``), their uids passed
+    over again; then the last sweep, the link the install made, and Screen Sharing off where the
+    first install found it off."""
+    done: list[str] = []
+    removed: list[tuple[int, str]] = []
+    for account in accounts_macos():
+        done.extend(remove_account_macos(account))
+        removed.append((int(account["uid"]), account["user"]))
+    if removed:
+        time.sleep(SETTLE_SEC)
+        uids = [uid for uid, _ in removed if not dscl_uid_exists(uid)]
+        for uid in uids:
+            done.extend(forget_launchd_macos(uid))
+        done.extend(sweep_uids(uids))
+        done.extend(end_login_records([name for _, name in removed]))
+        for uid in uids:
+            if left := uid_processes(uid):
+                done.append(
+                    f"{len(left)} processes of removed uid {uid}, macOS's own, remain until "
+                    "they end or the Mac restarts"
+                )
+    done.extend(sweep_macos())
+    for path in read_json(STATE / "links"):
+        if os.path.islink(path):
+            os.unlink(path)
+            done.append(f"removed {path}")
+    return done + screen_sharing_back()
+
+
+def restore_at(present: list[str]) -> list[str]:
+    """``at``'s job counter and lock as they were before the Run, once no job is queued."""
+    jobs = Path(_AT_JOBS)
+    if not jobs.is_dir() or any(not entry.name.startswith(".") for entry in jobs.iterdir()):
+        return []
+    done: list[str] = []
+    for name in _AT_FILES:
+        path = jobs / name
+        if name not in present and os.path.lexists(path):
+            path.unlink()
+            done.append(f"removed {path} (absent before the Run)")
+    saved, seq = STATE / "at.SEQ", jobs / ".SEQ"
+    if saved.exists() and seq.exists() and saved.read_bytes() != seq.read_bytes():
+        shutil.copy2(saved, seq)
+        done.append("restored at's job counter")
+    return done
+
+
+def restore_loginwindow() -> list[str]:
+    """The login window's last user and its count of sessions as they were before the Run,
+    which every Lane login changes, through ``defaults`` so its cache agrees."""
+    saved = STATE / "loginwindow.plist"
+    if not saved.exists():
+        return []
+    before = plistlib.loads(saved.read_bytes())
+    changed = []
+    with loginwindow_lock():
+        now, write = _loginwindow()
+        for path in (("lastUserName",), ("AccountInfo", "MaximumUsers")):
+            old, new = _nested(before, path), _nested(now, path)
+            if old != new:
+                _set_nested(now, path, old)
+                changed.append(f"restored loginwindow {':'.join(path)}")
+        if changed:
+            write(now)
+    return changed
+
+
+@contextlib.contextmanager
+def loginwindow_lock() -> Iterator[None]:
+    """Held while one teardown or the uninstall reads and writes the login window's
+    preferences back, which Lanes torn down at once would otherwise overwrite."""
+    descriptor = os.open(STATE / "loginwindow.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _loginwindow() -> tuple[dict[str, Any], Any]:
+    """The login window's preferences, and how to write them back, under
+    ``loginwindow_lock``."""
+    exported = STATE / f"loginwindow.{os.getpid()}.plist"
+    system("defaults", "export", _LOGINWINDOW, str(exported), check=True)
+    preferences = plistlib.loads(exported.read_bytes())
+
+    def write(values: dict[str, Any]) -> None:
+        exported.write_bytes(plistlib.dumps(values))
+        system("defaults", "import", _LOGINWINDOW, str(exported), check=True)
+        exported.unlink(missing_ok=True)
+
+    return preferences, write
+
+
+def _nested(values: dict[str, Any], path: tuple[str, ...]) -> Any:
+    for key in path:
+        if not isinstance(values, dict) or key not in values:
+            return None
+        values = values[key]
+    return values
+
+
+def _set_nested(values: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
+    for key in path[:-1]:
+        values = values.setdefault(key, {})
+    if value is None:
+        values.pop(path[-1], None)
+    else:
+        values[path[-1]] = value
+
+
+def dscl_value(path: str, key: str) -> str | None:
+    """One value of a local directory record, or None."""
+    shown = system("dscl", ".", "-read", path, key)
+    if shown.returncode or ":" not in shown.stdout:
+        return None
+    return shown.stdout.split(":", 1)[1].strip() or None
+
+
+def accounts_macos() -> list[dict[str, Any]]:
+    """The Mac's Lane accounts, which stay between Sandboxes."""
+    if not ACCOUNTS.is_dir():
+        return []
+    return [read_json(path) for path in sorted(ACCOUNTS.glob("*.json"))]
+
+
+def write_account(account: dict[str, Any]) -> None:
+    write_json(ACCOUNTS / f"{account['user']}.json", account)
+
+
+def claim_macos(lane_id: str, most: int) -> dict[str, Any] | None:
+    """The account of a new Lane, under the machine lock: of the Mac's Lane accounts that no Lane
+    holds, the one used longest ago, or a new one while the Mac has fewer than ``most`` it may
+    use; None while each serves a Lane. An account whose key bag stayed loaded after its logout,
+    or that did not log out, serves no Lane again, and no Lane opens while the key store holds
+    ``KEY_BAG_LIMIT`` such bags."""
+    left = left_key_bags()
+    if len(left) >= KEY_BAG_LIMIT:
+        raise Refused(
+            f"the Secure Enclave holds the key bags of {len(left)} sessions that did not log out "
+            f"until this Mac restarts, and it opens no Lane past {KEY_BAG_LIMIT}: one that held "
+            "42 panicked at the next login; restart the Mac to open Lanes again"
+        )
+    held = {str(record.get("user")) for record in lanes()}
+    usable = [
+        each
+        for each in accounts_macos()
+        if int(each["uid"]) not in left and not each.get("retired")
+    ]
+    free = [each for each in usable if each["user"] not in held]
+    if free:
+        account = min(free, key=lambda each: float(each.get("used") or 0))
+    elif len(usable) < most:
+        account = new_account_macos(left)
+    else:
+        return None
+    account["used"] = time.time()
+    write_account(account)
+    uid = int(account["uid"])
+    return {
+        "id": lane_id,
+        "user": account["user"],
+        "uid": uid,
+        "gid": uid,
+        "home": account["home"],
+        "display": 0,
+        "slice": "",
+        "address": gateway_address(uid, MACOS_FIRST_UID),
+    }
+
+
+def new_account_macos(left: list[int]) -> dict[str, Any]:
+    """A new Lane account, under the machine lock, as the directory's uids and groups are every
+    account's: a standard account of a random name with a private group, in Screen Sharing's
+    access group where it has one, a random password only root keeps, and a uid no account or
+    group has whose key bag the key store does not hold (a later account of that uid would take
+    the bag over), going round the Lane range. Its home and first login come with its first
+    Lane (``first_login_macos``)."""
+    name = f"orbit_{secrets.token_hex(4)}"
+    listed = system("dscl", ".", "-list", "/Users", "UniqueID").stdout.split()
+    listed += system("dscl", ".", "-list", "/Groups", "PrimaryGroupID").stdout.split()
+    taken = {int(word) for word in listed if word.lstrip("-").isdigit()}
+    # A uid an account had before still owns its temporary folders, which SIP keeps, and
+    # containermanagerd moves its containers to its Dead directory at the next first login.
+    for folder in Path(_FOLDERS).glob("*/*"):
+        with contextlib.suppress(OSError):
+            taken.add(os.lstat(folder).st_uid)
+    try:
+        after: int | None = int((STATE / "uid-cursor").read_text())
+    except (OSError, ValueError):
+        after = None
+    while True:
+        uid = next_uid(taken | set(left), after, MACOS_FIRST_UID, MACOS_LAST_UID)
+        if not key_bag_loaded(uid):
+            break
+        left = record_key_bag(uid)
+    (STATE / "uid-cursor").write_text(f"{uid}\n")
+    ACCOUNTS.mkdir(mode=0o700, exist_ok=True)
+    own = ACCOUNTS / name
+    own.mkdir(mode=0o700)
+    password = "".join(
+        secrets.choice("abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+        for _ in range(28)
+    )
+    descriptor = os.open(own / "password", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(password + "\n")
+    account = {"user": name, "uid": uid, "home": f"/Users/{name}", "created": time.time()}
+    try:
+        system("dseditgroup", "-o", "create", "-i", str(uid), "-r", f"Orbit Lane {name}", name,
+               check=True)  # fmt: skip
+        add_user_macos(name, uid, password)
+        if dscl_value(f"/Users/{name}", "UniqueID") != str(uid):
+            raise Refused(f"sysadminctl did not make {name} with uid {uid}")
+        if dscl_value(f"/Users/{name}", "PrimaryGroupID") != str(uid):
+            system("dscl", ".", "-create", f"/Users/{name}", "PrimaryGroupID", str(uid),
+                   check=True)  # fmt: skip
+        if dscl_value(f"/Groups/{_SCREEN_SHARING_GROUP}", "PrimaryGroupID") is not None:
+            system("dseditgroup", "-o", "edit", "-a", name, "-t", "user", _SCREEN_SHARING_GROUP,
+                   check=True)  # fmt: skip
+    except BaseException:
+        for line in remove_account_macos(account):
+            say(line)
+        raise
+    write_account(account)
+    return account
+
+
+def add_user_macos(name: str, uid: int, password: str) -> None:
+    """``sysadminctl -addUser``, which asks for the password on a terminal only: given to
+    it on one of its own, never on a command line."""
+    import pty
+
+    argv = [
+        "/usr/sbin/sysadminctl", "-addUser", name, "-fullName", f"Orbit Lane {name}",
+        "-UID", str(uid), "-GID", str(uid), "-shell", "/bin/zsh", "-home", f"/Users/{name}",
+        "-password", "-",
+    ]  # fmt: skip
+    pid, terminal = pty.fork()
+    if pid == 0:
+        os.execv(argv[0], argv)
+    said = b""
+    deadline = time.monotonic() + 120
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([terminal], [], [], 1)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(terminal, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            said += chunk
+            if said.lower().rstrip().endswith(b"password:"):
+                os.write(terminal, password.encode() + b"\n")
+                said = b""
+    finally:
+        os.close(terminal)
+        _, code = os.waitpid(pid, 0)
+    if code:
+        raise Refused(f"sysadminctl -addUser {name} failed ({code}): {said[-300:]!r}")
+
+
+def as_account(uid: int, gid: int, name: str, work: Any) -> None:
+    """Run ``work`` in a child as the account, with a private umask; refused where it fails."""
+    child = os.fork()
+    if child == 0:
+        try:
+            os.setgid(gid)
+            os.initgroups(name, gid)
+            os.setuid(uid)
+            os.umask(0o077)
+            work()
+            os._exit(0)
+        except BaseException as error:
+            print(f"as {name}: {error}", file=sys.stderr, flush=True)
+            os._exit(1)
+    _, status_code = os.waitpid(child, 0)
+    if status_code:
+        raise Refused(f"could not prepare {name}'s home")
+
+
+def prepare_macos(record: dict[str, Any]) -> None:
+    """What a Lane has besides its account: its own directory, which only root and its account
+    enter, with its stage root, the account's password for the screen relay, and an APFS clone of
+    the framework's Python, whose packages its verification may add to without another Lane seeing
+    them; at the account's first Lane, its home and first login (``first_login_macos``); the
+    relay's socket named in its home; and its own loopback address."""
+    name, uid, gid, home = record["user"], int(record["uid"]), int(record["gid"]), record["home"]
+    account = read_json(ACCOUNTS / f"{name}.json")
+    own = LANE_DIRS / record["id"]
+    own.mkdir(mode=0o750)
+    os.chown(own, 0, gid)
+    (own / "stage").mkdir(mode=0o700)
+    shutil.copyfile(ACCOUNTS / name / "password", own / "password")
+    os.chmod(own / "password", 0o600)
+    if not account.get("baseline"):
+        make_home_macos(account)
+        first_login_macos(account, own)
+        account["baseline"] = time.time()
+        write_account(account)
+    run_dir = Path(home) / ".orbit" / "run"
+
+    def link() -> None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(run_dir / "screen.sock")
+        os.symlink(own / "screen.sock", run_dir / "screen.sock")
+
+    as_account(uid, gid, name, link)
+    system("cp", "-c", "-R", str(ROOT / "python"), str(own / "python"), check=True)
+    (own / "bin").mkdir()
+    for alias in ("python3", "python3.12"):
+        os.symlink("../python/bin/python3", own / "bin" / alias)
+    system("ifconfig", "lo0", "alias", record["address"], "up", check=True)
+
+
+def make_home_macos(account: dict[str, Any]) -> None:
+    """An account's home, private and ready for a first login without most of Setup Assistant,
+    with no screen saver and no password to wake, which nobody could give."""
+    name, uid, home = account["user"], int(account["uid"]), account["home"]
+    if not os.path.isdir(home):
+        system("createhomedir", "-c", "-u", name)
+    if os.path.islink(home) or not os.path.isdir(home):
+        raise Refused(f"{name}'s home {home} is not a directory")
+    system("chown", "-R", f"{uid}:{uid}", home, check=True)
+    os.chmod(home, 0o700)
+    version = system("sw_vers", "-productVersion").stdout.strip()
+    build = system("sw_vers", "-buildVersion").stdout.strip()
+    platform = system("ioreg", "-rd1", "-c", "IOPlatformExpertDevice").stdout
+    hardware = re.search(r'"IOPlatformUUID" = "([^"]+)"', platform)
+
+    def write() -> None:
+        preferences = Path(home) / "Library" / "Preferences"
+        (preferences / "ByHost").mkdir(parents=True, exist_ok=True)
+        setup = {key: True for key in _SEEN}
+        setup.update({key: version for key in _SEEN_VERSIONS})
+        setup.update(LastSeenBuddyBuildVersion=build, MiniBuddyShouldLaunchToResumeSetup=False)
+        (preferences / "com.apple.SetupAssistant.plist").write_bytes(plistlib.dumps(setup))
+        if hardware:
+            byhost = preferences / "ByHost" / f"com.apple.screensaver.{hardware[1]}.plist"
+            byhost.write_bytes(plistlib.dumps({"idleTime": 0}))
+        (preferences / "com.apple.screensaver.plist").write_bytes(
+            plistlib.dumps({"askForPassword": 0})
+        )
+        for directory in (Path(home) / ".orbit" / "run", Path(home) / ".orbit" / "log"):
+            directory.mkdir(parents=True, exist_ok=True)
+
+    as_account(uid, uid, name, write)
+    system("dsmemberutil", "flushcache")
+
+
+def first_login_macos(account: dict[str, Any], own: Path) -> None:
+    """An account's first login, at which Setup Assistant shows once and is clicked through
+    (``guestd/screen.py``), then its logout and, once its session's own processes have ended and
+    before any agent ran, its home's baseline (``record_home_macos``)."""
+    name, uid = account["user"], int(account["uid"])
+    signed = run(
+        sys.executable, "-I", str(ROOT / "guestd" / "screen.py"), "up", "--user", name,
+        "--uid", str(uid), "--gid", str(uid), "--password-file", str(own / "password"),
+        "--socket", str(own / "screen.sock"), "--pid-file", str(own / "screen.pid"),
+        "--lock", str(STATE / "login.lock"), "--expect", *map(str, _SESSION_SIZE),
+    )  # fmt: skip
+    answer = answer_of_line(signed.stdout)
+    if signed.returncode or not answer.get("serving"):
+        raise Refused(f"the first login of {name} failed: {answer.get('refused') or signed.stderr}")
+    stop_relay(own)
+    logged = logout_macos(uid)
+    if not any(line.startswith("logged out") for line in logged):
+        account["retired"] = "its first login did not log out"
+        write_account(account)
+        raise Refused(f"{name}'s first login did not log out: {logged}")
+    if key_bag_loaded(uid):
+        record_key_bag(uid)
+        raise Refused(f"{name}'s key bag stayed loaded after its first login logged out")
+    settle_macos(uid)
+    record_home_macos(account)
+
+
+def answer_of_line(stdout: str) -> dict[str, Any]:
+    """The JSON of a program's last line of output, or nothing."""
+    lines = stdout.strip().splitlines()
+    with contextlib.suppress(ValueError, IndexError):
+        found = json.loads(lines[-1])
+        if isinstance(found, dict):
+            return found
+    return {}
+
+
+def stop_relay(own: Path) -> list[str]:
+    """Stop a Lane's screen relay, whose reconnection would sign the Lane in again."""
+    try:
+        relay = int((own / "screen.pid").read_text().strip())
+    except (OSError, ValueError):
+        return []
+    shown = system("ps", "-p", str(relay), "-o", "command=").stdout
+    if "screen.py" not in shown or str(own) not in shown:
+        return []
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(relay, signal.SIGKILL)
+    return ["stopped the screen relay"]
+
+
+def teardown_macos(record: dict[str, Any]) -> list[str]:
+    """Put the Lane's account back as its baseline has it, for a later Lane. Order matters: first
+    the screen relay, whose reconnection would sign the Lane in again; then the Lane's login
+    session, which its own loginwindow logs out, unloading its key bag (``logout_macos``), a bag
+    left loaded recorded; then its crontab and at jobs, so they start nothing more, and what its
+    agent left running (``agent_processes``); then, once its session's own processes have ended,
+    its home, its own temporary folders and launchd's overrides of its services as the baseline has
+    them, and whatever its uid owns elsewhere on the Data volume; then loginwindow's records of
+    its login, its login records, the console's owner and its loopback alias. macOS's daemons of
+    its background domain stay: ending them, or deleting the account, while CoreMediaIO's
+    register assistant had a query for it left that assistant waiting for good."""
+    name, uid, home = record["user"], int(record["uid"]), record["home"]
+    own = LANE_DIRS / record["id"]
+    path = ACCOUNTS / f"{name}.json"
+    account = read_json(path) if path.exists() else {"user": name, "uid": uid, "home": home}
+    done = stop_relay(own)
+    logged = logout_macos(uid)
+    done.extend(logged)
+    if key_bag_loaded(uid):
+        left = record_key_bag(uid)
+        done.append(
+            f"LEFT the key bag of uid {uid} in the Secure Enclave until the Mac restarts "
+            f"({len(left)} such since it started; no Lane opens past {KEY_BAG_LIMIT})"
+        )
+    done.extend(end_scheduled_macos(name, uid))
+    if any(line.startswith("LEFT the login session") for line in logged):
+        account["retired"] = "its login session did not log out"
+        write_account(account)
+        done.extend(end_leftovers_macos(uid))
+        done.append(f"LEFT {name} signed in; it serves no later Lane")
+    else:
+        done.extend(end_leftovers_macos(uid))
+        done.extend(settle_macos(uid))
+        done.extend(end_leftovers_macos(uid))
+        if account.get("baseline"):
+            done.extend(restore_home_macos(account))
+            done.extend(restore_folders_macos(account))
+            done.extend(restore_overrides_macos(account))
+        done.extend(sweep_uids([uid], keep=[home, str(STATION), *account_folders(account)]))
+        done.extend(forget_login_macos(name))
+    done.extend(end_login_records([name]))
+    done.extend(console_back(None, after=uid))
+    system("ifconfig", "lo0", "-alias", record["address"])
+    return done
+
+
+def logout_lane_macos(lane_id: str) -> dict[str, Any]:
+    """Log a Lane's session out and give its processes their time to end, its account kept for
+    the Lane, which signs in again: as where the session showed nothing."""
+    record = lane(lane_id)
+    if record is None:
+        raise Refused(f"no Lane {lane_id} on this machine")
+    uid = int(record["uid"])
+    done = stop_relay(LANE_DIRS / lane_id)
+    done.extend(logout_macos(uid))
+    if key_bag_loaded(uid):
+        left = record_key_bag(uid)
+        done.append(
+            f"LEFT the key bag of uid {uid} in the Secure Enclave until the Mac restarts "
+            f"({len(left)} such since it started; no Lane opens past {KEY_BAG_LIMIT})"
+        )
+    done.extend(settle_macos(uid))
+    return {"done": done}
+
+
+def end_scheduled_macos(name: str, uid: int) -> list[str]:
+    """An account's crontab and its at jobs, which cron and atrun would start as it."""
+    done = []
+    if system("crontab", "-r", "-u", name).returncode == 0:
+        done.append("removed crontab")
+    jobs = Path(_AT_JOBS)
+    for entry in sorted(jobs.iterdir()) if jobs.is_dir() else []:
+        with contextlib.suppress(OSError):
+            if not entry.name.startswith(".") and os.lstat(entry).st_uid == uid:
+                entry.unlink()
+                done.append(f"removed at job {entry.name}")
+    return done
+
+
+def agent_processes(uid: int) -> list[tuple[int, str]]:
+    """The processes of ``uid`` its agent left, once its login session logged out, and their
+    programs. Measured: what stays after a logout is the background domain's daemons, which
+    launchd or another of macOS's programs started from the system volume's daemon and framework
+    directories, and what the agent started, through guestd, cron or at, which ran from
+    anywhere else (``/bin/sleep``, ``caffeinate`` and the like included) or whose responsible
+    program is how an account's commands start outside its desktop (``_ENTRY_POINTS``). A
+    process whose program or responsible program is not macOS's own is the agent's too."""
+
+    def apple(path: str) -> bool:
+        return path.startswith(_APPLE_DAEMONS) and not path.startswith(_DATA_PATH)
+
+    found = []
+    for pid in uid_processes(uid):
+        program = process_path(pid)
+        if not program:
+            continue  # gone meanwhile
+        responsible = responsible_path(pid)
+        if not apple(program) or (
+            responsible is not None and (not apple(responsible) or responsible in _ENTRY_POINTS)
+        ):
+            found.append((pid, program))
+    return found
+
+
+def end_leftovers_macos(uid: int) -> list[str]:
+    """End what the agent left running (``agent_processes``), again until none is left, as one
+    may start another meanwhile."""
+    ended: set[str] = set()
+    count = 0
+    for _ in range(10):
+        found = agent_processes(uid)
+        if not found:
+            break
+        for pid, program in found:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+                count += 1
+                ended.add(program.rsplit("/", 1)[-1])
+        time.sleep(0.3)
+    if not count:
+        return []
+    return [f"ended {count} processes its agent left: {' '.join(sorted(ended))}"]
+
+
+def process_path(pid: int) -> str:
+    """A process's program, by ``proc_pidpath``; empty once it is gone."""
+    libc = libsystem()
+    libc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    buffer = ctypes.create_string_buffer(4096)
+    size = libc.proc_pidpath(pid, buffer, 4096)
+    return buffer.value.decode(errors="replace") if size > 0 else ""
+
+
+def responsible_path(pid: int) -> str | None:
+    """The program of the process responsible for ``pid``, as launchd shows it; it outlives that
+    process. None where launchd does not say."""
+    shown = system("launchctl", "procinfo", str(pid)).stdout
+    found = re.search(r"^responsible path = (.+)$", shown, re.MULTILINE)
+    return found[1].strip() if found else None
+
+
+def settle_macos(uid: int) -> list[str]:
+    """After a logout, wait for the session's own processes to end, until none of ``uid`` ended
+    for ``SESSION_QUIET_SEC``, for ``SESSION_END_SEC`` at most; the background domain's daemons
+    stay."""
+    deadline = time.monotonic() + SESSION_END_SEC
+    last, quiet = set(uid_processes(uid)), time.monotonic()
+    while time.monotonic() < deadline and time.monotonic() - quiet < SESSION_QUIET_SEC:
+        time.sleep(1)
+        now = set(uid_processes(uid))
+        if last - now:
+            quiet = time.monotonic()
+        last = now
+    return [f"{len(last)} processes of macOS's own stay in the background domain of {uid}"]
+
+
+# --- a Lane account's baseline --------------------------------------------------------------
+
+
+def describe(info: os.stat_result) -> list[int]:
+    """What the baseline compares of an entry: its kind, mode, owner, group, flags, size, modified
+    time and changed time, which only the kernel sets and any change of the entry moves."""
+    return [
+        stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid,
+        getattr(info, "st_flags", 0), info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    ]  # fmt: skip
+
+
+def scan_tree(root: str, skipped: set[str] = frozenset()) -> tuple[dict[str, list[int]], list[str]]:  # type: ignore[assignment]
+    """Every entry below ``root`` by its path relative to it (``.`` for ``root``), described
+    (``describe``), a link never followed; and the entries root may not read or list, which
+    macOS keeps for its own programs, with ``skipped``, left out."""
+    entries = {".": describe(os.lstat(root))}
+    unlisted: list[str] = []
+    stack = ["."]
+    while stack:
+        rel = stack.pop()
+        try:
+            names = os.listdir(root if rel == "." else os.path.join(root, rel))
+        except (PermissionError, FileNotFoundError):
+            unlisted.append(rel)
+            continue
+        for name in names:
+            child = name if rel == "." else f"{rel}/{name}"
+            if child in skipped:
+                continue
+            try:
+                info = os.lstat(os.path.join(root, child))
+            except PermissionError:
+                unlisted.append(child)
+                continue
+            except OSError:
+                continue
+            entries[child] = describe(info)
+            if stat.S_ISDIR(info.st_mode):
+                stack.append(child)
+    return entries, unlisted
+
+
+def copy_tree(source: str, target: str) -> list[str]:
+    """A copy of ``source`` at ``target``, made anew: on a Mac APFS clones with their modes,
+    owners, flags, ACLs and extended attributes (``cp -c -R -p``), a link copied, never
+    followed. The paths below ``source`` it could not read, which macOS protects from root."""
+    if sys.platform != "darwin":
+        shutil.copytree(source, target, symlinks=True)
+        return []
+    done = run("/bin/cp", "-c", "-R", "-p", source, target)
+    unread = []
+    for line in done.stderr.splitlines():
+        path = line.removeprefix("cp: ").rsplit(": ", 1)[0]
+        if line.startswith("cp: ") and path.startswith(f"{source}/"):
+            unread.append(path[len(source) + 1 :])
+    return unread
+
+
+def clone_entry(source: str, target: str) -> None:
+    """``target`` made anew as a copy of the file or link ``source``, through a temporary name
+    beside it, its owner, mode, flags, ACL and extended attributes as the source's."""
+    temporary = f"{target}.orbit-restore"
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(temporary)
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        # CLONE_NOFOLLOW | CLONE_ACL
+        if libc.clonefile(source.encode(), temporary.encode(), 0x1 | 0x4) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), source)
+    else:
+        info = os.lstat(source)
+        if stat.S_ISLNK(info.st_mode):
+            os.symlink(os.readlink(source), temporary)
+        else:
+            shutil.copy2(source, temporary, follow_symlinks=False)
+        os.chown(temporary, info.st_uid, info.st_gid, follow_symlinks=False)
+    os.replace(temporary, target)
+
+
+def match_directory(source: str, target: str, want: list[int]) -> None:
+    """A directory's owner, mode, flags, ACL and extended attributes made the baseline's."""
+    os.chown(target, want[2], want[3], follow_symlinks=False)
+    os.chmod(target, want[1], follow_symlinks=False)
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        # COPYFILE_ACL | COPYFILE_XATTR | COPYFILE_NOFOLLOW
+        libc.copyfile(source.encode(), target.encode(), None, (1 << 0) | (1 << 2) | (3 << 18))
+        theirs, ours = xattr_names(source), xattr_names(target)
+        for name in ours - theirs:
+            libc.removexattr(target.encode(), name, 1)  # XATTR_NOFOLLOW
+        os.chflags(target, want[4], follow_symlinks=False)
+
+
+def xattr_names(path: str) -> set[bytes]:
+    """The names of an entry's extended attributes, a link's own."""
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    libc.listxattr.restype = ctypes.c_ssize_t
+    size = libc.listxattr(path.encode(), None, 0, 1)
+    if size <= 0:
+        return set()
+    buffer = ctypes.create_string_buffer(size)
+    size = libc.listxattr(path.encode(), buffer, size, 1)
+    return set(filter(None, buffer.raw[: max(0, size)].split(b"\0")))
+
+
+def remove_entry(path: str) -> list[str]:
+    """Remove an entry, a directory with all below it, never following a link; flags that keep
+    an entry from removal, which its owner may set, cleared first. What macOS keeps even from
+    root then, the data of its own programs, stays: those paths, and the directories that hold
+    them."""
+    kept: list[str] = []
+
+    def unflag(function: Any, failed: str, error: BaseException) -> None:
+        if isinstance(error, OSError) and error.errno == errno.ENOTEMPTY and kept:
+            kept.append(failed)
+            return
+        if not isinstance(error, PermissionError):
+            raise error
+        if function in (os.unlink, os.rmdir) and sys.platform == "darwin":
+            for each in (failed, os.path.dirname(failed)):
+                with contextlib.suppress(OSError):
+                    os.chflags(each, 0, follow_symlinks=False)
+            try:
+                function(failed)
+                return
+            except PermissionError:
+                pass
+        kept.append(failed)
+
+    try:
+        info = os.lstat(path)
+    except PermissionError:
+        return [path]
+    if stat.S_ISDIR(info.st_mode):
+        shutil.rmtree(path, onexc=unflag)
+    else:
+        try:
+            os.unlink(path)
+        except PermissionError as error:
+            unflag(os.unlink, path, error)
+    return kept
+
+
+def record_home_macos(account: dict[str, Any]) -> None:
+    """The baseline of an account's home, taken once its first login logged out and its
+    session's processes ended, before any agent ran: each entry described in a manifest
+    (``scan_tree``), then a copy of the home (``copy_tree``), what root may not read left out
+    of both; the entries of its own temporary folders; and launchd's overrides of its services."""
+    name, uid, home = account["user"], int(account["uid"]), account["home"]
+    own = ACCOUNTS / name
+    baseline = own / "home"
+    if os.path.lexists(baseline):
+        remove_entry(str(baseline))
+    entries, unlisted = scan_tree(home)
+    unread = copy_tree(home, str(baseline))
+    skipped = sorted({*unlisted, *unread} - {"."})
+    for rel in skipped:
+        entries.pop(rel, None)
+    write_json(own / "home.json", {"entries": entries, "skipped": skipped})
+    folders = user_folders(account)
+    found, hidden = scan_tree(folders) if folders else ({}, [])
+    write_json(own / "folders.json", {"root": folders, "entries": sorted(found), "skipped": hidden})
+    write_json(own / "overrides.json", launchd_overrides(uid))
+
+
+def under(rel: str, roots: set[str]) -> bool:
+    return any(rel == each or rel.startswith(f"{each}/") for each in roots)
+
+
+def restore_home_macos(account: dict[str, Any]) -> list[str]:
+    """Put an account's home back as its baseline has it, in place, a link never followed: what
+    the baseline lacks goes, what it has and the home lacks, or has changed, comes back from its
+    copy, and a directory's owner, mode, flags, ACL and extended attributes become the
+    baseline's. An entry counts as changed once its changed time, which only the kernel sets,
+    moved; what root may not read, as the baseline left out, stays."""
+    name, home = account["user"], account["home"]
+    own = ACCOUNTS / name
+    baseline = str(own / "home")
+    manifest = read_json(own / "home.json")
+    entries: dict[str, list[int]] = manifest["entries"]
+    skipped = set(manifest["skipped"])
+    children: dict[str, set[str]] = {}
+    for rel in entries:
+        if rel != ".":
+            parent, _, leaf = rel.rpartition("/")
+            children.setdefault(parent or ".", set()).add(leaf)
+    counts = {"removed": 0, "restored": 0}
+    left: list[str] = []
+    protected: set[str] = set()
+    # What the restore itself changed, whose changed times it takes into the manifest after,
+    # and the directories it copied back whole.
+    touched: set[str] = set()
+    copied: set[str] = set()
+
+    def path_of(rel: str) -> str:
+        return home if rel == "." else os.path.join(home, rel)
+
+    def base_of(rel: str) -> str:
+        return baseline if rel == "." else os.path.join(baseline, rel)
+
+    def put_back(rel: str) -> None:
+        source, target = base_of(rel), path_of(rel)
+        if stat.S_ISDIR(os.lstat(source).st_mode):
+            copy_tree(source, target)
+            copied.add(rel)
+        else:
+            clone_entry(source, target)
+        counts["restored"] += 1
+        touched.add(rel)
+
+    match_directory(baseline, home, entries["."])
+    touched.add(".")
+    stack = ["."]
+    while stack:
+        rel = stack.pop()
+        try:
+            names = os.listdir(path_of(rel))
+        except (PermissionError, FileNotFoundError) as error:
+            if not under(rel, skipped):
+                left.append(f"{rel} ({error.strerror})")
+            continue
+        seen: set[str] = set()
+        for leaf in names:
+            child = leaf if rel == "." else f"{rel}/{leaf}"
+            if under(child, skipped):
+                seen.add(leaf)
+                continue
+            target = path_of(child)
+            try:
+                try:
+                    info = os.lstat(target)
+                except PermissionError:
+                    protected.add(child)
+                    seen.add(leaf)
+                    continue
+                want = entries.get(child)
+                if want is None or stat.S_IFMT(info.st_mode) != want[0]:
+                    if kept := remove_entry(target):
+                        protected.update(each[len(home) + 1 :] for each in kept)
+                        continue
+                    counts["removed"] += 1
+                    touched.add(rel)
+                    if want is None:
+                        continue
+                    put_back(child)
+                elif stat.S_ISDIR(info.st_mode):
+                    if describe(info)[1:5] != want[1:5] or info.st_ctime_ns != want[7]:
+                        match_directory(base_of(child), target, want)
+                        touched.add(child)
+                    stack.append(child)
+                elif describe(info) != want:
+                    put_back(child)
+            except OSError as error:
+                left.append(f"{child} ({error.strerror})")
+            seen.add(leaf)
+        for leaf in sorted(children.get(rel, set()) - seen):
+            child = leaf if rel == "." else f"{rel}/{leaf}"
+            try:
+                put_back(child)
+            except OSError as error:
+                left.append(f"{child} ({error.strerror})")
+    # What the restore itself put back or set, as its changed times, is the baseline's from now
+    # on; nothing else is taken in, so what it could not put back is put back again next time.
+    for rel, want in entries.items():
+        if rel in touched or (copied and under(rel, copied)):
+            with contextlib.suppress(OSError):
+                info = os.lstat(path_of(rel))
+                if stat.S_IFMT(info.st_mode) == want[0]:
+                    entries[rel] = describe(info)
+    # What macOS keeps from root, as the data of its own programs, its agent could not write
+    # either: it stays, and later restores pass it over.
+    manifest["skipped"] = sorted(skipped | protected)
+    write_json(own / "home.json", manifest)
+    done = [
+        f"put {home} back as its baseline: removed {counts['removed']}, "
+        f"restored {counts['restored']}"
+    ]
+    if protected:
+        done.append(f"kept {len(protected)} entries in {home} that macOS protects")
+    return done + [f"LEFT {home}/{each}" for each in left[:40]]
+
+
+def user_folders(account: dict[str, Any]) -> str:
+    """An account's own temporary and cache folders, below ``/private/var/folders``, as macOS
+    names them for it: ``getconf DARWIN_USER_DIR``'s parent, as the account."""
+    uid, name = int(account["uid"]), account["user"]
+    reader, writer = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(reader)
+        os.dup2(writer, 1)
+        try:
+            os.setgid(uid)
+            os.initgroups(name, uid)
+            os.setuid(uid)
+            os.execv("/usr/bin/getconf", ["getconf", "DARWIN_USER_DIR"])
+        finally:
+            os._exit(1)
+    os.close(writer)
+    with os.fdopen(reader) as handle:
+        said = handle.read().strip()
+    os.waitpid(child, 0)
+    folder = os.path.realpath(said.rstrip("/"))
+    if not said or not folder.startswith(f"{_FOLDERS}/"):
+        return ""
+    return os.path.dirname(folder)
+
+
+def account_folders(account: dict[str, Any]) -> list[str]:
+    with contextlib.suppress(OSError, ValueError):
+        root = str(read_json(ACCOUNTS / account["user"] / "folders.json").get("root") or "")
+        return [root] if root else []
+    return []
+
+
+def restore_folders_macos(account: dict[str, Any]) -> list[str]:
+    """Remove what an account's own temporary and cache folders gained since its baseline, as its
+    agent's ``TMPDIR`` holds; what was there stays, as the background domain's daemons keep
+    their caches there."""
+    try:
+        recorded = read_json(ACCOUNTS / account["user"] / "folders.json")
+    except (OSError, ValueError):
+        return []
+    root = str(recorded.get("root") or "")
+    if not root or not os.path.isdir(root) or os.path.islink(root):
+        return []
+    known = set(recorded.get("entries", []))
+    hidden = set(recorded.get("skipped", []))
+    removed, left, protected = 0, [], set()
+    stack = ["."]
+    while stack:
+        rel = stack.pop()
+        with contextlib.suppress(PermissionError, FileNotFoundError):
+            for leaf in os.listdir(root if rel == "." else os.path.join(root, rel)):
+                child = leaf if rel == "." else f"{rel}/{leaf}"
+                if under(child, hidden):
+                    continue
+                target = os.path.join(root, child)
+                try:
+                    if child not in known:
+                        if kept := remove_entry(target):
+                            protected.update(each[len(root) + 1 :] for each in kept)
+                        else:
+                            removed += 1
+                    elif stat.S_ISDIR(os.lstat(target).st_mode):
+                        stack.append(child)
+                except OSError as error:
+                    left.append(f"LEFT {target} ({error.strerror})")
+    done = [f"removed {removed} entries from {root}"] if removed else []
+    if protected:
+        # macOS's own, which root may not remove: passed over from now on.
+        recorded["skipped"] = sorted(hidden | protected)
+        write_json(ACCOUNTS / account["user"] / "folders.json", recorded)
+        done.append(f"kept {len(protected)} entries in {root} that macOS protects")
+    return done + left[:20]
+
+
+def launchd_overrides(uid: int) -> dict[str, str]:
+    """launchd's overrides of services for ``uid``, enabled or disabled, by label."""
+    shown = system("launchctl", "print-disabled", f"user/{uid}").stdout
+    return dict(re.findall(r'"([^"]+)" => (enabled|disabled)', shown))
+
+
+def restore_overrides_macos(account: dict[str, Any]) -> list[str]:
+    """launchd's overrides of the account's services as the baseline has them; a service its agent
+    overrode that the baseline does not name is enabled, as services are by default. launchd
+    keeps such a label in its table until the account's background domain ends, at a restart:
+    it offers no way to drop one and did not reread its file of them, edited, while the domain
+    ran."""
+    uid = int(account["uid"])
+    try:
+        wanted: dict[str, str] = read_json(ACCOUNTS / account["user"] / "overrides.json")
+    except (OSError, ValueError):
+        return []
+    done = []
+    for label, now in sorted(launchd_overrides(uid).items()):
+        want = wanted.get(label, "enabled")
+        if now != want:
+            system("launchctl", want.removesuffix("d"), f"user/{uid}/{label}")
+            done.append(f"{want.removesuffix('d')}d {label} again")
+    return done
+
+
+def remove_account_macos(account: dict[str, Any]) -> list[str]:
+    """Remove a Lane account, as the uninstall does, in the order measured: its session logged
+    out, its session's processes given their time to end, and what its agent left ended; then,
+    only once CoreMediaIO's register assistant waits on no query (``assistant_waiting``), since
+    one it had for the account would never be answered once the account is gone, and every
+    later Lane's screen would wait behind it, the account, its home and group, its keychain's
+    key, loginwindow's and launchd's records of it, and what its uid owns on the Data volume.
+    Deleting it ends most of its background domain; macOS brings some of it back, which the
+    uninstall passes over again (``SETTLE_SEC``)."""
+    name, uid, home = account["user"], int(account["uid"]), account["home"]
+    done: list[str] = []
+    if uid_has_session(uid):
+        done.extend(logout_macos(uid))
+        if key_bag_loaded(uid):
+            record_key_bag(uid)
+            done.append(f"LEFT the key bag of uid {uid} until the Mac restarts")
+        done.extend(settle_macos(uid))
+    done.extend(end_scheduled_macos(name, uid))
+    done.extend(end_leftovers_macos(uid))
+    deadline = time.monotonic() + ASSISTANT_WAIT_SEC
+    while assistant_waiting():
+        if time.monotonic() >= deadline:
+            raise Refused(
+                f"macOS's CoreMediaIO register assistant has waited on a query for "
+                f"{ASSISTANT_WAIT_SEC:g} s; removing {name} now could leave it waiting until the "
+                "Mac restarts, with every later screen black; run the uninstall again later"
+            )
+        time.sleep(5)
+    done.extend(remove_system_key({"home": home, "created": account.get("created")}))
+    guid = dscl_value(f"/Users/{name}", "GeneratedUID")
+    listed = system("dscl", ".", "-list", "/Groups", "GroupMembership").stdout
+    for line in listed.splitlines():
+        words = line.split()
+        if words and name in words[1:]:
+            system("dseditgroup", "-o", "edit", "-d", name, "-t", "user", words[0])
+            done.append(f"left group {words[0]}")
+    if dscl_value(f"/Users/{name}", "UniqueID") is not None:
+        system("sysadminctl", "-deleteUser", name)
+        done.append(f"deleted account {name}")
+    if os.path.lexists(home) and home == f"/Users/{name}":
+        try:
+            kept = remove_entry(home)
+            done.append(f"LEFT {len(kept)} entries in {home}" if kept else f"removed {home}")
+        except OSError as error:
+            done.append(f"LEFT {home} ({error.strerror})")
+    if guid:
+        for line in system("dscl", ".", "-list", "/Groups", "GroupMembers").stdout.splitlines():
+            words = line.split()
+            if words and guid in words[1:]:
+                system("dscl", ".", "-delete", f"/Groups/{words[0]}", "GroupMembers", guid)
+    if dscl_value(f"/Groups/{name}", "PrimaryGroupID") == str(uid):
+        system("dseditgroup", "-o", "delete", name)
+        done.append(f"deleted group {name}")
+    system("dsmemberutil", "flushcache")
+    done.extend(forget_login_macos(name))
+    done.extend(forget_launchd_macos(uid))
+    own = ACCOUNTS / name
+    if os.path.lexists(own):
+        remove_entry(str(own))
+    (ACCOUNTS / f"{name}.json").unlink(missing_ok=True)
+    done.extend(sweep_uids([uid]))
+    with contextlib.suppress(OSError):
+        os.rmdir(f"/private/var/db/mds/messages/{uid}")
+    return done
+
+
+def forget_launchd_macos(uid: int) -> list[str]:
+    """launchd's files of a removed account's overrides and login items."""
+    done = []
+    for kind in ("disabled", "loginitems"):
+        path = Path(_LAUNCHD_DB) / f"{kind}.{uid}.plist"
+        if os.path.lexists(path):
+            path.unlink()
+            done.append(f"removed {path}")
+    return done
+
+
+def uid_has_session(uid: int) -> bool:
+    """Whether ``uid`` has a login session: a loginwindow of its own."""
+    return "loginwindow" in uid_process_names(uid)
+
+
+def assistant_waiting() -> bool:
+    """Whether CoreMediaIO's register assistant waits on a container query, in two samples of its
+    threads a few seconds apart. It waits for good on a query for an account that no longer
+    exists: its log says nothing then, and every later Lane's screen is black."""
+    found = system("pgrep", "-x", "com.apple.cmio.registerassistantservice").stdout.split()
+    if not found:
+        return False
+    report = STATE / "assistant.sample"
+    for attempt in range(2):
+        if attempt:
+            time.sleep(3)
+        system("sample", found[0], "1", "-mayDie", "-file", str(report))
+        try:
+            waiting = "container_xpc_send_sync_message" in report.read_text(errors="replace")
+        except OSError:
+            waiting = False
+        finally:
+            report.unlink(missing_ok=True)
+        if not waiting:
+            return False
+    return True
+
+
+def logout_macos(uid: int) -> list[str]:
+    """Log the Lane's login session out through its own loginwindow, the only way measured
+    to unload the session's key bag from the Secure Enclave's key store: neither ``launchctl
+    bootout``, killing its processes nor deleting the account does, and a key store that held
+    42 bags of removed Lanes panicked. The request runs in the Lane's session as the Lane
+    (``logout_session``), and only where that session is the Lane's loginwindow's alone;
+    then the loginwindow is waited for."""
+    listed = system("ps", "-axo", "uid=,pid=,comm=").stdout
+    windows = {
+        int(words[1]): int(words[0])
+        for words in (line.split(None, 2) for line in listed.splitlines())
+        if len(words) == 3 and words[2].endswith("/loginwindow")
+    }
+    own = [pid for pid, owner in windows.items() if owner == uid]
+    if not own:
+        return []
+    shown = system("launchctl", "print", f"gui/{uid}").stdout
+    found = re.search(r"^\s*asid = (\d+)", shown, re.MULTILINE)
+    session = int(found[1]) if found else None
+    others = {audit_session(pid) for pid, owner in windows.items() if owner != uid}
+    if (
+        len(own) != 1
+        or session is None
+        or audit_session(own[0]) != session
+        or (others & {session, None})
+    ):
+        return [f"LEFT the login session of uid {uid}: it is not its loginwindow's alone"]
+    said = ""
+    for fast in (False, True):
+        asked = system(
+            "launchctl", "asuser", str(uid), str(Path(sys.executable).resolve()), "-I",
+            str(Path(__file__).resolve()), "logout-session", "--uid", str(uid),
+            "--session", str(session), "--window", str(own[0]), *(["--fast"] if fast else []),
+        )  # fmt: skip
+        said = (asked.stdout or asked.stderr).strip()[-300:]
+        deadline = time.monotonic() + LOGOUT_SEC
+        while time.monotonic() < deadline:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(own[0], 0)
+                time.sleep(0.25)
+                continue
+            return [f"logged out the Lane's login session{' fast' if fast else ''} {said}".strip()]
+    return [f"LEFT the login session of uid {uid}: its loginwindow did not log out ({said})"]
+
+
+def logout_session(uid: int, session: int, window: int, *, fast: bool) -> int:
+    """In the Lane's own login session, run as root by ``launchctl asuser``, refused unless
+    this process's audit session is the Lane's, ``session``: as the Lane, ask its loginwindow,
+    ``window``, to log out (the Apple event ``aevt/rlgo``, addressed to that process alone),
+    as the Apple menu's Log Out does without asking. A loginwindow still at its first login's
+    Setup Assistant does not handle it; then, or with ``fast``, ``launchctl reboot logout``,
+    which logs out the caller's session at once: measured to unload the key bag of a session
+    at Setup Assistant, not that of one at its desktop."""
+    libc = libsystem()
+    info = ctypes.create_string_buffer(64)  # struct auditinfo_addr
+    if libc.getaudit_addr(info, len(info)) != 0:
+        raise Refused("getaudit_addr failed")
+    auid = struct.unpack_from("<I", info.raw, 0)[0]
+    asid = struct.unpack_from("<i", info.raw, 36)[0]
+    if not MACOS_FIRST_UID <= uid <= MACOS_LAST_UID or auid != uid or asid != session:
+        raise Refused(f"this process is in audit session {asid} of uid {auid}, not the Lane's")
+    account = pwd.getpwuid(uid)
+    os.setgid(account.pw_gid)
+    os.initgroups(account.pw_name, account.pw_gid)
+    os.setuid(uid)
+    if not fast:
+        answer = apple_event(window, "aevt", "rlgo")
+        if answer == 0:
+            print("(by loginwindow)", flush=True)
+            return 0
+        print(f"(loginwindow answered {answer}; at once)", flush=True)
+    os.execv("/bin/launchctl", ["launchctl", "reboot", "logout"])
+    return 1  # not reached
+
+
+class _AEDesc(ctypes.Structure):
+    _fields_ = [("descriptorType", ctypes.c_uint32), ("dataHandle", ctypes.c_void_p)]
+
+
+def apple_event(pid: int, suite: str, event: str) -> int:
+    """Send the Apple event ``suite``/``event`` to the process ``pid`` and wait for its
+    answer: 0 once it handled it, else the error it or the Apple Event Manager gave."""
+
+    def code(name: str) -> int:
+        return int.from_bytes(name.encode(), "big")
+
+    events = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+    desc = ctypes.POINTER(_AEDesc)
+    events.AECreateDesc.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_long, desc]
+    events.AECreateAppleEvent.argtypes = [
+        ctypes.c_uint32, ctypes.c_uint32, desc, ctypes.c_int16, ctypes.c_int32, desc,
+    ]  # fmt: skip
+    events.AESendMessage.argtypes = [desc, desc, ctypes.c_int32, ctypes.c_long]
+    events.AEGetParamPtr.argtypes = [
+        desc, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p, ctypes.c_long, ctypes.POINTER(ctypes.c_long),
+    ]  # fmt: skip
+    events.AEDisposeDesc.argtypes = [desc]
+    target, message, reply = _AEDesc(), _AEDesc(), _AEDesc()
+    process = ctypes.c_int32(pid)
+    failed = events.AECreateDesc(code("kpid"), ctypes.byref(process), 4, ctypes.byref(target))
+    if failed:
+        return int(failed)
+    try:
+        failed = events.AECreateAppleEvent(
+            code(suite), code(event), ctypes.byref(target), -1, 0, ctypes.byref(message)
+        )
+        if failed:
+            return int(failed)
+        # kAEWaitReply, for at most 20 s in ticks.
+        failed = events.AESendMessage(ctypes.byref(message), ctypes.byref(reply), 3, 20 * 60)
+        if failed:
+            return int(failed)
+        error, kind, size = ctypes.c_int32(0), ctypes.c_uint32(), ctypes.c_long()
+        events.AEGetParamPtr(
+            ctypes.byref(reply), code("errn"), code("long"), ctypes.byref(kind),
+            ctypes.byref(error), 4, ctypes.byref(size),
+        )  # fmt: skip
+        return int(error.value)
+    finally:
+        for each in (target, message, reply):
+            events.AEDisposeDesc(ctypes.byref(each))
+
+
+def remove_system_key(record: dict[str, Any]) -> list[str]:
+    """The key securityd wrote for the Lane's login keychain at its first login: the file of
+    ``_SYSTEM_KEYS`` named by the salt of that keychain's database blob, born since the Lane
+    was made. Without Full Disk Access root may not remove it (macOS 27.0), and it stays."""
+    home, created = record["home"], float(record.get("created") or 0)
+    keychain = Path(home) / "Library" / "Keychains" / "login.keychain-db"
+    if not created or not os.path.realpath(keychain).startswith(f"{home}/"):
+        return []
+    try:
+        descriptor = os.open(keychain, os.O_RDONLY | _NOFOLLOW)
+        with os.fdopen(descriptor, "rb") as handle:
+            data = handle.read(64 << 20)
+    except OSError:
+        return []
+    at = data.find(_DB_BLOB)
+    while at >= 0:
+        path = f"{_SYSTEM_KEYS}/{data[at + 44 : at + 64].hex().upper()}"
+        at = data.find(_DB_BLOB, at + 1)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and getattr(info, "st_birthtime", 0) >= created:
+            try:
+                os.unlink(path)
+            except OSError as error:
+                return [f"kept {path}, its keychain's key ({error.strerror})"]
+            return [f"removed {path}, its keychain's key"]
+    return []
+
+
+def audit_session(pid: int) -> int | None:
+    """The audit session a process is in, as launchd shows it."""
+    shown = system("launchctl", "procinfo", str(pid)).stdout
+    found = re.search(r"audit info\s+session id = (\d+)", shown)
+    return int(found[1]) if found else None
+
+
+def key_bag_loaded(uid: int) -> bool:
+    """Whether the Secure Enclave's key store holds the user key bag of a Lane's ``uid``, by
+    ``aks_get_lock_state`` of its handle ``-uid``, which only reads; an answer other than that
+    it holds none counts as held. Never the handle of the caller's own session: outside a
+    Lane's session it is another account's."""
+    if not MACOS_FIRST_UID <= uid <= MACOS_LAST_UID:
+        raise Refused(f"uid {uid} is not a Lane's")
+    store = ctypes.CDLL(_KEY_STORE)
+    store.aks_get_lock_state.argtypes = [ctypes.c_int32, ctypes.c_void_p]
+    store.aks_get_lock_state.restype = ctypes.c_int
+    state = ctypes.c_uint32()
+    return store.aks_get_lock_state(-uid, ctypes.byref(state)) & 0xFFFFFFFF != _NO_KEY_BAG
+
+
+def left_key_bags() -> list[int]:
+    """The Lane uids whose key bag the key store has held since the Mac started with no session
+    of theirs: as each logout that left one records them, and, the first time in a boot, as
+    every Lane uid without an account reads, which also finds the bags of accounts removed before
+    the record."""
+    path, started = STATE / "key-bags", boot_time()
+    with contextlib.suppress(OSError, ValueError):
+        recorded = read_json(path)
+        if recorded.get("boot") == started:
+            return [int(uid) for uid in recorded.get("uids", [])]
+    accounts = {entry.pw_uid for entry in pwd.getpwall()}
+    found = [
+        uid
+        for uid in range(MACOS_FIRST_UID, MACOS_LAST_UID + 1)
+        if uid not in accounts and key_bag_loaded(uid)
+    ]
+    write_json(path, {"boot": started, "uids": found})
+    return found
+
+
+def record_key_bag(uid: int) -> list[int]:
+    """Record that ``uid`` keeps its key bag with no session until the Mac restarts: its account
+    serves no later Lane, and no new account takes the uid, which would take the bag over. The
+    record, this boot's."""
+    left = left_key_bags()
+    if uid not in left:
+        left.append(uid)
+        write_json(STATE / "key-bags", {"boot": boot_time(), "uids": sorted(left)})
+    return left
+
+
+def boot_time() -> int:
+    """When the Mac started, ``kern.boottime``'s seconds."""
+    shown = system("sysctl", "-n", "kern.boottime").stdout
+    found = re.search(r"sec = (\d+)", shown)
+    return int(found[1]) if found else 0
+
+
+def uid_processes(uid: int) -> list[int]:
+    """The processes whose effective or real uid is ``uid``."""
+    listed = system("ps", "-axo", "uid=,ruid=,pid=").stdout
+    return [
+        int(words[2])
+        for words in (line.split() for line in listed.splitlines())
+        if len(words) == 3 and str(uid) in words[:2]
+    ]
+
+
+def uid_process_names(uid: int) -> set[str]:
+    listed = system("ps", "-axo", "uid=,comm=").stdout
+    names = set()
+    for line in listed.splitlines():
+        owner, _, command = line.strip().partition(" ")
+        if owner == str(uid):
+            names.add(command.strip().rsplit("/", 1)[-1])
+    return names
+
+
+def forget_login_macos(name: str) -> list[str]:
+    """loginwindow's records of a Lane's login, by name: its recent users, first logins and
+    sessions on the console."""
+    with loginwindow_lock():
+        return _forget_login(name)
+
+
+def _forget_login(name: str) -> list[str]:
+    preferences, write = _loginwindow()
+    done = []
+    recent = preferences.get("RecentUsers")
+    if isinstance(recent, list) and name in recent:
+        remaining = [each for each in recent if each != name]
+        if remaining:
+            preferences["RecentUsers"] = remaining
+        else:
+            preferences.pop("RecentUsers")
+        done.append("removed it from loginwindow's recent users")
+    account = preferences.get("AccountInfo")
+    for key in ("FirstLogins", "OnConsole"):
+        entries = account.get(key) if isinstance(account, dict) else None
+        if isinstance(entries, dict) and name in entries:
+            entries.pop(name)
+            done.append(f"removed loginwindow AccountInfo:{key}:{name}")
+    if done:
+        write(preferences)
+    return done
+
+
+def sweep_uids(uids: list[int], keep: list[str] | None = None) -> list[str]:
+    """Remove every entry the ``uids`` own on the Data volume, deepest first, each by
+    ``lstat`` and owner, a link removed and never followed, but below the paths of ``keep`` and
+    containermanagerd's own records. A directory holding another account's file is left; SIP
+    keeps the skeletons of the uids' ``/private/var/folders``, which are counted, not listed.
+    Apple's Trial store keeps its assets, given to root, and its references to them as a Lane,
+    links into the Lane's home in directories of the Lane's group, go with that home.
+    Elsewhere, another account's entry of a Lane's group, a Lane's group being its uid, is
+    given to wheel."""
+    if not uids:
+        return []
+    expression: list[str] = []
+    for uid in uids:
+        expression += [*(["-o"] if expression else []), "-user", str(uid), "-o", "-group", str(uid)]
+    pruned: list[str] = []
+    for path in [_CONTAINER_RECORDS, *(keep or [])]:
+        pruned += [*(["-o"] if pruned else []), "-path", f"{DATA_VOLUME}{path}"]
+    skip = ["(", *pruned, ")", "-prune", "-o"] if pruned else []
+    found = subprocess.run(
+        ["/usr/bin/find", DATA_VOLUME, "-xdev", *skip, "(", *expression, ")", "-print0"],
+        capture_output=True,
+        check=False,
+    ).stdout.split(b"\0")
+    # Deepest first, as -prune rules out find's own -depth.
+    found.sort(key=lambda raw: raw.count(b"/"), reverse=True)
+    removed, kept, given, folders = 0, [], 0, 0
+    grouped: list[str] = []
+    owners = set(uids)
+    for raw in filter(None, found):
+        path = os.fsdecode(raw)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        mine, group = info.st_uid in owners, info.st_gid in owners
+        try:
+            if path.startswith(_TRIAL) and (mine or group):
+                if stat.S_ISLNK(info.st_mode) and not os.path.exists(path):
+                    os.unlink(path)  # a reference into the Lane's home, gone with it
+                    removed += 1
+                else:
+                    os.lchown(path, 0, 0)
+                    given += 1
+                continue
+            if not mine:
+                if group:
+                    # Made by another account where the Lane's group was inherited: a later
+                    # Lane of that gid would share it.
+                    os.lchown(path, -1, 0)
+                    grouped.append(path.removeprefix(DATA_VOLUME))
+                continue
+        except OSError as error:
+            kept.append(f"LEFT {path.removeprefix(DATA_VOLUME)} ({error.strerror})")
+            continue
+        try:
+            if stat.S_ISDIR(info.st_mode):
+                os.rmdir(path)
+            else:
+                os.unlink(path)
+            removed += 1
+        except OSError as error:
+            if path.startswith(f"{DATA_VOLUME}/private/var/folders/"):
+                folders += 1
+            else:
+                kept.append(f"LEFT {path.removeprefix(DATA_VOLUME)} ({error.strerror})")
+    done = [f"swept uids {' '.join(map(str, uids))}: removed {removed}"]
+    if given:
+        done.append(f"gave {given} Trial store entries to root")
+    if grouped:
+        shown = ", ".join(grouped[:5]) + (" ..." if len(grouped) > 5 else "")
+        done.append(f"gave {len(grouped)} entries of the Lanes' groups to wheel: {shown}")
+    if folders:
+        done.append(f"kept {folders} entries in /private/var/folders, which SIP protects")
+    return done + kept[:40]
+
+
+class _Timeval(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_int32)]
+
+
+class _Utmpx(ctypes.Structure):
+    _fields_ = [
+        ("ut_user", ctypes.c_char * 256), ("ut_id", ctypes.c_char * 4),
+        ("ut_line", ctypes.c_char * 32), ("ut_pid", ctypes.c_int32), ("ut_type", ctypes.c_short),
+        ("ut_tv", _Timeval), ("ut_host", ctypes.c_char * 256), ("ut_pad", ctypes.c_uint32 * 16),
+    ]  # fmt: skip
+
+
+def end_login_records(names: list[str]) -> list[str]:
+    """End the login records (utmpx) of these accounts whose process is gone: a session that
+    ``launchctl bootout`` ended never writes its own, and ``who`` lists it until a reboot."""
+    user_process, dead_process = 7, 8
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    libc.getutxent.restype = ctypes.POINTER(_Utmpx)
+    libc.pututxline.restype = ctypes.POINTER(_Utmpx)
+    libc.pututxline.argtypes = [ctypes.POINTER(_Utmpx)]
+    wanted = {name.encode() for name in names}
+    stale = []
+    libc.setutxent()
+    while entry := libc.getutxent():
+        record = entry.contents
+        if record.ut_type != user_process or record.ut_user not in wanted:
+            continue
+        try:
+            os.kill(record.ut_pid, 0)
+            continue
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            continue
+        copy = _Utmpx()
+        ctypes.memmove(ctypes.byref(copy), ctypes.byref(record), ctypes.sizeof(_Utmpx))
+        stale.append(copy)
+    libc.endutxent()
+    done = []
+    for record in stale:
+        record.ut_type = dead_process
+        now = time.time()
+        record.ut_tv = _Timeval(int(now), int(now % 1 * 1e6))
+        libc.setutxent()
+        if libc.pututxline(ctypes.byref(record)):
+            done.append(
+                f"ended {record.ut_user.decode()}'s login record on {record.ut_line.decode()}"
+            )
+        libc.endutxent()
+    return done
+
+
+def console_back(recorded: int | None, *, after: int | None = None) -> list[str]:
+    """``/dev/console``, which a Lane's login takes, back to the account on the console when
+    its owner is an account that no longer exists, or ``after``, a Lane account just logged out:
+    the session there, else ``recorded``."""
+    owner = os.stat("/dev/console").st_uid
+    if owner == 0 or (owner != after and dscl_uid_exists(owner)):
+        return []
+    shown = subprocess.run(
+        ["/usr/sbin/scutil"],
+        input="show State:/Users/ConsoleUser\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    on_console = None
+    for block in shown.split("}"):
+        if "kCGSSessionOnConsoleKey : TRUE" in block:
+            found = re.search(r"kCGSSessionUserIDKey : (\d+)", block)
+            on_console = int(found[1]) if found else None
+    uid = on_console if on_console is not None else recorded
+    if uid is None or uid == owner or not dscl_uid_exists(uid):
+        return [f"LEFT /dev/console owned by uid {owner}"]
+    group = pwd.getpwuid(uid).pw_gid
+    os.chown("/dev/console", uid, group)
+    return [f"gave /dev/console back to uid {uid} (it was uid {owner}'s)"]
+
+
+def dscl_uid_exists(uid: int) -> bool:
+    return bool(system("dscl", ".", "-search", "/Users", "UniqueID", str(uid)).stdout.strip())
+
+
 # --- requests ------------------------------------------------------------------------------
 
 
@@ -4124,7 +5934,11 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("leave").add_argument("--run", required=True)
     commands.add_parser("status")
     commands.add_parser("uninstall")
-    for name in ("lane", "keep", "teardown", "discard", "measure"):
+    logging_out = commands.add_parser("logout-session")
+    for option in ("--uid", "--session", "--window"):
+        logging_out.add_argument(option, type=int, required=True)
+    logging_out.add_argument("--fast", action="store_true")
+    for name in ("lane", "keep", "teardown", "discard", "measure", "logout"):
         commands.add_parser(name).add_argument("--id", required=True)
     creating = commands.add_parser("create")
     creating.add_argument("--id", required=True)
@@ -4176,8 +5990,12 @@ def main(argv: list[str] | None = None) -> int:
             result = discard(args.id)
         elif args.command == "measure":
             result = measure(args.id)
+        elif args.command == "logout":
+            result = logout_lane_macos(args.id)
         elif args.command == "uninstall":
             result = uninstall_station()
+        elif args.command == "logout-session":
+            return logout_session(args.uid, args.session, args.window, fast=args.fast)
         else:
             # It waits for as long as its caller's session lasts, which its input says.
             ended = threading.Event()

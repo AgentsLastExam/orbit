@@ -2,21 +2,23 @@
 
 How this Provider works is in the Providers [README](../README.md#station). This file
 records what a Station, a machine the user keeps, forced on it, as measured on Ubuntu 22.04
-and 24.04, Debian 12 and Fedora 45, with and without a desktop ([Linux](#linux)), and on
+and 24.04, Debian 12 and Fedora 45, with and without a desktop ([Linux](#linux)), on
 Windows Server 2022 with the Remote Desktop Session Host role and Windows 10 Pro
-([Windows](#windows)). Every teardown step exists because a residue was measured without it;
-keep them all.
+([Windows](#windows)), and on macOS 27.0 and 27.2 on Apple silicon ([macOS](#macos)). Every
+teardown step exists because a residue was measured without it; keep them all.
 
 ## Every Station
 
-### A Lane is a fresh account, never a reset one
+### A Lane is a fresh account, but on a Mac
 
 **Problem.** Lanes kept between Sandboxes and reset to a baseline leave whatever the reset
 missed to the next agent, and a reset cannot know everything an agent touched.
 
-**Decision.** Each Sandbox gets a new account with a random name, removed with everything it
-owns when the Sandbox goes. Its uid, or SID on Windows, is not handed out again before what
-its Lane left is swept, so nothing one Lane left is a later one's.
+**Decision.** On Linux and Windows each Sandbox gets a new account with a random name, removed
+with everything it owns when the Sandbox goes. Its uid, or SID on Windows, is not handed out
+again before what its Lane left is swept, so nothing one Lane left is a later one's. A Mac
+keeps its Lane accounts and puts each back after its Sandbox, since making and deleting
+accounts broke macOS ([macOS](#a-lane-account-is-kept-and-put-back)).
 
 ### Lanes share the machine's network
 
@@ -41,13 +43,14 @@ Run's start and end remove such Runs' Lanes that were not kept.
 upload and the record, and a Run of another engine could not use a machine whose framework
 was in use.
 
-**Decision.** The framework stays between Runs. On Linux and Windows each engine's is a
-version of its own below `/opt/orbit-station` and `C:\ProgramData\Orbit`, which its Runs and
-Lanes record; a version none of them uses goes when a Run begins. `orbit station uninstall`
-removes everything and puts the first install's record back, refused while a Run or a Lane,
-kept ones included, uses the machine. What system services write for Lanes after them is
-swept once no Lane is open, at each Run's end and next start ([Linux](#what-the-sweep-restores),
-[Windows](#teardown-the-sweep-and-the-uninstall)).
+**Decision.** The framework stays between Runs. Each engine's is a version of its own below
+`/opt/orbit-station`, or `C:\ProgramData\Orbit` on Windows, which its Runs and Lanes record;
+a version none of them uses goes when a Run begins. `orbit station uninstall` removes
+everything and puts the first install's record back, refused while a Run or a Lane, kept
+ones included, uses the machine. What system services write for Lanes after them is swept
+once no Lane is open, at each Run's end and next start ([Linux](#what-the-sweep-restores),
+[Windows](#teardown-the-sweep-and-the-uninstall),
+[macOS](#teardown-the-sweep-and-the-uninstall-1)).
 
 ### Sandboxes queue on the machine
 
@@ -399,3 +402,317 @@ PowerShell command line hides what runs.
 Windows' own `tar.exe` unpacks in the administrator's home, and PowerShell runs a script
 with `-File`, which deletes itself as it starts. Every `stationctl` command line is checked
 to hold nothing `cmd.exe`, the SSH server's shell, would read.
+
+## macOS
+
+### A Lane is a login session of its own, which Screen Sharing opens
+
+**Problem.** A Lane needs a desktop of its own beside the console's, without taking the
+console's display, keyboard or mouse from its owner.
+
+**Background.** Screen Sharing (RFB 3.889) lets a client signed in as an account other than
+the console's select a separate session of that account, with its own virtual display,
+clipboard and focus. Measured: the session stays drawn and driven with no client connected;
+the first connection after `screensharingd` starts shows only black until it reconnects; one
+made as it exits, ten seconds after its last viewer left, is never answered; on 27.2, in 3
+of about 90 sign-ins, the new session's `ScreensharingAgent` refused the server's messages
+("not the registered screensharingd") and the session showed nothing, while the account's
+next session did; a first login took 58 to 79 s, and several at once loaded a 16 GB Mac past
+a load of 250.
+
+**Decision.** `guestd/screen.py`, as root on the Mac, signs the Lane in at `127.0.0.1:5900`,
+connecting again where the server sends no version within 15 s and while it shows black, one
+sign-in at a time (a lock in the framework's state).
+Setup Assistant shows at an account's first login whatever its preferences say, and ending
+it ends the login, so `screen.py` clicks through it at fixed offsets in points from the
+screen's centre once its page has settled, in up to three rounds, and saves the last screen
+where it fails. A Lane account's later sign-ins took 4 to 6 s, with no Setup Assistant. A
+Lane whose session shows nothing is logged out, its account kept, and signed in once more.
+
+### Screen Sharing is the framework's to turn on
+
+**Problem.** Lanes need Screen Sharing on, and a machine whose owner never turned it on
+should still serve them with nothing prepared but SSH.
+
+**Background.** System Settings turns it on by enabling the job `com.apple.screensharing` in
+launchd's record of system jobs, whose definition says `Disabled`. Measured on macOS 27 with
+SIP on: root over SSH turned it off (`launchctl disable`, `bootout`) and on again
+(`launchctl enable`, `bootstrap`), port 5900 served again at once, and a Lane signed in
+through it; where it admits only some users, the group `com.apple.access_screensharing`
+names them.
+
+**Decision.** Each Run's beginning turns Screen Sharing on where it is off, and the first
+install records whether it was; the uninstall turns it off again where it was off. It stays
+on with the framework, as the Lanes need it. A Lane account joins the group where it exists
+and needs nothing where it does not.
+
+### The desktop goes through Screen Sharing, not Cua Driver
+
+**Problem.** In a Lane, Cua Driver's input either reaches the console or is refused.
+
+**Background.** Cua Driver 0.38.0, measured and read in its source: desktop-scope input and
+`delivery_mode: foreground` clicks and keys post to the global HID tap, which from a session
+off the console reaches the console's; its window-targeted background routes refuse, since
+accessibility sees no windows in a Screen Sharing session (`ax_window_unresolved`); and it
+needs Accessibility and Screen Recording, which SIP leaves to System Settings alone. Screen
+Sharing's own input, from a connection that selected the Lane's session, reaches that
+session alone and needs no grant: clicks, keys with Command, and typing of characters of
+Unicode's Basic Multilingual Plane as keysyms.
+
+**Decision.** The Lane's screen relay (`screen.py`) keeps one connection and serves root and
+the Lane's processes over a socket in the Lane's directory, linked from
+`~/.orbit/run/screen.sock`; each end checks the other's peer credentials. `gui.py` routes
+every capture, key and click there, so guestd and the agent's `cua-desktop` tools use it
+alike. The Lane account's random password stays in the framework's state, and in the Lane's
+directory, for root alone, so nothing but the relay, which selects the Lane's own session, can
+sign in as the Lane. Characters beyond the
+Basic Multilingual Plane, such as emoji, are not typed.
+
+### guestd runs in the Lane's login session
+
+**Problem.** guestd started over SSH with plain sudo ran the agent's `open -a TextEdit` in
+the administrator's launchd domain, and the app came up in the console's session.
+
+**Decision.** guestd runs as root through `launchctl asuser <uid>`, so every program it
+starts belongs to the Lane's session.
+
+### One display size
+
+**Problem.** On macOS 27.2 no Lane opened: Setup Assistant never ended.
+
+**Background.** Screen Sharing gives a session of its own a display of 1920x1080 points, which
+macOS 27.0 draws at a scale of 1 and 27.2 at 2, a 3840x2160 screen; CoreGraphics lists no
+other mode, and the server closes a connection that sends `SetDesktopSize` or a request to
+scale. Its input reached the session on both, but `screen.py`'s clicks, at its pixels' offsets
+from the centre, fell half as far out on 27.2 and missed every button. On 27.2 Screen Sharing
+also dropped the input of 0.25 to 2.0 s after a connection selected its session.
+
+**Decision.** The relay serves the Lane at 1920x1080 whatever the scale: a capture keeps
+every other pixel each way and a point is doubled, so Setup Assistant's offsets and the
+agent's screen are the same on both. No input goes in the first 3 s of a connection.
+Preflight and `create` refuse a Run of another resolution before any Lane is made, saying
+what to set.
+
+### The engine's paths are the machine's
+
+**Problem.** As on Windows, a Mac has no mount namespace to give each Lane the paths the
+episode writes on every macOS Sandbox, and Tasks write their result to the verifier
+directory `/opt/orbit/logs/verifier`.
+
+**Decision.** As on Windows: each Lane stages in a root of its own below the machine's
+directory, which only root enters; verifications take turns in the machine's one verifier
+directory, whose parents the install makes where absent; and a Task that shows its agent the
+stage that validates is refused.
+
+### The framework's Python is the only one the framework runs
+
+**Problem.** The engine names the framework's Python at `/opt/orbit-python` and takes
+`python3` from `PATH` for verification; on a Mac without the Command Line Tools
+`/usr/bin/python3` is a stub that offers to install them.
+
+**Decision.** `/opt/orbit-python` is a link, made where nothing is there, to the Python of
+the version of the latest Run to begin, as Windows' paths are: another engine's Lanes' tools
+meanwhile run on it. Each Lane has an APFS clone of it (`cp -c`, no data copied) first on
+the framework's `PATH` and on no agent's, so verification adds its library to the Lane's own
+Python, which no other Lane sees.
+
+### Memory and CPUs
+
+**Problem.** macOS limits no account's memory or CPUs, and a Lane's session took 2.5 to
+3.6 GB of physical footprint idle. macOS compresses memory before it swaps, so what its
+programs use shrinks as a Lane's session grows: on a 16 GB Mac whose other programs used
+11.3 GiB, Activity Monitor's Memory Used was 8.5 to 10.4 GiB with a Lane's session of 3.3
+to 3.5 GiB open beside them.
+
+**Decision.** What the Mac's programs use is its memory in use as Activity Monitor counts
+Memory Used (anonymous pages less purgeable ones, wired pages and the compressor's), which
+leaves out file cache as `MemAvailable` does on Linux, less the physical footprint of the
+Lanes' processes. Since compression makes that a measure of the moment, no Lane opens beside
+another while macOS reports warn or critical memory pressure. A Lane's desktop costs what
+`stationctl measure` took of its uid's footprint once it signed in, 3.1 to 3.3 GiB at a
+first login, the most kept; 3.5 GiB until then. A watch as root reads the physical
+footprint of the Lane's processes every second and, past the Task's memory and the cost
+admission held, ends the largest, preferring one begun since the Lane opened and never its
+login window; a guestd lost then is reported as lost to memory. It counts every process of
+the Lane's uid, whatever started it: a cron job, or an SSH login of its own key where
+Remote Login admits every user. CPUs are not limited.
+
+### The Gateway's address is an alias of `lo0`
+
+**Decision.** macOS routes a Lane's own loopback address only as an alias of `lo0`, made
+with the Lane and removed with it.
+
+### A Lane's key bag goes with its logout
+
+**Problem.** A Mac panicked in its Secure Enclave ("SEP Panic … sks") at a Lane's first login,
+with the key bags of 42 removed Lanes loaded since it started.
+
+**Background.** The key store holds a user key bag for each login session until that
+session's loginwindow logs out (`MKBKeyBagUnload`); `aks_get_lock_state(-uid)` answers
+`0xe00002f0` once it holds none. Measured: `launchctl bootout`, killing the uid's processes,
+`sysadminctl -deleteUser` and `dscl . -delete` left the bag loaded until the Mac restarted,
+`aks_unload_bag(-uid)` is refused, and a later account of the same uid took the bag over. The
+Apple event `aevt/rlgo` (Log Out without asking) sent to the Lane's own loginwindow logged
+its session out in about a second and unloaded the bag, an unsaved TextEdit document open; a
+loginwindow still at Setup Assistant answers it -1708. `launchctl reboot logout`, a fast
+logout of its caller's session, unloaded the bag of a session at Setup Assistant but not of
+one at its desktop.
+
+**Decision.** Teardown, once the relay is stopped, sends the event as the Lane from the Lane's
+own session (`launchctl asuser`), addressed to the Lane's loginwindow by process, refused
+unless the sender's audit session is the one launchd gives `gui/<uid>` and that loginwindow,
+and no other loginwindow's; where it is not handled, or the loginwindow is still there after
+a minute, `launchctl reboot logout` from the same place. It then reads `aks_get_lock_state(-uid)`
+and nothing else of the key store: no unload, and never the handle of the caller's own session
+(-3), which outside the Lane's session is the console's. A bag left loaded is recorded for
+the boot (`kern.boottime`), the first time in a boot also every Lane uid without an account
+that holds one; such an account serves no later Lane and no new account takes the uid, and
+with 20 recorded, about half of what panicked, `create` refuses at once, saying to restart
+the Mac: only a restart frees them, so a queued request would wait for ever and hold up the
+queue behind it.
+
+### A Lane account is kept and put back
+
+**Problem.** Making an account for each Sandbox and deleting it afterwards broke macOS three
+ways, measured on 27.0 and 27.2: key bags of sessions that were ended rather than logged out
+stayed loaded until a restart, and 42 of them panicked the Secure Enclave; CoreMediaIO's
+register assistant (`com.apple.cmio.registerassistantservice`) waited for good on a query it
+made for the deleted account's processes, after which every later Lane's screen was black
+until it restarted; and containermanagerd left deleted accounts' containers in its
+`Dead/deleting.*` directories.
+
+**Background.** The assistant answers the session services of each login (`replayd`,
+`universalaccessd`, `screensharingd` and others) one request at a time, each with a container
+query for the requesting process's account. A query for an account that no longer exists is
+never answered, and its log says nothing. Measured: requests of deleted Lanes stayed queued
+across restarts of the assistant, which blocked at the first of them each time; making an
+account of that uid again answered it within seconds and let the queue drain; deleting an
+account none of whose requests was pending left the assistant answering. `sysadminctl
+-deleteUser` ends an account's background domain itself.
+
+**Decision.** A Mac keeps its Lane accounts, standard accounts of random names, made at their
+first need, at most as many as the Lanes it may open, and removed only by `orbit station
+uninstall`. A Lane takes the free account used longest ago (`stationctl.claim_macos`), and
+an account counts in admission only while it serves a Lane. Each Sandbox signs the account
+in, and its teardown logs it out ([its key bag](#a-lanes-key-bag-goes-with-its-logout)), ends
+what its agent left running ([the rule](#what-an-agent-left-running)) and puts the account
+back as its baseline ([the baseline](#an-accounts-baseline)); nothing deletes the account or
+ends the daemons of its background domain in between. An account whose session did not log
+out, or whose key bag stayed loaded, serves no later Lane, and another may take its place. A
+new account takes no uid an earlier account left temporary folders of, which SIP keeps and the
+new account would own, and whose containers containermanagerd moved to its Dead directory at
+the next first login (measured).
+
+### An account's baseline
+
+**Problem.** A Lane account's next Sandbox must find nothing of the last one, while macOS's
+daemons of its background domain stay: after a logout 19 to 23 of them (`cfprefsd`, `lsd`,
+`secd`, `trustd`, `containermanagerd`, `distnoted` and the like) ran on for as long as
+measured, 15 to 35 minutes, until the account's next login or its removal, while the
+session's apps and helpers ended within 40 s.
+
+**Background.** Measured: after a first login the home held about 22,000 entries; root may not
+read some of them (Group Containers' caches of Apple's own apps, and folders below
+`/private/var/folders` that macOS protects), so a whole-directory `clonefile` fails, and so
+would deleting them. `cfprefsd` served no preference whose file had gone. Forgetting the
+account in loginwindow's recent and first-login records brought no Setup Assistant back.
+launchd keeps an account's service overrides in its own table while the background domain
+lives: it did not reread its file of them, edited, and offers no way to drop an entry.
+
+**Decision.** The account's first Lane signs it in once, clicks through Setup Assistant, logs
+it out, waits until none of its processes ended for 10 s, and records the baseline: each
+entry of the home described (kind, mode, owner, flags, size, modified and changed times), an
+APFS clone of the home (`cp -c -R -p`, ACLs, flags and extended attributes kept, no link
+followed), the entries of its own temporary folders (`getconf DARWIN_USER_DIR`'s parent) and
+launchd's overrides of its services; what root may not read is left out. After each Sandbox,
+once the session's processes ended, the home is put back in place, a link never followed:
+what the baseline lacks goes, what it has comes back from the clone where the entry is missing
+or its changed time, which only the kernel sets, moved, and a directory's owner, mode, flags,
+ACL and extended attributes become the baseline's; the temporary folders lose what they
+gained; overrides go back to the baseline's states, one it lacks to enabled; and what the uid
+owns elsewhere on the Data volume goes (the uid sweep, below). What macOS keeps even from root
+then stays and is passed over from then on: the agent cannot write it either. The planted
+leftovers of the suite (files in the home, Desktop, `TMPDIR`, `/tmp` and `/Users/Shared`, a
+launch agent, detached processes, a crontab, a keychain item, preferences of its own and of an
+Apple domain) were checked from the account's next Sandbox.
+
+### What an agent left running
+
+**Problem.** After a logout, an account's processes are the background domain's daemons, which
+must stay, and whatever its agent started that survived the session: measured, `nohup` and
+`setsid` processes and cron's jobs did, while apps and launch agents of its session ended.
+
+**Background.** Measured: every process macOS left ran a program from the system volume's
+daemon and framework directories (`/System`, `/usr/libexec`, `/usr/sbin`, `/Library/Apple`),
+started by launchd or by another of macOS's programs, as launchd's record of each process's
+responsible program shows; the agent's ran from `/bin` and `/usr/bin` or anywhere else, and
+answered to the SSH server, by which guestd runs its commands, or to cron. A copy of a system
+program in the home was killed at its start.
+
+**Decision.** Teardown removes the crontab and at jobs, then kills, until none is left, each
+process of the uid whose program or responsible program is outside those directories (a path
+below `/System/Volumes/Data` is the Data volume's), or whose responsible program is the SSH
+server, cron or at (`stationctl.agent_processes`). Measured: ending them left the register
+assistant answering.
+
+### Teardown, the sweep and the uninstall
+
+**Problem.** Each of these outlived a deleted account in a measurement: launchd's
+`disabled.<uid>.plist`, loginwindow's recent-user and first-login entries, last-user name and
+session count, `/dev/console` owned by the deleted uid, an open `console` login record,
+`/private/tmp/.AppleMiniSetupDidRun`, `at`'s job counter and lock, about 900 files across the
+Data volume (`/private/var/folders`, `/private/var/db/mds`, Spotlight's and analytics' stores,
+launchd's sockets, Trial assets), and Trial's references to its assets as the Lane, links
+into its home in directories of the Lane's group. Each re-login of a kept account added a
+`console` login record its logout did not end.
+
+**Decision.** `stationctl teardown` stops the screen relay first, since its reconnection would
+sign the Lane in again, logs the Lane out, ends what its agent left, puts the account back,
+removes everything else its uid owns on the Data volume (`find -xdev`, by `lstat` and owner,
+never following a link, but in its home, its temporary folders, Orbit's directory and
+containermanagerd's own records; Trial assets are kept and given to root, its references into
+the home go), forgets it in
+loginwindow's recent-user and first-login records, ends its login records whose process is
+gone (`pututxline`), gives `/dev/console` back and removes the `lo0` alias. Once no Lane is
+open, at each Run's end and the next Run's start, the sweep puts back what the record says of
+loginwindow, the first-login marker, `/dev/console` and, once no job is queued, `at`'s counter
+and lock. The uninstall removes each account in the order measured: its session logged out
+and what its agent left ended; then, only once the register assistant waits on no query
+(two `sample`s of it a few seconds apart, for up to five minutes, else the uninstall refuses
+and removes nothing more), the account, its home and group, its keychain's key, launchd's and
+loginwindow's records and what its uid owns; two minutes later it passes over the removed
+uids again, as `mds` and launchd bring back files of theirs.
+
+### Known residue
+
+What only a reboot clears stays, as the
+[guide](../../../../../../../docs/guides/station.md#what-stays) lists, and so do the diagnostic
+reports the system writes while Lanes load the Mac.
+
+The console-user key (`State:/Users/ConsoleUser`) names the last Lane to sign in, also once
+that Lane logged out. macOS writes it when a session signs in, by that session's loginwindow,
+and when the console's own session logs out or switches; a session Screen Sharing opened writes
+nothing as it logs out (measured on 27.2.1: over 30 hours, a write at each Lane's sign-in and
+none at a logout), while the kernel's list of sessions, `IOConsoleUsers`, drops it. configd
+refuses root's write of the key, and logind refuses its call for it from any program without
+loginwindow's entitlement, so Orbit cannot put it back. While it names an account with no login
+session, `audiomxd` asks launchd for that account's `com.apple.BluetoothServices` again and
+again (measured: 60% of a core, launchd 35% and configd 20%, with a Lane's own logout or a
+removed account alike) until another session signs in or the console's account logs in again.
+Each Lane's login also makes the console's account start background agents of its own, as any
+login does; they get no input.
+
+Each Lane account's first login leaves a file of 233 bytes in `/private/var/db/SystemKeys`, a
+key to its login keychain that securityd writes, named by the salt of the keychain's database
+blob; the uninstall removes it where root over SSH has Full Disk Access, and where it has none,
+as on the macOS 27.0 Mac measured, it stays. usermanagerd's persona database
+(`/private/var/db/keybags/persona.kb`) gains an entry for each account; it is usermanagerd's,
+and stays. A label of a service override the agent made stays in launchd's table, enabled,
+until the Mac restarts. So does launchd's background domain of each removed uid, `user/<uid>`,
+in which `distnoted`, at times `cfprefsd`, stays idle and `contactsd` fails to start every 10
+seconds, as its account is gone. Booted out, the domain comes back: at once for the account the
+console-user key names, which `audiomxd` asks for, and for others later (measured: all 14
+within two minutes on one Mac, as a new account first logged in, and 3 of 27 within 20 minutes
+on the other); in a domain made after its account is gone `distnoted` fails every 10 seconds
+too, and launchd writes the uid's `disabled.<uid>.plist` again, so the uninstall leaves the
+domains as they are. `launchctl print user/<uid>` makes the domain too.

@@ -163,10 +163,11 @@ network, send anywhere, so give it only keys scoped to the experiment.
 
 ## 4. The agent cannot change what it is measured under
 
-The agent runs as the account the image declares, or the fresh account a Provider whose
-Sandboxes are accounts of one machine makes for it, and so does the oracle that stands in
-for it during calibration. Framework work runs as root, or Administrator on Windows, and so
-does verification unless the Task names a `[verifier].user`. The agent elevates only as the
+The agent runs as the account the image declares, or the account a Provider whose Sandboxes
+are accounts of one machine gives it alone, fresh or put back as it was, and so does the
+oracle that stands in for it during calibration. Framework work runs as root, or
+Administrator on Windows, and so does verification unless the Task names a
+`[verifier].user`. The agent elevates only as the
 Provider sets it at every start: on Linux and macOS the root guest service grants or revokes
 the agent's sudo, and on Windows only the Host's grant for that boot, a value of the
 platform nothing in the guest can change, permits an elevated agent command. The Provider

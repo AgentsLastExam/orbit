@@ -1,6 +1,7 @@
 """The station Provider on the Host: configuration, what it serves and refuses, SSH access as
-the administrator, admission, handles, and the Linux and Windows backends' commands. A real
-machine runs the conformance suite: ``tests/conformance/test_provider_station.py`` on Linux,
+the administrator, admission, handles, and the Linux and Windows backends' commands; the
+macOS backend's are in ``test_station_macos.py``. A real machine runs the conformance suite:
+``tests/conformance/test_provider_station.py`` on Linux and macOS,
 ``test_provider_station_windows.py`` on Windows."""
 
 from __future__ import annotations
@@ -37,8 +38,14 @@ from orbit.run.guestd import gui
 from orbit.run.providers import ProviderRegistry, provider_named
 from orbit.run.providers.memory import GuestEvents
 from orbit.run.providers.station import StationProvider, stationctl
-from orbit.run.providers.station.linux import ROOT, LinuxBackend, _Memory, _Session
-from orbit.run.providers.station.machine import Facts, Lane, Machine
+from orbit.run.providers.station.linux import ROOT, LinuxBackend
+from orbit.run.providers.station.machine import (
+    Facts,
+    Lane,
+    LaneMemory,
+    LaneSession,
+    Machine,
+)
 from orbit.run.providers.station.provider import StationSandbox
 from orbit.run.providers.station.windows import WindowsBackend
 from orbit.run.providers.tunnel import GatewayTunnel
@@ -168,7 +175,7 @@ async def test_every_root_session_reads_sudos_password_first(tmp_path: Path) -> 
     assert machine.password_line() == b"hunter2\n"
     received = tmp_path / "received"
     echo = ["sh", "-c", f"cat > {received}"]
-    session = _Session(echo, _Memory(1024), machine.password_line())
+    session = LaneSession(echo, LaneMemory(1024), machine.password_line())
     await session.start()
     await session.send(b'{"id": 1}\n')
     await session.close()
@@ -209,14 +216,20 @@ async def test_a_sandbox_waits_in_the_machines_queue_for_as_long_as_it_takes(
     asked = tmp_path / "asked"
 
     class Session(Machine):
-        def argv(self, remote: str) -> list[str]:
-            asked.write_text(shlex.split(remote)[-1])
+        async def session(self, remote: str, *, root: bool = False) -> asyncio.subprocess.Process:
+            asked.write_text(remote)
             said = [
                 '{"waiting": "2 earlier requests in the machine\'s queue"}',
                 '{"waiting": "it needs 4608 MiB and 1000 are free"}',
                 json.dumps(record),
             ]
-            return ["sh", "-c", "; ".join(f"echo {shlex.quote(line)}; sleep 0.05" for line in said)]
+            script = "; ".join(f"echo {shlex.quote(line)}; sleep 0.05" for line in said)
+            return await asyncio.create_subprocess_exec(
+                "sh", "-c", script,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )  # fmt: skip
 
     provider._machine = Session(host="203.0.113.7", user="admin")
     request = await _request(provider)
@@ -236,9 +249,14 @@ async def test_a_refused_request_says_why(tmp_path: Path) -> None:
     provider = _provider()
 
     class Session(Machine):
-        def argv(self, remote: str) -> list[str]:
+        async def session(self, remote: str, *, root: bool = False) -> asyncio.subprocess.Process:
             refused = shlex.quote('{"refused": "Run ended while its request waited"}')
-            return ["sh", "-c", f"echo {refused}; exit 3"]
+            return await asyncio.create_subprocess_exec(
+                "sh", "-c", f"echo {refused}; exit 3",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )  # fmt: skip
 
     provider._machine = Session(host="203.0.113.7", user="admin")
     with pytest.raises(ProviderStartError, match="Run ended"):

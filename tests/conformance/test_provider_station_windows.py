@@ -8,7 +8,7 @@ machine left as it was once Orbit is uninstalled.
 
 It runs against the machine ``ORBIT_TEST_STATION_HOST`` names, as the elevated administrator
 ``ORBIT_TEST_STATION_USER`` with the key ``ORBIT_TEST_STATION_KEY``, and is selected with
-``-m needs_station``; on a Linux machine, ``test_provider_station.py`` runs instead. Use a
+``-m needs_station``; on Linux or macOS, ``test_provider_station.py`` runs instead. Use a
 disposable Windows Server with the Remote Desktop Session Host role, which opens three Lanes at
 once, or a Windows 10 or 11 Pro, Enterprise or Education, which opens one, prepared as
 ``docs/guides/station.md`` says, with no Orbit framework on it: the suite compares the machine
@@ -52,6 +52,8 @@ PROVIDER = StationProvider(
         user=os.environ.get("ORBIT_TEST_STATION_USER", "Administrator"),
         identity_file=os.environ.get("ORBIT_TEST_STATION_KEY") or None,
         port=int(os.environ.get("ORBIT_TEST_STATION_PORT", "22")),
+        # Another system's administrator may need it to answer the probe this suite skips by.
+        sudo_password_file=os.environ.get("ORBIT_TEST_STATION_SUDO_PASSWORD_FILE") or None,
         lanes=3,
     )
 )

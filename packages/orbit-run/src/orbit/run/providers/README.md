@@ -50,7 +50,7 @@ Each Provider states its capability profiles in `profiles()`, compared by
 | `orchard` | macOS VMs on arm64 | none | yes | none: a VM takes none | an agent account that is root, or `admin` for an agent without `[agent].sudo` |
 | `daytona` (scheduler) | Linux containers on x86-64 | Daytona's, whole | no | `nested_containers`, `fuse`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | memory that is not whole GiB; `gpu_types` naming no Daytona GPU type |
 | `fleet` (scheduler) | what the leaves lent by its registered Nodes that run this engine's framework start, online or not, read once per Run | as those leaves | as those leaves | as those leaves | as those leaves |
-| `station` | a solver of either image kind on the machine's own system and architecture: Linux, or Windows on x86-64, `open` only, up to the machine's CPUs and its memory less one Lane's desktop | none | no | none | a verifier of its own; `[agent].sudo`; more `storage_mb` than the machine has free; on Windows a Task that shows its agent the stage that validates |
+| `station` | a solver of either image kind on the machine's own system and architecture: Linux, Windows on x86-64 or macOS on Apple silicon, `open` only, up to the machine's CPUs and its memory less one Lane's desktop | none | no | none | a verifier of its own; `[agent].sudo`; more `storage_mb` than the machine has free; on Windows and macOS a Task that shows its agent the stage that validates |
 
 Every profile applies `open`, `block`, `allowlist` and `blocklist`, apart from Orchard's,
 which applies the last three only where setup's Softnet is the worker's. A Linux Task's
@@ -93,7 +93,7 @@ Host serves it on; where a tunnel carries it, the egress proxy of an `allowlist`
 | Podman | the same listener in the container, carried by `podman exec` to Orbit's process |
 | Slurm, PBS, LSF | the same listener in the container, carried by `podman exec`, or from another node by a step of the job, to Orbit's process in the job |
 | Orchard | `127.0.0.1:7412`, a relay the Provider starts as root at boot, which connects to the Gateway's port at the Mac |
-| Station | port 7412 at the Lane's own loopback address (`127.79.x.y`), since Lanes share the machine's loopback: on Linux `guestd/tunnel.py` listens there, run as root over an SSH session; on Windows the Lane's guestd, over a connection the Lane's SSH session forwards |
+| Station | port 7412 at the Lane's own loopback address (`127.79.x.y`), since Lanes share the machine's loopback: on Linux and macOS `guestd/tunnel.py` listens there, run as root over an SSH session; on Windows the Lane's guestd, over a connection the Lane's SSH session forwards |
 | Fleet | the Node's leaf's own route, to the node agent, which carries each connection over the Run's tunnel to its Gateway |
 
 ## Agent programs
@@ -325,6 +325,7 @@ gives what showed the kill and, where that evidence says, whose memory ran out.
 | `orchard` | the VM's memory, and the swap macOS keeps on its disk | killed by macOS once swap has nearly filled the disk | processes past memory and free disk freeze the guest | none: the frozen guest answers nothing, and a loss is an environment error ([Orchard](orchard/AGENTS.md#a-macos-vm-that-runs-out-of-its-memory)) |
 | `station`, Linux | the Lane's slice on the machine, with its session's 512 MiB | killed alone | guestd, which runs in the slice | `oom_kill` in the slice's `memory.events`, which a watcher reports ([Station](#station)) |
 | `station`, Windows | guestd's job, which the session's `explorer.exe` joins, with the session's 512 MiB | its allocation fails | nothing measured | none |
+| `station`, macOS | Orbit's watch of the Lane's processes, as root, with the session's 3.5 GiB | the Lane's largest ended by the watch | nothing measured | the watch's count, which a watcher reports |
 | `fleet` | its Node's leaf | as on that leaf | as on that leaf | the Node's leaf; the error crosses to the Run by name |
 
 A Linux Sandbox's `/dev/shm` holds half its `memory_mb` ([`memory.shm_mb`](memory.py)), as a
@@ -340,7 +341,7 @@ with it full, a write fails as on a full disk.
 | `firecracker`, `qemu`, `gce`, Linux | half the guest's memory, its kernel's default |
 | `station`, Linux | the machine's own, which its Lanes share |
 | `daytona` | a tmpfs that root mounts over Daytona's 64 MiB one at start, charged to the sandbox's cgroup ([Daytona](daytona/AGENTS.md#devshm-is-64-mib)) |
-| `qemu`, `gce`, `station`, Windows; `orchard` | none: Windows and macOS have no `/dev/shm` |
+| `qemu`, `gce`, `station`, Windows; `orchard`, `station`, macOS | none: Windows and macOS have no `/dev/shm` |
 | `fleet` | as on its Node's leaf |
 
 Where gVisor overlays a Sandbox's files, every file written over the image, directories and
@@ -372,7 +373,7 @@ process limit.
 | `daytona` | Daytona's: its sandbox's cgroup has a `pids.max` of 16,384, which Orbit cannot change |
 | `firecracker`, `qemu`, `gce`, `orchard` | none: a guest's tasks are its kernel's, which only its memory bounds |
 | `station`, Linux | the Lane's slice's `TasksMax` |
-| `station`, Windows | none |
+| `station`, Windows and macOS | none |
 | `fleet` | as on its Node's leaf |
 
 ## Writable storage
@@ -432,7 +433,8 @@ A Task that needs `perf`, `bpf` or `io_uring` runs on Firecracker, or as a VM on
 ## Desktop resolution
 
 Each Provider starts a desktop at the request's `desktop_resolution` and then checks it with
-`desktop.require_resolution`, which reads Cua Driver's `get_screen_size`; a size the
+`desktop.require_resolution`, which reads the desktop's size through guestd (Cua Driver's
+`get_screen_size`, or a Mac Lane's screen relay); a size the
 desktop cannot take is refused, saying which it can.
 
 | Provider | How the desktop is started at the requested size |
@@ -441,7 +443,7 @@ desktop cannot take is refused, saying which it can.
 | QEMU | QEMU's standard VGA, whose EDID names the size as the display's preferred mode; OVMF sets it at boot, and Linux and Windows keep it. OVMF sets no mode above 3200x1800, which is why `DesktopResolution` stops there |
 | GCE | The desktop starts at a size of its display's own and the Provider changes it from inside the guest, refusing a size the display does not offer with those it does. Windows without GPUs draws on GCE's display device through Google's GGA driver, which the base gets as it is imported ([GCE images](#gce-images)), offering 25 modes up to 1920x1440; with GPUs the display device is off and Windows draws on them, whose virtual workstation driver offers 29 up to 7680x4320. The Provider sets the mode with `ChangeDisplaySettingsExW` in the agent's session. Linux draws on GCE's display device with or without GPUs, bound to the `bochs` driver, which offers 11 modes from 640x480 to 1360x768, as it keeps two frames of the screen in the display's 8 MiB; the Provider sets the mode with `xrandr`, as the agent, in its X session |
 | Orchard | Each resolution boots its own clone of the framed image, `orbit-framed-<key>-<WIDTHxHEIGHT>`, made on first use with `tart set --display WIDTHxHEIGHTpt`, as Tart keeps a display's size in the VM's configuration. The size is in points: a 1024x768 desktop is 2048x1536 pixels. macOS keeps a display narrower than 1024 points at 1024x768, which is why `DesktopResolution` starts there |
-| Station | On Linux `Xvfb -screen` at the size, as the Lane opens; on Windows the Host's Remote Desktop client's `/size`, which the session takes as it signs in |
+| Station | On Linux `Xvfb -screen` at the size, as the Lane opens; on Windows the Host's Remote Desktop client's `/size`, which the session takes as it signs in; on macOS 1920x1080 alone, a Run of another failing at preflight |
 
 ## Agent elevation on Linux and macOS
 
@@ -1255,9 +1257,9 @@ measured.
 | Part | Every Station |
 |---|---|
 | Machine | `machine.py` reaches it with the user's own `ssh`, one session per operation; `provider.py` reads its system and hands the rest to that system's `machine.Backend`, whose probe names what the machine lacks. A Task's image is not used: Task preparation makes none for a Station (`station:<host>`), and a separate verifier on another Provider prepares the Task's own |
-| Framework | Installed under a machine-wide lock with `stationctl.py`, the program that runs there as root (the elevated administrator on Windows), and stays between Runs: on Linux and Windows a version per engine, so Runs of different engines share the machine, a version no Run and no Lane uses going when a Run begins. The first install records what the framework and its Lanes change outside the Lanes; each Run holds a token there while it runs. `orbit station uninstall` (`StationProvider.uninstall`), refused while a Run or a Lane, kept ones included, uses the machine, removes every version and puts the record back |
-| Lane | A fresh account for each Sandbox. Requests wait in the machine's queue (`stationctl create`, a file each, held by its SSH session), first come first served across Runs, with no deadline; only the head opens a Lane, once fewer than the lesser of `lanes` and `Backend.capacity` are open, its CPUs fit beside the open Lanes' declared ones, and its Task's memory and its desktop's fit in physical memory less what the open Lanes hold and what the machine's programs outside Lanes use now (`stationctl.admits`); with no Lane open, one that fits the machine always opens. Each wait's reason is logged. Ready once a capture of its desktop shows more than one colour, when on Linux and Windows what it takes is measured as the desktop's cost on the machine (`stationctl measure`, the most kept); the cost is the system's default until then. Its Gateway is at a loopback address of its own ([Gateway address](#gateway-address)) |
-| Engine paths | A Linux Lane has the paths the engine names on every Sandbox as its own (`Backend.own_paths`). Windows cannot give it them: each Lane stages in a root of its own below the machine's directory (`Backend.stage_root`), a verification holds the machine's one slot (`stationctl slot`, over an SSH session of its own) while it uses the verifier directory, and a Task that shows its agent the stage that validates is refused |
+| Framework | Installed under a machine-wide lock with `stationctl.py`, the program that runs there as root (the elevated administrator on Windows), and stays between Runs, a version per engine, so Runs of different engines share the machine, a version no Run and no Lane uses going when a Run begins. The first install records what the framework and its Lanes change outside the Lanes; each Run holds a token there while it runs. `orbit station uninstall` (`StationProvider.uninstall`), refused while a Run or a Lane, kept ones included, uses the machine, removes every version and puts the record back |
+| Lane | A fresh account for each Sandbox, but on a Mac, which keeps its Lane accounts and puts each back after its Sandbox. Requests wait in the machine's queue (`stationctl create`, a file each, held by its SSH session), first come first served across Runs, with no deadline; only the head opens a Lane, once fewer than the lesser of `lanes` and `Backend.capacity` are open, its CPUs fit beside the open Lanes' declared ones, and its Task's memory and its desktop's fit in physical memory less what the open Lanes hold and what the machine's programs outside Lanes use now (`stationctl.admits`); with no Lane open, one that fits the machine always opens. Each wait's reason is logged. Ready once a capture of its desktop shows more than one colour, when what it takes is measured as the desktop's cost on the machine (`stationctl measure`, the most kept); the cost is the system's default until then. Its Gateway is at a loopback address of its own ([Gateway address](#gateway-address)) |
+| Engine paths | A Linux Lane has the paths the engine names on every Sandbox as its own (`Backend.own_paths`). Windows and macOS cannot give it them: each Lane stages in a root of its own below the machine's directory (`Backend.stage_root`), a verification holds the machine's one slot (`stationctl slot`, over an SSH session of its own) while it uses the verifier directory, and a Task that shows its agent the stage that validates is refused |
 
 | Part | Linux (`linux.py`) |
 |---|---|
@@ -1281,11 +1283,23 @@ measured.
 | Sweep | Once no Lane is open, at a Run's end and the next Run's start (`stationctl.sweep_windows`): LogonUI's last account, service start types, per-session values, the lock screen's cache and devices' deletion dates put back; session devices and keys removed; `wlidsvc` stopped and what it cached since the record removed; what Windows wrote by SID of Lanes torn down within ten minutes removed again. A Run that begins with no Lane open records the machine again, Remote Desktop's state apart |
 | Uninstall | The sweep, every version's launcher, Remote Desktop as recorded, `C:\logs` removed where the machine had none; the Host removes the framework's directory once `stationctl` has ended |
 
+| Part | macOS on Apple silicon (`macos.py`) |
+|---|---|
+| Framework | `/opt/orbit-station/<version>`: the framework's Python, guestd and `stationctl.py`, no Cua Driver; each Run's beginning points `/opt/orbit-python` at its version's Python, made a link where absent, makes `/opt/orbit/logs`, the verifier directory's parent, where absent, and turns Screen Sharing on where it is off (`launchctl enable` and `bootstrap`); the machine's state and the Lanes' directories beside the versions |
+| Lane | A Lane account, kept between Sandboxes and removed by the uninstall: the free one used longest ago, or a new one while the Mac has fewer than the Lanes it may open (`stationctl.claim_macos`); a standard account of a random name with a private group, uid from 600, going round to 999 and never one whose key bag the Secure Enclave holds, home `700`, a random password only root keeps, in `com.apple.access_screensharing` where Screen Sharing admits that group alone. Its first Lane signs it in once, clicks through Setup Assistant, logs it out and records its baseline. Each Lane has its loopback address as an alias of `lo0`, an APFS clone of the framework's Python first on the framework's `PATH` and stage root `lanes/<id>/stage`; desktop cost 3.5 GiB until measured |
+| Desktop | Its own login session, which Screen Sharing opens beside the console's, 1920x1080 alone, so a Run sets `desktop_resolution = "1920x1080"`, which preflight checks; where Screen Sharing draws it at twice that, as on macOS 27.2, the relay serves it at 1920x1080. `guestd/screen.py`, as root, signs it in, one first login at a time, clicks through Setup Assistant, and stays as the Lane's screen relay, through which `gui.py` takes every capture, key and click |
+| guestd | Over SSH as root, through `launchctl asuser`, so everything it starts runs in the Lane's session |
+| Memory and CPUs | Orbit's watch, as root, ends the Lane's largest process once its processes take more than the Task's memory and the desktop's cost admission held; nothing limits CPUs. Admission counts the Mac's memory in use as Activity Monitor's Memory Used (`host_statistics64`: anonymous pages less purgeable, wired, compressor) less the Lanes' processes' physical footprint (`proc_pid_rusage`), and opens no Lane beside another while `kern.memorystatus_vm_pressure_level` reports warn or critical |
+| Teardown | The screen relay; the Lane's logout by its own loginwindow, which unloads its key bag (`stationctl.logout_macos`), a bag left loaded recorded until the Mac restarts and no Lane opened past 20 of them; its crontab and at jobs and what its agent left running (`stationctl.agent_processes`); the account's home, own temporary folders and launchd overrides as its baseline has them (`stationctl.restore_home_macos`), and what its uid owns elsewhere on the Data volume; loginwindow's records of it, its login records, `/dev/console`'s owner and the `lo0` alias. The account and macOS's daemons of its background domain stay |
+| Sweep | Once no Lane is open, at a Run's end and again at the next Run's start (`stationctl.sweep_macos`): loginwindow's records, the first-login marker, `/dev/console`'s owner and at's counter put back as recorded; the verifier directory and loopback aliases removed. A Run that begins with no Lane open records the Mac again, Screen Sharing's state apart |
+| Uninstall | Each Lane account removed once CoreMediaIO's register assistant waits on no query (`stationctl.remove_account_macos`), the removed uids passed over again two minutes later; the sweep; the link and directories the install made, every version and the machine's state removed; Screen Sharing turned off where the first install found it off |
+
 A backend fills `machine.Backend`: `probe`, `framework` and `install`, `capacity` (the Lanes
 its system allows at once), `open` (how guestd is reached, the Gateway's tunnel and the
 desktop), `git_bash` where it brings Git Bash for CLIs, and `stationctl.py`'s functions named
 for its system: among them `outside_lanes_mb_*` (what the machine's programs outside Lanes
-use), `desktop_usage_mb` (a Lane's measured use) and `sweep`.
+use), what `desktop_usage_mb` measures of a Lane, and `sweep_*` (what system services wrote
+for Lanes after them).
 
 ## QEMU
 

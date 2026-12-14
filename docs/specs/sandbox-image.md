@@ -31,7 +31,9 @@ of the Task's own build or the image it names (the framework layer, listed in
   run it, so the agent's desktop tool and Harness helpers need no Python of the image's; the
   agent's PATH never includes it;
 - Cua Driver at a pinned version, the one desktop capture and input implementation, with
-  usage reports off, since the Task never asked for one to report on it;
+  usage reports off, since the Task never asked for one to report on it, except where
+  Sandboxes share a machine whose input Cua Driver cannot keep to one of them
+  ([Station](../../packages/orbit-run/src/orbit/run/providers/README.md#station));
 - sudo, installed with the image's package manager when the image lacks it, so any
   sandbox can be granted elevation; an image with neither serves only a Task that asks for
   none, and the grant itself is never part of the image ([Permissions](#permissions));
@@ -316,8 +318,8 @@ How each leaf does it is in
 Setup and artifact collection and restoration use the framework's elevated identity, root
 on Linux and macOS and Administrator on Windows, and so does verification unless the Task
 names a `[verifier].user`, whatever the agent's `[agent].sudo`. Solver and oracle use the
-image's agent account, or the fresh account a Provider whose Sandboxes are accounts of one
-machine makes for them ([Provider contract](#provider-contract)).
+image's agent account, or the account a Provider whose Sandboxes are accounts of one machine
+gives them alone, fresh or put back as it was ([Provider contract](#provider-contract)).
 
 Directory uploads ignore Host permissions: POSIX files get `0644` and directories `0755`,
 owned by the selected framework or agent identity, and Windows ACLs are reset to the same
@@ -418,9 +420,10 @@ Task content (the engine).
   or disk it was handed.
 - **Identity.** Agent work runs as `[agent].user`, framework work as root or Administrator,
   and the agent elevates exactly when `[agent].sudo` asks, whatever image or snapshot it
-  starts from. A Provider whose Sandboxes are accounts of one machine it keeps makes a fresh
-  account for each, which the Sandbox reports as its `agent_user`, since the machine's own
-  accounts are not its to lend, and refuses `[agent].sudo`.
+  starts from. A Provider whose Sandboxes are accounts of one machine it keeps gives each an
+  account of its own, which the Sandbox reports as its `agent_user`, since the machine's own
+  accounts are not its to lend: a fresh one, or one it keeps and puts back as it was where the
+  machine's system breaks under making and removing accounts; it refuses `[agent].sudo`.
 - **Files.** Uploads land with the fixed modes and owner of their identity; a Host file
   arrives whole, streamed, so the Host's memory does not grow with its size; reads,
   listings and digests proceed while a command runs and never pass through a link; replies
