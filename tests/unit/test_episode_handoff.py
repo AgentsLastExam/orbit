@@ -5,9 +5,8 @@ the snapshot and the record it left, as one episode with one result."""
 
 from __future__ import annotations
 
-import asyncio
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +19,7 @@ from tests.support import (
     RoundsProvider,
     TurnsHarness,
     Verifiers,
+    VirtualClock,
     provider_registry,
     rounds_task,
 )
@@ -57,10 +57,21 @@ STATE = "/home/user/.turns/state.json"
 
 @pytest.fixture(autouse=True)
 def margins(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Seconds where an episode has minutes; its verifiers' limits, minutes, kept nowhere."""
+    """A move that takes none of the clock's time, a turn that starts with seconds left, and
+    no Sandbox's time kept for a verifier after the agent's run."""
     monkeypatch.setattr(episode_protocol, "MOVE_MARGIN_SEC", 0.0)
-    monkeypatch.setattr(episode_protocol, "MIN_TURN_SEC", 0.05)
+    monkeypatch.setattr(episode_protocol, "MIN_TURN_SEC", 5.0)
     monkeypatch.setattr(EpisodeProtocol, "_kept_for_verification", lambda self, ctx, box: 0.0)
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch: pytest.MonkeyPatch) -> VirtualClock:
+    """The episode's clock, which only the agent's work moves: every deadline and every
+    second of the agent's below is the test's, however long the machine takes."""
+    clock = VirtualClock().install(monkeypatch)
+    for fake in (JobProvider, JobHarness):
+        monkeypatch.setattr(fake, "clock", clock, raising=False)
+    return clock
 
 
 class JobProvider(RoundsProvider):
@@ -68,6 +79,8 @@ class JobProvider(RoundsProvider):
     and boots a solver from a snapshot ``boots`` times at most, where given: the next it was to
     boot it writes to ``store``, which outlives the job, and hands the episode off. Another
     job's instance boots a snapshot from there."""
+
+    clock: VirtualClock
 
     def __init__(
         self, job: str, store: dict[str, dict[str, bytes]], *, held: float, boots: int | None
@@ -93,7 +106,7 @@ class JobProvider(RoundsProvider):
                 self.boots -= 1
         sandbox = await super().create(request)
         sandbox.sandbox_id = f"{self.job}-{len(self.sandboxes)}"
-        sandbox.deadline = datetime.now(UTC) + timedelta(seconds=self.held)
+        sandbox.deadline = self.clock.now(UTC) + timedelta(seconds=self.held)
         return sandbox
 
     async def destroy_retained(self, handle: str) -> None:
@@ -105,6 +118,8 @@ class JobHarness(TurnsHarness):
     """Works ``works[n]`` seconds of the agent's time in its turn ``n``, keeping how far it got
     in the Sandbox, so that the instance of a later process goes on where it was cut; makes
     ``calls`` model calls at each run's start through ``sessions``, the Gateway's."""
+
+    clock: VirtualClock
 
     def __init__(
         self, *works: float, calls: int = 0, sessions: SessionRegistry | None = None
@@ -126,7 +141,7 @@ class JobHarness(TurnsHarness):
         state = json.loads((await _read(sandbox, STATE)) or b'{"turn": 0, "done": 0}')
         left = self.works[state["turn"]] - state["done"]
         spent = min(timeout_sec, left)
-        await asyncio.sleep(spent)
+        await self.clock.sleep(spent)
         log = await _read(sandbox, TURNS_LOG)
         event = {"user": prompt, "agent": f"{sandbox.sandbox_id} run"}
         await sandbox.write_file(TURNS_LOG, log + (json.dumps(event) + "\n").encode())
@@ -177,7 +192,7 @@ async def _job(
     **options: Any,
 ) -> EpisodeResult | EpisodeContinuation:
     """The episode's part one job runs: all of it, or until it hands the episode off; its
-    verifier's limit is a second, which every job holds."""
+    verifier's limit is 100 s, which every job holds."""
     lock = make_lock()
     rounds = task.spec.validation_rounds
     return await run_episode(
@@ -185,7 +200,7 @@ async def _job(
         EpisodeProtocol(
             harness,
             validation_rounds=rounds,
-            timeouts=options.pop("timeouts", RunTimeouts(verify=1.0)),
+            timeouts=options.pop("timeouts", RunTimeouts(verify=100.0)),
         ),
         provider_registry(provider),
         run_dir=tmp_path / "runs",
@@ -229,8 +244,8 @@ async def test_a_move_the_job_cannot_hold_hands_the_episode_off(
     Sandbox of this job: the episode ends here unverified, with no result, and its snapshot
     goes on, held for the next job."""
     store: dict[str, dict[str, bytes]] = {}
-    provider = JobProvider("job1", store, held=0.4, boots=0)
-    harness = JobHarness(1.0)
+    provider = JobProvider("job1", store, held=40.0, boots=0)
+    harness = JobHarness(100.0)
     task = _task(tmp_path)
     record = await _job(tmp_path, task, provider, harness)
 
@@ -245,7 +260,7 @@ async def test_a_move_the_job_cannot_hold_hands_the_episode_off(
     assert record.turn.began == "moved" and record.turn.ran
     assert record.turn.continuation == TURNS_SESSION
     assert _moved([record.turn.prompt or ""]) == [True]
-    assert record.agent_time.used == pytest.approx(0.4, abs=0.1)
+    assert record.agent_time.used == pytest.approx(40.0)
     assert [item.began for item in record.segments] == ["provisioned"]
     assert [(item.phase, item.outcome) for item in record.phases if item.phase != "teardown"] == [
         ("provision", "succeeded"),
@@ -267,13 +282,13 @@ async def test_the_next_job_continues_the_same_episode(
     jobs."""
     store: dict[str, dict[str, bytes]] = {}
     task = _task(tmp_path)
-    first, second = JobHarness(0.9), JobHarness(0.9)
-    timeouts = RunTimeouts(agent=1.0, verify=1.0)
+    first, second = JobHarness(90.0), JobHarness(90.0)
+    timeouts = RunTimeouts(agent=100.0, verify=100.0)
     record = await _job(
-        tmp_path, task, JobProvider("job1", store, held=0.4, boots=0), first, timeouts=timeouts
+        tmp_path, task, JobProvider("job1", store, held=40.0, boots=0), first, timeouts=timeouts
     )
     assert isinstance(record, EpisodeContinuation)
-    provider = JobProvider("job2", store, held=5.0, boots=None)
+    provider = JobProvider("job2", store, held=500.0, boots=None)
     result = await _job(tmp_path, task, provider, second, record, timeouts=timeouts)
 
     assert isinstance(result, EpisodeResult)
@@ -283,7 +298,7 @@ async def test_the_next_job_continues_the_same_episode(
     assert result.run_dir == _episode_dir(tmp_path, record)
     # The turn went on with what it had left of its time, which no new turn reset.
     assert _moved(first.prompts + second.prompts) == [False, True]
-    assert second.timeouts == pytest.approx([1.0 - record.agent_time.used], abs=0.05)
+    assert second.timeouts == pytest.approx([100.0 - record.agent_time.used])
     assert second.sandboxes == [provider.sandboxes[0].sandbox_id]
     assert provider.sandboxes[0].request.snapshot == record.snapshot.handle
     segments = result.record.segments
@@ -291,7 +306,7 @@ async def test_the_next_job_continues_the_same_episode(
         ("provisioned", None),
         ("moved", record.snapshot.handle),
     ]
-    assert sum(item.agent_sec for item in segments) == pytest.approx(0.9, abs=0.15)
+    assert sum(item.agent_sec for item in segments) == pytest.approx(90.0)
     # One trajectory, the prompt that resumed it marked where the moved segment began.
     trajectory = json.loads((result.run_dir / "trajectory.json").read_text())
     assert trajectory["trajectory_id"] == record.trajectory_id
@@ -323,17 +338,17 @@ async def test_a_hand_off_after_a_round_continues_the_rounds_where_they_were(
     round it was and how many are left."""
     store: dict[str, dict[str, bytes]] = {}
     task = _task(tmp_path, rounds=2)
-    first, second = JobHarness(0.05, 1.0, 0.05), JobHarness(0.05, 1.0, 0.05)
+    first, second = JobHarness(5.0, 100.0, 5.0), JobHarness(5.0, 100.0, 5.0)
     # Round 1's verifier fits in the first job; the round's boot holds; the move's does not.
-    timeouts = RunTimeouts(verify=0.2)
-    job1 = JobProvider("job1", store, held=0.4, boots=1)
+    timeouts = RunTimeouts(verify=20.0)
+    job1 = JobProvider("job1", store, held=40.0, boots=1)
     record = await _job(tmp_path, task, job1, first, timeouts=timeouts)
     assert isinstance(record, EpisodeContinuation)
     assert [item.index for item in record.validation_rounds] == [1]
     result = await _job(
         tmp_path,
         task,
-        JobProvider("job2", store, held=5.0, boots=None),
+        JobProvider("job2", store, held=500.0, boots=None),
         second,
         record,
         timeouts=timeouts,
@@ -372,15 +387,15 @@ async def test_a_round_whose_next_solver_the_job_cannot_hold_hands_off_that_turn
     there, with the round's result and the time the agent has left."""
     store: dict[str, dict[str, bytes]] = {}
     task = _task(tmp_path, rounds=1)
-    first, second = JobHarness(0.05, 0.05), JobHarness(0.05, 0.05)
-    record = await _job(tmp_path, task, JobProvider("job1", store, held=5.0, boots=0), first)
+    first, second = JobHarness(5.0, 5.0), JobHarness(5.0, 5.0)
+    record = await _job(tmp_path, task, JobProvider("job1", store, held=500.0, boots=0), first)
     assert isinstance(record, EpisodeContinuation)
     assert record.turn.began == "round" and record.turn.round == 1
     assert record.turn.prompt is not None
     assert record.turn.prompt.startswith("Validation round 1 of 1: score 0.33.")
     assert "No validation rounds are left: your next submission is final." in record.turn.prompt
     result = await _job(
-        tmp_path, task, JobProvider("job2", store, held=5.0, boots=None), second, record
+        tmp_path, task, JobProvider("job2", store, held=500.0, boots=None), second, record
     )
 
     assert isinstance(result, EpisodeResult)
@@ -404,17 +419,17 @@ async def test_a_round_handed_off_is_the_submission_the_next_job_scores_where_it
     runs out of the agent's time, and tests/ scores that snapshot, not what the turn left."""
     store: dict[str, dict[str, bytes]] = {}
     task = _task(tmp_path, rounds=1)
-    timeouts = RunTimeouts(verify=1.0, agent=0.5)
-    first, second = JobHarness(0.05, 5.0), JobHarness(0.05, 5.0)
+    timeouts = RunTimeouts(verify=100.0, agent=50.0)
+    first, second = JobHarness(5.0, 500.0), JobHarness(5.0, 500.0)
     record = await _job(
         tmp_path,
         task,
-        JobProvider("job1", store, held=5.0, boots=0),
+        JobProvider("job1", store, held=500.0, boots=0),
         first,
         timeouts=timeouts,
     )
     assert isinstance(record, EpisodeContinuation) and record.turn.began == "round"
-    provider = JobProvider("job2", store, held=5.0, boots=None)
+    provider = JobProvider("job2", store, held=500.0, boots=None)
     result = await _job(tmp_path, task, provider, second, record, timeouts=timeouts)
 
     assert isinstance(result, EpisodeResult)
@@ -436,12 +451,12 @@ async def test_a_turns_gateway_limits_hold_across_jobs(
     task = _task(tmp_path)
     limits = Limits(max_model_calls=3)
     sessions = [SessionRegistry(), SessionRegistry()]
-    first = JobHarness(1.0, calls=2, sessions=sessions[0])
-    second = JobHarness(1.0, calls=2, sessions=sessions[1])
+    first = JobHarness(100.0, calls=2, sessions=sessions[0])
+    second = JobHarness(100.0, calls=2, sessions=sessions[1])
     record = await _job(
         tmp_path,
         task,
-        JobProvider("job1", store, held=0.4, boots=0),
+        JobProvider("job1", store, held=40.0, boots=0),
         first,
         session_registry=sessions[0],
         limits=limits,
@@ -451,7 +466,7 @@ async def test_a_turns_gateway_limits_hold_across_jobs(
     result = await _job(
         tmp_path,
         task,
-        JobProvider("job2", store, held=5.0, boots=None),
+        JobProvider("job2", store, held=500.0, boots=None),
         second,
         record,
         session_registry=sessions[1],
@@ -474,11 +489,11 @@ async def test_an_episode_goes_on_through_a_chain_of_jobs(
     snapshot goes once the next is saved."""
     store: dict[str, dict[str, bytes]] = {}
     task = _task(tmp_path)
-    harnesses = [JobHarness(1.0), JobHarness(1.0), JobHarness(1.0)]
+    harnesses = [JobHarness(100.0), JobHarness(100.0), JobHarness(100.0)]
     first = await _job(
         tmp_path,
         task,
-        JobProvider("job1", store, held=0.4, boots=0),
+        JobProvider("job1", store, held=40.0, boots=0),
         harnesses[0],
         session_registry=SessionRegistry(),
     )
@@ -486,7 +501,7 @@ async def test_an_episode_goes_on_through_a_chain_of_jobs(
     second = await _job(
         tmp_path,
         task,
-        JobProvider("job2", store, held=0.4, boots=0),
+        JobProvider("job2", store, held=40.0, boots=0),
         harnesses[1],
         first,
         session_registry=SessionRegistry(),
@@ -498,7 +513,7 @@ async def test_an_episode_goes_on_through_a_chain_of_jobs(
     assert second.started_at == first.started_at and second.turn.segment == 3
     assert set(first.redacted) < set(second.redacted)
     result = await _job(
-        tmp_path, task, JobProvider("job3", store, held=5.0, boots=None), harnesses[2], second
+        tmp_path, task, JobProvider("job3", store, held=500.0, boots=None), harnesses[2], second
     )
 
     assert isinstance(result, EpisodeResult)
@@ -506,7 +521,7 @@ async def test_an_episode_goes_on_through_a_chain_of_jobs(
     prompts = [prompt for harness in harnesses for prompt in harness.prompts]
     assert _moved(prompts) == [False, True, True]
     assert [item.began for item in result.record.segments] == ["provisioned", "moved", "moved"]
-    assert sum(item.agent_sec for item in result.record.segments) == pytest.approx(1.0, abs=0.2)
+    assert sum(item.agent_sec for item in result.record.segments) == pytest.approx(100.0)
     assert _marked(result, "moved") == [None, 2, 3]
     assert store == {}
     agent = [item.outcome for item in result.record.phases if item.phase == "agent"]
@@ -523,8 +538,8 @@ async def test_the_continuation_record_round_trips_through_json(
     record = await _job(
         tmp_path,
         task,
-        JobProvider("job1", {}, held=5.0, boots=1),
-        JobHarness(0.05, 0.05, 0.05),
+        JobProvider("job1", {}, held=500.0, boots=1),
+        JobHarness(5.0, 5.0, 5.0),
         session_registry=SessionRegistry(),
     )
     assert isinstance(record, EpisodeContinuation)
@@ -542,7 +557,7 @@ async def test_a_hand_off_where_no_agent_works_ends_the_episode(
     the Provider's error, unscored, and the snapshot goes."""
     store: dict[str, dict[str, bytes]] = {}
     task = _task(tmp_path, rounds=1)
-    provider = JobProvider("job1", store, held=5.0, boots=None)
+    provider = JobProvider("job1", store, held=500.0, boots=None)
     create = provider.create
 
     async def hold_no_verifier(request: SandboxRequest) -> MemorySandbox:
@@ -551,7 +566,7 @@ async def test_a_hand_off_where_no_agent_works_ends_the_episode(
         return await create(request)
 
     provider.create = hold_no_verifier  # type: ignore[method-assign]
-    result = await _job(tmp_path, task, provider, JobHarness(0.05, 0.05))
+    result = await _job(tmp_path, task, provider, JobHarness(5.0, 5.0))
 
     assert isinstance(result, EpisodeResult)
     assert result.verdict.status is Status.ENV_ERROR
@@ -576,15 +591,15 @@ async def test_a_verifier_the_job_would_not_last_runs_in_the_next_job(
     there."""
     store: dict[str, dict[str, bytes]] = {}
     task = _snapshot_task(tmp_path)
-    first, second = JobHarness(0.3), JobHarness(0.3)
-    timeouts = RunTimeouts(verify=0.2)
-    job1 = JobProvider("job1", store, held=0.4, boots=0)
+    first, second = JobHarness(30.0), JobHarness(30.0)
+    timeouts = RunTimeouts(verify=20.0)
+    job1 = JobProvider("job1", store, held=40.0, boots=0)
     record = await _job(tmp_path, task, job1, first, timeouts=timeouts)
     assert isinstance(record, EpisodeContinuation)
     assert record.turn.began == "verifying" and record.turn.round is None
-    assert first.timeouts[0] == pytest.approx(0.4, abs=0.05)
+    assert first.timeouts == pytest.approx([40.0])
     assert not [stage for stage, _ in verifiers.runs]
-    job2 = JobProvider("job2", store, held=5.0, boots=None)
+    job2 = JobProvider("job2", store, held=500.0, boots=None)
     result = await _job(tmp_path, task, job2, second, record, timeouts=timeouts)
 
     assert isinstance(result, EpisodeResult)
@@ -603,14 +618,14 @@ async def test_a_round_the_job_would_not_last_validates_in_the_next_job(
     the agent its result and goes on with the turn after it."""
     store: dict[str, dict[str, bytes]] = {}
     task = _snapshot_task(tmp_path, rounds=1)
-    first, second = JobHarness(0.3, 0.05), JobHarness(0.3, 0.05)
-    timeouts = RunTimeouts(verify=0.2)
-    job1 = JobProvider("job1", store, held=0.4, boots=0)
+    first, second = JobHarness(30.0, 5.0), JobHarness(30.0, 5.0)
+    timeouts = RunTimeouts(verify=20.0)
+    job1 = JobProvider("job1", store, held=40.0, boots=0)
     record = await _job(tmp_path, task, job1, first, timeouts=timeouts)
     assert isinstance(record, EpisodeContinuation)
     assert (record.turn.began, record.turn.round) == ("validating", 1)
     assert record.validation_rounds == ()
-    job2 = JobProvider("job2", store, held=5.0, boots=None)
+    job2 = JobProvider("job2", store, held=500.0, boots=None)
     result = await _job(tmp_path, task, job2, second, record, timeouts=timeouts)
 
     assert isinstance(result, EpisodeResult)
@@ -632,12 +647,12 @@ async def test_a_verifier_no_job_lasts_ends_the_episode(
     next job would not last that verifier either."""
     store: dict[str, dict[str, bytes]] = {}
     task = _snapshot_task(tmp_path)
-    timeouts = RunTimeouts(verify=0.2)
-    job1 = JobProvider("job1", store, held=0.4, boots=0)
-    record = await _job(tmp_path, task, job1, JobHarness(0.3), timeouts=timeouts)
+    timeouts = RunTimeouts(verify=20.0)
+    job1 = JobProvider("job1", store, held=40.0, boots=0)
+    record = await _job(tmp_path, task, job1, JobHarness(30.0), timeouts=timeouts)
     assert isinstance(record, EpisodeContinuation)
-    job2 = JobProvider("job2", store, held=0.1, boots=0)
-    result = await _job(tmp_path, task, job2, JobHarness(0.3), record, timeouts=timeouts)
+    job2 = JobProvider("job2", store, held=10.0, boots=0)
+    result = await _job(tmp_path, task, job2, JobHarness(30.0), record, timeouts=timeouts)
 
     assert isinstance(result, EpisodeResult)
     assert result.verdict.status is not Status.COMPLETED

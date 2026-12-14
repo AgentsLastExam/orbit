@@ -8,10 +8,13 @@ import os
 import shlex
 import subprocess
 import threading
+import time
 import tomllib
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -308,8 +311,6 @@ def provider_in_job(config: ClusterProviderConfig | None = None) -> ClusterProvi
     holds the job's CPUs and memory of this node, read from Slurm's variables, or elsewhere
     from the job's CPU affinity and cgroup, and ``$ORBIT_TEST_BATCH_GPUS`` there. Close it
     once done: its worker holds the nodes' stores until then."""
-    from datetime import UTC, datetime
-
     from orbit.run.providers.cluster import ClusterProvider, managers
 
     if config is None and "ORBIT_KUBERNETES_JOB" in os.environ:
@@ -1266,6 +1267,45 @@ class TurnsHarness(AutonomousHarness):
             builder.add(source="user", message=event["user"])
             builder.add(source="agent", message=event["agent"])
         return builder.build()
+
+
+class VirtualClock:
+    """The clock an episode reads Sandbox deadlines and the agent's time from, which only a
+    test moves: as its agent works and its Provider waits for a boot. What the episode
+    decides from them is then the test's alone, however fast the machine runs it."""
+
+    def __init__(self) -> None:
+        self.wall = datetime.now(UTC)
+        self.origin = time.monotonic()
+        self.elapsed = 0.0
+
+    def monotonic(self) -> float:
+        return self.origin + self.elapsed
+
+    def now(self, tz: tzinfo | None = UTC) -> datetime:
+        return (self.wall + timedelta(seconds=self.elapsed)).astimezone(tz)
+
+    async def sleep(self, seconds: float) -> None:
+        """Let ``seconds`` pass, as the work or wait the test plays takes them."""
+        self.elapsed += seconds
+        await asyncio.sleep(0)
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> VirtualClock:
+        """Be the episode's clock in place of the machine's."""
+        from orbit.run import episode
+        from orbit.run.protocol import episode_protocol
+
+        clock = self
+
+        class Datetime(datetime):
+            @classmethod
+            def now(cls, tz: tzinfo | None = None) -> datetime:  # type: ignore[override]
+                return clock.now(tz)
+
+        for module in (episode, episode_protocol):
+            monkeypatch.setattr(module, "datetime", Datetime)
+            monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=self.monotonic))
+        return self
 
 
 class RoundsProvider(MemoryProvider):
