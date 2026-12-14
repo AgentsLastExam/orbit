@@ -640,6 +640,9 @@ so `/` and every volume share one limit.
 - Unmounting waits up to 30 minutes rather than going to the background: Linux 6.12's
   `inode_switch_wbs` worker can hold every unmount on the Host that long, and a background
   unmount would need a job that outlives Orbit.
+- Docker export can leave a merged view mounted under the stopped container's layer.
+  Unmount it first. Shared binds can repeat a mount record, so compare distinct sources
+  against the expected disk and refuse any disagreement.
 - The disk records its layer before it is bound, so one a script died laying is unmounted,
   and one never laid is removed directly: removing a mounted disk's volume would delete its
   files.

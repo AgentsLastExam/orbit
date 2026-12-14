@@ -459,7 +459,13 @@ class NodeAgent:
         self._background: set[asyncio.Future[None]] = set()
 
     def _later(self, work: Coroutine[object, object, None]) -> None:
-        task = asyncio.ensure_future(work)
+        async def cleanup() -> None:
+            try:
+                await work
+            except Exception:
+                _log.exception("background cleanup failed")
+
+        task = asyncio.ensure_future(cleanup())
         self._background.add(task)
         task.add_done_callback(self._background.discard)
 
@@ -564,6 +570,9 @@ class NodeAgent:
         to a later Run, has none."""
         now = self._clock()
         for sandbox_id, held in list(self.held.items()):
+            if held.state == "destroying" and held.destroyed is None:
+                self._later(self._destroy(held))
+                continue
             if (
                 held.state in {"creating", "ready"}
                 and held.retained is None
@@ -630,7 +639,7 @@ class NodeAgent:
         """The handles of the Sandboxes and snapshots Provider ``name`` keeps on this
         machine, or None when it cannot list them."""
         try:
-            provider = self._providers.get(name) or _provider(name)
+            provider = self._providers.get(name) or _provider(name, self.settings.docker)
             return {str(record["handle"]) for record in await provider.list_retained()}
         except Exception:
             _log.warning("could not list what %s keeps", name, exc_info=True)
@@ -683,10 +692,12 @@ class NodeAgent:
                 _log.info("drove %s again, which its Run still holds", sandbox_id)
                 return
         try:
-            await (provider or _provider(entry.provider)).discard(entry.handle)
+            provider = provider or _provider(entry.provider, self.settings.docker)
+            await provider.discard(entry.handle)
             _log.info("destroyed %s, which no Run holds any more", sandbox_id)
         except Exception:
             _log.warning("could not destroy %s", sandbox_id, exc_info=True)
+            return
         path.unlink(missing_ok=True)
 
     def _hold(
@@ -886,14 +897,15 @@ class NodeAgent:
                 await held.provider.destroy_retained(held.retained.handle)
             elif held.sandbox is not None:
                 await held.sandbox.destroy()
-        except Exception:
-            _log.exception("destroying %s failed", sandbox_id)
-        finally:
-            if held.kept is not None:
-                held.kept.release_resources()
-            self.held.pop(sandbox_id, None)
-            self._forget(sandbox_id)
-            await self._forget_run(held.grant.run_id)
+        except BaseException:
+            # Keep the reservation and journal until the next lease check can retry.
+            held.destroyed = None
+            raise
+        if held.kept is not None:
+            held.kept.release_resources()
+        self.held.pop(sandbox_id, None)
+        self._forget(sandbox_id)
+        await self._forget_run(held.grant.run_id)
 
     # --- retention ------------------------------------------------------------------
 
@@ -963,7 +975,8 @@ class NodeAgent:
         name = snapshot.holding.provider
         self._deleting.add(snapshot_id)
         try:
-            await (self._providers.get(name) or _provider(name)).destroy_retained(snapshot.handle)
+            provider = self._providers.get(name) or _provider(name, self.settings.docker)
+            await provider.destroy_retained(snapshot.handle)
         except OrbitError as error:
             # Tried again at the next heartbeat, as when a Sandbox still boots from it.
             _log.warning("could not delete snapshot %s yet: %s", snapshot_id, error)

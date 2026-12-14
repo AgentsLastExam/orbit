@@ -626,6 +626,29 @@ class TestSandboxApi:
 
 
 class TestLeases:
+    async def test_failed_delete_keeps_the_sandbox_until_the_next_lease_check(
+        self,
+        client: TestClient,
+        agent: NodeAgent,
+        provider: MemoryProvider,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        assert (await create(client, agent)).status == 200
+        journal = agent.settings.state_dir / "sandboxes" / "sandbox-0001.json"
+
+        async def fail() -> None:
+            raise ProviderStartError("temporarily unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(provider.sandboxes[0], "destroy", fail)
+            failed = await client.delete("/v1/sandboxes/sandbox-0001", headers=HEADERS)
+            assert failed.status == 422
+        assert journal.exists() and agent.roster()[0].state == "destroying"
+        agent.expire()
+        await asyncio.gather(*agent._background)
+        assert provider.destroyed == ["episode-1"]
+        assert not journal.exists() and not agent.roster()
+
     async def test_an_expired_lease_destroys_the_sandbox(
         self, client: TestClient, agent: NodeAgent, provider: MemoryProvider, clock: Clock
     ) -> None:
@@ -973,6 +996,38 @@ class TestJournal:
 
 
 class TestRecovery:
+    async def test_failed_discard_is_retried_even_for_a_leaf_no_longer_lent(
+        self,
+        tmp_path: Path,
+        agent: NodeAgent,
+        client: TestClient,
+        provider: MemoryProvider,
+        clock: Clock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        assert (await create(client, agent)).status == 200
+        clock.now += 61
+        journal = tmp_path / "sandboxes" / "sandbox-0001.json"
+
+        async def fail(handle: str) -> None:
+            raise OSError("temporarily unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(provider, "discard", fail)
+            await (await make_agent(tmp_path, provider, clock)).recover()
+        assert journal.exists()
+        restarted = await make_agent(tmp_path, provider, clock)
+        restarted._providers.clear()
+
+        def fallback(name: str, docker: DockerProviderConfig) -> MemoryProvider:
+            assert name == "memory" and docker is restarted.settings.docker
+            return provider
+
+        monkeypatch.setattr(node_module, "_provider", fallback)
+        await restarted.recover()
+        assert provider.discarded == ["memory:episode-1"]
+        assert not journal.exists()
+
     async def test_a_restarted_agent_drives_again_what_its_runs_still_hold(
         self, tmp_path: Path, provider: MemoryProvider, clock: Clock
     ) -> None:
