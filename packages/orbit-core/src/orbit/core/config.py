@@ -259,6 +259,19 @@ class VerificationConfig(BaseModel):
     llm: LLMJudgeConfig | None = None
     agent: AgentJudgeConfig | None = None
 
+    @property
+    def needs_gateway(self) -> bool:
+        return not self.skip and (self.llm is not None or self.agent is not None)
+
+    def for_task(self, spec: TaskSpec) -> VerificationConfig:
+        """A Run replaces a Task's Judge as a whole, independently for each kind."""
+        if self.skip or spec.judges is None:
+            return self
+        agent = self.agent
+        if agent is None and spec.judges.agent is not None:
+            agent = AgentJudgeConfig(**spec.judges.agent.model_dump())
+        return VerificationConfig(llm=self.llm or spec.judges.llm, agent=agent)
+
 
 class SandboxRetentionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")

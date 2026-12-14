@@ -159,7 +159,7 @@ from orbit.run.task_images import (
     validates_separately,
 )
 from orbit.run.tasksets.manifest import ManifestTask, load_tasks
-from orbit.run.verification import preflight_judges, resolve_judge_subscription, verification_dirs
+from orbit.run.verification import preflight_judges, resolve_judge_subscription
 
 EXIT_SOME_FAILED = 2
 EXIT_BAD_REFERENCE = 3
@@ -362,8 +362,7 @@ async def _run_one(
         agent_env, agent_mcp_headers = _resolve_variables(
             tasks, settings, oracle=oracle, agent=not oracle
         ) or (None, ())
-        if not settings.verification.skip:
-            await preflight_judges(verification_dirs(tasks), settings.verification)
+        await preflight_judges(tasks, settings.verification)
         continued = (
             _continued(continue_from, tasks, settings, restore_native_logs=restore_native_logs)
             if continue_from is not None
@@ -560,7 +559,7 @@ async def _reverify(
         # headers are resolved for their credentials to be redacted; no command here
         # receives them.
         _resolve_variables(tasks, settings, oracle=False, agent=True)
-        await preflight_judges(verification_dirs(tasks), settings.verification)
+        await preflight_judges(tasks, settings.verification)
         matched = []
         for source in sources:
             task = by_name.get(str(source.lock.task.name))
@@ -1266,7 +1265,7 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
                 task.validation_stage is Stage.VALIDATION or task.spec.validation_rounds > 0
             )
         _resolve_variables(tasks, settings, oracle=True)
-        await preflight_judges(verification_dirs(tasks), settings.verification)
+        await preflight_judges(tasks, settings.verification)
         await _prepare_images(tasks, providers)
         await providers.preflight(tasks)
         services = await _episode_services(settings, authentication, None, tasks)
@@ -1532,8 +1531,10 @@ async def _services(
                 for key, value in settings.gateway.limits.model_dump().items()
             }
         )
-    elif not settings.verification.skip and (judges := await _judge_gateway(settings, host)):
-        services.gateway, services.gateway_url = judges, judges.base_url
+    elif any(settings.verification.for_task(task.spec).needs_gateway for task in tasks):
+        # An oracle or a reverification can need a Gateway for the Judges alone.
+        services.gateway = Gateway(host=host)
+        services.gateway_url = await services.gateway.start()
     services.proxy, services.sessions = await _egress_proxy(tasks, services.gateway, host)
     return services
 
@@ -1998,19 +1999,6 @@ async def episode_job(directory: Path) -> int:
     finally:
         await services.stop()
         env_file.unlink(missing_ok=True)
-
-
-async def _judge_gateway(settings: RunConfig, host: str | None = None) -> Gateway | None:
-    """A Gateway for Judge sessions when no agent needs one, as for oracle runs.
-
-    Judges always reach their endpoint through the Gateway, so their keys stay on the
-    Host; a Gateway without an agent upstream serves only their sessions.
-    """
-    if settings.verification.llm is None and settings.verification.agent is None:
-        return None
-    gateway = Gateway(host=host or _gateway_host())
-    await gateway.start()
-    return gateway
 
 
 async def _egress_proxy(

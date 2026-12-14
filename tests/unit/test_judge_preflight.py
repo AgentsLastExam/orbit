@@ -5,12 +5,14 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from tests.support import rounds_task, write_task
 
 from orbit.core.config import RunConfig, VerificationConfig
 from orbit.core.errors import ConfigError
 from orbit.run import verification
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.scaffold import scaffold_task
+from orbit.run.tasksets.manifest import ManifestTask, load_tasks
 from orbit.run.verification import judge_kinds, preflight_judges
 from orbit_verify import ConfigurationError
 
@@ -29,6 +31,13 @@ def verifier(root: Path, source: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "verify.py").write_text(source)
     return directory
+
+
+def judged(root: Path, kind: str, *, model: str | None = None) -> ManifestTask:
+    config = {"verifier": {"judges": {"llm": {**LLM, "model": model}}}} if model else {}
+    write_task(root, config=config, name=f"agentslastexam/{root.name}")
+    verifier(root, f'from orbit_verify import judge\njudge("{kind}", "q")\n')
+    return load_tasks(root)[0]
 
 
 def test_judge_kinds_are_read_from_the_verifier_source(tmp_path: Path) -> None:
@@ -62,11 +71,8 @@ async def test_preflight_probes_each_used_kind_once(
         verification, "probe_judge", lambda kind, config: probed.append((kind, config))
     )
     monkeypatch.setenv("ORBIT_OPENAI_BASE_URL", "https://judge.test/")
-    dirs = [
-        verifier(tmp_path / name, 'from orbit_verify import judge\njudge("llm", "q")\n')
-        for name in ("a", "b")
-    ]
-    await preflight_judges(dirs, VerificationConfig.model_validate({"llm": LLM}))
+    tasks = [judged(tmp_path / name, "llm", model=name) for name in ("a", "b")]
+    await preflight_judges(tasks, VerificationConfig.model_validate({"llm": LLM}))
     assert probed == [
         (
             "llm",
@@ -81,19 +87,58 @@ async def test_preflight_probes_each_used_kind_once(
 
 
 @pytest.mark.asyncio
+async def test_preflight_checks_each_task_default_once_and_never_lends_it_to_another_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probed = []
+    monkeypatch.setattr(verification, "probe_judge", lambda _, judge: probed.append(judge["model"]))
+    tasks = [
+        judged(tmp_path / name, "llm", model=model)
+        for name, model in (("a", "first"), ("b", "first"), ("c", "second"))
+    ]
+    await preflight_judges(tasks, VerificationConfig(skip=True))
+    assert not probed
+    await preflight_judges(tasks, VerificationConfig())
+    assert probed == ["first", "second"]
+    with pytest.raises(ConfigError, match=r"agentslastexam/missing .*verification\.llm"):
+        await preflight_judges(
+            [tasks[0], judged(tmp_path / "missing", "llm")], VerificationConfig()
+        )
+
+
+@pytest.mark.asyncio
+async def test_preflight_uses_a_task_default_in_validation_only_when_the_round_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task = rounds_task(
+        tmp_path, verifier={"judges": {"llm": LLM}, "validation": {"timeout_sec": 60}}
+    )
+    (task.folder.root / "validation/judge.py").write_text(
+        'from orbit_verify import judge\njudge("llm", prompt="review")'
+    )
+    probed = []
+    monkeypatch.setattr(verification, "probe_judge", lambda _, judge: probed.append(judge["model"]))
+    await preflight_judges([task], VerificationConfig())
+    assert not probed
+    task.validations = 1
+    await preflight_judges([task], VerificationConfig())
+    assert probed == ["judge-model"]
+
+
+@pytest.mark.asyncio
 async def test_preflight_rejects_a_missing_or_unreachable_judge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dirs = [verifier(tmp_path, 'from orbit_verify import judge\njudge("llm", "q")\n')]
+    tasks = [judged(tmp_path / "task", "llm")]
     with pytest.raises(ConfigError, match=r"verification\.llm is not configured"):
-        await preflight_judges(dirs, VerificationConfig())
+        await preflight_judges(tasks, VerificationConfig())
 
     def unreachable(kind: str, config: dict[str, str]) -> None:
         raise ConfigurationError("Judge endpoint judge.test is unavailable")
 
     monkeypatch.setattr(verification, "probe_judge", unreachable)
     with pytest.raises(ConfigError, match=r"llm Judge preflight failed: .*unavailable"):
-        await preflight_judges(dirs, VerificationConfig.model_validate({"llm": LLM}))
+        await preflight_judges(tasks, VerificationConfig.model_validate({"llm": LLM}))
 
 
 @pytest.mark.asyncio
@@ -142,14 +187,14 @@ async def test_subscription_judge_preflight_needs_the_native_login_only_when_use
     with pytest.raises(ValueError):
         VerificationConfig.model_validate({"llm": {**LLM, "authentication": "subscription"}})
     config = VerificationConfig.model_validate({"agent": agent})
-    await preflight_judges([verifier(tmp_path / "plain", "assert True")], config)
-    dirs = [verifier(tmp_path / "judged", 'from orbit_verify import judge\njudge("agent", "q")')]
+    await preflight_judges(load_tasks(scaffold_task(tmp_path / "plain")), config)
+    tasks = [judged(tmp_path / "judged", "agent")]
     with pytest.raises(ConfigError, match=r"subscription profile .* absent"):
-        await preflight_judges(dirs, config)
+        await preflight_judges(tasks, config)
     monkeypatch.setenv("ORBIT_CLAUDE_CODE_OAUTH_TOKEN", "host-login")
     # Any exact CLI version, as for a solver on the same subscription.
     await preflight_judges(
-        dirs, VerificationConfig.model_validate({"agent": {**agent, "version": "0.0.1"}})
+        tasks, VerificationConfig.model_validate({"agent": {**agent, "version": "0.0.1"}})
     )
 
 

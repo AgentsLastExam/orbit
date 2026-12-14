@@ -8,8 +8,11 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from tests.support import write_task
 
 from orbit.core.config import RunConfig
+from orbit.core.taskspec import TaskConfig
+from orbit.run.tasksets.manifest import load_tasks
 
 pytestmark = pytest.mark.unit
 
@@ -48,6 +51,52 @@ _LLM = {
 }
 
 
+_AGENT = {
+    "provider": "anthropic",
+    "adapter": "claude-code",
+    "version": "1.2.3",
+    "model": "reviewer",
+    "reasoning_effort": "high",
+}
+
+
+def test_run_replaces_only_the_judge_kind_it_names(tmp_path: Path) -> None:
+    judges = {"llm": _LLM, "agent": _AGENT}
+    root = write_task(tmp_path / "task", config={"verifier": {"judges": judges}})
+    spec = load_tasks(root)[0].spec
+    defaults = RunConfig().verification.for_task(spec)
+    assert defaults.llm and defaults.llm.model == "m"
+    assert defaults.agent and defaults.agent.authentication == "api-key"
+
+    llm = {**_LLM, "provider": "anthropic", "dialect": "anthropic", "model": "new"}
+    run = RunConfig.model_validate({"verification": {"llm": llm}})
+    effective = run.verification.for_task(spec)
+    assert effective.llm == run.verification.llm
+    assert effective.agent == defaults.agent
+    assert run.verification.agent is None
+
+    agent = {**_AGENT, "model": "other", "authentication": "subscription"}
+    run = RunConfig.model_validate({"verification": {"agent": agent}})
+    effective = run.verification.for_task(spec)
+    assert effective.agent == run.verification.agent
+    assert effective.llm == defaults.llm
+    assert RunConfig().verification.for_task(spec) == defaults
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"authentication": "subscription"},
+        {"base_url": "https://example.org"},
+        {"api_key_env": "KEY"},
+        {"version": "latest"},
+    ],
+)
+def test_task_judges_are_strict_and_cannot_select_credentials(extra: dict[str, str]) -> None:
+    with pytest.raises(ValidationError, match=r"verifier\.judges\.agent"):
+        TaskConfig.model_validate({"verifier": {"judges": {"agent": {**_AGENT, **extra}}}})
+
+
 @pytest.mark.parametrize(
     "llm",
     [
@@ -62,6 +111,8 @@ _LLM = {
 def test_invalid_judge_configuration_is_rejected(llm: dict[str, str]) -> None:
     with pytest.raises(ValidationError):
         RunConfig.model_validate({"verification": {"llm": llm}})
+    with pytest.raises(ValidationError):
+        TaskConfig.model_validate({"verifier": {"judges": {"llm": llm}}})
 
 
 def test_judges_name_a_provider_never_a_key_or_endpoint() -> None:

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from aiohttp import ClientSession, web
+from tests.unit.test_judge_preflight import judged
 
 from orbit.core.config import AgentJudgeConfig, VerificationConfig
 from orbit.core.errors import SubscriptionAuthenticationError, SubscriptionEntitlementError
@@ -272,8 +273,8 @@ async def test_native_subscription_only_serves_the_agent_judge(
     )
     try:
         url = await gateway.start()
-        (tmp_path / "verify.py").write_text('from orbit_verify import judge\njudge("agent", "q")\n')
-        await preflight_judges([tmp_path], config)
+        tasks = [judged(tmp_path / "task", "agent")]
+        await preflight_judges(tasks, config)
         if codex:
             [(path, headers, body)] = received
             assert path == "/judge/responses"
@@ -336,15 +337,15 @@ async def test_native_subscription_only_serves_the_agent_judge(
         if codex:
             assert "max_output_tokens" not in judge_body
             with pytest.raises(SubscriptionEntitlementError, match="HTTP 403"):
-                await preflight_judges([tmp_path], config)
+                await preflight_judges(tasks, config)
             status = 200
             for terminal in ("incomplete", "failed"):
                 stream_status = terminal
                 with pytest.raises(SubscriptionEntitlementError, match="did not serve"):
-                    await preflight_judges([tmp_path], config)
+                    await preflight_judges(tasks, config)
             monkeypatch.setitem(subscription._UPSTREAMS, harness.name, "http://127.0.0.1:9")
             with pytest.raises(SubscriptionAuthenticationError, match="could not be reached"):
-                await preflight_judges([tmp_path], config)
+                await preflight_judges(tasks, config)
         calls = read_jsonl(tmp_path / "episode" / "trace.transport.jsonl").records
         assert [row["purpose"] for row in calls] == ["judge", "judge"]
         assert secret not in json.dumps(calls)

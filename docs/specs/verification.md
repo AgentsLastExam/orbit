@@ -90,24 +90,28 @@ mcp_servers=())` returns a plain dictionary. `kind` is `llm` or `agent`; names l
 must still be a JSON object. Checking inserts no defaults and coerces nothing. Task Python
 does all further scoring, and may call Judges repeatedly, between ordinary checks.
 
-Both kinds use the model provider, model and reasoning effort the Run configures. API-key
-authentication is the default. An Agent Judge can explicitly select a native subscription
-independently of the solver. Its credential stays on the Host Gateway, and its RunLock
-entry records the authentication mode. An LLM Judge also names its dialect. An Agent Judge
-speaks its CLI's. See
-[subscription authentication](../guides/subscription-auth.md#agent-judges).
+A Task can declare either or both Judges in `task.toml`. The Run can override each
+independently with the same fields in `[verification.llm]` or `[verification.agent]`.
+An override replaces the whole Judge so a change of provider cannot inherit another
+provider's settings. Validation and scoring use the same Judges for that Task.
+
+Only the Run can select [subscription authentication](../guides/subscription-auth.md#agent-judges)
+for an Agent Judge. Otherwise Judges use API keys. Credentials and endpoints stay under
+Host control. Compare the observed Judges in the RunLocks before comparing scores across
+Runs.
 
 ```toml
-[verification.llm]
+# task.toml
+[verifier.judges.llm]
 provider = "openai"
 dialect = "openai-responses"  # or openai-chat-completions, anthropic
 model = "gpt-5.6-luna"
 reasoning_effort = "medium"
 
-[verification.agent]
+[verifier.judges.agent]
 provider = "anthropic"
 adapter = "claude-code"  # or codex-cli
-version = "VERSION"       # the exact CLI version, required
+version = "2.1.326"      # the exact CLI version, required
 model = "claude-sonnet-5"
 reasoning_effort = "high"
 ```
@@ -198,11 +202,11 @@ would be refused again; Orbit condenses no input, as only the Task knows which p
 so Task code may catch it and ask again with less. An unhandled Judge failure fails
 verification rather than becoming a score.
 
-Before agent work, Orbit scans Task Python for `judge(...)` calls and checks the configured
-credentials of the kinds it finds, probing model access where a minimal provider request
-can show it. Each configured Judge gets its Gateway session whatever the scan finds, but a
-stage gets the Agent Judge's program only where the scan sees a call, so an Agent Judge
-call the scan cannot see fails in the verifier.
+Before agent work, Orbit scans Task Python for `judge(...)` calls. It checks each distinct
+Judge it finds once across the selected Tasks, probing model access where a minimal
+provider request can show it. Each configured Judge gets its Gateway session whatever the
+scan finds, but a stage gets the Agent Judge's program only where the scan sees a call, so
+an Agent Judge call the scan cannot see fails in the verifier.
 
 ## Runtime
 

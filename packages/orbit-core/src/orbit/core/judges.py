@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-__all__ = ["AgentJudgeSpec", "JudgeDialect", "LLMJudgeConfig", "ModelProvider"]
+__all__ = ["AgentJudgeSpec", "JudgeDefaults", "JudgeDialect", "LLMJudgeConfig", "ModelProvider"]
 
 #: The model vendor whose API the Gateway or a Judge calls. Not a sandbox Provider.
 ModelProvider = Literal[
@@ -57,3 +57,12 @@ class AgentJudgeSpec(_JudgeConfig):
         if len(parts) != 3 or any(not part.isdigit() for part in parts):
             raise ValueError("version must be an exact numeric semver such as 1.2.3")
         return value
+
+
+class JudgeDefaults(BaseModel):
+    """An episode's Judges where the Run leaves the choice to the Task."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    llm: LLMJudgeConfig | None = None
+    agent: AgentJudgeSpec | None = None

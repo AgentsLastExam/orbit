@@ -1040,7 +1040,8 @@ async def run_episode(
     variables = task.variables
     if task.provider is None:
         task.validations = protocol.validations
-    if verification_config is not None and not protocol.skip_verification:
+    verification_config = (verification_config or VerificationConfig()).for_task(task.spec)
+    if not protocol.skip_verification:
         if judge_subscription is None:
             judge_subscription = await resolve_judge_subscription(verification_config)
         if judge_subscription is not None and gateway is None:
@@ -1130,7 +1131,7 @@ async def run_episode(
             episode_id=episode_id,
             trace=recording.transport,
         )
-        if gateway is not None and verification_config is not None and not skipped
+        if gateway is not None and not skipped
         else {}
     )
     for opened in judge_sessions.values():
@@ -1215,7 +1216,7 @@ async def run_episode(
         model_provider_failure=lambda: _model_provider_failure(session),
         open_agent_session=None if session is None else partial(_open_sessions, (session,)),
         logging_policy=logging_policy or LoggingPolicy(),
-        verification_config=verification_config or VerificationConfig(),
+        verification_config=verification_config,
         judge_tokens={kind: opened.token for kind, opened in judge_sessions.items()},
         open_judge_sessions=partial(_open_sessions, tuple(judge_sessions.values())),
     )
