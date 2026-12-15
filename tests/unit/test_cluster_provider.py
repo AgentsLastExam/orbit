@@ -940,7 +940,7 @@ def test_a_job_runs_orbits_static_podman_unless_the_site_names_its_own(tmp_path,
     assert os.environ["CONTAINERS_CONF"] == str(containers / "containers.conf")
     assert os.environ["PATH"] == f"{tree / 'usr/local/bin'}:/usr/bin"
     (tmp_path / "store").mkdir()
-    assert worker.podman(str(tmp_path / "store"))[0] == given["program"]
+    assert given["program"] in worker.podman(str(tmp_path / "store"))
     site = config.model_copy(update={"podman": "/opt/site/bin/podman"})
     job_module.stage(site, tmp_path / "site", name="recipe.json")
     given = json.loads((tmp_path / "site" / "podman.json").read_text())
@@ -953,6 +953,38 @@ def test_a_job_runs_orbits_static_podman_unless_the_site_names_its_own(tmp_path,
     job_module.stage(pod, tmp_path / "pod", name="recipe.json")
     assert not (tmp_path / "pod" / "podman.json").exists()
     assert not (tmp_path / "pod" / "containers").exists()
+
+
+@pytest.mark.parametrize(
+    ("uids", "gids", "by_uid"),
+    [
+        ("1001", "1001", True),
+        ("me", "me", False),
+        ("1001 me", "1001 me", False),
+        ("1001", "me", False),
+        ("1001", None, False),
+        ("10010", "10010", False),
+    ],
+)
+def test_the_jobs_podman_can_find_an_sssd_accounts_numeric_ranges(
+    tmp_path, monkeypatch, uids, gids, by_uid
+):
+    tables = {"/etc/subuid": tmp_path / "subuid", "/etc/subgid": tmp_path / "subgid"}
+    for table, owners in (("/etc/subuid", uids), ("/etc/subgid", gids)):
+        if owners is not None:
+            tables[table].write_text("".join(f"{owner}:200000:65536\n" for owner in owners.split()))
+    monkeypatch.setattr(worker, "Path", lambda path: tables.get(path, Path(path)))
+    monkeypatch.setattr(worker.os, "getuid", lambda: 1001)
+    monkeypatch.setattr(worker.os, "environ", {"USER": "me", "SLURM_JOB_ID": "7"})
+    monkeypatch.setattr(worker.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(worker, "check_block_map", lambda path: None)
+    monkeypatch.setattr(worker, "RUNROOT_LINKS", str(tmp_path))
+    worker.use_podman({"program": "/bin/podman", "environment": {}})
+    _, command, scratch = worker.store({"node_local_dir": str(tmp_path / "$USER")})
+    assert scratch == tmp_path / "me"
+    assert os.environ["USER"] == "me"
+    assert worker.podman_program() == "/bin/podman"
+    assert command[: command.index("/bin/podman")] == (["env", "USER=1001"] if by_uid else [])
 
 
 @pytest.mark.asyncio

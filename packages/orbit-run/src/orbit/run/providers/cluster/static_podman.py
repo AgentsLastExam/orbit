@@ -4,7 +4,7 @@ The build is mgoltzsche's podman-static release, which carries conmon, crun, pas
 and catatonit beside Podman, pinned with its published SHA-256 as Orbit pins its other
 downloads. A cluster's compute nodes run it from the cache their login node fills, and a
 Podman Provider's machine without Podman of its own from Orbit's cache (``providers/podman``).
-No machine then needs an administrator for Podman, only for the setuid ID mappers and the
+No machine then needs an administrator for Podman, only for the ID mappers and the
 account's subordinate IDs, which no download can give.
 
 Podman reads its configuration from ``/etc/containers``, the account's ``~/.config`` and the

@@ -31,9 +31,13 @@ runroot and shared one lock among every Podman of the account
 **Decision.** The login node downloads the static build the Podman Provider runs
 (`static_podman.py`) into the cache with the engine, and every job runs it with Orbit's own
 configuration of it, which the job's directory holds (`podman.json`): a node then needs only
-the setuid ID mappers and the account's subordinate IDs, which no download gives, and every
+the ID mappers and the account's subordinate IDs, which no download gives, and every
 node runs the one Podman Orbit is tested with. A site that must run its own names it
 (`podman`), and a Kubernetes Pod runs the one its worker image carries and configures.
+- Static Podman looks up an account in `/etc/passwd`, which can omit SSSD accounts.
+  Where only the numeric UID names both subordinate ranges, the worker gives Podman
+  that UID as `USER` for Podman alone. Each node still expands `$USER` in storage paths
+  with the login name and checks both mappings in Podman's namespace.
 - The build has no AppArmor profile, so under Ubuntu 24.04's restriction its first command
   fails to make the user namespace (`failed to reexec`) and the next makes it; the worker
   runs it again once, as the Podman Provider does.

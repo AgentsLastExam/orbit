@@ -324,9 +324,9 @@ class Delegated:
                         stale.append(store)
         return stale
 
-    def runtime_available(self, command: list[str], *, sandbox: bool = True) -> None:
-        if not shutil.which(command[0]):
-            raise RuntimeError(f"rootless Podman {command[0]!r} is missing on {self.node}")
+    def runtime_available(self, program: str, *, sandbox: bool = True) -> None:
+        if not shutil.which(program):
+            raise RuntimeError(f"rootless Podman {program!r} is missing on {self.node}")
         if sandbox and not shutil.which("nsenter"):
             raise RuntimeError(f"nsenter is missing on compute node {self.node}")
 

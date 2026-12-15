@@ -210,6 +210,11 @@ def devices() -> list[dict[str, object]]:
     ]
 
 
+def podman_program() -> str:
+    """The job's Podman (use_podman), or a machine's own store's."""
+    return os.environ.get("ORBIT_PODMAN", "podman")
+
+
 def podman(directory: str) -> list[str]:
     # All steps in this job share its pause process. Concurrent jobs on the same node
     # must never use the submitting UID's common pause PID, lock or mount namespace.
@@ -217,8 +222,28 @@ def podman(directory: str) -> list[str]:
     xdg.mkdir(mode=0o700, exist_ok=True)
     os.environ["XDG_RUNTIME_DIR"] = str(xdg)
     os.environ["TMPDIR"] = directory
-    # The job's Podman (use_podman), or a machine's own store's.
-    return [os.environ.get("ORBIT_PODMAN", "podman"), *store_options(directory)]
+    # Leave USER alone for srun: another node may expand $USER in its store path.
+    command = [podman_program(), *store_options(directory)]
+    uid = str(os.getuid())
+    if os.environ.get("USER") != uid and numeric_subids(uid):
+        return ["env", f"USER={uid}", *command]
+    return command
+
+
+def numeric_subids(uid: str) -> bool:
+    """Static Podman cannot look up an SSSD account in /etc/passwd. Give it the UID
+    as USER only where that names both ranges and the account's name does not."""
+    name = os.environ.get("USER", "")
+    owners = {name, uid}
+    try:
+        for table in ("/etc/subuid", "/etc/subgid"):
+            with Path(table).open(errors="replace") as rows:
+                owners.intersection_update(row.partition(":")[0] for row in rows if ":" in row)
+            if uid not in owners:
+                return False
+    except OSError:
+        return False
+    return name not in owners
 
 
 def use_podman(given: dict[str, object]) -> None:
@@ -1463,7 +1488,7 @@ def prepare() -> None:
     part = archive.with_name(f"{archive.name}.{job}.part")
     try:
         if delegated is not None:
-            delegated.runtime_available(command, sandbox=False)
+            delegated.runtime_available(podman_program(), sandbox=False)
         hold_namespace(command, node_local_dir)
         prepared = framed(command, recipe)
         try:
@@ -1645,7 +1670,7 @@ def supervise() -> None:
                 delegated.native(spec["architecture"])
             # Set up the delegated hierarchy before Podman starts its namespace keeper.
             delegated.open(devices() if delegated.gpu_count else [])
-            delegated.runtime_available(command)
+            delegated.runtime_available(podman_program())
         hold_namespace(command, node_local_dir)
         if len(nodes) > 1:
             # Every other node's store, held by a step there for as long as this one runs,

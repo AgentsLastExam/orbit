@@ -707,10 +707,10 @@ cluster's node runs for one ([Clusters](#clusters)), by the worker's own operati
   the images prepared for it, each Sandbox's disk and every snapshot. It must be on the
   machine's own disk: one on a network filesystem or without a block map, as tmpfs, is
   refused.
-- **The machine** needs `newuidmap` and `newgidmap` setuid root and a range of 65,536
-  subordinate uids and gids for the account, which an administrator adds as for a [Slurm
-  compute node](#slurm-compute-nodes); `tc`, `ip`, `nsenter` and `/dev/fuse`. The preflight
-  names what is missing.
+- **The machine** needs `newuidmap` and `newgidmap` (setuid root or with file capabilities)
+  and a range of 65,536 subordinate uids and gids for the account, which an administrator
+  adds as for a [Slurm compute node](#slurm-compute-nodes). It also needs `tc`, `ip`,
+  `nsenter` and `/dev/fuse`. The preflight names what is missing.
 - **Network.** Each Sandbox has a network namespace of pasta's, whose gateway is not the
   machine's loopback. A seal drops every packet of its interface, outside gVisor; the
   Gateway, and under `allowlist` and `blocklist` the egress proxy, reach the Sandbox's
@@ -1033,8 +1033,10 @@ one-host placement, and its jobs get none of the submit host's environment (`bsu
 none`).
 
 The submit host needs the workload manager's commands. Each compute node needs Python 3.9 or
-newer, and setuid `newuidmap` and `newgidmap` with a subordinate UID and GID range for the
-account. Where the job's cgroup v2 hierarchy is delegated to the job's account, with the
+newer and `newuidmap` and `newgidmap` (setuid root or with file capabilities) with a
+subordinate UID and GID range for the account. Both `/etc/subuid` and `/etc/subgid` can
+name the account by its numeric UID, including for SSSD accounts absent from `/etc/passwd`.
+Where the job's cgroup v2 hierarchy is delegated to the job's account, with the
 memory and CPU controllers, Orbit moves its own process into a cgroup of its own below the
 job's, `orbit-engine`, and gives the worker another, `orbit-sandboxes`, where it holds each
 Sandbox to its CPUs, memory and no swap. GPU jobs also need NVIDIA CDI devices and a driver
@@ -1174,8 +1176,9 @@ prepared from the submitting host first, as a Pod submits no Job.
 
 ### Slurm compute nodes
 
-Every compute node needs, for the account that runs Orbit: Python 3.9 or newer; setuid
-`newuidmap` and `newgidmap`, with a range of subordinate uids and gids of the account's own;
+Every compute node needs, for the account that runs Orbit: Python 3.9 or newer;
+`newuidmap` and `newgidmap` (setuid root or with file capabilities), with a range of
+subordinate uids and gids of the account's own;
 iproute2; the kernel's WireGuard module for a Sandbox of several nodes; and Slurm's cgroup
 v2 task plugin holding each step to its CPUs
 (`ConstrainCores`), its memory (`ConstrainRAMSpace`) and no swap (`ConstrainSwapSpace`,
