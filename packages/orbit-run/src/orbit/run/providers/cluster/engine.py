@@ -2,8 +2,9 @@
 
 The login node installs it below the cache once per identity: the framework's Python for the
 nodes' architecture, with the engine's own packages and every locked dependency in its
-``site-packages``, all from wheels, so a compute node needs no network, compiler or Python
-of its own to run an episode, whatever architecture the login node has.
+``site-packages``, all from wheels, and Orbit's static build of Podman where a job runs it,
+so a compute node needs no network, compiler, Python or Podman of its own to run an episode,
+whatever architecture the login node has.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from orbit.core.ids import content_hash
 from orbit.run.framework import PYTHON_RELEASE, linux_python
 from orbit.run.process import run
 from orbit.run.provenance import INSTALLED_COMMIT, framework_provenance
-from orbit.run.providers.cluster.job import cache
+from orbit.run.providers.cluster.job import cache, fetch_podman
 
 #: Below the cache: each engine, by its identity.
 ENGINE = "engine"
@@ -66,8 +67,10 @@ def identity(arch: Arch) -> str:
 
 
 async def engine(config: ClusterProviderConfig) -> Path:
-    """The engine's Python for the cluster's compute nodes, installed below the cache once."""
+    """The engine's Python for the cluster's compute nodes, installed below the cache once,
+    with Orbit's static build of Podman where a job runs it (``job.fetch_podman``)."""
     arch = config.architecture
+    await asyncio.to_thread(fetch_podman, config)
     key = identity(arch).removeprefix("sha256:")[:16]
     root = cache(config) / ENGINE
     root.mkdir(mode=0o700, parents=True, exist_ok=True)

@@ -9,6 +9,8 @@ import stat
 import subprocess
 import sys
 import tarfile
+import time
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,7 +22,6 @@ import pytest
 from orbit.core.capability import SandboxNeeds
 from orbit.core.config import (
     KubernetesProviderConfig,
-    PBSProviderConfig,
     RunConfig,
     SlurmPartition,
     SlurmProviderConfig,
@@ -741,54 +742,47 @@ async def test_a_job_whose_worker_ended_starts_nothing_more(monkeypatch):
 
 
 def test_recovery_waits_for_a_killed_steps_disk_helper(tmp_path, monkeypatch):
+    """A step's foreground command keeps its lock where it is killed itself while a process
+    it started still changes the store, as Podman's in its namespace does."""
     disk = tmp_path / worker.DISKS / "1.0"
     sibling = tmp_path / worker.DISKS / "2.0"
     sibling.mkdir(parents=True)
     lock = str(worker.step_lock(str(tmp_path), "1"))
-    started, finish, closed = Event(), Event(), Event()
-
-    def lay(argv):
-        started.set()
-        assert finish.wait(5)
-        disk.mkdir()
-        (disk / "data").write_text("partial volume")
-        return 0
-
-    flock = worker.fcntl.flock
-
-    def locking(fd, flags):
-        if flags == worker.fcntl.LOCK_EX:
-            closed.set()
-        return flock(fd, flags)
-
+    started, finish = tmp_path / "started", tmp_path / "finish"
+    lay = (
+        f"(touch {started}; while [ ! -e {finish} ]; do sleep 0.05; done; "
+        f"mkdir {disk}; echo partial > {disk}/data) & wait"
+    )
+    command = [sys.executable, "-I", worker.__file__, "step-command", lock]
+    laying = subprocess.Popen([*command, "sh", "-c", lay])
+    deadline = time.monotonic() + 10
+    while not started.exists():
+        assert time.monotonic() < deadline and laying.poll() is None
+        time.sleep(0.05)
+    laying.kill()
+    laying.wait()
     removed, detached = [], []
 
     def unshare(command, mode, directory, name):
         assert mode == "unlay"
         worker.unlay(directory, name)
 
-    monkeypatch.setattr(worker.fcntl, "flock", locking)
-    monkeypatch.setattr(worker.subprocess, "call", lay)
     monkeypatch.setattr(worker, "podman", lambda directory: ["podman"])
     monkeypatch.setattr(
         worker, "remove_container", lambda command, name, **kwargs: removed.append(name)
     )
     monkeypatch.setattr(worker, "in_namespace", unshare)
     monkeypatch.setattr(worker, "unmount_below", detached.append)
-    with ThreadPoolExecutor(2) as pool:
-        laying = pool.submit(worker.step_command, lock, ["disk"])
-        assert started.wait(5)
+    with ThreadPoolExecutor(1) as pool:
         removal = pool.submit(worker.remove_step, str(tmp_path), "1")
-        try:
-            assert closed.wait(5)
-            assert not removed
-        finally:
-            finish.set()
-        assert laying.result() == 0
-        removal.result()
+        time.sleep(0.5)
+        assert not removal.done() and not removed
+        finish.touch()
+        removal.result(timeout=10)
     assert removed == ["sandbox-1-saved", "sandbox-1"]
     assert detached == [disk] and not disk.exists() and sibling.exists()
-    assert worker.step_command(lock, ["late-create"]) != 0
+    late = subprocess.run([*command, "touch", str(tmp_path / "late")], check=False)
+    assert late.returncode and not (tmp_path / "late").exists()
 
 
 @pytest.mark.parametrize("status", [0, 1])
@@ -823,7 +817,7 @@ def test_job_step_release_depends_on_cleanup_and_the_store_is_always_released(
             node="node",
             gpu_count=0,
             allocation=allocation,
-            sandbox_cgroups="job",
+            sandboxes_in_job_cgroup=True,
             open=lambda gpus: None,
             runtime_available=lambda cmd: None,
         ),
@@ -916,11 +910,150 @@ def test_a_stores_runtime_state_stays_in_it_by_a_short_name_made_again_when_gone
     assert not os.path.lexists(link)
 
 
+def test_a_job_runs_orbits_static_podman_unless_the_site_names_its_own(tmp_path, monkeypatch):
+    """Every Podman command of the job reads Orbit's configuration, never the site's; a
+    site's override of it, which the job's environment may name, is dropped. A Pod runs its
+    worker image's Podman as the image configures it."""
+    config = SlurmProviderConfig(shared_fs_dir=str(tmp_path), architecture="arm64")
+    job_module.stage(config, tmp_path / "job", name="recipe.json")
+    given = json.loads((tmp_path / "job" / "podman.json").read_text())
+    tree = tmp_path / "podman" / "6.2.1" / "arm64" / "podman-linux-arm64"
+    assert given["program"] == str(tree / "usr/local/bin/podman")
+    containers = tmp_path / "job" / "containers"
+    assert given["environment"] == {
+        "CONTAINERS_CONF": str(containers / "containers.conf"),
+        "CONTAINERS_STORAGE_CONF": str(containers / "storage.conf"),
+        "CONTAINERS_REGISTRIES_CONF": str(containers / "registries.conf"),
+        "XDG_CONFIG_HOME": str(tmp_path / "job"),
+    }
+    engine = tomllib.loads((containers / "containers.conf").read_text())["engine"]
+    assert engine["conmon_path"] == [str(tree / "usr/local/lib/podman/conmon")]
+    assert engine["runtimes"]["crun"] == [str(tree / "usr/local/bin/crun")]
+    assert engine["lock_type"] == "file" and (containers / "policy.json").is_file()
+    monkeypatch.setenv("CONTAINERS_CONF_OVERRIDE", "/site/containers.conf")
+    monkeypatch.setenv("PATH", "/usr/bin")
+    monkeypatch.delenv("ORBIT_PODMAN", raising=False)
+    for name in given["environment"]:
+        monkeypatch.delenv(name, raising=False)
+    worker.use_podman(given)
+    assert "CONTAINERS_CONF_OVERRIDE" not in os.environ
+    assert os.environ["CONTAINERS_CONF"] == str(containers / "containers.conf")
+    assert os.environ["PATH"] == f"{tree / 'usr/local/bin'}:/usr/bin"
+    (tmp_path / "store").mkdir()
+    assert given["program"] in worker.podman(str(tmp_path / "store"))
+    site = config.model_copy(update={"podman": "/opt/site/bin/podman"})
+    job_module.stage(site, tmp_path / "site", name="recipe.json")
+    given = json.loads((tmp_path / "site" / "podman.json").read_text())
+    assert given["program"] == "/opt/site/bin/podman"
+    engine = tomllib.loads((tmp_path / "site" / "containers" / "containers.conf").read_text())
+    assert "conmon_path" not in engine["engine"] and engine["engine"]["lock_type"] == "file"
+    pod = KubernetesProviderConfig(
+        namespace="orbit", shared_claim="orbit-shared", shared_fs_dir=str(tmp_path)
+    )
+    job_module.stage(pod, tmp_path / "pod", name="recipe.json")
+    assert not (tmp_path / "pod" / "podman.json").exists()
+    assert not (tmp_path / "pod" / "containers").exists()
+
+
+@pytest.mark.parametrize(
+    ("uids", "gids", "by_uid"),
+    [
+        ("1001", "1001", True),
+        ("me", "me", False),
+        ("1001 me", "1001 me", False),
+        ("1001", "me", False),
+        ("1001", None, False),
+        ("10010", "10010", False),
+    ],
+)
+def test_the_jobs_podman_can_find_an_sssd_accounts_numeric_ranges(
+    tmp_path, monkeypatch, uids, gids, by_uid
+):
+    tables = {"/etc/subuid": tmp_path / "subuid", "/etc/subgid": tmp_path / "subgid"}
+    for table, owners in (("/etc/subuid", uids), ("/etc/subgid", gids)):
+        if owners is not None:
+            tables[table].write_text("".join(f"{owner}:200000:65536\n" for owner in owners.split()))
+    monkeypatch.setattr(worker, "Path", lambda path: tables.get(path, Path(path)))
+    monkeypatch.setattr(worker.os, "getuid", lambda: 1001)
+    monkeypatch.setattr(worker.os, "environ", {"USER": "me", "SLURM_JOB_ID": "7"})
+    monkeypatch.setattr(worker.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(worker, "check_block_map", lambda path: None)
+    monkeypatch.setattr(worker, "RUNROOT_LINKS", str(tmp_path))
+    worker.use_podman({"program": "/bin/podman", "environment": {}})
+    _, command, scratch = worker.store({"node_local_dir": str(tmp_path / "$USER")})
+    assert scratch == tmp_path / "me"
+    assert os.environ["USER"] == "me"
+    assert worker.podman_program() == "/bin/podman"
+    assert command[: command.index("/bin/podman")] == (["env", "USER=1001"] if by_uid else [])
+
+
+@pytest.mark.asyncio
+async def test_the_login_node_puts_orbits_podman_in_the_cache_with_the_engine(
+    tmp_path, monkeypatch
+):
+    from orbit.run.providers.cluster import engine as engine_module
+
+    built = []
+    python = tmp_path / "python"
+    (python / "bin").mkdir(parents=True)
+    (python / "bin" / "python3").touch()
+
+    async def install(site, arch):
+        return None
+
+    monkeypatch.setattr(engine_module, "identity", lambda arch: "sha256:" + "a" * 64)
+    monkeypatch.setattr(engine_module, "linux_python", lambda arch: python)
+    monkeypatch.setattr(engine_module, "_install", install)
+    monkeypatch.setattr(
+        job_module.static_podman, "build", lambda root, arch: built.append((root, arch))
+    )
+    config = SlurmProviderConfig(shared_fs_dir=str(tmp_path / "cache"))
+    await engine_module.engine(config)
+    assert built == [(tmp_path / "cache" / "podman", config.architecture)]
+    await engine_module.engine(config.model_copy(update={"podman": "/opt/site/bin/podman"}))
+    pod = KubernetesProviderConfig(
+        namespace="orbit", shared_claim="orbit-shared", shared_fs_dir=str(tmp_path / "cache")
+    )
+    await engine_module.engine(pod)
+    assert len(built) == 1
+
+
+@pytest.mark.parametrize("first", ["failed to reexec: Permission denied", ""])
+def test_the_namespace_is_made_again_once_after_apparmor_refuses_it(tmp_path, monkeypatch, first):
+    results = iter([(1, first), (0, ""), (1, "failed to reexec: Permission denied")])
+    made = []
+
+    def run(argv, **_):
+        made.append(argv)
+        code, error = next(results)
+        return subprocess.CompletedProcess(argv, code, b"", error.encode())
+
+    monkeypatch.setattr(worker.subprocess, "run", run)
+    monkeypatch.setattr(worker, "subids", lambda command: None)
+    monkeypatch.setattr(worker, "stale_stores", lambda node_local_dir: [])
+    if first:
+        worker.hold_namespace(["podman"], tmp_path)
+        assert made == [["podman", "unshare", "true"]] * 2
+    else:
+        with pytest.raises(RuntimeError, match="could not make its user namespace"):
+            worker.hold_namespace(["podman"], tmp_path)
+        assert len(made) == 1
+
+
+def test_a_node_whose_podman_maps_the_account_alone_is_refused(monkeypatch):
+    monkeypatch.setattr(worker.subprocess, "check_output", lambda *a, **kw: "0 1000 1\n")
+    with pytest.raises(RuntimeError, match="subordinate UID"):
+        worker.subids(["podman"])
+
+
 def test_a_store_a_job_removes_takes_its_runtime_states_name_with_it(tmp_path, monkeypatch):
     ended, ours = (tmp_path / f"{worker.STORE_PREFIX}{name}" for name in ("ended", "ours"))
     for store in (ended, ours):
         worker.runroot(str(store))
-    monkeypatch.setattr(worker.subprocess, "run", lambda argv, **_: None)
+    monkeypatch.setattr(
+        worker.subprocess, "run", lambda argv, **_: subprocess.CompletedProcess(argv, 0, b"", b"")
+    )
+    monkeypatch.setattr(worker, "subids", lambda command: None)
     monkeypatch.setattr(worker, "stale_stores", lambda node_local_dir: [ended])
     worker.hold_namespace(["podman"], tmp_path)
     assert not os.path.lexists(worker.runroot_link(str(ended)))
@@ -928,36 +1061,56 @@ def test_a_store_a_job_removes_takes_its_runtime_states_name_with_it(tmp_path, m
     assert not os.path.lexists(worker.runroot_link(str(ours)))
 
 
-@pytest.mark.parametrize(
-    ("proxies", "flags"),
-    [
-        ({}, []),
-        ({"https_proxy": "http://proxy.site:3128", "NO_PROXY": "localhost,10.0.0.0/8"}, []),
-        ({"https_proxy": "proxy.site:3128", "HTTP_PROXY": "http://me:secret@proxy.site:3128"},
-         ["--http-proxy=false"]),
-        ({"ftp_proxy": "me@proxy.site:21"}, ["--http-proxy=false"]),
-    ],
-)  # fmt: skip
-def test_builds_get_the_nodes_proxy_only_without_credentials(monkeypatch, capsys, proxies, flags):
+def clear_proxies(monkeypatch):
     for name in worker.PROXIES:
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.upper(), raising=False)
+
+
+@pytest.mark.parametrize(
+    ("proxies", "enabled"),
+    [
+        ({}, True),
+        ({"https_proxy": "http://proxy.site:3128", "NO_PROXY": "localhost,10.0.0.0/8"}, True),
+        ({"https_proxy": "proxy:3128", "HTTP_PROXY": "http://me:secret@proxy.site:3128"}, False),
+        ({"ftp_proxy": "me@proxy.site:21"}, False),
+        ({"HTTPS_PROXY": "//me:secret@proxy.site:3128"}, False),
+    ],
+)
+def test_builds_get_the_nodes_proxy_only_without_credentials(monkeypatch, capsys, proxies, enabled):
+    clear_proxies(monkeypatch)
     for name, value in proxies.items():
         monkeypatch.setenv(name, value)
-    assert worker.build_proxy() == flags
+    assert worker.build_proxy() == ["--http-proxy=true" if enabled else "--http-proxy=false"]
     notice = capsys.readouterr().err
-    assert ("credentials" in notice) == bool(flags) and "secret" not in notice
+    assert ("credentials" in notice) == (not enabled) and "secret" not in notice
 
 
-def test_both_builds_of_a_preparation_keep_a_proxy_with_credentials_out(tmp_path, monkeypatch):
-    job = tmp_path / "job"
-    job.mkdir()
+@pytest.mark.parametrize(
+    ("proxy", "flag"),
+    [
+        ("http://proxy.site:3128", "--http-proxy=true"),
+        ("http://me:secret@proxy.site:3128", "--http-proxy=false"),
+    ],
+)
+def test_both_builds_use_node_local_contexts_and_only_safe_proxies(
+    tmp_path, monkeypatch, proxy, flag
+):
+    clear_proxies(monkeypatch)
+    job, store = tmp_path / "job", tmp_path / "store"
+    task, layer, python = job / "context", tmp_path / "layer", tmp_path / "python"
+    for directory in (store, task, layer, python):
+        directory.mkdir(parents=True)
+    (task / "Dockerfile").write_text("FROM scratch")
+    (task / ".dockerignore").write_text("ignored")
+    (layer / "setup.sh").touch(mode=0o755)
+    (python / "python3").symlink_to("python3.12")
     monkeypatch.chdir(job)
-    framework = {"body": [], "tail": [], "python": "/python", "context": "/context"}
+    framework = {"body": [], "tail": [], "python": str(python), "context": str(layer)}
     (job / "recipe.json").write_text(json.dumps({"key": "k", "framework": framework}))
     monkeypatch.setenv("SLURM_JOB_ID", "5")
-    monkeypatch.setenv("https_proxy", "http://me:secret@proxy.site:3128")
-    monkeypatch.setattr(worker, "store", lambda recipe: (str(tmp_path), ["podman"], tmp_path))
+    monkeypatch.setenv("https_proxy", proxy)
+    monkeypatch.setattr(worker, "store", lambda recipe: (str(store), ["podman"], tmp_path))
     monkeypatch.setattr(worker, "hold_namespace", lambda *_: None)
     monkeypatch.setattr(worker, "clean", lambda *_: None)
     monkeypatch.setattr(worker, "output", lambda *_: "")
@@ -965,6 +1118,18 @@ def test_both_builds_of_a_preparation_keep_a_proxy_with_credentials_out(tmp_path
 
     def run(argv, **_):
         if argv[1] == "build":
+            context = Path(argv[-1])
+            assert context.is_relative_to(store)
+            if "--build-context" in argv:
+                name, path = argv[argv.index("--build-context") + 1].split("=", 1)
+                assert name == "python" and Path(path).is_relative_to(store)
+                assert (Path(path) / "python3").readlink() == Path("python3.12")
+                assert (context / "setup.sh").stat().st_mode & stat.S_IXUSR
+                assert not Path(builds[0][-1]).exists()
+            else:
+                assert Path(argv[argv.index("--file") + 1]) == context / "Dockerfile"
+                assert (context / "Dockerfile").read_text() == "FROM scratch"
+                assert (context / ".dockerignore").read_text() == "ignored"
             builds.append(argv)
             Path(argv[argv.index("--iidfile") + 1]).write_text("sha256:" + "0" * 64)
         return subprocess.CompletedProcess(argv, 0)
@@ -976,7 +1141,26 @@ def test_both_builds_of_a_preparation_keep_a_proxy_with_credentials_out(tmp_path
     monkeypatch.setattr(worker.subprocess, "Popen", save)
     with pytest.raises(RuntimeError, match="saved"):
         worker.prepare()
-    assert [argv[2] for argv in builds] == ["--http-proxy=false", "--http-proxy=false"]
+    assert [argv[2] for argv in builds] == [flag, flag]
+    assert not list(store.iterdir())
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_a_context_copy_failure_is_not_a_task_build_failure(tmp_path, monkeypatch, missing):
+    store = tmp_path / "store"
+    store.mkdir()
+    monkeypatch.chdir(tmp_path)
+    if not missing:
+        Path("context").mkdir()
+
+    def fail(argv, **_):
+        raise subprocess.CalledProcessError(125, argv)
+
+    monkeypatch.setattr(worker.subprocess, "run", fail)
+    with pytest.raises(FileNotFoundError if missing else subprocess.CalledProcessError):
+        worker.framed(["podman"], {"framework": {}}, directory=str(store))
+    assert json.loads(Path("failed").read_text()) == ("context" if missing else "build")
+    assert not list(store.iterdir())
 
 
 def test_a_volume_candidate_is_a_directory_with_no_link_on_its_way(tmp_path):
@@ -1033,36 +1217,6 @@ async def test_an_image_is_prepared_on_the_cluster_once_per_key(tmp_path, monkey
     assert not reused and prepared == [PREPARED, PREPARED]
     # Images are prepared where no GPU is held.
     assert images.build_partition(config).name == "cpu"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("first_stand_in", [False, True])
-async def test_pbs_switching_engines_reuses_only_compatible_archives(
-    tmp_path, monkeypatch, first_stand_in
-):
-    async def prepare_archive(config, recipe):
-        archive = job_module.cache(config) / images.archive(recipe.key)
-        image = OTHER if config.podman_stand_in else PREPARED
-        archive.write_text(image)
-        return {"image": image, "size": 1}
-
-    monkeypatch.setattr(images, "_prepare", prepare_archive)
-    recipe = images.Recipe(
-        key=PREPARED, source="external-ref", reference=f"registry.example/image@{PREPARED}"
-    )
-    for mode, reused in (
-        (first_stand_in, False),
-        (not first_stand_in, False),
-        (first_stand_in, True),
-    ):
-        config = PBSProviderConfig(shared_fs_dir=str(tmp_path), podman_stand_in=mode)
-        prepared, hit = await images.prepare(config, recipe)
-        assert hit is reused
-        assert images.recorded(config, prepared)["image"] == (OTHER if mode else PREPARED)
-        assert (
-            job_module.cache(config) / prepared.runtime_ref
-        ).read_text() == prepared.prepared_identity
-    assert (tmp_path / images.archive(recipe.key)).read_text() == PREPARED
 
 
 def test_the_job_takes_a_sandbox_only_while_it_lasts_long_enough():
@@ -2009,7 +2163,9 @@ async def test_a_job_runs_its_command_in_its_directory_as_the_account_and_queue_
         SlurmProviderConfig(partitions=(bare,), shared_fs_dir=str(tmp_path)), bare
     )
     plain.stage()
-    assert sorted(path.name for path in plain.directory.iterdir()) == ["stop", "worker.py"]
+    assert sorted(path.name for path in plain.directory.iterdir()) == [
+        "containers", "podman.json", "stop", "worker.py",
+    ]  # fmt: skip
     submitted.clear()
     await plain.submit(cpus=2, memory_mb=1024, gpus=0, minutes=10, argv=argv)
     assert "--account" not in submitted[0][0][-1] and "--constraint" not in submitted[0][0][-1]

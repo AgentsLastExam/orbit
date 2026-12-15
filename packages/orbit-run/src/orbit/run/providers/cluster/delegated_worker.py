@@ -1,7 +1,7 @@
 """The worker's helper where the workload manager delegates the job's cgroup rather than
 starting steps, as PBS Pro, LSF and a Kubernetes Job's Pod do, staged beside it: one node,
-whose Sandboxes it holds each to its share of the job in a cgroup of its own, or, where the
-job's cgroup is not delegated (``sandbox_cgroups = "job"``), to CPUs of its own in the job's."""
+whose Sandboxes it holds each to its share of the job in a cgroup of its own, or, where Orbit
+could not split the job's cgroup so, to CPUs of its own in the job's."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import ctypes
 import fcntl
 import os
 import platform
-import re
 import shutil
 import socket
 import subprocess
@@ -29,19 +28,6 @@ def native(architecture: str) -> str:
             f"job needs native linux/{expected}, node is {sys.platform}/{platform.machine()}"
         )
     return "linux/" + arch
-
-
-def subids(command: list[str]) -> None:
-    """The OCI layer's multi-user ownership must survive extraction and Podman builds."""
-    for kind in ("uid", "gid"):
-        data = subprocess.check_output(
-            [*command, "unshare", "cat", f"/proc/self/{kind}_map"], text=True
-        )
-        if sum(int(row.split()[2]) for row in data.splitlines()) < 2:
-            raise RuntimeError(
-                f"rootless Podman needs a subordinate {kind.upper()} range on this compute node "
-                "to preserve image ownership"
-            )
 
 
 def cuda_uuids() -> list[str]:
@@ -218,15 +204,15 @@ class Allocation:
 
 
 class SharedAllocation(Allocation):
-    """A job whose cgroup is not delegated (``sandbox_cgroups = "job"``): each Sandbox has
-    CPUs and GPUs of its own but runs in the job's cgroup, ``group``, whose memory limit alone
-    holds them all."""
+    """A job whose cgroup Orbit could not split: each Sandbox has CPUs and GPUs of its own but
+    runs in the job's cgroup, ``group``, whose memory limit alone holds it and Orbit's
+    process."""
 
     def open(self) -> None:
         if not self.pinned:
             raise RuntimeError(
-                'sandbox_cgroups = "job" needs a job that sees only its own CPUs, to pin '
-                "each Sandbox to its share of them"
+                "a Sandbox in the job's cgroup needs a job that sees only its own CPUs, to pin "
+                "it to its share of them"
             )
 
     def close(self) -> None:
@@ -255,49 +241,26 @@ def host_has_swap() -> bool:
     raise RuntimeError("/proc/meminfo does not report SwapTotal")
 
 
-def names_job(name: str, manager: str, job: str) -> bool:
-    """Recognize a scheduler job boundary above its individual task cgroups."""
-    if name == job and not job.isdecimal():
-        return True
-    if manager == "pbs":
-        # A PBS cgroup hook may put the systemd-escaped job ID in a slice name.
-        name = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m[1], 16)), name)
-        return name == f"pbspro-{job}.slice"
-    # LSF appends the PID and timestamp to the job ID on some sites.
-    return re.fullmatch(rf"job\.{re.escape(job)}(?:\.[0-9]+\.[0-9]+)?", name) is not None
-
-
-def job_memory_cgroup(own: Path, memory_mb: int, manager: str, job: str) -> Path:
-    """Use the effective hard limit if it belongs to the job. A directly capped entry cgroup
-    may have any name. For a cap above it, establish a job boundary before accepting it."""
+def job_memory_cgroup(own: Path, memory_mb: int) -> Path:
+    """The cgroup whose memory limit holds the job: of the worker's own cgroup and those above
+    it, the one with the smallest ``memory.max``, which must be the job's grant."""
     limits: dict[Path, int] = {}
     for each in (own, *own.parents):
         limit = each / "memory.max"
         if limit.is_file() and (value := limit.read_text().strip()) != "max":
             limits[each] = int(value)
     if not limits:
-        raise RuntimeError(f'{own}: sandbox_cgroups = "job" needs a cgroup memory limit')
+        raise RuntimeError(f"{own}: a Sandbox in the job's cgroup needs a memory limit there")
     group, cap = min(limits.items(), key=lambda item: item[1])
     if cap != memory_mb << 20:
         raise RuntimeError(
             f"{group}: effective memory.max is {cap} bytes for a job granted {memory_mb} MiB"
-        )
-    if group != own and not any(names_job(p.name, manager, job) for p in (group, *group.parents)):
-        raise RuntimeError(
-            f"{own}: cannot identify {group} as part of {manager} job {job}; "
-            "set memory.max on the job's entry cgroup or a parent identifiable by its job ID"
         )
     # runsc reads this directory's swap setting when it opens its enclosing memory cgroup.
     swap = group / "memory.swap.max"
     if (not swap.is_file() or swap.read_text().strip() != "0") and host_has_swap():
         raise RuntimeError(f"{group}: a job on a node with swap needs memory.swap.max = 0")
     return group
-
-
-#: The worker's stand-in for Podman, staged beside it for ``podman_stand_in``.
-STAND_IN = "podman_stand_in.py"
-#: What the stand-in runs on a node; a Sandbox's network needs pasta and ip too.
-STAND_IN_TOOLS = ("newuidmap", "newgidmap", "nsenter", "mount", "crun", "tar")
 
 
 class Delegated:
@@ -307,11 +270,8 @@ class Delegated:
         self.gpu_count = config["gpus"]
         self.cpu_count = config.get("cpus")
         self.memory_mb = config.get("memory_mb")
-        self.podman = config.get("podman") or "podman"
-        self.stand_in = config.get("podman_stand_in", False)
-        self.sandbox_cgroups = config.get("sandbox_cgroups", "delegated")
         #: The subtree of the job's cgroup Orbit made for the worker, where it holds an
-        #: allocation's Sandboxes; none for an image's preparation.
+        #: allocation's Sandboxes; none where Orbit could not, or for an image's preparation.
         self.cgroup = config.get("cgroup")
         self.node = socket.gethostname()
         self.allocation: Allocation | None = None
@@ -319,31 +279,17 @@ class Delegated:
 
     native = staticmethod(native)
 
-    def podman_argv(self, directory: str) -> list[str]:
-        if self.stand_in:
-            return [sys.executable, "-I", str(Path(__file__).with_name(STAND_IN))]
-        # Keep site runtime/storage choices while replacing just its injected container
-        # environment. Podman applies CONTAINERS_CONF_OVERRIDE after any CLI modules.
-        original = os.environ.setdefault(
-            "ORBIT_SITE_CONTAINERS_CONF", os.environ.get("CONTAINERS_CONF_OVERRIDE", "")
-        )
-        os.environ["CONTAINERS_CONF_OVERRIDE"] = str(Path(directory) / "environment.conf")
-        return [self.podman, *(["--module", original] if original else [])]
+    @property
+    def sandboxes_in_job_cgroup(self) -> bool:
+        """Whether each Sandbox runs in the job's own cgroup, which Orbit could not split."""
+        return self.cgroup is None
 
     def open(self, visible: list[dict]) -> None:
         gpus = [gpu["id"] for gpu in allocated(visible, self.gpu_count)]
-        if self.sandbox_cgroups == "job":
-            job = self.job
-            if self.workload_manager == "lsf" and job.isdecimal():
-                index = os.environ.get("LSB_JOBINDEX", "0")
-                if index != "0":
-                    job = f"{job}[{index}]"
-            group = job_memory_cgroup(process_cgroup(), self.memory_mb, self.workload_manager, job)
-            allocation = SharedAllocation(group, gpus)
-        elif self.cgroup:
-            allocation = Allocation(Path(self.cgroup), gpus)
+        if self.sandboxes_in_job_cgroup:
+            allocation = SharedAllocation(job_memory_cgroup(process_cgroup(), self.memory_mb), gpus)
         else:
-            raise RuntimeError("Orbit gave the worker no cgroup to hold Sandboxes in")
+            allocation = Allocation(Path(self.cgroup), gpus)
         if self.cpu_count is not None:
             if len(allocation.cpus) < self.cpu_count:
                 raise RuntimeError(
@@ -358,11 +304,6 @@ class Delegated:
 
     def claim(self, owner: Path) -> None:
         # The supervisor holds this lock until its store is cleaned or the job is killed.
-        # Site containers.conf may set env_host=true or name scheduler secrets in env.
-        # A Task keeps its image-defined environment, plus values passed by the engine.
-        owner.with_name("environment.conf").write_text(
-            "[containers]\nenv=[{append=false}]\nenv_host=false\nhttp_proxy=false\n"
-        )
         self.store_owner = owner.open("x")
         fcntl.flock(self.store_owner, fcntl.LOCK_EX)
         self.store_owner.write(self.job)
@@ -383,21 +324,11 @@ class Delegated:
                         stale.append(store)
         return stale
 
-    def runtime_available(self, command: list[str], *, sandbox: bool = True) -> None:
-        if self.stand_in:
-            for tool in (*STAND_IN_TOOLS, *(("pasta", "ip") if sandbox else ())):
-                if not shutil.which(tool):
-                    raise RuntimeError(f"{tool} is missing on compute node {self.node}")
-            subids(command)
-            return
-        if not shutil.which(self.podman):
-            raise RuntimeError(
-                f"rootless Podman executable {self.podman!r} is missing on {self.node}"
-            )
-        for helper in ("slirp4netns", "nsenter") if sandbox else ():
-            if not shutil.which(helper):
-                raise RuntimeError(f"{helper} is missing on compute node {self.node}")
-        subids(command)
+    def runtime_available(self, program: str, *, sandbox: bool = True) -> None:
+        if not shutil.which(program):
+            raise RuntimeError(f"rootless Podman {program!r} is missing on {self.node}")
+        if sandbox and not shutil.which("nsenter"):
+            raise RuntimeError(f"nsenter is missing on compute node {self.node}")
 
     def verify_process(self, pid: int, limit: Path) -> None:
         if not process_cgroup(pid).is_relative_to(limit):
@@ -405,7 +336,7 @@ class Delegated:
 
     def join(self) -> Path:
         limit = Path(os.environ["ORBIT_BATCH_STEP_CGROUP"])
-        if self.sandbox_cgroups == "job":
+        if self.sandboxes_in_job_cgroup:
             os.sched_setaffinity(0, {int(cpu) for cpu in os.environ["ORBIT_BATCH_CPUS"].split(",")})
             return limit
         (limit / "cgroup.procs").write_text(str(os.getpid()))

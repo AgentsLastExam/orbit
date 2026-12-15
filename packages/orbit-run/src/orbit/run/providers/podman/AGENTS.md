@@ -65,7 +65,8 @@ that share a store.
 **Decision.** Where no Podman is configured or on `PATH`, Orbit downloads podman-static's
 release, pinned with its SHA-256, as it pins its other downloads: no machine then needs an
 administrator for Podman itself, only for the setuid ID mappers and the account's
-subordinate IDs, which no download can give.
+subordinate IDs, which no download can give. A cluster's jobs run the same build with the
+same configuration (`cluster/static_podman.py`).
 
 ## The ID mappers and subordinate IDs are required
 
@@ -76,6 +77,15 @@ all (`failed to reexec: Permission denied`).
 
 **Decision.** The preflight refuses a machine without them, saying what an administrator
 installs or adds.
+
+## An SSSD account's ranges can be named by its UID
+
+**Problem.** The static build looks an account up only in `/etc/passwd`, which an SSSD
+account is not in, so where `/etc/subuid` and `/etc/subgid` name the account by its UID it
+mapped the account alone (`0 4242 1`).
+
+**Decision.** Where only the UID names both ranges, the store's commands run with the UID
+as `USER`, as a cluster job's Podman does (`cluster/worker.py`).
 
 ## The first command of Orbit's Podman fails under AppArmor
 

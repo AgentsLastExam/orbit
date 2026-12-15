@@ -33,15 +33,18 @@ from orbit.core.config import ClusterPartition, ClusterProviderConfig
 from orbit.core.errors import GuestUnreachableError, MemoryExhaustedError, ProviderStartError
 from orbit.core.sandbox import GpuDevice
 from orbit.run.process import run
+from orbit.run.providers.cluster import static_podman
 from orbit.run.providers.memory import GuestEvents
 from orbit.run.secrets import host_credentials
 from orbit.run.transport import StdioTransport
 
 #: Below :func:`cache`: snapshots written out, which a later job boots from, the images
-#: prepared for the cluster, each by its key, and Sandboxes' shared directories.
+#: prepared for the cluster, each by its key, Sandboxes' shared directories, and Orbit's
+#: static build of Podman, which the login node puts there (``engine``).
 SNAPSHOTS = "snapshots"
 IMAGES = "images"
 SHARED = "shared"
+PODMAN = "podman"
 #: How long the worker may take to load its nodes' seeds and be ready.
 READY_TIMEOUT_SEC = 1800
 #: How long the worker may take to remove each node's store once stopped: about a minute
@@ -51,9 +54,7 @@ CLOSE_TIMEOUT_SEC = 900
 
 def cache(config: ClusterProviderConfig) -> Path:
     """Orbit's directory on the cluster's shared file system."""
-    root = Path(os.path.expandvars(config.shared_fs_dir)).expanduser()
-    # Prepared images and saved snapshots both carry archives specific to their engine.
-    return root / "podman-stand-in-v1" if config.podman_stand_in else root
+    return Path(os.path.expandvars(config.shared_fs_dir)).expanduser()
 
 
 def without_credentials() -> dict[str, str]:
@@ -104,6 +105,25 @@ def tail(path: Path, size: int = 2000) -> str:
         return ""
 
 
+def podman(config: ClusterProviderConfig) -> tuple[Path, Path | None] | None:
+    """The Podman a job runs, and the static build that holds it where it is Orbit's: the one
+    ``podman`` names, else Orbit's static build for the nodes in the cache; none of Orbit's
+    for a Kubernetes Pod, whose worker image carries Podman and configures it."""
+    if config.podman is not None:
+        return Path(config.podman), None
+    if config.workload_manager == "kubernetes":
+        return None
+    tree = static_podman.location(cache(config) / PODMAN, config.architecture)
+    return static_podman.program(tree), tree
+
+
+def fetch_podman(config: ClusterProviderConfig) -> None:
+    """Put Orbit's static build of Podman in the cache where a job runs it, as the login node
+    does before it submits one (``engine``)."""
+    if (found := podman(config)) is not None and found[1] is not None:
+        static_podman.build(cache(config) / PODMAN, config.architecture)
+
+
 def stage(
     config: ClusterProviderConfig,
     directory: Path,
@@ -113,14 +133,23 @@ def stage(
     helpers: Sequence[str] = (),
 ) -> None:
     """Give a job ``directory`` below the cache, with an empty ``stop``, the worker, the
-    ``helpers`` it runs beside itself, as isolated Python imports no sibling module, and, as
+    ``helpers`` it runs beside itself, as isolated Python imports no sibling module, the
+    Podman it runs, where Orbit gives it, and Orbit's configuration of it (``podman.json``,
+    ``containers``), and, as
     ``name``, the worker's input ``spec``, with where its nodes keep their stores."""
     cache(config).mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.mkdir(mode=0o700)
     (directory / "stop").touch()
-    stand_in = ("podman_stand_in.py",) if config.podman_stand_in else ()
-    for module in ("worker.py", *helpers, *stand_in):
+    for module in ("worker.py", *helpers):
         shutil.copyfile(Path(__file__).with_name(module), directory / module)
+    if (found := podman(config)) is not None:
+        program, tree = found
+        containers = directory / "containers"
+        containers.mkdir()
+        for file, text in static_podman.configuration(program, tree).items():
+            (containers / file).write_text(text + "\n")
+        given = {"program": str(program), "environment": static_podman.environment(containers)}
+        write(directory / "podman.json", json.dumps(given).encode())
     if spec is not None:
         spec = {**spec, "node_local_dir": config.node_local_dir}
         write(directory / name, json.dumps(spec).encode())
@@ -369,7 +398,7 @@ class Allocation:
     @property
     def sandbox_memory_limited(self) -> bool:
         """Whether each Sandbox has a memory limit and host OOM counters of its own."""
-        return self.config.sandbox_cgroups != "job"
+        return True
 
     @property
     def running(self) -> bool:

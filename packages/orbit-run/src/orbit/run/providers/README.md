@@ -303,7 +303,7 @@ out.
 |---|---|---|---|---|
 | `docker:runc` | its cgroup on the Host | killed alone | many processes: the OOM killer reaches supervisord; `/dev/shm`, half its memory, is too small to | Docker's `OOMKilled`, which it sets at any OOM kill in the container and keeps after it stops ([Docker](docker/AGENTS.md#a-sandbox-that-runs-out-of-its-memory)) |
 | `docker:gvisor` | its cgroup on the Host, the Sentry's memory included, which the Sentry keeps 16 MiB below | killed alone, by the Sentry | a mounted tmpfs written full: the Sentry ends every process it may choose, guestd among them | the Sentry's `oom_kill`, which a watcher in the sandbox reports, and Docker's `OOMKilled` for the Host's OOM killer ([gVisor](../../../../../../images/runtimes/gvisor/README.md#out-of-memory)) |
-| `slurm`, `pbs`, `lsf` | the Sandbox's step on Slurm, its cgroup on PBS and LSF (the whole job's with `sandbox_cgroups = "job"`), the Sentry's memory included | killed alone, by the Sentry | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports, or the Sandbox's own step counters where available |
+| `slurm`, `pbs`, `lsf` | the Sandbox's step on Slurm, its cgroup on PBS and LSF (the whole job's where Orbit cannot split the job's cgroup), the Sentry's memory included | killed alone, by the Sentry | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports, or the Sandbox's own step counters where available |
 | `podman:gvisor` | none of its own: a cgroup around Orbit that limits memory, for every Sandbox together, else none | killed alone by the Sentry at that limit | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports |
 | `firecracker`, `qemu`, Linux | the VM's memory | killed alone | a tmpfs written full; many processes are killed one by one, guestd at times among them | the kernel's OOM-killer lines on the guest's serial console since it booted ([QEMU](qemu/AGENTS.md#a-vm-that-runs-out-of-its-memory)) |
 | `gce`, Linux | the VM's memory, which may be more than `memory_mb` ([GCE machines](#gce-machines)) | as under `qemu` | as under `qemu` | the same lines, read through GCE's API (`getSerialPortOutput`) |
@@ -695,9 +695,9 @@ cluster's node runs for one ([Clusters](#clusters)), by the worker's own operati
 ([`cluster/worker.py`](cluster/worker.py)), run by Orbit rather than by a job.
 
 - **Podman** is `[sandbox.podman].podman`, else the first on `PATH`, else podman-static's
-  release (`STATIC_VERSION` in [`podman/store.py`](podman/store.py)), which Orbit downloads
-  into its cache and checks against its published SHA-256. Every Podman command gets
-  Orbit's own `containers.conf`, `storage.conf`, `registries.conf`, `policy.json` and
+  release (`VERSION` in [`cluster/static_podman.py`](cluster/static_podman.py)), which Orbit
+  downloads into its cache and checks against its published SHA-256. Every Podman command
+  gets Orbit's own `containers.conf`, `storage.conf`, `registries.conf`, `policy.json` and
   runtime directory, in the store, and none of the machine's or the account's, so a site's
   configuration does not reach it; its locks are files in the store, not the shared-memory
   segment every Podman of the account shares, and Podman is given its runtime directory by
@@ -707,10 +707,11 @@ cluster's node runs for one ([Clusters](#clusters)), by the worker's own operati
   the images prepared for it, each Sandbox's disk and every snapshot. It must be on the
   machine's own disk: one on a network filesystem or without a block map, as tmpfs, is
   refused.
-- **The machine** needs `newuidmap` and `newgidmap` setuid root and a range of 65,536
-  subordinate uids and gids for the account, which an administrator adds as for a [Slurm
-  compute node](#slurm-compute-nodes); `tc`, `ip`, `nsenter` and `/dev/fuse`. The preflight
-  names what is missing.
+- **The machine** needs `newuidmap` and `newgidmap` (setuid root or with file capabilities)
+  and a range of 65,536 subordinate uids and gids for the account, which an administrator
+  adds as for a [Slurm compute node](#slurm-compute-nodes); `/etc/subuid` and `/etc/subgid`
+  can name it by its numeric UID. It also needs `tc`, `ip`, `nsenter` and `/dev/fuse`. The
+  preflight names what is missing.
 - **Network.** Each Sandbox has a network namespace of pasta's, whose gateway is not the
   machine's loopback. A seal drops every packet of its interface, outside gVisor; the
   Gateway, and under `allowlist` and `blocklist` the egress proxy, reach the Sandbox's
@@ -804,12 +805,20 @@ four below; [PBS Professional and Spectrum LSF](#pbs-professional-and-spectrum-l
   per key of what goes into them, each in a job of its own on `build_queue`, by default the
   first partition without GPUs, else the first, of 8 CPUs and 32 GiB at most, which runs the
   engine's own Python for the compute nodes ([`cluster/engine.py`](cluster/engine.py)). A
-  named image is pinned by its registry's digest and pulled; a Task's build context is built
-  with Podman, whose Buildah refuses what only BuildKit reads, such as a heredoc in `RUN`. A
+  named image is pinned by its registry's digest and pulled. The job copies each build's
+  contexts to `node_local_dir` for Podman's overlay and frees them after that build. Allow
+  space for the Task context or the framework and Python contexts together, whichever is
+  larger. Podman's Buildah refuses what only BuildKit reads, such as a heredoc in `RUN`. A
   private registry's credentials are those `~/.docker/config.json` saves, so the compute
   nodes must share the account's home for one. A build's `RUN` steps get the node's proxy
   only while no proxy variable holds credentials. The first job of an engine pulls the
   gVisor build `docker:gvisor` runs from GHCR into the cache.
+- **Podman** is the static build the [Podman](#podman) Provider downloads, which the login
+  node puts in the cache with the engine and every job runs with Orbit's own configuration
+  of it, so a compute node needs no Podman of its own and none of the site's configuration
+  of Podman reaches a job. A site whose jobs must run its own Podman names its absolute
+  path (`podman`), with pasta and catatonit beside it; a Kubernetes Pod runs the Podman its
+  worker image carries.
 - **Network.** The login node needs `uv` and the internet to install the engine; compute
   nodes need neither, but must reach the agent's model and every Judge's endpoint,
   directly or through the proxy their environment names. Blocking drops packets on the
@@ -943,9 +952,8 @@ network its Task asks for.
 
 Measured on two nodes of eight H100s each, gVisor's containers on this network all-reduced
 1 GiB with NCCL at 421.7 GB/s against 442.2 GB/s on the bare nodes, and trained a model
-with DDP at the bare nodes' speed. Compute nodes need, for a Sandbox of several nodes,
-pasta, catatonit for Podman's pods, and the kernel's WireGuard module ([Slurm compute
-nodes](#slurm-compute-nodes)).
+with DDP at the bare nodes' speed. Compute nodes need, for a Sandbox of several nodes, the
+kernel's WireGuard module ([Slurm compute nodes](#slurm-compute-nodes)).
 
 ### Slurm writable storage
 
@@ -1023,17 +1031,20 @@ names which of `ncpus`, `mem` and `ngpus` appear in the select chunk; leave out 
 queue supplies itself, and the job holds, and Orbit admits Sandboxes to, the queue's whole
 of each one left out. `min_gpus` declares GPUs the queue charges even a CPU-only job. Set
 `build_queue` and `build_gpus` when builds need a particular queue or GPU reservation, and
-`podman` to Podman's absolute path where it is not on a job's `PATH`. LSF uses one-host
-placement, and its jobs get none of the submit host's environment (`bsub -env none`).
+`podman` to the site's own Podman where a job must run it rather than Orbit's. LSF uses
+one-host placement, and its jobs get none of the submit host's environment (`bsub -env
+none`).
 
 The submit host needs the workload manager's commands. Each compute node needs Python 3.9 or
-newer, rootless Podman with its helpers on the job's PATH, working subordinate UID and GID
-mappings, and the job's cgroup v2 hierarchy delegated to the job's account, with the memory
-and CPU controllers. Orbit moves its own process into a cgroup of its own below the job's,
-`orbit-engine`, and gives the worker another, `orbit-sandboxes`, where it holds each Sandbox
-to its CPUs, memory and no swap; a job whose cgroup it cannot split so is refused, naming
-why. GPU jobs also need NVIDIA CDI devices and a driver Orbit's gVisor build supports.
-Qualify these in a job of the site's, running the solver and its snapshot verifier:
+newer and `newuidmap` and `newgidmap` (setuid root or with file capabilities) with a
+subordinate UID and GID range for the account. Both `/etc/subuid` and `/etc/subgid` can
+name the account by its numeric UID, including for SSSD accounts absent from `/etc/passwd`.
+Where the job's cgroup v2 hierarchy is delegated to the job's account, with the
+memory and CPU controllers, Orbit moves its own process into a cgroup of its own below the
+job's, `orbit-engine`, and gives the worker another, `orbit-sandboxes`, where it holds each
+Sandbox to its CPUs, memory and no swap. GPU jobs also need NVIDIA CDI devices and a driver
+Orbit's gVisor build supports. Qualify these in a job of the site's, running the solver and
+its snapshot verifier:
 
 ```sh
 ORBIT_TEST_PBS_CONFIG=run.toml ORBIT_TEST_BATCH_GPUS=1 \
@@ -1043,31 +1054,15 @@ ORBIT_TEST_PBS_CONFIG=run.toml ORBIT_TEST_BATCH_GPUS=1 \
 Use four GPUs to exercise the whole-node queue. For LSF, set `ORBIT_TEST_LSF_CONFIG` to the
 site's Run TOML and select `-m needs_lsf`.
 
-A site whose compute nodes have no Podman, or that delegates no job's cgroup to the account,
-sets either or both in `[sandbox.pbs]` or `[sandbox.lsf]`:
-
-```toml
-podman_stand_in = true    # the worker's stand-in for Podman drives Orbit's runsc
-sandbox_cgroups = "job"   # every Sandbox in the job's own cgroup
-```
-
-- `podman_stand_in` runs `cluster/podman_stand_in.py` wherever the worker would run Podman.
-  It keeps its images, snapshots and jobs under `shared_fs_dir/podman-stand-in-v1`, so
-  existing Podman jobs can use the same shared directory with their own archive format.
-  A node needs `newuidmap` and `newgidmap` with a subordinate ID range for the account,
-  `crun`, `pasta`, `nsenter`, `ip` and `tar`. `node_local_dir` must be on a file system that
-  lets a user namespace give files to subordinate IDs, such as the job's local disk; Lustre
-  does not. A GPU Sandbox on a node with NUMA node IDs past 3, such as a GB200 node, also
-  needs the node's C compiler for a workaround of a gVisor bug ([GPUs on NUMA nodes past
-  3](cluster/AGENTS.md#gpus-on-numa-nodes-past-3)). Sandboxes in one job can save snapshots
-  while their siblings are being removed. The stand-in publishes each image's new layers
-  together with its store record.
-- `sandbox_cgroups = "job"` pins each Sandbox to CPUs and GPUs of its own, but only the job's
-  limit holds the memory of every Sandbox it runs at once. Its RunLock records
-  `memory_limited = false`. The job must see only its own CPUs. Its effective cgroup v2
-  `memory.max` must match the memory the queue grants the job. This cap must be on the
-  job's entry cgroup or within a parent identifiable by the scheduler job ID. A node with
-  host swap also needs `memory.swap.max = 0` on that cgroup for gVisor to monitor its limit.
+Where Orbit cannot split the job's cgroup so, it logs why and runs each Sandbox in the job's
+own cgroup, pinned to CPUs and GPUs of its own. The Sandbox then has no memory limit of its
+own: it shares the job's with Orbit's own process, and can take the 2.5 GiB the job adds for
+Orbit and its worker, leaving them short. Only the Sentry's own OOM evidence explains a lost
+guest, and the RunLock records `memory_limited = false`. This needs a job that sees only its
+own CPUs, and the smallest cgroup v2 `memory.max` on its cgroup or one above it must be the
+memory the queue grants the job; on a node with swap, that cgroup also needs
+`memory.swap.max = 0` for gVisor to watch its limit. A job that allows neither way is
+refused, naming both reasons.
 
 ### Kubernetes
 
@@ -1184,28 +1179,30 @@ prepared from the submitting host first, as a Pod submits no Job.
 
 ### Slurm compute nodes
 
-Every compute node needs, for the account that runs Orbit: Python 3.9 or newer; rootless
-Podman with slirp4netns, and pasta and catatonit for a Sandbox of several nodes; iproute2;
-the kernel's WireGuard module for a Sandbox of several nodes; a range of subordinate uids
-and gids of its own; and Slurm's cgroup v2 task plugin holding each step to its CPUs
+Every compute node needs, for the account that runs Orbit: Python 3.9 or newer;
+`newuidmap` and `newgidmap` (setuid root or with file capabilities), with a range of
+subordinate uids and gids of the account's own;
+iproute2; the kernel's WireGuard module for a Sandbox of several nodes; and Slurm's cgroup
+v2 task plugin holding each step to its CPUs
 (`ConstrainCores`), its memory (`ConstrainRAMSpace`) and no swap (`ConstrainSwapSpace`,
 `AllowedSwapSpace=0`). GPU nodes need the NVIDIA Container Toolkit's CDI specification and a
-driver the gVisor build supports (`runsc nvproxy list-supported-drivers`). A site
-administrator installs the packages and the uid range once:
+driver the gVisor build supports (`runsc nvproxy list-supported-drivers`). Podman comes
+with Orbit ([Clusters](#clusters)). A site administrator installs the packages and the uid
+range once:
 
 ```bash
 # Debian and Ubuntu
-sudo apt-get install -y podman slirp4netns passt catatonit uidmap iproute2 python3
+sudo apt-get install -y uidmap iproute2 python3
 # RHEL, Rocky and Alma
-sudo dnf install -y podman slirp4netns passt catatonit shadow-utils iproute python3
+sudo dnf install -y shadow-utils iproute python3
 # 65,536 ids that no other account's range overlaps, the same on every node
 sudo usermod --add-subuids 200000-265535 --add-subgids 200000-265535 ACCOUNT
 # On GPU nodes
 sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
 ```
 
-Then, as the account on a node, `podman unshare cat /proc/self/uid_map` shows the range and
-`podman run --rm docker.io/library/busybox true` runs a container.
+Then `grep ACCOUNT /etc/subuid /etc/subgid` on a node shows the range; a job refuses a node
+whose Podman maps the account alone, naming what is missing.
 
 ## Daytona
 

@@ -55,11 +55,10 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import IO
-from urllib.parse import urlsplit
 
 # Where the workload manager delegates the job's cgroup rather than starting steps, as PBS,
 # LSF and a Kubernetes Job's Pod do, the job stages its helper beside this script, which
@@ -211,6 +210,11 @@ def devices() -> list[dict[str, object]]:
     ]
 
 
+def podman_program() -> str:
+    """The job's Podman (use_podman), or a machine's own store's."""
+    return os.environ.get("ORBIT_PODMAN", "podman")
+
+
 def podman(directory: str) -> list[str]:
     # All steps in this job share its pause process. Concurrent jobs on the same node
     # must never use the submitting UID's common pause PID, lock or mount namespace.
@@ -218,12 +222,41 @@ def podman(directory: str) -> list[str]:
     xdg.mkdir(mode=0o700, exist_ok=True)
     os.environ["XDG_RUNTIME_DIR"] = str(xdg)
     os.environ["TMPDIR"] = directory
-    # A machine's own store names its Podman program, which a node's job finds on its PATH.
-    program = os.environ.get("ORBIT_PODMAN", "podman")
-    return [
-        *(delegated.podman_argv(directory) if delegated is not None else [program]),
-        *store_options(directory),
-    ]
+    # Leave USER alone for srun: another node may expand $USER in its store path.
+    command = [podman_program(), *store_options(directory)]
+    uid = str(os.getuid())
+    if os.environ.get("USER") != uid and numeric_subids(os.environ.get("USER", ""), uid):
+        return ["env", f"USER={uid}", *command]
+    return command
+
+
+def numeric_subids(name: str, uid: str) -> bool:
+    """Static Podman cannot look up an SSSD account in /etc/passwd. Give it the UID
+    as USER only where that names both ranges and the account's name does not."""
+    owners = {name, uid}
+    try:
+        for table in ("/etc/subuid", "/etc/subgid"):
+            with Path(table).open(errors="replace") as rows:
+                owners.intersection_update(row.partition(":")[0] for row in rows if ":" in row)
+            if uid not in owners:
+                return False
+    except OSError:
+        return False
+    return name not in owners
+
+
+def use_podman(given: dict[str, object]) -> None:
+    """Run the Podman a job's ``podman.json`` gives, with Orbit's configuration of it: its
+    ``program`` and the ``environment`` that names the configuration's files, first on
+    ``PATH`` the directory of its helpers. A site's own override of Podman's configuration,
+    which the job's environment may name, is dropped, as what it sets, such as the scheduler's
+    variables, would reach every Sandbox."""
+    program = str(given["program"])
+    os.environ.pop("CONTAINERS_CONF_OVERRIDE", None)
+    os.environ.update(dict(given["environment"]))  # type: ignore[call-overload]
+    os.environ["ORBIT_PODMAN"] = program
+    path = os.environ.get("PATH", "")
+    os.environ["PATH"] = os.pathsep.join([str(Path(program).parent), *path.split(os.pathsep)])
 
 
 def store_options(directory: str) -> list[str]:
@@ -887,12 +920,12 @@ def keep(
 def network(command: list[str], name: str, *, sealed: bool) -> None:
     """Seal or open the network namespace of the container ``name``, which holds a Sandbox
     or, for one of several nodes, its pod's: drop or pass every packet of its interface,
-    slirp4netns's or pasta's, outside gVisor. The group's interface, whose router passes only
-    the group's traffic, stays as it is."""
+    pasta's, outside gVisor. The group's interface, whose router passes only the group's
+    traffic, stays as it is."""
     namespace = output(*command, "inspect", "-f", "{{.NetworkSettings.SandboxKey}}", name)
     net = [*command, "unshare", "nsenter", "--net=" + namespace]
-    # Its network, slirp4netns's or pasta's, gives this container one interface. gVisor has
-    # taken its routes into netstack.
+    # Its network, pasta's, gives this container one interface. gVisor has taken its routes
+    # into netstack.
     interfaces = [
         link["ifname"]
         for link in json.loads(output(*net, "ip", "-j", "link"))
@@ -1055,7 +1088,7 @@ def infra_pid(command: list[str], pod: str) -> int:
 def group_up(command: list[str], box: Path, index: str, rank: int, count: int, shm_mb: int) -> str:
     """Give node ``rank`` of the Sandbox ``index`` its share of the group's network, once
     every node offers its router's key and endpoint, and return the pod whose network
-    namespace the Sandbox joins: one that holds its slirp4netns tap, as a single node's
+    namespace the Sandbox joins: one that holds its pasta tap, as a single node's
     Sandbox has, and the group's interface, whose other end is in the router's namespace.
     A container in a pod gets the pod's ``/dev/shm``, whatever its own ``--shm-size``, so
     the pod has the Sandbox's ``shm_mb``."""
@@ -1080,7 +1113,7 @@ def group_up(command: list[str], box: Path, index: str, rank: int, count: int, s
         raise RuntimeError(f"could not start the group's router: {created.stderr.strip()}")
     subprocess.run(
         [*command, "pod", "create", "--name", pod, "--share", "net", f"--shm-size={shm_mb}m",
-         "--network", "slirp4netns:allow_host_loopback=false",
+         "--network", "pasta:--no-map-gw",
          *(f"--add-host=node{k}:{GROUP}{k + 1}" for k in range(count))],
         check=True, stdout=subprocess.DEVNULL,
     )  # fmt: skip
@@ -1371,8 +1404,20 @@ def store(spec: dict[str, object]) -> tuple[str, list[str], Path]:
 
 def hold_namespace(command: list[str], node_local_dir: Path) -> None:
     """Keep the private rootless user namespace alive until the batch step finishes cleanup,
-    including when Slurm kills every Sandbox's step, and remove the stale stores."""
-    subprocess.run([*command, "unshare", "true"], check=True)
+    including when Slurm kills every Sandbox's step, check that it maps a subordinate range,
+    and remove the stale stores. Under Ubuntu's restriction of unprivileged user namespaces,
+    the first command of a Podman without an AppArmor profile of its own, as Orbit's static
+    build, fails (``failed to reexec``) and the next makes the namespace."""
+    for attempt in range(2):
+        made = subprocess.run(
+            [*command, "unshare", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        )
+        error = made.stderr.decode(errors="replace").strip()
+        if not made.returncode:
+            break
+        if attempt or "failed to reexec" not in error:
+            raise RuntimeError(f"rootless Podman could not make its user namespace: {error}")
+    subids(command)
     for stale in stale_stores(node_local_dir):
         subprocess.run(
             [*command, "unshare", "rm", "-rf", "--one-file-system", "--", str(stale)],
@@ -1383,6 +1428,20 @@ def hold_namespace(command: list[str], node_local_dir: Path) -> None:
         with contextlib.suppress(OSError):
             empty.rmdir()
             forget_runroot(str(empty))
+
+
+def subids(command: list[str]) -> None:
+    """Refuse a node whose Podman maps the account alone: an image's files of other owners
+    would fail to unpack, and a build's."""
+    for kind in ("uid", "gid"):
+        data = subprocess.check_output(
+            [*command, "unshare", "cat", f"/proc/self/{kind}_map"], text=True
+        )
+        if sum(int(row.split()[2]) for row in data.splitlines()) < 2:
+            raise RuntimeError(
+                f"rootless Podman needs a subordinate {kind.upper()} range on this compute node "
+                "to keep an image's owners"
+            )
 
 
 def clean(command: list[str], directory: str) -> None:
@@ -1400,13 +1459,12 @@ def clean(command: list[str], directory: str) -> None:
 
 
 def build_proxy() -> list[str]:
-    """What keeps the node's proxies out of a build's ``RUN`` steps, which run the Task's
-    and its image's own programs, where one of them holds credentials: Podman would hand
-    them over, and with them the site's password. Podman's own pulls still use them."""
+    """Override containers.conf's disabled proxy forwarding for builds only. Keep every
+    proxy out of both builds if one could carry credentials. Podman's pulls still use it."""
     for name in PROXIES:
         for variable in (name, name.upper()):
-            value = os.environ.get(variable, "")
-            if urlsplit(value if "://" in value else "//" + value).username is not None:
+            # Also catch userinfo in a proxy without a scheme, such as //user:pass@host.
+            if "@" in os.environ.get(variable, ""):
                 print(
                     f"{variable} holds credentials, so image builds get no proxy; registry "
                     "pulls still use it, and a build that needs the network needs a proxy "
@@ -1415,7 +1473,7 @@ def build_proxy() -> list[str]:
                     flush=True,
                 )
                 return ["--http-proxy=false"]
-    return []
+    return ["--http-proxy=true"]
 
 
 def prepare() -> None:
@@ -1429,9 +1487,9 @@ def prepare() -> None:
     part = archive.with_name(f"{archive.name}.{job}.part")
     try:
         if delegated is not None:
-            delegated.runtime_available(command, sandbox=False)
+            delegated.runtime_available(podman_program(), sandbox=False)
         hold_namespace(command, node_local_dir)
-        prepared = framed(command, recipe)
+        prepared = framed(command, recipe, directory=directory)
         try:
             archive.parent.mkdir(mode=0o700, exist_ok=True)
             with part.open("wb") as file:
@@ -1460,7 +1518,22 @@ def prepare() -> None:
         clean(command, directory)
 
 
-def framed(command: list[str], recipe: dict[str, object]) -> dict[str, object]:
+@contextlib.contextmanager
+def build_context(source: str, directory: str | None) -> Iterator[str]:
+    """Podman overlays its build contexts. A shared file system such as Lustre cannot
+    serve as the lower layer, so a job stages each context on the node for its build.
+    The local Podman Provider already builds on the machine's own disk."""
+    if directory is None:
+        yield source
+        return
+    with tempfile.TemporaryDirectory(prefix="context-", dir=directory) as target:
+        shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True)
+        yield target
+
+
+def framed(
+    command: list[str], recipe: dict[str, object], *, directory: str | None = None
+) -> dict[str, object]:
     """Pull the image ``recipe`` names, or build its ``context`` beside this process, and add
     the framework layer it describes, in the store ``command`` uses: the framed image, what
     it was framed on and its registry's digests. A failure records its step in
@@ -1481,15 +1554,18 @@ def framed(command: list[str], recipe: dict[str, object]) -> dict[str, object]:
                 output(*command, "image", "inspect", "-f", "{{json .RepoDigests}}", str(reference))
             )
         else:
-            step = "build"
-            # The context was copied without what the image must not hold; its own
-            # .dockerignore still applies.
-            subprocess.run(
-                [*command, "build", *proxy, "-q", "--iidfile", "built",
-                 "--file", "context/Dockerfile", "context"],
-                check=True,
-                stdout=subprocess.DEVNULL,
-            )  # fmt: skip
+            step = "context"
+            # The job already excludes what the image must not hold. Podman still
+            # applies the Task's own .dockerignore.
+            with build_context("context", directory) as context:
+                step = "build"
+                subprocess.run(
+                    [*command, "build", *proxy, "-q", "--iidfile", "built",
+                     "--file", f"{context}/Dockerfile", context],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                )  # fmt: skip
+                step = "context"  # Releasing the copy is the cluster's responsibility.
             base, digests = read("built"), []
         step = "framework"
         base = "sha256:" + base.removeprefix("sha256:")
@@ -1502,13 +1578,17 @@ def framed(command: list[str], recipe: dict[str, object]) -> dict[str, object]:
         user = output(*command, "image", "inspect", "-f", "{{.Config.User}}", base)
         lines = [f"FROM {tag}", *framework["body"], *([f"USER {user}"] if user else [])]
         Path("Framework.Dockerfile").write_text("\n".join([*lines, *framework["tail"]]) + "\n")
-        subprocess.run(
-            [*command, "build", *proxy, "-q", "--iidfile", "framed",
-             "--build-context", "python=" + framework["python"],
-             "--file", "Framework.Dockerfile", framework["context"]],
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )  # fmt: skip
+        with (
+            build_context(framework["context"], directory) as context,
+            build_context(framework["python"], directory) as python,
+        ):
+            subprocess.run(
+                [*command, "build", *proxy, "-q", "--iidfile", "framed",
+                 "--build-context", "python=" + python,
+                 "--file", "Framework.Dockerfile", context],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )  # fmt: skip
         image = "sha256:" + read("framed").removeprefix("sha256:")
     except BaseException:
         write("failed", step)
@@ -1549,12 +1629,15 @@ def step_lock(directory: str, index: str) -> Path:
 
 
 def step_command(lock: str, argv: list[str]) -> int:
-    # Keep the lock in this foreground waiter: conmon and ptq must not inherit it.
-    with open(lock, "a") as file:
-        fcntl.flock(file, fcntl.LOCK_SH)
-        if os.fstat(file.fileno()).st_size:
-            return 1  # The supervisor has seen the step exit.
-        return subprocess.call(argv)
+    """Become the step's foreground Podman command ``argv``, which holds the step's lock, as
+    do its processes in Podman's namespace until they end, even when it is killed itself.
+    Podman passes it to neither conmon nor pasta, which outlive the command."""
+    file = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+    fcntl.flock(file, fcntl.LOCK_SH)
+    if os.fstat(file).st_size:
+        return 1  # The supervisor has seen the step exit.
+    os.set_inheritable(file, True)
+    os.execvp(argv[0], argv)
 
 
 def remove_step(directory: str, index: str) -> None:
@@ -1574,7 +1657,7 @@ def finish_step(
     directory: str, index: str, code: int, removals: dict[str, subprocess.Popen]
 ) -> bool:
     if delegated is not None:
-        if delegated.sandbox_cgroups == "job" and code:
+        if delegated.sandboxes_in_job_cgroup and code:
             # A killed step can leave a disk helper finishing its mounts or a snapshot
             # holder being created. Keep its resources until cleanup has finished.
             if index not in removals:
@@ -1608,7 +1691,7 @@ def supervise() -> None:
                 delegated.native(spec["architecture"])
             # Set up the delegated hierarchy before Podman starts its namespace keeper.
             delegated.open(devices() if delegated.gpu_count else [])
-            delegated.runtime_available(command)
+            delegated.runtime_available(podman_program())
         hold_namespace(command, node_local_dir)
         if len(nodes) > 1:
             # Every other node's store, held by a step there for as long as this one runs,
@@ -1808,7 +1891,7 @@ def start(index: str) -> None:
     limit = delegated.join() if delegated is not None else limit_cgroup()
     # A delegated job that pins no CPUs holds each Sandbox to its CPU quota alone.
     pinned = delegated is None or bool(os.environ["ORBIT_BATCH_CPUS"])
-    if delegated is not None and delegated.sandbox_cgroups == "job":
+    if delegated is not None and delegated.sandboxes_in_job_cgroup:
         # No cgroup of its own: its CPUs are pinned, and the job's limit alone holds its memory.
         if len(os.sched_getaffinity(0)) != spec["cpus"]:
             raise RuntimeError(
@@ -1824,7 +1907,7 @@ def start(index: str) -> None:
             f"{this_node()}"
         )
     command = podman(stored["directory"])
-    job_cgroups = delegated is not None and delegated.sandbox_cgroups == "job"
+    job_cgroups = delegated is not None and delegated.sandboxes_in_job_cgroup
     if job_cgroups:
         lock = str(step_lock(stored["directory"], index))
         command = [sys.executable, "-I", __file__, "step-command", lock, *command]
@@ -1858,7 +1941,7 @@ def start(index: str) -> None:
     try:
         sealing, hcas = name, []
         if count == 1:
-            flags.append("--network=slirp4netns:allow_host_loopback=false")
+            flags.append("--network=pasta:--no-map-gw")
         else:
             pods = [f"router-{index}", f"group-{index}"]
             pod = group_up(command, box, index, rank, count, spec["shm_mb"])
@@ -1933,7 +2016,7 @@ def start(index: str) -> None:
                 raise RuntimeError(f"the sandbox image command exited on {this_node()}")
             time.sleep(1)
     finally:
-        if delegated is None or delegated.sandbox_cgroups == "delegated":
+        if delegated is None or not delegated.sandboxes_in_job_cgroup:
             # Only a private step cgroup can report a host OOM for this Sandbox.
             (own / "memory").write_text((limit / "memory.events").read_text())
         if job_cgroups:
@@ -2353,6 +2436,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    given = Path(__file__).with_name("podman.json")
+    if given.is_file():
+        use_podman(json.loads(given.read_text()))
     settings = Path(__file__).with_name("delegated.json")
     if settings.is_file():
         helper = runpy.run_path(str(settings.with_name("delegated_worker.py")))
