@@ -78,6 +78,15 @@ all (`failed to reexec: Permission denied`).
 **Decision.** The preflight refuses a machine without them, saying what an administrator
 installs or adds.
 
+## An SSSD account's ranges can be named by its UID
+
+**Problem.** The static build looks an account up only in `/etc/passwd`, which an SSSD
+account is not in, so where `/etc/subuid` and `/etc/subgid` name the account by its UID it
+mapped the account alone (`0 4242 1`).
+
+**Decision.** Where only the UID names both ranges, the store's commands run with the UID
+as `USER`, as a cluster job's Podman does (`cluster/worker.py`).
+
 ## The first command of Orbit's Podman fails under AppArmor
 
 **Problem.** With the mappers and a range, under that restriction, the static build's first

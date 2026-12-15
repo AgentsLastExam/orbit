@@ -225,15 +225,14 @@ def podman(directory: str) -> list[str]:
     # Leave USER alone for srun: another node may expand $USER in its store path.
     command = [podman_program(), *store_options(directory)]
     uid = str(os.getuid())
-    if os.environ.get("USER") != uid and numeric_subids(uid):
+    if os.environ.get("USER") != uid and numeric_subids(os.environ.get("USER", ""), uid):
         return ["env", f"USER={uid}", *command]
     return command
 
 
-def numeric_subids(uid: str) -> bool:
+def numeric_subids(name: str, uid: str) -> bool:
     """Static Podman cannot look up an SSSD account in /etc/passwd. Give it the UID
     as USER only where that names both ranges and the account's name does not."""
-    name = os.environ.get("USER", "")
     owners = {name, uid}
     try:
         for table in ("/etc/subuid", "/etc/subgid"):

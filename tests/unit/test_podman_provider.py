@@ -144,6 +144,21 @@ def test_every_podman_command_gets_orbits_configuration_and_none_of_the_machines
     assert "helper_binaries_dir" not in (plain.config / "containers.conf").read_text()
 
 
+@pytest.mark.parametrize(("owners", "user"), [("4242", "4242"), ("me", "me"), ("4242 me", "me")])
+def test_podman_is_given_the_uid_where_only_it_names_the_accounts_ranges(
+    monkeypatch, tmp_path, owners, user
+):
+    # The static build finds an account only in /etc/passwd, which an SSSD account is not in.
+    tables = {table: tmp_path / Path(table).name for table in ("/etc/subuid", "/etc/subgid")}
+    for table in tables.values():
+        table.write_text("".join(f"{owner}:200000:65536\n" for owner in owners.split()))
+    monkeypatch.setattr(worker, "Path", lambda path: tables.get(path, Path(path)))
+    monkeypatch.setattr(podman_store.os, "getuid", lambda: 4242)
+    monkeypatch.setattr(podman_store, "_account", lambda: "me")
+    environment = podman_store.Store(tmp_path / "store", Path("/bin/podman")).environment()
+    assert (environment["USER"], environment["LOGNAME"]) == (user, "me")
+
+
 def test_podman_is_given_a_runroot_within_its_limit_however_long_the_stores_path(
     monkeypatch, tmp_path
 ):

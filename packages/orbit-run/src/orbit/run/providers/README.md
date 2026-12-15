@@ -709,8 +709,9 @@ cluster's node runs for one ([Clusters](#clusters)), by the worker's own operati
   refused.
 - **The machine** needs `newuidmap` and `newgidmap` (setuid root or with file capabilities)
   and a range of 65,536 subordinate uids and gids for the account, which an administrator
-  adds as for a [Slurm compute node](#slurm-compute-nodes). It also needs `tc`, `ip`,
-  `nsenter` and `/dev/fuse`. The preflight names what is missing.
+  adds as for a [Slurm compute node](#slurm-compute-nodes); `/etc/subuid` and `/etc/subgid`
+  can name it by its numeric UID. It also needs `tc`, `ip`, `nsenter` and `/dev/fuse`. The
+  preflight names what is missing.
 - **Network.** Each Sandbox has a network namespace of pasta's, whose gateway is not the
   machine's loopback. A seal drops every packet of its interface, outside gVisor; the
   Gateway, and under `allowlist` and `blocklist` the egress proxy, reach the Sandbox's

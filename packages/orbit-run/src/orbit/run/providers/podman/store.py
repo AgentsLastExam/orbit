@@ -70,11 +70,13 @@ class Store:
         directories, the account and, with ``proxies``, the proxies Podman pulls through;
         no credential of Orbit's own environment."""
         path = [str(self.program.parent), *os.environ.get("PATH", "").split(os.pathsep)]
+        account, uid = _account(), str(os.getuid())
         environment = {
             "PATH": os.pathsep.join([*dict.fromkeys(path), *worker.SYSTEM_PATH]),
             "HOME": str(Path.home()),
-            "USER": _account(),
-            "LOGNAME": _account(),
+            # The UID where only it names the account's subordinate ranges, as a job's does.
+            "USER": uid if worker.numeric_subids(account, uid) else account,
+            "LOGNAME": account,
             "LANG": "C.UTF-8",
             # The program the worker runs, as the store's own commands do.
             "ORBIT_PODMAN": str(self.program),
