@@ -70,6 +70,13 @@ what the framework layer uses but not what only BuildKit reads, such as a heredo
 none of about 50 Tasks' Dockerfiles used one. A tag is pinned by digest before the image's
 key is taken, since the cache keeps an image by its key and a moved tag is another image.
 
+**Problem.** Podman 6 mounts an overlay over each build context. On PBS the kernel
+rejected a lower directory on Lustre, even with Podman's store on the node's disk.
+
+**Decision.** A preparation job copies each build's inputs to the node's disk, keeping
+symlinks intact. It releases the Task context before staging the framework and its named
+Python context. A failure to stage the inputs belongs to the cluster.
+
 **Problem.** On a PBS node that reaches package mirrors only through a proxy, the
 framework build could not install packages. Podman takes its build default from the
 same `http_proxy = false` that keeps the node's proxy out of a Sandbox.

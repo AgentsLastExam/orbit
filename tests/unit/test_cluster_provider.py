@@ -1093,16 +1093,24 @@ def test_builds_get_the_nodes_proxy_only_without_credentials(monkeypatch, capsys
         ("http://me:secret@proxy.site:3128", "--http-proxy=false"),
     ],
 )
-def test_both_builds_of_a_preparation_apply_the_proxy_policy(tmp_path, monkeypatch, proxy, flag):
+def test_both_builds_use_node_local_contexts_and_only_safe_proxies(
+    tmp_path, monkeypatch, proxy, flag
+):
     clear_proxies(monkeypatch)
-    job = tmp_path / "job"
-    job.mkdir()
+    job, store = tmp_path / "job", tmp_path / "store"
+    task, layer, python = job / "context", tmp_path / "layer", tmp_path / "python"
+    for directory in (store, task, layer, python):
+        directory.mkdir(parents=True)
+    (task / "Dockerfile").write_text("FROM scratch")
+    (task / ".dockerignore").write_text("ignored")
+    (layer / "setup.sh").touch(mode=0o755)
+    (python / "python3").symlink_to("python3.12")
     monkeypatch.chdir(job)
-    framework = {"body": [], "tail": [], "python": "/python", "context": "/context"}
+    framework = {"body": [], "tail": [], "python": str(python), "context": str(layer)}
     (job / "recipe.json").write_text(json.dumps({"key": "k", "framework": framework}))
     monkeypatch.setenv("SLURM_JOB_ID", "5")
     monkeypatch.setenv("https_proxy", proxy)
-    monkeypatch.setattr(worker, "store", lambda recipe: (str(tmp_path), ["podman"], tmp_path))
+    monkeypatch.setattr(worker, "store", lambda recipe: (str(store), ["podman"], tmp_path))
     monkeypatch.setattr(worker, "hold_namespace", lambda *_: None)
     monkeypatch.setattr(worker, "clean", lambda *_: None)
     monkeypatch.setattr(worker, "output", lambda *_: "")
@@ -1110,6 +1118,18 @@ def test_both_builds_of_a_preparation_apply_the_proxy_policy(tmp_path, monkeypat
 
     def run(argv, **_):
         if argv[1] == "build":
+            context = Path(argv[-1])
+            assert context.is_relative_to(store)
+            if "--build-context" in argv:
+                name, path = argv[argv.index("--build-context") + 1].split("=", 1)
+                assert name == "python" and Path(path).is_relative_to(store)
+                assert (Path(path) / "python3").readlink() == Path("python3.12")
+                assert (context / "setup.sh").stat().st_mode & stat.S_IXUSR
+                assert not Path(builds[0][-1]).exists()
+            else:
+                assert Path(argv[argv.index("--file") + 1]) == context / "Dockerfile"
+                assert (context / "Dockerfile").read_text() == "FROM scratch"
+                assert (context / ".dockerignore").read_text() == "ignored"
             builds.append(argv)
             Path(argv[argv.index("--iidfile") + 1]).write_text("sha256:" + "0" * 64)
         return subprocess.CompletedProcess(argv, 0)
@@ -1122,6 +1142,25 @@ def test_both_builds_of_a_preparation_apply_the_proxy_policy(tmp_path, monkeypat
     with pytest.raises(RuntimeError, match="saved"):
         worker.prepare()
     assert [argv[2] for argv in builds] == [flag, flag]
+    assert not list(store.iterdir())
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_a_context_copy_failure_is_not_a_task_build_failure(tmp_path, monkeypatch, missing):
+    store = tmp_path / "store"
+    store.mkdir()
+    monkeypatch.chdir(tmp_path)
+    if not missing:
+        Path("context").mkdir()
+
+    def fail(argv, **_):
+        raise subprocess.CalledProcessError(125, argv)
+
+    monkeypatch.setattr(worker.subprocess, "run", fail)
+    with pytest.raises(FileNotFoundError if missing else subprocess.CalledProcessError):
+        worker.framed(["podman"], {"framework": {}}, directory=str(store))
+    assert json.loads(Path("failed").read_text()) == ("context" if missing else "build")
+    assert not list(store.iterdir())
 
 
 def test_a_volume_candidate_is_a_directory_with_no_link_on_its_way(tmp_path):

@@ -55,7 +55,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import IO
@@ -1490,7 +1490,7 @@ def prepare() -> None:
         if delegated is not None:
             delegated.runtime_available(podman_program(), sandbox=False)
         hold_namespace(command, node_local_dir)
-        prepared = framed(command, recipe)
+        prepared = framed(command, recipe, directory=directory)
         try:
             archive.parent.mkdir(mode=0o700, exist_ok=True)
             with part.open("wb") as file:
@@ -1519,7 +1519,22 @@ def prepare() -> None:
         clean(command, directory)
 
 
-def framed(command: list[str], recipe: dict[str, object]) -> dict[str, object]:
+@contextlib.contextmanager
+def build_context(source: str, directory: str | None) -> Iterator[str]:
+    """Podman overlays its build contexts. A shared file system such as Lustre cannot
+    serve as the lower layer, so a job stages each context on the node for its build.
+    The local Podman Provider already builds on the machine's own disk."""
+    if directory is None:
+        yield source
+        return
+    with tempfile.TemporaryDirectory(prefix="context-", dir=directory) as target:
+        shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True)
+        yield target
+
+
+def framed(
+    command: list[str], recipe: dict[str, object], *, directory: str | None = None
+) -> dict[str, object]:
     """Pull the image ``recipe`` names, or build its ``context`` beside this process, and add
     the framework layer it describes, in the store ``command`` uses: the framed image, what
     it was framed on and its registry's digests. A failure records its step in
@@ -1540,15 +1555,18 @@ def framed(command: list[str], recipe: dict[str, object]) -> dict[str, object]:
                 output(*command, "image", "inspect", "-f", "{{json .RepoDigests}}", str(reference))
             )
         else:
-            step = "build"
-            # The context was copied without what the image must not hold; its own
-            # .dockerignore still applies.
-            subprocess.run(
-                [*command, "build", *proxy, "-q", "--iidfile", "built",
-                 "--file", "context/Dockerfile", "context"],
-                check=True,
-                stdout=subprocess.DEVNULL,
-            )  # fmt: skip
+            step = "context"
+            # The job already excludes what the image must not hold. Podman still
+            # applies the Task's own .dockerignore.
+            with build_context("context", directory) as context:
+                step = "build"
+                subprocess.run(
+                    [*command, "build", *proxy, "-q", "--iidfile", "built",
+                     "--file", f"{context}/Dockerfile", context],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                )  # fmt: skip
+                step = "context"  # Releasing the copy is the cluster's responsibility.
             base, digests = read("built"), []
         step = "framework"
         base = "sha256:" + base.removeprefix("sha256:")
@@ -1561,13 +1579,17 @@ def framed(command: list[str], recipe: dict[str, object]) -> dict[str, object]:
         user = output(*command, "image", "inspect", "-f", "{{.Config.User}}", base)
         lines = [f"FROM {tag}", *framework["body"], *([f"USER {user}"] if user else [])]
         Path("Framework.Dockerfile").write_text("\n".join([*lines, *framework["tail"]]) + "\n")
-        subprocess.run(
-            [*command, "build", *proxy, "-q", "--iidfile", "framed",
-             "--build-context", "python=" + framework["python"],
-             "--file", "Framework.Dockerfile", framework["context"]],
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )  # fmt: skip
+        with (
+            build_context(framework["context"], directory) as context,
+            build_context(framework["python"], directory) as python,
+        ):
+            subprocess.run(
+                [*command, "build", *proxy, "-q", "--iidfile", "framed",
+                 "--build-context", "python=" + python,
+                 "--file", "Framework.Dockerfile", context],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )  # fmt: skip
         image = "sha256:" + read("framed").removeprefix("sha256:")
     except BaseException:
         write("failed", step)

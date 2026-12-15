@@ -804,8 +804,10 @@ four below; [PBS Professional and Spectrum LSF](#pbs-professional-and-spectrum-l
   per key of what goes into them, each in a job of its own on `build_queue`, by default the
   first partition without GPUs, else the first, of 8 CPUs and 32 GiB at most, which runs the
   engine's own Python for the compute nodes ([`cluster/engine.py`](cluster/engine.py)). A
-  named image is pinned by its registry's digest and pulled; a Task's build context is built
-  with Podman, whose Buildah refuses what only BuildKit reads, such as a heredoc in `RUN`. A
+  named image is pinned by its registry's digest and pulled. The job copies each build's
+  contexts to `node_local_dir` for Podman's overlay and frees them after that build. Allow
+  space for the Task context or the framework and Python contexts together, whichever is
+  larger. Podman's Buildah refuses what only BuildKit reads, such as a heredoc in `RUN`. A
   private registry's credentials are those `~/.docker/config.json` saves, so the compute
   nodes must share the account's home for one. A build's `RUN` steps get the node's proxy
   only while no proxy variable holds credentials. The first job of an engine pulls the
