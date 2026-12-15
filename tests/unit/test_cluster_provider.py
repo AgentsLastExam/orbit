@@ -1029,35 +1029,47 @@ def test_a_store_a_job_removes_takes_its_runtime_states_name_with_it(tmp_path, m
     assert not os.path.lexists(worker.runroot_link(str(ours)))
 
 
-@pytest.mark.parametrize(
-    ("proxies", "flags"),
-    [
-        ({}, []),
-        ({"https_proxy": "http://proxy.site:3128", "NO_PROXY": "localhost,10.0.0.0/8"}, []),
-        ({"https_proxy": "proxy.site:3128", "HTTP_PROXY": "http://me:secret@proxy.site:3128"},
-         ["--http-proxy=false"]),
-        ({"ftp_proxy": "me@proxy.site:21"}, ["--http-proxy=false"]),
-    ],
-)  # fmt: skip
-def test_builds_get_the_nodes_proxy_only_without_credentials(monkeypatch, capsys, proxies, flags):
+def clear_proxies(monkeypatch):
     for name in worker.PROXIES:
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.upper(), raising=False)
+
+
+@pytest.mark.parametrize(
+    ("proxies", "enabled"),
+    [
+        ({}, True),
+        ({"https_proxy": "http://proxy.site:3128", "NO_PROXY": "localhost,10.0.0.0/8"}, True),
+        ({"https_proxy": "proxy:3128", "HTTP_PROXY": "http://me:secret@proxy.site:3128"}, False),
+        ({"ftp_proxy": "me@proxy.site:21"}, False),
+        ({"HTTPS_PROXY": "//me:secret@proxy.site:3128"}, False),
+    ],
+)
+def test_builds_get_the_nodes_proxy_only_without_credentials(monkeypatch, capsys, proxies, enabled):
+    clear_proxies(monkeypatch)
     for name, value in proxies.items():
         monkeypatch.setenv(name, value)
-    assert worker.build_proxy() == flags
+    assert worker.build_proxy() == ["--http-proxy=true" if enabled else "--http-proxy=false"]
     notice = capsys.readouterr().err
-    assert ("credentials" in notice) == bool(flags) and "secret" not in notice
+    assert ("credentials" in notice) == (not enabled) and "secret" not in notice
 
 
-def test_both_builds_of_a_preparation_keep_a_proxy_with_credentials_out(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("proxy", "flag"),
+    [
+        ("http://proxy.site:3128", "--http-proxy=true"),
+        ("http://me:secret@proxy.site:3128", "--http-proxy=false"),
+    ],
+)
+def test_both_builds_of_a_preparation_apply_the_proxy_policy(tmp_path, monkeypatch, proxy, flag):
+    clear_proxies(monkeypatch)
     job = tmp_path / "job"
     job.mkdir()
     monkeypatch.chdir(job)
     framework = {"body": [], "tail": [], "python": "/python", "context": "/context"}
     (job / "recipe.json").write_text(json.dumps({"key": "k", "framework": framework}))
     monkeypatch.setenv("SLURM_JOB_ID", "5")
-    monkeypatch.setenv("https_proxy", "http://me:secret@proxy.site:3128")
+    monkeypatch.setenv("https_proxy", proxy)
     monkeypatch.setattr(worker, "store", lambda recipe: (str(tmp_path), ["podman"], tmp_path))
     monkeypatch.setattr(worker, "hold_namespace", lambda *_: None)
     monkeypatch.setattr(worker, "clean", lambda *_: None)
@@ -1077,7 +1089,7 @@ def test_both_builds_of_a_preparation_keep_a_proxy_with_credentials_out(tmp_path
     monkeypatch.setattr(worker.subprocess, "Popen", save)
     with pytest.raises(RuntimeError, match="saved"):
         worker.prepare()
-    assert [argv[2] for argv in builds] == ["--http-proxy=false", "--http-proxy=false"]
+    assert [argv[2] for argv in builds] == [flag, flag]
 
 
 def test_a_volume_candidate_is_a_directory_with_no_link_on_its_way(tmp_path):

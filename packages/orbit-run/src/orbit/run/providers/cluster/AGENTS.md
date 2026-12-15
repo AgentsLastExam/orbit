@@ -66,6 +66,13 @@ what the framework layer uses but not what only BuildKit reads, such as a heredo
 none of about 50 Tasks' Dockerfiles used one. A tag is pinned by digest before the image's
 key is taken, since the cache keeps an image by its key and a moved tag is another image.
 
+**Problem.** On a PBS node that reaches package mirrors only through a proxy, the
+framework build could not install packages. Podman takes its build default from the
+same `http_proxy = false` that keeps the node's proxy out of a Sandbox.
+
+**Decision.** Set `--http-proxy` explicitly for both builds. Allow the node's proxies
+only when none carries credentials. Registry pulls still use the node's environment.
+
 ## NFS hides a file another machine just made
 
 **Problem.** A cluster's home is often NFS, whose client trusts its cached listing of a

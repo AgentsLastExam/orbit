@@ -59,7 +59,6 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import IO
-from urllib.parse import urlsplit
 
 # Where the workload manager delegates the job's cgroup rather than starting steps, as PBS,
 # LSF and a Kubernetes Job's Pod do, the job stages its helper beside this script, which
@@ -1436,13 +1435,12 @@ def clean(command: list[str], directory: str) -> None:
 
 
 def build_proxy() -> list[str]:
-    """What keeps the node's proxies out of a build's ``RUN`` steps, which run the Task's
-    and its image's own programs, where one of them holds credentials: Podman would hand
-    them over, and with them the site's password. Podman's own pulls still use them."""
+    """Override containers.conf's disabled proxy forwarding for builds only. Keep every
+    proxy out of both builds if one could carry credentials. Podman's pulls still use it."""
     for name in PROXIES:
         for variable in (name, name.upper()):
-            value = os.environ.get(variable, "")
-            if urlsplit(value if "://" in value else "//" + value).username is not None:
+            # Also catch userinfo in a proxy without a scheme, such as //user:pass@host.
+            if "@" in os.environ.get(variable, ""):
                 print(
                     f"{variable} holds credentials, so image builds get no proxy; registry "
                     "pulls still use it, and a build that needs the network needs a proxy "
@@ -1451,7 +1449,7 @@ def build_proxy() -> list[str]:
                     flush=True,
                 )
                 return ["--http-proxy=false"]
-    return []
+    return ["--http-proxy=true"]
 
 
 def prepare() -> None:
