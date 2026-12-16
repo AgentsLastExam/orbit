@@ -27,6 +27,7 @@ from pydantic import (
 )
 
 from orbit.core.ids import TaskId, content_hash
+from orbit.core.judges import JudgeDefaults
 
 __all__ = [
     "DEFAULT_SOLUTION",
@@ -960,6 +961,7 @@ class TaskSpec(BaseModel):
     read-only copy of the stage that validates."""
     healthcheck: Healthcheck | None = Field(default=None, exclude_if=lambda value: value is None)
     """``[environment.healthcheck]``, run where the agent starts once setup is done."""
+    judges: JudgeDefaults | None = Field(default=None, exclude_if=lambda value: value is None)
     collect: tuple[CollectHook, ...] = Field(default=(), exclude_if=lambda value: not value)
     """``[[verifier.collect]]``, run in the solver each time a verifier is about to receive
     the agent's work."""
@@ -1521,6 +1523,7 @@ class VerifierTable(_VerifierKeys):
     ``[verifier.validation]`` what differs for the verifier of validation rounds."""
 
     validation: ValidationTable | None = Field(default=None, exclude_if=lambda value: value is None)
+    judges: JudgeDefaults | None = Field(default=None, exclude_if=lambda value: value is None)
     collect: tuple[CollectHook, ...] = Field(default=(), exclude_if=lambda value: not value)
     """``[[verifier.collect]]``, in the order they run: before every verifier, validation
     rounds' included, so ``[verifier.validation]`` has none of its own."""
@@ -1547,6 +1550,7 @@ class VerifierTable(_VerifierKeys):
             and self.environment_mode is VerificationMode.SHARED
         ):
             values["environment_mode"] = None
+        values["judges"] = self.judges
         values["env"] = {**self.env, **own.env}
         named = own.environment is not None and bool(
             own.environment.model_fields_set & _ENVIRONMENT_NETWORK_KEYS

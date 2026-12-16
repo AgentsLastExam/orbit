@@ -170,9 +170,10 @@ elevated identity unless the Task names a `[verifier].user`, and with the verifi
 `tests/` or `validation/` runs and records in the trace. In a shared solver it replaces the
 agent's, which is why such a solver is created able to apply both
 ([Security](security.md#1-a-sandbox-has-only-declared-ways-out)). Orbit stages
-`orbit_verify`, the instruction, the optional solver trajectory and the Run's Judge
-configuration, empties the verifier directory, and runs the OS entry; the entry, its Python
-and its [result](verification.md#result) are in [Task authoring](task-authoring.md#tests).
+`orbit_verify`, the instruction, the optional solver trajectory and the episode's
+[Judge configuration](verification.md#judge-tools), empties the verifier directory and runs
+the OS entry. [Task authoring](task-authoring.md#tests) describes the entry, its Python
+and its [result](verification.md#result).
 
 A Run with nothing to check, such as one that collects trajectories or a continuation's
 intermediate turns, sets `verification.skip` (`orbit run --skip-verification`). Its agent

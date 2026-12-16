@@ -22,11 +22,20 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from orbit.core.capability import Arch, GpuModel
 from orbit.core.errors import ConfigError
 from orbit.core.ids import content_hash
+from orbit.core.judges import AgentJudgeSpec, JudgeDefaults, LLMJudgeConfig, ModelProvider
 from orbit.core.sandbox import DesktopResolution
 from orbit.core.taskspec import McpSource, SkillSource, TaskEnv, TaskSpec, env_problem
 
@@ -205,14 +214,8 @@ class AgentConfig(BaseModel):
         return env
 
 
-#: The model vendor whose API the Gateway or a Judge calls. Not a sandbox Provider.
-ModelProvider = Literal[
-    "anthropic", "deepseek", "gemini", "meta", "moonshot", "openai", "qwen", "xai", "zai"
-]
 #: A protocol the Gateway serves to the Sandbox and speaks to the provider.
 Dialect = Literal["anthropic", "gemini", "openai-chat-completions", "openai-responses"]
-#: The protocols an LLM Judge client speaks; it has no Gemini client.
-JudgeDialect = Literal["anthropic", "openai-chat-completions", "openai-responses"]
 
 
 class GatewayConfig(BaseModel):
@@ -242,38 +245,16 @@ class GatewayConfig(BaseModel):
     )
 
 
-class _JudgeConfig(BaseModel):
-    """Fields every Judge names; ``provider`` selects its key and endpoint as for the Gateway."""
+class _JudgeAuthentication(BaseModel):
+    """The Run chooses how to pay for the Agent Judge the Task names."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
-    provider: ModelProvider
-    model: str = Field(min_length=1)
-    reasoning_effort: str = Field(min_length=1)
-
-    # --- validation ---
-
-    @field_validator("model", "reasoning_effort")
-    @classmethod
-    def _not_blank(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("value must not be blank")
-        return value
+    authentication: Literal["api-key", "subscription"]
 
 
-class LLMJudgeConfig(_JudgeConfig):
-    dialect: JudgeDialect = Field(description="The protocol the Judge speaks to its provider.")
-
-
-class AgentJudgeConfig(_JudgeConfig):
-    adapter: Literal["codex-cli", "claude-code"]
-    version: str = Field(min_length=1)
+class AgentJudgeConfig(AgentJudgeSpec):
     authentication: Literal["api-key", "subscription"] = "api-key"
-
-    @property
-    def dialect(self) -> JudgeDialect:
-        """The protocol the Judge's CLI speaks."""
-        return "openai-responses" if self.adapter == "codex-cli" else "anthropic"
 
     # --- validation ---
 
@@ -284,14 +265,6 @@ class AgentJudgeConfig(_JudgeConfig):
             raise ValueError(f"{self.adapter} subscription requires provider={native!r}")
         return self
 
-    @field_validator("version")
-    @classmethod
-    def _exact_version(cls, value: str) -> str:
-        parts = value.split(".")
-        if len(parts) != 3 or any(not part.isdigit() for part in parts):
-            raise ValueError("version must be an exact numeric semver such as 1.2.3")
-        return value
-
 
 class VerificationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -300,7 +273,32 @@ class VerificationConfig(BaseModel):
     """End each episode once the agent's evidence is captured, with no verifier, validation
     round or reward, where there is nothing to verify."""
     llm: LLMJudgeConfig | None = None
-    agent: AgentJudgeConfig | None = None
+    agent: AgentJudgeConfig | _JudgeAuthentication | None = None
+
+    @property
+    def agent_judge(self) -> AgentJudgeConfig | None:
+        """A credential choice alone defines no Judge."""
+        return self.agent if isinstance(self.agent, AgentJudgeConfig) else None
+
+    @property
+    def needs_gateway(self) -> bool:
+        return not self.skip and (self.llm is not None or self.agent_judge is not None)
+
+    def for_task(self, spec: TaskSpec) -> VerificationConfig:
+        """A full Run Judge replaces its Task default. Authentication alone keeps it."""
+        if self.skip:
+            return self
+        defaults = spec.judges or JudgeDefaults()
+        agent = self.agent_judge
+        if agent is None and defaults.agent is not None:
+            auth = self.agent.authentication if self.agent else "api-key"
+            try:
+                agent = AgentJudgeConfig(**defaults.agent.model_dump(), authentication=auth)
+            except ValidationError as error:
+                raise ConfigError(
+                    f"{spec.name}: [verifier.judges.agent] {error.errors()[0]['msg']}"
+                ) from error
+        return VerificationConfig(llm=self.llm or defaults.llm, agent=agent)
 
 
 class SandboxRetentionConfig(BaseModel):
@@ -785,7 +783,11 @@ class RunConfig(BaseModel):
         another count, parallelism or credential reuses completed episodes.
         """
         exclude = dict.fromkeys(_SCHEDULING_FIELDS, True) | _CREDENTIAL_FIELDS
-        return content_hash(self.model_dump(mode="json", exclude=exclude))
+        settings = self.model_dump(mode="json", exclude=exclude)
+        if isinstance(self.verification.agent, _JudgeAuthentication):
+            # Omitting the credential choice leaves the same Task default as no override.
+            settings["verification"]["agent"] = None
+        return content_hash(settings)
 
     @property
     def preset_name(self) -> str | None:

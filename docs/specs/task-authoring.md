@@ -135,6 +135,9 @@ env = { REFERENCE_DB = "${REFERENCE_DB}" }  # the verifier only
 # allowed_hosts = ["pypi.org"]              # with allowlist, as in [agent]
 # blocked_hosts = ["github.com"]            # Orbit; with blocklist, as in [agent]
 
+# [verifier.judges.llm]                     # Orbit, optional Judge defaults for all stages
+# [verifier.judges.agent]                   # see Judge tools for both tables
+
 [[verifier.collect]]                        # one per command; see Collecting runtime state
 command = "pg_dump shop > /tmp/shop.sql"    # run where the agent starts, before verification
 timeout_sec = 60                            # positive seconds; default 60
@@ -154,7 +157,7 @@ container_features = []                     # Orbit; default none
 env = {}                                    # replaces [environment].env
 
 [verifier.validation]                       # Orbit; the rounds' verifier; default [verifier]
-timeout_sec = 300                           # every [verifier] key but collect, over its
+timeout_sec = 300                           # overrides [verifier] for validation rounds
 environment_mode = "snapshot"               # shared | separate | snapshot
 env = { SPLIT = "validation" }              # over [verifier].env, by variable
 # network_mode = "public"                   # with its hosts, replaces [verifier]'s whole
@@ -632,11 +635,12 @@ protocol](episode-protocol.md#validation-rounds)).
 
 Rounds run in `[verifier]`'s verifier unless Orbit's `[verifier.validation]` says otherwise,
 since a round often needs less, or other things, than the final score: a shorter limit, a
-smaller Sandbox, a sealed network. That table takes every key of `[verifier]` but `collect`,
-each over `[verifier]`'s: a key replaces, a table merges key by key and `env` variable by
-variable, and a network replaces the inherited one whole. A placement drops what it cannot
-use, so a shared one takes no environment and a snapshot one no image, and an environment
-declared over a shared verifier makes it separate. A separate one runs the image
+smaller Sandbox, a sealed network. The rounds share `collect` and
+[Judge defaults](verification.md#judge-tools) with `tests/`. For other `[verifier]` keys,
+a key replaces, a table merges key by key and `env` variable by variable, and a network
+replaces the inherited one whole. A placement drops what it cannot use, so a shared one
+takes no environment and a snapshot one no image, and an environment declared over a
+shared verifier makes it separate. A separate one runs the image
 `[verifier.validation.environment].image` names, one `validation/Dockerfile` builds, or the
 one it inherits ([Verifier images](sandbox-image.md#verifier-images)). A shared round runs
 in a Sandbox booted from the agent's snapshot, without sudo, since the agent goes on from

@@ -11,7 +11,7 @@ import os
 from collections.abc import Iterable
 from pathlib import Path
 
-from orbit.core.config import AgentJudgeConfig, VerificationConfig
+from orbit.core.config import AgentJudgeConfig, LLMJudgeConfig, VerificationConfig
 from orbit.core.episode import EventSink
 from orbit.core.errors import ConfigError, TaskDefinitionError
 from orbit.core.ids import content_hash
@@ -38,7 +38,6 @@ __all__ = [
     "preflight_judges",
     "resolve_judge_subscription",
     "resolved_judges",
-    "verification_dirs",
     "verifier_judge_config",
 ]
 
@@ -79,18 +78,6 @@ def installed_orbit_verify() -> tuple[Path, str, str]:
             }
         ),
     )
-
-
-def verification_dirs(tasks: Iterable[Task]) -> list[Path]:
-    """The verifier stages the Run runs: ``tests/``, and ``validation/`` where it validates."""
-    return [
-        task.folder.root / stage
-        for task in tasks
-        if task.folder is not None
-        for stage in dict.fromkeys(
-            (Stage.TESTS, task.validation_stage) if task.validates else (Stage.TESTS,)
-        )
-    ]
 
 
 def judge_kinds(verify_dirs: Iterable[Path]) -> frozenset[str]:
@@ -154,7 +141,7 @@ def resolved_judges(config: VerificationConfig) -> dict[str, dict[str, str]]:
     """
     resolved: dict[str, dict[str, str]] = {}
     for kind in _JUDGE_KINDS:
-        section = getattr(config, kind)
+        section = config.llm if kind == "llm" else config.agent_judge
         if section is None:
             continue
         if isinstance(section, AgentJudgeConfig) and section.authentication == "subscription":
@@ -181,7 +168,7 @@ async def resolve_judge_subscription(
     It is prepared whatever the verifier's source shows: a Judge the scan cannot see still
     gets its session, as an API-key Judge does.
     """
-    judge = config.agent
+    judge = config.agent_judge
     if judge is None or judge.authentication == "api-key" or config.skip:
         return None
     credential = SubscriptionCredential(
@@ -193,22 +180,40 @@ async def resolve_judge_subscription(
     return credential
 
 
-async def preflight_judges(verify_dirs: Iterable[Path], config: VerificationConfig) -> None:
-    """Check each used Judge's credential, probing its model where the provider permits it."""
-    judges = resolved_judges(config)
-    for kind in sorted(judge_kinds(verify_dirs)):
-        if kind not in judges:
-            raise ConfigError(
-                f"a selected verifier calls the {kind} Judge, but verification.{kind} "
-                "is not configured"
-            )
-        if kind == "agent" and (subscription := await resolve_judge_subscription(config)):
-            await subscription.probe(judges[kind]["model"])
+async def preflight_judges(tasks: Iterable[Task], config: VerificationConfig) -> None:
+    """Check each distinct Judge used by the selected Tasks once, before any agent runs."""
+    if config.skip:
+        return
+    checked: set[LLMJudgeConfig | AgentJudgeConfig] = set()
+    for task in tasks:
+        if task.folder is None:
             continue
-        try:
-            await asyncio.to_thread(probe_judge, kind, judges[kind])
-        except ConfigurationError as error:
-            raise ConfigError(f"{kind} Judge preflight failed: {error}") from error
+        stages = [task.folder.root / Stage.TESTS]
+        if task.validates and task.validation_stage is Stage.VALIDATION:
+            stages.append(task.folder.root / Stage.VALIDATION)
+        effective = config.for_task(task.spec)
+        for kind in sorted(judge_kinds(stages)):
+            judge = effective.llm if kind == "llm" else effective.agent_judge
+            if judge is None:
+                raise ConfigError(
+                    f"{task.spec.name} calls the {kind} Judge, but verification.{kind} "
+                    f"is not configured and the Task has no verifier.judges.{kind} default"
+                )
+            if judge in checked:
+                continue
+            await _probe(kind, effective)
+            checked.add(judge)
+
+
+async def _probe(kind: str, config: VerificationConfig) -> None:
+    judge = resolved_judges(config)[kind]
+    if kind == "agent" and (subscription := await resolve_judge_subscription(config)):
+        await subscription.probe(judge["model"])
+        return
+    try:
+        await asyncio.to_thread(probe_judge, kind, judge)
+    except ConfigurationError as error:
+        raise ConfigError(f"{kind} Judge preflight failed: {error}") from error
 
 
 #: The variable a verifier finds each Judge's Gateway token in.
