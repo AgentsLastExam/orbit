@@ -343,7 +343,13 @@ async def test_a_verifier_is_matched_with_the_open_network_it_runs_with(
 
     task = _task(
         tmp_path / "sealed",
-        {"verifier": {"environment_mode": "separate", "environment": {"cpus": 1}}},
+        {
+            "verifier": {
+                "environment_mode": "separate",
+                "environment": {"cpus": 1},
+                "network_mode": "public",
+            }
+        },
     )
     registry = ProviderRegistry(_settings("daytona", "docker:runc"))
     registry._instances["daytona"] = OpenOnly("daytona")
@@ -466,7 +472,11 @@ async def test_each_selected_leaf_is_checked_once_for_each_set_of_features_asked
                 tmp_path / "checked",
                 {
                     "environment": {"container_features": ["mount", "perf"]},
-                    "verifier": {"environment_mode": "separate", "environment": {"cpus": 1}},
+                    "verifier": {
+                        "environment_mode": "separate",
+                        "environment": {"cpus": 1},
+                        "network_mode": "public",
+                    },
                 },
             ),
             "firecracker",

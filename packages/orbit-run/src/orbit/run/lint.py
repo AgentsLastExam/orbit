@@ -10,7 +10,14 @@ from typing import Literal
 
 from orbit.core.errors import TaskDefinitionError
 from orbit.core.task import CALIBRATION_DIR, SOLUTION_DIR, Stage, case_entry, case_path
-from orbit.core.taskspec import SOLUTION_CASE, OperatingSystem, env_problem
+from orbit.core.taskspec import (
+    SOLUTION_CASE,
+    NetworkMode,
+    OperatingSystem,
+    TaskSpec,
+    VerificationMode,
+    env_problem,
+)
 from orbit.run.tasksets import harbor
 from orbit.run.tasksets.manifest import (
     BUILD_SCRIPTS,
@@ -84,9 +91,30 @@ def lint_repository(path: Path, *, force_build: bool = False) -> list[Finding]:
     path = source / TASK_CONFIG if (source / TASK_CONFIG).is_file() else source
     findings.extend(Finding(path, error) for error in errors)
     findings.extend(
-        Finding(task.folder.root, warning, "warning") for task in tasks for warning in task.warnings
+        Finding(task.folder.root, warning, "warning")
+        for task in tasks
+        for warning in (*task.warnings, *_open_verifiers(task.spec))
     )
     return findings
+
+
+def _open_verifiers(spec: TaskSpec) -> list[str]:
+    """Each verifier on the agent's disk, shared or snapshot, whose network is public while
+    the agent's is not: what the agent left running, or set to start at boot, then has that
+    network while the verifier scores, and can fetch or change the answer."""
+    if spec.network.mode is NetworkMode.OPEN:
+        return []
+    verifiers = {"verifier": spec.verify, "verifier.validation": spec.validation}
+    return [
+        f"{TASK_CONFIG}: the {placed.environment_mode} verifier of [{table}] has network_mode "
+        "'public' and the agent does not, so what the agent left running or set to start on its "
+        "disk can fetch or change the answer while it scores; give the verifier the agent's "
+        "network or use separate verification"
+        for table, placed in verifiers.items()
+        if placed is not None
+        and placed.environment_mode is not VerificationMode.SEPARATE
+        and placed.network.mode is NetworkMode.OPEN
+    ]
 
 
 def _check_folder(folder: TaskFolder) -> list[Finding]:
