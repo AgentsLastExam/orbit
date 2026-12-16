@@ -13,7 +13,7 @@ from tests.support import CONTAINER_BASE, docker_leaf, rootless_docker, skip_wit
 from orbit.core.errors import GuestUnreachableError, MemoryExhaustedError, ProviderCapabilityError
 from orbit.core.sandbox import SANDBOX_GATEWAY_PORT, Identity, ImageRef, SandboxRequest
 from orbit.core.taskspec import ContainerFeature, NetworkMode, NetworkPolicy, Resources
-from orbit.core.testkit import NESTED_CHECKS, ProviderConformance
+from orbit.core.testkit import NESTED_CHECKS, NESTED_SETUP, ProviderConformance
 from orbit.run import guestd
 from orbit.run.framework import framework_identity
 from orbit.run.providers import missing_features
@@ -585,14 +585,7 @@ eval "$START" >/tmp/engine-start.log 2>&1
 for _ in $(seq 60); do docker info >/dev/null 2>&1 && break; sleep 1; done
 docker info --format '{{.ServerVersion}}'
 """
-#: Installs Docker from the image's distribution and starts its daemon by hand.
-_INSTALL_ENGINE = """
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq docker.io >/dev/null || exit 2
-(dockerd >/tmp/dockerd.log 2>&1 &)
-for _ in $(seq 60); do docker info >/dev/null 2>&1 && break; sleep 1; done
-docker pull -q busybox:1.36.1 >/dev/null
-"""
+_INSTALL_ENGINE = NESTED_SETUP + "docker pull -q busybox:1.36.1 >/dev/null"
 
 
 async def _volumes(container: str) -> dict[str, str]:
