@@ -14,6 +14,6 @@ Usage in a test module::
 """
 
 from orbit.core.testkit.harness import AutonomousHarnessConformance
-from orbit.core.testkit.provider import NESTED_CHECKS, ProviderConformance
+from orbit.core.testkit.provider import NESTED_CHECKS, NESTED_SETUP, ProviderConformance
 
-__all__ = ["NESTED_CHECKS", "AutonomousHarnessConformance", "ProviderConformance"]
+__all__ = ["NESTED_CHECKS", "NESTED_SETUP", "AutonomousHarnessConformance", "ProviderConformance"]

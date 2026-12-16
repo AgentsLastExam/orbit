@@ -231,14 +231,32 @@ docker rm -f orbit-nested-web >/dev/null
 docker network rm orbit-nested >/dev/null
 echo nested-container-ok
 """
-#: Installs Docker from the image's distribution, starts its daemon by hand, and checks it.
-_NESTED = f"""
+#: The mirror can serve an index and Release file from different updates. Refresh
+#: the indexes on a mismatch, keeping APT's checks and installing Docker only once.
+INSTALL_DOCKER = r"""
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq docker.io >/dev/null || exit 2
+for delay in 5 15 0; do
+    if error=$(LC_ALL=C apt-get update -qq --error-on=any \
+        -o Acquire::http::No-Cache=true 2>&1); then
+        break
+    fi
+    printf '%s\n' "$error" >&2
+    case "$error" in
+        *"File has unexpected size"*|*"Hash Sum mismatch"*) ;;
+        *) exit 2 ;;
+    esac
+    [ "$delay" -gt 0 ] || exit 2
+    echo "APT index mismatch, retrying in ${delay}s" >&2
+    sleep "$delay"
+done
+apt-get install -y -qq docker.io >/dev/null || exit 2
+"""
+NESTED_SETUP = f"""
+{INSTALL_DOCKER}
 (dockerd >/tmp/dockerd.log 2>&1 &)
 for _ in $(seq 60); do docker info >/dev/null 2>&1 && break; sleep 1; done
-{NESTED_CHECKS}
 """
+_NESTED = NESTED_SETUP + NESTED_CHECKS
 
 
 def _png_size(png: bytes) -> tuple[int, int]:

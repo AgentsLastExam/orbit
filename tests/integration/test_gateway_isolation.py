@@ -16,6 +16,7 @@ from aiohttp import web
 
 from orbit.core.sandbox import Identity, Sandbox, SandboxRequest
 from orbit.core.taskspec import ContainerFeature, NetworkMode, NetworkPolicy, Resources
+from orbit.core.testkit import NESTED_SETUP
 from orbit.run.gateway.proxy import EgressProxy
 from orbit.run.gateway.server import Gateway
 from orbit.run.gateway.session import GatewaySession, SessionRegistry
@@ -44,11 +45,8 @@ def sandboxes(request: pytest.FixtureRequest) -> tuple[DockerProvider, Resources
 #: Installs Docker from the image's distribution, starts it and runs a container that
 #: publishes a port: its rules are in netstack's nf_tables, beside Orbit's chains in its
 #: iptables tables.
-_ENGINE = """
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq docker.io >/dev/null || exit 2
-(dockerd >/tmp/dockerd.log 2>&1 &)
-for _ in $(seq 60); do docker info >/dev/null 2>&1 && break; sleep 1; done
+_ENGINE = f"""
+{NESTED_SETUP}
 docker run -d -p 18080:80 busybox:1.36.1 httpd -f -p 80 >/dev/null
 """
 

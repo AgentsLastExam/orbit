@@ -31,6 +31,7 @@ from orbit.core.sandbox import (
     SandboxRole,
 )
 from orbit.core.taskspec import ContainerFeature, NetworkMode, NetworkPolicy, Resources
+from orbit.core.testkit.provider import INSTALL_DOCKER
 from orbit.run import capprobe
 from orbit.run.cli.main import _destroy_retained_sandbox, _list_retained_sandboxes, app
 from orbit.run.episode import _Lease
@@ -693,6 +694,41 @@ async def test_the_probe_runs_as_root_on_the_frameworks_python_for_each_feature(
     # Starting a container is no syscall: conformance checks nested containers.
     assert sandbox.argv[4:] == ("mount", "perf")
     assert await missing_features(sandbox, [ContainerFeature.NESTED_CONTAINERS]) == {}  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("error", "recover", "expected"),
+    [
+        ("", False, "update install"),
+        ("File has unexpected size", True, "update wait-5 update install"),
+        ("Hash Sum mismatch", False, "update wait-5 update wait-15 update"),
+        ("The repository is not signed", False, "update"),
+    ],
+)
+def test_nested_docker_retries_only_inconsistent_indexes(
+    tmp_path: Path, error: str, recover: bool, expected: str
+) -> None:
+    # Exercise the Sandbox script without contacting a mirror or sleeping on the Host.
+    apt = tmp_path / "apt-get"
+    apt.write_text("""#!/bin/sh
+echo "$1" >>calls
+if [ "$1" = update ] && [ -n "$ERROR" ]; then
+    echo "$ERROR" >&2
+    exit 100
+fi
+""")
+    apt.chmod(0o700)
+    sleep = 'sleep() { echo "wait-$1" >>calls; ERROR="$NEXT_ERROR"; }'
+    result = subprocess.run(
+        ["/bin/sh", "-c", sleep + INSTALL_DOCKER],
+        cwd=tmp_path,
+        env={"PATH": str(tmp_path), "ERROR": error, "NEXT_ERROR": "" if recover else error},
+        text=True,
+        capture_output=True,
+    )
+    assert (tmp_path / "calls").read_text().split() == expected.split()
+    assert result.returncode == (0 if expected.endswith("install") else 2)
+    assert error in result.stderr
 
 
 def test_each_feature_is_shown_by_the_probes_of_what_it_promises() -> None:
