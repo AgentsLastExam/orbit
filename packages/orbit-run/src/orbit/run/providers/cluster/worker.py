@@ -1531,6 +1531,36 @@ def build_context(source: str, directory: str | None) -> Iterator[str]:
         yield target
 
 
+@contextlib.contextmanager
+def build_secrets(recipe: dict[str, object]) -> Iterator[list[str]]:
+    """Only the Task build gets the staged files. Remove them before framing or saving
+    the image, even if the login node no longer waits for the job."""
+    names = recipe.get("build_secrets", [])
+    if not isinstance(names, list):
+        raise ValueError("invalid build secrets")
+    root = Path("build-secrets")
+    flags = []
+    with contextlib.ExitStack() as cleanup:
+        for name in names:
+            if not isinstance(name, str) or not name.isascii() or not name.isidentifier():
+                raise ValueError("invalid build secret name")
+            path = root / name
+            if root.is_symlink() or path.is_symlink() or not path.is_file():
+                raise ValueError(f"missing or unsafe staged build secret {name}")
+            cleanup.callback(path.unlink, missing_ok=True)
+            flags.extend(["--secret", f"id={name},src={path}"])
+        try:
+            yield flags
+        except subprocess.CalledProcessError as error:
+            if not flags:
+                raise
+            raise RuntimeError(
+                f"Task image build failed (exit {error.returncode}, "
+                "output withheld for build secrets). "
+                "Check the Dockerfile secret mounts and access to the requested resources."
+            ) from None
+
+
 def framed(
     command: list[str], recipe: dict[str, object], *, directory: str | None = None
 ) -> dict[str, object]:
@@ -1557,13 +1587,14 @@ def framed(
             step = "context"
             # The job already excludes what the image must not hold. Podman still
             # applies the Task's own .dockerignore.
-            with build_context("context", directory) as context:
+            with build_context("context", directory) as context, build_secrets(recipe) as flags:
                 step = "build"
                 subprocess.run(
-                    [*command, "build", *proxy, "-q", "--iidfile", "built",
+                    [*command, "build", *proxy, *flags, "-q", "--iidfile", "built",
                      "--file", f"{context}/Dockerfile", context],
                     check=True,
                     stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL if flags else None,
                 )  # fmt: skip
                 step = "context"  # Releasing the copy is the cluster's responsibility.
             base, digests = read("built"), []

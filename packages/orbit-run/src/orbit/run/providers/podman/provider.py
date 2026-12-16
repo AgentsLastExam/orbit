@@ -91,6 +91,7 @@ from orbit.run.providers.podman.store import (
 )
 from orbit.run.providers.privileges import set_and_prove_elevation
 from orbit.run.providers.tunnel import PROXY_PORT, GatewayTunnel, TunneledSandbox, tunnel_plan
+from orbit.run.secrets import stage_build_secrets
 from orbit.run.transport import GuestClient, StdioTransport
 
 __all__ = ["PodmanProvider", "PodmanSandbox"]
@@ -659,6 +660,7 @@ class PodmanProvider(Provider):
                 dict(
                     key=recipe.key.removeprefix("sha256:"),
                     reference=recipe.reference,
+                    **({"build_secrets": recipe.build_secrets} if recipe.build_secrets else {}),
                     architecture=self.architecture.value,
                     framework=dict(context=str(context), python=str(python), body=body, tail=tail),
                 ),
@@ -679,7 +681,8 @@ class PodmanProvider(Provider):
             try:
                 # Its build's own limit, and time for its base's pull and the framework.
                 margin = images.BUILD_MARGIN_MINUTES * 60
-                await self.store.worker("frame", cwd=work, timeout=recipe.timeout_sec + margin)
+                with stage_build_secrets(work, recipe.build_secrets):
+                    await self.store.worker("frame", cwd=work, timeout=recipe.timeout_sec + margin)
             except ProviderStartError as error:
                 # The Task's own build failing is the Task's; any other step's, the machine's.
                 failed = work / "failed"

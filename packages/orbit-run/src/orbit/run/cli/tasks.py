@@ -1489,7 +1489,9 @@ async def _episode_services(
         )
     return _Services(
         dispatcher=Dispatcher(site, await engine(site)),
-        secrets=credentials(find_env_file(), host_credentials(_protected(settings))),
+        secrets=credentials(
+            find_env_file(), host_credentials(_protected(settings)), required=_protected(settings)
+        ),
     )
 
 
