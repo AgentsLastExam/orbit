@@ -1431,6 +1431,7 @@ async def _prepare_only(reference: str, settings: RunConfig) -> int:
         for role, provider in (
             ("solver", task.provider),
             ("verifier", task.verifier_provider or task.provider),
+            ("validation", task.verifier_provider or task.provider),
         )
     }
     for result in results:

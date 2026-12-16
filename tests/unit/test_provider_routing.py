@@ -974,6 +974,7 @@ def test_prepare_uses_selection_and_starts_no_runtime_services(
         observed.extend(str(task.spec.name) for task in tasks)
         for task in tasks:
             task.provider = "docker:runc"
+            task.verifier_provider = "docker:gvisor"
         image = PreparedTaskImage(
             kind=ImageKind.CONTAINER,
             source="solver-local",
@@ -985,11 +986,12 @@ def test_prepare_uses_selection_and_starts_no_runtime_services(
         return tuple(
             ImagePreparationResult(
                 task=str(task.spec.name),
-                role="solver",
+                role=role,
                 image=image,
                 steps=(ImagePreparationStep("oci-build", "executed", digest),),
             )
             for task in tasks
+            for role in ("solver", "verifier", "validation")
         )
 
     def forbidden(*_args, **_kwargs):  # type: ignore[no-untyped-def]
@@ -1006,6 +1008,8 @@ def test_prepare_uses_selection_and_starts_no_runtime_services(
     assert "agentslastexam/a solver provider=docker:runc kind=container source=local" in (
         result.output
     )
+    assert "agentslastexam/a verifier provider=docker:gvisor" in result.output
+    assert "agentslastexam/a validation provider=docker:gvisor" in result.output
     assert "oci-build" in result.output
 
 
