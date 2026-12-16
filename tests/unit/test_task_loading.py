@@ -141,6 +141,39 @@ def test_a_verifier_environment_falls_back_to_the_solver_s_size(tmp_path: Path) 
     assert (resources.cpus, resources.memory_mb, resources.storage_mb) == (3, 2048, 1024)
 
 
+def test_a_verifier_can_inherit_solver_resources_but_not_build_secrets(tmp_path: Path) -> None:
+    task = scaffold_task(tmp_path / "demo")
+    (task / "tests/Dockerfile").write_text("FROM scratch\n")
+    edit(
+        task,
+        {
+            "environment": {"build_secrets": ["hf_token"]},
+            "verifier": {"environment_mode": "separate"},
+        },
+    )
+    spec = load_tasks(task)[0].spec
+    assert spec.image.build_secrets == ("hf_token",)
+    assert spec.verify.image is not None and not spec.verify.image.build_secrets
+
+
+def test_build_secrets_require_their_own_dockerfile(tmp_path: Path) -> None:
+    task = scaffold_task(tmp_path / "demo")
+    secrets = {"build_secrets": ["hf_token"]}
+    edit(task, {"verifier": {"environment": secrets}})
+    with pytest.raises(TaskDefinitionError, match="build_secrets requires tests/Dockerfile"):
+        load_tasks(task)
+    edit(task, {"verifier": {"environment_mode": "shared"}})
+    with pytest.raises(TaskDefinitionError, match=r"shared.*cannot declare an environment"):
+        load_tasks(task)
+    edit(task, {"environment": secrets, "verifier": {"environment": None}})
+    _linux_vm_build(task)
+    with pytest.raises(TaskDefinitionError, match="build_secrets requires environment/Dockerfile"):
+        load_tasks(task)
+    (task / "environment/build.sh").unlink()
+    with pytest.raises(TaskDefinitionError, match="build_secrets requires environment/Dockerfile"):
+        load_tasks(task)
+
+
 def test_gpu_types_are_harbor_s_and_absent_accepts_every_model(tmp_path: Path) -> None:
     task = scaffold_task(tmp_path / "demo")
     edit(task, {"environment": {"gpus": 1}, "verifier": {"environment_mode": "separate"}})
@@ -652,6 +685,7 @@ def test_a_snapshot_verifier_is_named_and_sized_but_never_given_an_image(tmp_pat
     [
         ({"image": "example/verifier:v1"}, "cannot set image"),
         ({"build_timeout_sec": 60}, "cannot set build_timeout_sec"),
+        ({"build_secrets": ["hf_token"]}, "cannot set build_secrets"),
     ],
 )
 def test_a_snapshot_verifier_refuses_what_only_an_image_takes(

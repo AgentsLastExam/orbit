@@ -1489,7 +1489,9 @@ async def _episode_services(
         )
     return _Services(
         dispatcher=Dispatcher(site, await engine(site)),
-        secrets=credentials(find_env_file(), host_credentials(_protected(settings))),
+        secrets=credentials(
+            find_env_file(), host_credentials(_protected(settings)), required=_protected(settings)
+        ),
     )
 
 
@@ -2103,7 +2105,7 @@ async def _prepare_images(
     if continued is not None:
         continued.require_keeper(tasks[0])
     by_source: dict[str, PreparedTaskImage] = {}
-    by_identity: dict[tuple[str, ImageKind, str], PreparedTaskImage] = {}
+    by_identity: dict[tuple[str, ImageKind, str, tuple[str, ...]], PreparedTaskImage] = {}
 
     async def prepared(
         task: ManifestTask, role: ImageRole, provider: str
@@ -2128,6 +2130,7 @@ async def _prepare_images(
                 "ref": spec.ref,
                 "base_ref": spec.base_ref,
                 "user": spec.user,
+                "build_secrets": spec.build_secrets,
             }
         )
         image = None if spec.base_ref is not None else by_source.get(key)
@@ -2140,7 +2143,8 @@ async def _prepare_images(
         )
         assert result is not None
         image = by_identity.setdefault(
-            (provider, result.image.kind, result.image.prepared_identity), result.image
+            (provider, result.image.kind, result.image.prepared_identity, spec.build_secrets),
+            result.image,
         )
         by_source[key] = image
         return result if image is result.image else _reused_result(task, role, image)

@@ -542,7 +542,10 @@ def _solver_image(config: TaskConfig, folder: TaskFolder) -> ImageSpec:
             keep_alive=config.harbor,
             multinode=_multinode(config),
             build_timeout_sec=timeout,
+            build_secrets=environment.build_secrets,
         )
+    if environment.build_secrets:
+        raise TaskDefinitionError("[environment].build_secrets requires environment/Dockerfile")
     if folder.build_script(operating_system) is not None:
         if image is None:
             raise TaskDefinitionError(
@@ -615,6 +618,14 @@ def _verification(
     environment = verifier.environment
     # Without a verifier environment, the verifier gets the solver's resources.
     sized = environment or config.environment
+    # Only this stage's own declaration can give its Dockerfile a secret. Neither the
+    # solver's resources nor [verifier] settings inherited by validation can do so.
+    owner = config.verifier.validation if stage is Stage.VALIDATION else config.verifier
+    secrets = owner.environment.build_secrets if owner and owner.environment else ()
+    if secrets and dockerfile is None:
+        raise TaskDefinitionError(
+            f"[{table}.environment].build_secrets requires {stage}/Dockerfile"
+        )
     named = environment.image if environment is not None else None
     user = config.agent_user
     image: ImageSpec | None = None
@@ -629,6 +640,7 @@ def _verification(
             keep_alive=config.harbor,
             multinode=_multinode(config),
             build_timeout_sec=sized.build_timeout_sec,
+            build_secrets=secrets,
         )
     elif named is not None:
         kind = _named_kind(named, operating_system)

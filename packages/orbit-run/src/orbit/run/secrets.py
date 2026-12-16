@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
@@ -30,6 +31,7 @@ from orbit.core.errors import ConfigError
 from orbit.core.lock import AgentVariableProvenance, TaskVariableProvenance
 from orbit.core.task import ResolvedVariables, Task
 from orbit.core.taskspec import (
+    BuildSecret,
     TaskVariables,
     VariableReference,
     is_credential_header,
@@ -37,9 +39,11 @@ from orbit.core.taskspec import (
 )
 
 __all__ = [
+    "BUILD_ENV",
     "DIALECT_PATHS",
     "ENV_FILE",
     "PROVIDER_URLS",
+    "build_secret_sources",
     "find_env_file",
     "hf_token",
     "host_credentials",
@@ -48,6 +52,7 @@ __all__ = [
     "provider_endpoint",
     "read_env_file",
     "resolve_task_variables",
+    "stage_build_secrets",
 ]
 
 ENV_FILE = ".env"
@@ -145,7 +150,8 @@ def resolve_task_variables(
     """
     file = find_env_file()
     values = read_env_file(file) if file is not None else {}
-    held = {value: name for name, value in protected.items()}
+    # The grant contains public IDs, never a credential value.
+    held = {value: name for name, value in protected.items() if name != "ORBIT_BUILD_SECRETS"}
     problems: list[str] = []
     agent = agent or {}
     run = _Resolver(values, held)
@@ -383,3 +389,53 @@ def hf_token() -> str | Literal[False]:
     ``HF_TOKEN`` nor a cached login decides which account Orbit acts as.
     """
     return os.environ.get("ORBIT_HF_TOKEN", "").strip() or False
+
+
+# A Task can request a known ID, never an arbitrary Host variable or file.
+_BUILD_SECRET_ENV: dict[BuildSecret, str] = {"hf_token": "ORBIT_HF_TOKEN"}
+BUILD_ENV = frozenset({"ORBIT_BUILD_SECRETS", *_BUILD_SECRET_ENV.values()})
+
+
+def build_secret_sources(names: tuple[BuildSecret, ...]) -> dict[BuildSecret, str]:
+    """Check the operator's grant and return variable names only, safe for Buildx argv."""
+    if not names:
+        return {}
+    granted = {item.strip() for item in os.environ.get("ORBIT_BUILD_SECRETS", "").split(",")}
+    sources: dict[BuildSecret, str] = {}
+    for name in names:
+        if name not in _BUILD_SECRET_ENV:
+            raise ConfigError(f"unknown build secret {name!r}")
+        if name not in granted:
+            raise ConfigError(
+                f"the Dockerfile requests build secret {name!r}. Review the Task and its "
+                f"build scripts before setting ORBIT_BUILD_SECRETS={','.join(names)}"
+            )
+        variable = _BUILD_SECRET_ENV[name]
+        if not os.environ.get(variable, "").strip():
+            raise ConfigError(
+                f"build secret {name!r} requires {variable} in the checkout's .env or shell"
+            )
+        sources[name] = variable
+    return sources
+
+
+@contextmanager
+def stage_build_secrets(directory: Path, names: tuple[BuildSecret, ...]) -> Iterator[None]:
+    """Give a Podman worker private files outside the context for this build only."""
+    sources = build_secret_sources(names)
+    if not sources:
+        yield
+        return
+    root = directory / "build-secrets"
+    root.mkdir(mode=0o700)
+    try:
+        for name, variable in sources.items():
+            with (root / name).open("xb") as file:
+                os.fchmod(file.fileno(), 0o600)
+                file.write(os.environ[variable].encode())
+        yield
+    finally:
+        # The worker can already have removed the files after the Task's build.
+        for name in sources:
+            (root / name).unlink(missing_ok=True)
+        root.rmdir()

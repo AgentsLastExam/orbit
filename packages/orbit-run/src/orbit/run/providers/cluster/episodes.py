@@ -26,6 +26,7 @@ from orbit.core.result import FailureInfo, ResultRecord
 from orbit.core.verdict import Status
 from orbit.run.providers.cluster.job import Job, exists, read, tail
 from orbit.run.providers.cluster.managers import create_job
+from orbit.run.secrets import BUILD_ENV
 
 if TYPE_CHECKING:
     from orbit.run.providers.cluster.provider import EpisodeJob
@@ -104,12 +105,17 @@ def write_private(path: Path, data: str) -> None:
         file.write(data)
 
 
-def credentials(env_file: Path | None, names: dict[str, str]) -> str:
+def credentials(
+    env_file: Path | None, names: dict[str, str], *, required: tuple[str | None, ...] = ()
+) -> str:
     """The Host's credentials an episode's job needs, as a ``.env``: the Run's ``.env``, with
     the credentials set in this process's environment, which win over it as they do here."""
     lines = env_file.read_text().splitlines() if env_file is not None else []
     lines += [f"{name}={value}" for name, value in sorted(names.items())]
-    return "\n".join(lines) + "\n"
+    # Episodes run prepared images. Leave the grant and build credentials behind
+    # unless the Run explicitly chose one as a provider key too.
+    skip = BUILD_ENV.difference(required)
+    return "".join(line + "\n" for line in lines if line.partition("=")[0].strip() not in skip)
 
 
 class Dispatcher:

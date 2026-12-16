@@ -63,8 +63,10 @@ Every Hugging Face call and Git request uses `ORBIT_HF_TOKEN`, normally from the
 `.env`, or is anonymous, which is enough to pull a public dataset. The operator's own
 `HF_TOKEN` and cached Hugging Face login are never used, so the checkout decides which
 account Orbit acts as.
-Credentials never enter a Git URL or the Task. Pulling needs Git, and checkpoints and
-uploads Git LFS too.
+Asset sync keeps credentials out of Git URLs and Task files. It grants no access to
+Dockerfiles. For a model downloaded directly from its publisher at build time, see
+[gated models](../guides/development.md#gated-models). Pulling needs Git, and checkpoints
+and uploads Git LFS too.
 
 ## Local versions
 

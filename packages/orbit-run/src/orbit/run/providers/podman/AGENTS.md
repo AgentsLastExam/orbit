@@ -30,8 +30,10 @@ machine's own first: on a node with crun 1.14, podman-static 6.2.1's builds fail
 `CONTAINERS_REGISTRIES_CONF`, `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` of
 the store's, and its configuration names the static build's `conmon`, `catatonit`, `crun`,
 `runc` and helper directories, the `cgroupfs` manager and a file events log, as no systemd
-manager of the account need exist. A command's environment is built, never inherited, so no
-credential of Orbit's reaches Podman.
+manager of the account need exist. A command's environment is built, never inherited,
+so it carries no credential of Orbit's. For approved Task builds, the same worker as on
+[a cluster](../cluster/AGENTS.md#images-are-prepared-on-the-cluster) passes private files
+to Podman by `--secret` and removes them before the framework build.
 
 ## A store's locks are its own files
 

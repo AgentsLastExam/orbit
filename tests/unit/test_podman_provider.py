@@ -113,7 +113,8 @@ def test_every_podman_command_gets_orbits_configuration_and_none_of_the_machines
     monkeypatch, tmp_path
 ):
     monkeypatch.setenv("https_proxy", "http://proxy:3128")
-    monkeypatch.setenv("ORBIT_ANTHROPIC_API_KEY", "secret")
+    monkeypatch.setenv("ORBIT_ANTHROPIC_API_KEY", "private-api-key")
+    monkeypatch.setenv("ORBIT_HF_TOKEN", "private-token")
     monkeypatch.setenv("CONTAINERS_CONF", "/etc/site/containers.conf")
     tree = tmp_path / "podman-linux-amd64"
     store = podman_store.Store(tmp_path / "store", tree / "usr/local/bin/podman", tree)
@@ -123,10 +124,11 @@ def test_every_podman_command_gets_orbits_configuration_and_none_of_the_machines
     assert environment["CONTAINERS_STORAGE_CONF"] == str(store.config / "storage.conf")
     assert environment["XDG_RUNTIME_DIR"] == str(tmp_path / "store" / "xdg")
     assert environment["https_proxy"] == "http://proxy:3128"
-    assert "ORBIT_ANTHROPIC_API_KEY" not in environment
+    assert "ORBIT_ANTHROPIC_API_KEY" not in environment and "ORBIT_HF_TOKEN" not in environment
     assert environment["PATH"].split(os.pathsep)[0] == str(tree / "usr/local/bin")
     command = store.command("ps")
-    assert command[:2] == ["env", "-i"] and "secret" not in " ".join(command)
+    assert command[:2] == ["env", "-i"]
+    assert "private-api-key" not in " ".join(command) and "private-token" not in " ".join(command)
     conf = (store.config / "containers.conf").read_text()
     assert f'init_path = "{tree}/usr/local/lib/podman/catatonit"' in conf
     assert 'cgroup_manager = "cgroupfs"' in conf and "env_host = false" in conf
@@ -507,6 +509,31 @@ async def test_a_snapshot_that_cannot_be_written_out_stays_saved_here_saying_so(
     assert list((tmp_path / "shared" / "snapshots").iterdir()) == []
     assert json.loads(local.read_text()) == KEPT
     assert [item["handle"] for item in await here.list_retained()] == ["podman:snapshot:aaa"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_local_build_leaves_no_secret_in_the_store(monkeypatch, tmp_path):
+    _, here, _ = _sharing(monkeypatch, tmp_path)
+    monkeypatch.setenv("ORBIT_BUILD_SECRETS", "hf_token")
+    monkeypatch.setenv("ORBIT_HF_TOKEN", "private-token")
+    task = tmp_path / "task"
+    task.mkdir()
+    (task / "Dockerfile").write_text("FROM scratch")
+
+    async def fail(self, mode, *, cwd, timeout):
+        assert mode == "frame" and "ORBIT_HF_TOKEN" not in self.environment()
+        spec = (cwd / "recipe.json").read_text()
+        assert "private-token" not in spec and json.loads(spec)["build_secrets"] == ["hf_token"]
+        assert not (cwd / "context/build-secrets").exists()
+        assert (cwd / "build-secrets/hf_token").read_text() == "private-token"
+        raise ProviderStartError("failed to run worker")
+
+    monkeypatch.setattr(provider, "stage_container_framework", lambda *_: tmp_path)
+    monkeypatch.setattr(podman_store.Store, "worker", fail)
+    recipe = Recipe(key="k", source="solver-local", context=task, build_secrets=("hf_token",))
+    with pytest.raises(ProviderStartError, match="failed to run worker"):
+        await here._frame(recipe)
+    assert not list(tmp_path.rglob("build-secrets"))
 
 
 @pytest.mark.asyncio

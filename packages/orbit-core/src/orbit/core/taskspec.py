@@ -38,6 +38,7 @@ __all__ = [
     "AgentTable",
     "Artifact",
     "Author",
+    "BuildSecret",
     "CalibrationCase",
     "CollectHook",
     "ContainerFeature",
@@ -181,6 +182,20 @@ _HOST_NETWORKS = tuple(
 )
 
 
+def _distinct[T: str](names: tuple[T, ...]) -> tuple[T, ...]:
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    if repeated:
+        raise ValueError(f"{', '.join(repeated)} listed more than once")
+    return tuple(sorted(names))
+
+
+#: The names a Task can request for a Dockerfile build. The Host supplies the values.
+BuildSecret = Literal["hf_token"]
+_BuildSecrets = Annotated[
+    tuple[BuildSecret, ...], AfterValidator(_distinct), Field(exclude_if=lambda value: not value)
+]
+
+
 class ImageSpec(BaseModel):
     """A solver or dedicated-verifier image: an image used directly or a build's base.
 
@@ -206,6 +221,7 @@ class ImageSpec(BaseModel):
     spans several machines: a Task one of whose Sandboxes does."""
     build_timeout_sec: float = Field(default=3600, gt=0)
     """How long the Task's own build may run. Not part of the image's identity."""
+    build_secrets: _BuildSecrets = ()
 
     # --- validation ---
 
@@ -225,6 +241,8 @@ class ImageSpec(BaseModel):
                 raise ValueError("a base ref requires a VM image")
         elif self.ref is None and self.kind is not ImageKind.CONTAINER:
             raise ValueError("only a container image is built without a ref or base ref")
+        if self.build_secrets and (self.ref is not None or self.base_ref is not None):
+            raise ValueError("build_secrets requires a container built from a Dockerfile")
         return self
 
 
@@ -253,13 +271,6 @@ class ContainerFeature(StrEnum):
     """Creating user namespaces, as rootless containers and browser sandboxes do."""
     MOUNT = "mount"
     """Mounting file systems, and creating mount namespaces, as root."""
-
-
-def _distinct(features: tuple[ContainerFeature, ...]) -> tuple[ContainerFeature, ...]:
-    repeated = sorted({feature for feature in features if features.count(feature) > 1})
-    if repeated:
-        raise ValueError(f"{', '.join(repeated)} listed more than once")
-    return tuple(sorted(features))
 
 
 #: Container features as a Task lists them, each at most once. They are kept sorted, so
@@ -1284,6 +1295,8 @@ class EnvironmentTable(BaseModel):
     """An image used directly, or the base ``environment/``'s build script builds on;
     Harbor's ``docker_image`` names it too."""
     build_timeout_sec: float = Field(default=3600, gt=0, allow_inf_nan=False, strict=True)
+    build_secrets: _BuildSecrets = ()
+    """Secret IDs requested by ``environment/Dockerfile`` alone."""
     cpus: int = Field(default=2, ge=1, strict=True)
     memory_mb: int = Field(default=8192, ge=1, strict=True)
     storage_mb: int = Field(default=DEFAULT_STORAGE_MB, ge=1, strict=True)
@@ -1396,6 +1409,8 @@ class VerifierEnvironmentTable(BaseModel):
     """An image used directly, also named ``docker_image`` as in Harbor; ``tests/Dockerfile``
     builds one otherwise."""
     build_timeout_sec: float = Field(default=3600, gt=0, allow_inf_nan=False, strict=True)
+    build_secrets: _BuildSecrets = ()
+    """Secret IDs requested by this stage's own Dockerfile."""
     cpus: int | None = Field(default=None, ge=1, strict=True)
     memory_mb: int | None = Field(default=None, ge=1, strict=True)
     storage_mb: int | None = Field(default=None, ge=1, strict=True)
@@ -1493,7 +1508,7 @@ class _VerifierKeys(BaseModel):
         if self.environment_mode is VerificationMode.SHARED:
             raise ValueError("environment_mode 'shared' cannot declare an environment")
         if self.environment_mode is VerificationMode.SNAPSHOT and (
-            image_keys := sorted({"image", "build_timeout_sec"} & self.environment.model_fields_set)
+            image_keys := sorted(_IMAGE_KEYS & self.environment.model_fields_set)
         ):
             raise ValueError(
                 "environment_mode 'snapshot' boots the verifier from the solver's snapshot, so "
@@ -1515,7 +1530,7 @@ class ValidationTable(_VerifierKeys):
 #: The keys that name a verifier's network together: one names them all.
 _NETWORK_KEYS = frozenset({"network_mode", "allowed_hosts", "blocked_hosts"})
 _ENVIRONMENT_NETWORK_KEYS = _NETWORK_KEYS | {"allow_internet"}
-_IMAGE_KEYS = frozenset({"image", "build_timeout_sec"})
+_IMAGE_KEYS = frozenset({"image", "build_timeout_sec", "build_secrets"})
 
 
 class VerifierTable(_VerifierKeys):

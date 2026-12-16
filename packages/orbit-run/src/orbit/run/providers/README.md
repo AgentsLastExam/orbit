@@ -67,6 +67,16 @@ calls still reach the Host's driver. A Run whose `sandbox.providers`
 leaves `docker:runc` out keeps every container Task on a kernel of its own
 ([Security](../../../../../../docs/specs/security.md)).
 
+## Dockerfile build secrets
+
+For [build secrets](../../../../../../docs/specs/sandbox-image.md#build-secrets), Buildx
+reads the granted Host variables by name. A Fleet Node needs its own grant and token.
+The Run sends only the declaration to the Node. Podman receives private files outside the
+context in the local work directory or the cluster's shared job directory. The worker
+removes them before building the framework layer, and the Host cleans up on cancellation.
+Orbit suppresses the Task build's output on both paths. Keep the resulting images private
+where required, including images pushed to Daytona's registry.
+
 ## Gateway address
 
 Every Sandbox dials its Gateway at port 7412 (`SANDBOX_GATEWAY_PORT`), whatever port the

@@ -1145,6 +1145,58 @@ def test_both_builds_use_node_local_contexts_and_only_safe_proxies(
     assert not list(store.iterdir())
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_only_the_task_build_gets_the_secret_and_its_output_stays_private(
+    tmp_path, monkeypatch, fail
+):
+    monkeypatch.chdir(tmp_path)
+    secret = Path("build-secrets/hf_token")
+    secret.parent.mkdir(mode=0o700)
+    secret.write_text("fake-token")
+    recipe = {
+        "build_secrets": ["hf_token"],
+        "framework": {"body": [], "tail": [], "python": "python", "context": "layer"},
+    }
+
+    def run(argv, **kwargs):
+        assert "fake-token" not in str(argv)
+        if "built" in argv:
+            assert argv[argv.index("--secret") + 1] == f"id=hf_token,src={secret}"
+            assert secret.read_text() == "fake-token"
+            assert kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+            if fail:
+                raise subprocess.CalledProcessError(125, argv, stderr="fake-token")
+        else:
+            assert "--secret" not in argv and not secret.exists()
+        if "--iidfile" in argv:
+            Path(argv[argv.index("--iidfile") + 1]).write_text("a")
+
+    monkeypatch.setattr(worker.subprocess, "run", run)
+    monkeypatch.setattr(worker, "output", lambda *_: "")
+    if fail:
+        with pytest.raises(RuntimeError, match=r"125.*output withheld") as caught:
+            worker.framed(["podman"], recipe)
+        assert "fake-token" not in str(caught.value)
+        assert json.loads(Path("failed").read_text()) == "build"
+    else:
+        assert worker.framed(["podman"], recipe)["image"] == "sha256:a"
+    assert not secret.exists()
+
+
+@pytest.mark.parametrize("name", ["../private", "x,src=private", "link", "missing"])
+def test_a_secret_must_name_a_staged_file(tmp_path, monkeypatch, name):
+    monkeypatch.chdir(tmp_path)
+    Path("private").write_text("private")
+    Path("build-secrets").mkdir()
+    Path("build-secrets/link").symlink_to("../private")
+    with (
+        pytest.raises(ValueError, match="build secret"),
+        worker.build_secrets({"build_secrets": [name]}),
+    ):
+        pytest.fail("accepted an invalid secret file")
+    assert Path("private").read_text() == "private"
+
+
 @pytest.mark.parametrize("missing", [True, False])
 def test_a_context_copy_failure_is_not_a_task_build_failure(tmp_path, monkeypatch, missing):
     store = tmp_path / "store"
@@ -2133,6 +2185,7 @@ async def test_a_job_runs_its_command_in_its_directory_as_the_account_and_queue_
 
     monkeypatch.setattr(slurm_module, "run", run)
     monkeypatch.setenv("ORBIT_TEST_API_KEY", "secret-value")
+    monkeypatch.setenv("ORBIT_HF_TOKEN", "private-token")
     part = SlurmPartition(name="gpu", qos="short", max_cpus=8, max_memory_mb=8192, constraint="ib")
     config = SlurmProviderConfig(
         partitions=(part,), account="project-a", shared_fs_dir=str(tmp_path), node_local_dir="/l/$U"
@@ -2145,6 +2198,7 @@ async def test_a_job_runs_its_command_in_its_directory_as_the_account_and_queue_
     ((command, env),) = submitted
     assert command[:3] == ("flock", str(job.directory / "submission"), "sh")
     assert "ORBIT_TEST_API_KEY" not in env and env["PATH"] == os.environ["PATH"]
+    assert "ORBIT_HF_TOKEN" not in env and "private-token" not in str(command)
     sbatch = shlex.split(command[-1])
     for wanted in ("--account=project-a", "--constraint=ib", "--qos=short", "--gres=gpu:1"):
         assert wanted in sbatch
@@ -2170,6 +2224,57 @@ async def test_a_job_runs_its_command_in_its_directory_as_the_account_and_queue_
     await plain.submit(cpus=2, memory_mb=1024, gpus=0, minutes=10, argv=argv)
     assert "--account" not in submitted[0][0][-1] and "--constraint" not in submitted[0][0][-1]
     assert "--gres" not in submitted[0][0][-1]
+
+
+def test_only_build_secret_names_change_the_image_key(monkeypatch):
+    shape = dict(reference=None, context="abc", user="user", keep_alive=False, multinode=False)
+    ordinary = images.key("solver-local", **shape)
+    monkeypatch.setenv("ORBIT_HF_TOKEN", "first")
+    gated = images.key("solver-local", **shape, build_secrets=("hf_token",))
+    assert gated != ordinary
+    monkeypatch.setenv("ORBIT_HF_TOKEN", "second")
+    assert images.key("solver-local", **shape, build_secrets=("hf_token",)) == gated
+    assert images.key("solver-local", **shape, build_secrets=()) == ordinary
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_queued_build_removes_the_secret_before_stopping_the_job(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ORBIT_BUILD_SECRETS", "hf_token")
+    monkeypatch.setenv("ORBIT_HF_TOKEN", "private-token")
+    task = tmp_path / "task"
+    task.mkdir()
+    (task / "Dockerfile").write_text("FROM scratch")
+
+    async def engine(config):
+        return Path("/engine/python")
+
+    async def submit(job, **resources):
+        spec = (job.directory / "recipe.json").read_text()
+        assert json.loads(spec)["build_secrets"] == ["hf_token"]
+        assert "private-token" not in spec + str(resources)
+        assert not (job.directory / "context/build-secrets").exists()
+        assert (job.directory / "build-secrets/hf_token").read_text() == "private-token"
+
+    async def state(job):
+        assert (job.directory / "build-secrets/hf_token").exists()
+        raise asyncio.CancelledError
+
+    async def stop(job, *, cancel):
+        assert cancel and not (job.directory / "build-secrets").exists()
+
+    monkeypatch.setattr(images, "engine", engine)
+    monkeypatch.setattr(images, "_framework", lambda config, user: (tmp_path, tmp_path))
+    monkeypatch.setattr(slurm_module.SlurmJob, "submit", submit)
+    monkeypatch.setattr(slurm_module.SlurmJob, "state", state)
+    monkeypatch.setattr(slurm_module.SlurmJob, "stop", stop)
+    recipe = images.Recipe(
+        key=PREPARED, source="solver-local", context=task, build_secrets=("hf_token",)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await images._prepare(provider().config, recipe)
 
 
 @pytest.mark.asyncio

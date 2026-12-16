@@ -205,6 +205,16 @@ async def test_a_job_that_fails_says_why_in_the_result(tmp_path, dispatch):
     assert record.failure.message == "it broke"
 
 
+def test_episode_jobs_do_not_need_build_credentials(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text(" ORBIT_HF_TOKEN = from-file\nORBIT_BUILD_SECRETS=hf_token\n")
+    names = {"ORBIT_HF_TOKEN": "from-env", "ORBIT_BUILD_SECRETS": "hf_token"}
+    assert not episodes.credentials(env, names).strip()
+    # An explicit Gateway key remains available to the episode Host.
+    text = episodes.credentials(env, names, required=("ORBIT_HF_TOKEN",))
+    assert "ORBIT_HF_TOKEN=from-env" in text and "ORBIT_BUILD_SECRETS" not in text
+
+
 def test_credentials_carry_the_env_file_and_the_overrides_of_this_process(tmp_path):
     env = tmp_path / ".env"
     env.write_text("ORBIT_ANTHROPIC_API_KEY=from-file\nTASK_TOKEN=t\n")

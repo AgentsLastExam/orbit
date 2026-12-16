@@ -56,9 +56,9 @@ file system.
 
 The job's worker is a child process of Orbit's, never Orbit's own code: it changes its
 environment and its signal handling, blocks as it waits, and alone holds the stores until
-Orbit closes the job's allocation. It gets none of the Host's credentials, which reach the
-job with Orbit, and neither does any other process Orbit starts on the cluster: `sbatch` and
-`srun` hand the environment they are given to the job's processes.
+Orbit closes the job's allocation. Orbit keeps the Host's credentials out of the environment
+of every process it starts on the cluster. Both `sbatch` and `srun` hand the environment
+they are given to the job's processes.
 
 ## Images are prepared on the cluster
 
@@ -83,6 +83,14 @@ same `http_proxy = false` that keeps the node's proxy out of a Sandbox.
 
 **Decision.** Set `--http-proxy` explicitly for both builds. Allow the node's proxies
 only when none carries credentials. Registry pulls still use the node's environment.
+
+**Problem.** A Task build may need a credential on the compute node. A scheduler can
+log the submission environment, and a Dockerfile can print its inputs to the job log.
+
+**Decision.** The job directory holds each approved secret in a private file outside the
+build contexts. The worker gives Podman these files by `--secret` for the Task build
+alone, suppresses that build's output and removes the files before framing. The submitter
+also removes them on exit, including cancellation while the job is queued.
 
 ## NFS hides a file another machine just made
 

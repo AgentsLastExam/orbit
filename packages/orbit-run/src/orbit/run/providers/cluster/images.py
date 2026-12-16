@@ -24,6 +24,7 @@ from orbit.core.config import ClusterPartition, ClusterProviderConfig
 from orbit.core.errors import ProviderStartError, TaskDefinitionError
 from orbit.core.ids import content_hash
 from orbit.core.sandbox import ImageKind, PreparedTaskImage
+from orbit.core.taskspec import BuildSecret
 from orbit.run.framework import (
     KEEP_ALIVE,
     container_framework,
@@ -35,6 +36,7 @@ from orbit.run.oci import Reference, Registry, api, qualified
 from orbit.run.providers.cluster.engine import engine
 from orbit.run.providers.cluster.job import IMAGES, Job, cache, read, tail, write
 from orbit.run.providers.cluster.managers import create_job, schedules_disk
+from orbit.run.secrets import stage_build_secrets
 
 #: What a preparation job holds, at most: Podman builds, pulls and saves in it.
 BUILD_CPUS = 8
@@ -62,6 +64,7 @@ class Recipe:
     keep_alive: bool = False
     multinode: bool = False
     timeout_sec: float = 3600.0
+    build_secrets: tuple[BuildSecret, ...] = ()
 
 
 async def pin(reference: str) -> str:
@@ -84,6 +87,7 @@ def key(
     keep_alive: bool,
     multinode: bool,
     arch: Arch = Arch.X86_64,
+    build_secrets: tuple[BuildSecret, ...] = (),
 ) -> str:
     """The key of an image prepared from a pinned ``reference``, or a build context whose
     identity is ``context``, with the framework for ``user``: everything that goes into it."""
@@ -95,6 +99,7 @@ def key(
             "framework": framework_identity(user=user, vm=False, multinode=multinode, arch=arch),
             # Only when set, so every other image keeps its key.
             **({"command": KEEP_ALIVE} if keep_alive else {}),
+            **({"build_secrets": build_secrets} if build_secrets else {}),
         }
     )
 
@@ -188,6 +193,7 @@ async def _prepare(config: ClusterProviderConfig, recipe: Recipe) -> dict[str, o
             dict(
                 key=recipe.key.removeprefix("sha256:"),
                 reference=recipe.reference,
+                **({"build_secrets": recipe.build_secrets} if recipe.build_secrets else {}),
                 architecture=arch.value,
                 framework=dict(
                     context=str(context), python=str(python), body=body, tail=tail_lines
@@ -208,14 +214,16 @@ async def _prepare(config: ClusterProviderConfig, recipe: Recipe) -> dict[str, o
                     else []
                 ),
             )
-        await job.submit(
-            cpus=min(BUILD_CPUS, part.max_cpus),
-            memory_mb=min(BUILD_MEMORY_MB, part.max_memory_mb),
-            gpus=config.build_gpus,
-            minutes=math.ceil(recipe.timeout_sec / 60) + BUILD_MARGIN_MINUTES,
-            argv=[str(await engine(config)), "-I", "worker.py", "prepare"],
-        )
-        return await _prepared(job, config.queue_timeout_sec, recipe)
+        interpreter = await engine(config)
+        with stage_build_secrets(job.directory, recipe.build_secrets):
+            await job.submit(
+                cpus=min(BUILD_CPUS, part.max_cpus),
+                memory_mb=min(BUILD_MEMORY_MB, part.max_memory_mb),
+                gpus=config.build_gpus,
+                minutes=math.ceil(recipe.timeout_sec / 60) + BUILD_MARGIN_MINUTES,
+                argv=[str(interpreter), "-I", "worker.py", "prepare"],
+            )
+            return await _prepared(job, config.queue_timeout_sec, recipe)
     finally:
         # A worker with a reported outcome still owns its node-local store until cleanup ends.
         finished = bool(read(job.directory / "prepared") or read(job.directory / "error"))

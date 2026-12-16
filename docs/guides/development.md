@@ -30,11 +30,39 @@ checkout's filesystem; `just doctor` checks that.
 |---|---|---|
 | Built wheels | `~/.cache/uv` (uv default) | shared by every tree |
 | VM disks, agent downloads and other runtime caches | `~/.cache/orbit` (`ORBIT_CACHE_DIR`) | shared by every tree |
-| Task image build logs | under `ORBIT_CACHE_DIR`, one per image | the latest build's; a build that fails or times out names its log |
+| Task image build logs | under `ORBIT_CACHE_DIR`, one per image | latest build, except when using [build secrets](#gated-models) |
 | Task asset sync state | each Task repository's `.orbit-cache/` | ignored by Git |
 | Task assets | each Task's [asset roots](../specs/task-assets.md) | pulled and pushed explicitly, with `ORBIT_HF_TOKEN` |
 | Secrets | checkout `.env` (`ORBIT_ENV_FILE` overrides) | `ORBIT_`-prefixed names from [`.env.example`](../../.env.example) and the [variables](../specs/task-authoring.md#variables) the selected Tasks refer to; model and Judge keys stay on the Host Gateway |
 | Default run configuration | the run TOML `ORBIT_RUN_CONFIG` names | used when `--config` is absent ([`orbit-run`](../../packages/orbit-run/README.md)) |
+
+## Gated models
+
+Request access on the model's Hugging Face page. Put a narrowly scoped read token in
+`ORBIT_HF_TOKEN` in the checkout's `.env`. Review every selected Dockerfile and the scripts
+it runs before granting access for a command. Pull ordinary Task assets if it has any.
+
+```bash
+uv run orbit assets pull TASK
+ORBIT_BUILD_SECRETS=hf_token uv run orbit prepare TASK
+```
+
+Use the same grant for other commands that prepare images, including `orbit run`. Putting
+the comma-separated grant in `.env` applies it to every selected Task in that checkout.
+
+As a Task author, add `build_secrets = ["hf_token"]` to the environment table that owns
+the Dockerfile. With a pinned `hf` CLI installed, replace the model, commit and hash below.
+
+```dockerfile
+RUN --mount=type=secret,id=hf_token,required=true \
+    HF_TOKEN="$(cat /run/secrets/hf_token)" hf download ORG/MODEL model.safetensors \
+        --revision COMMIT_SHA --local-dir /opt/model && \
+    echo "FILE_SHA256  /opt/model/model.safetensors" | sha256sum -c -
+```
+
+Keep the token out of `ARG`, `ENV`, login state and command tracing. Keep gated weights
+out of `assets/`. Restrict access to the builder, caches and any destination registry
+as required by the model's terms.
 
 ## When something looks wrong
 

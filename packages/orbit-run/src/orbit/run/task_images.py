@@ -36,6 +36,7 @@ from orbit.core.sandbox import (
 )
 from orbit.core.task import Task, TaskFolder
 from orbit.core.taskspec import (
+    BuildSecret,
     ImageKind,
     ImageSpec,
     NetworkMode,
@@ -84,6 +85,7 @@ from orbit.run.providers.qemu.provider import (
     RUNNER_IMAGE,
     QemuProvider,
 )
+from orbit.run.secrets import build_secret_sources
 from orbit.run.sources import cache_root
 from orbit.run.tasksets.manifest import BUILD_SCRIPTS, SETUP_DIR, describe
 
@@ -326,6 +328,7 @@ async def prepare_task_image_result(task: Task, provider: Provider) -> ImagePrep
         keep_alive=spec.keep_alive,
         multinode=spec.multinode,
         build_timeout_sec=spec.build_timeout_sec,
+        build_secrets=spec.build_secrets,
     )
     image = await _stage("artifact-check", provider.prepare_image(candidate))
     steps.append(
@@ -501,6 +504,7 @@ async def prepare_verifier_image_result(
         keep_alive=declared.keep_alive,
         multinode=declared.multinode,
         build_timeout_sec=declared.build_timeout_sec,
+        build_secrets=declared.build_secrets,
     )
     image = await _stage("artifact-check", provider.prepare_image(candidate))
     steps.append(
@@ -620,6 +624,7 @@ async def _from_recipe(
         source, source_identity = "verifier-local", task.verifier_image_source_digest
     if context is not None and (source_identity is None or not (context / "Dockerfile").is_file()):
         raise TaskDefinitionError(f"the {role} image has no Dockerfile to build")
+    build_secret_sources(image.build_secrets)
     key = cluster_key(
         source,
         reference=reference,
@@ -628,6 +633,7 @@ async def _from_recipe(
         keep_alive=image.keep_alive,
         multinode=image.multinode,
         arch=provider.architecture,
+        build_secrets=image.build_secrets,
     )
     prepared, reused = await _stage(
         f"{provider.name}-preparation",
@@ -643,6 +649,7 @@ async def _from_recipe(
                 keep_alive=image.keep_alive,
                 multinode=image.multinode,
                 timeout_sec=image.build_timeout_sec,
+                build_secrets=image.build_secrets,
             )
         ),
     )
@@ -812,18 +819,25 @@ async def _prepare_local(
     keep_alive: bool,
     multinode: bool,
     build_timeout_sec: float,
+    build_secrets: tuple[BuildSecret, ...],
 ) -> tuple[PreparedTaskImage, list[ImagePreparationStep]]:
     """The Task's own container build with the framework layer on top, built once per input.
 
     The result is recorded under everything that goes into it: the build context, its
     asset inventory and the framework. An unchanged Task finds its image there and uses it
-    directly, without asking Docker to build or check anything. The latest build's output
-    is kept beside the record.
+    directly, without asking Docker to build or check anything. Only builds without
+    secrets keep the latest output beside the record.
     """
     context = dockerfile.parent
+    sources = build_secret_sources(build_secrets)
+    # The requested IDs affect both the Task layer and the framed image. A token
+    # rotation changes neither. Preserve existing identities for ordinary Tasks.
+    inputs = {"build_secrets": build_secrets} if build_secrets else {}
+    input_identity = content_hash({"source": source, "source_identity": source_digest, **inputs})
     key = content_hash(
         {
             "source": source,
+            **inputs,
             "context": _context_identity(context, exclude=exclude),
             "framework": framework_identity(user=user, vm=False, multinode=multinode),
             # Only when set, so every other Task finds the image it recorded.
@@ -836,7 +850,9 @@ async def _prepare_local(
     with record.with_suffix(".lock").open("a") as lock:
         await acquire_lock(lock)
         try:
-            found = await _recorded(record, source=source, source_digest=source_digest)
+            found = await _recorded(
+                record, input_identity=input_identity, source_digest=source_digest
+            )
             reused = found is not None
             if found is None:
                 build = await _stage(
@@ -846,6 +862,8 @@ async def _prepare_local(
                         exclude=exclude,
                         source_digest=source_digest,
                         source=source,
+                        input_identity=input_identity,
+                        secret_sources=sources,
                         timeout=build_timeout_sec,
                         log=record.with_suffix(".log"),
                     ),
@@ -906,7 +924,7 @@ def _context_identity(context: Path, *, exclude: tuple[str, ...] = ()) -> str:
 
 
 async def _recorded(
-    record: Path, *, source: str, source_digest: str
+    record: Path, *, input_identity: str, source_digest: str
 ) -> tuple[str, _OciBuild] | None:
     """The Task's own build and its framed image an earlier preparation recorded, if Docker
     still has the framed image."""
@@ -923,7 +941,7 @@ async def _recorded(
     if code != 0 or observed.strip() != image:
         return None
     return built, _OciBuild(
-        input_identity=_input_identity(source, source_digest),
+        input_identity=input_identity,
         image_source_identity=source_digest,
         runtime_ref=image,
         oci_identity=image,
@@ -1360,11 +1378,13 @@ async def _build_oci(
     exclude: tuple[str, ...],
     source_digest: str,
     source: str,
+    input_identity: str,
+    secret_sources: dict[BuildSecret, str],
     timeout: float,
     log: Path,
 ) -> _OciBuild:
     """Build ``dockerfile`` with its directory as context, less the excluded directories,
-    writing the build's output to ``log``.
+    writing the build's output to ``log`` unless the build receives a secret.
 
     Exclusion uses a Dockerfile-specific ignore file beside a copy of the Dockerfile, which
     BuildKit reads instead of the context's own ``.dockerignore``; that one's rules come
@@ -1375,7 +1395,9 @@ async def _build_oci(
         raise ProviderStartError(f"Docker Buildx is unavailable: {stderr.strip()}")
 
     context = dockerfile.parent
-    input_identity = _input_identity(source, source_digest)
+    secret_arguments = [
+        f"--secret=type=env,id={name},env={variable}" for name, variable in secret_sources.items()
+    ]
     tag = f"orbit-{source}:{input_identity.removeprefix('sha256:')}"
     with tempfile.TemporaryDirectory(prefix="orbit-image-") as temporary:
         metadata_file = Path(temporary) / "metadata.json"
@@ -1403,11 +1425,18 @@ async def _build_oci(
             "--metadata-file",
             str(metadata_file),
             *file_arguments,
+            *secret_arguments,
             str(context),
             timeout=timeout,
-            log=log,
+            # A RUN can echo a mounted credential. Keep it out of both logs and error tails.
+            log=Path(os.devnull) if secret_sources else log,
         )
         if code != 0:
+            if secret_sources:
+                raise TaskDefinitionError(
+                    f"Task image build failed (exit {code}, output withheld for build secrets). "
+                    "Check the Dockerfile secret mounts and access to the requested resources."
+                )
             raise TaskDefinitionError(f"Task image build failed: {stderr.strip()}")
         try:
             metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
@@ -1439,10 +1468,6 @@ def _solver_image_verifiers(task: Task) -> list[Resources]:
         if boots_it and placed.resources is not None:
             found.append(placed.resources.as_resources())
     return found
-
-
-def _input_identity(source: str, source_digest: str) -> str:
-    return content_hash({"source": source, "source_identity": source_digest})
 
 
 async def _docker_image_identity(reference: str) -> str:
