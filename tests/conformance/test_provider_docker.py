@@ -283,7 +283,7 @@ async def test_a_gvisor_sandbox_has_mount_and_raw_sockets_only_when_it_asked() -
 #: ``frame DST_MAC SRC_MAC SRC DST PORT`` the same as a whole Ethernet frame on eth0,
 #: ``arp DST_MAC SRC_MAC SENDER TARGET`` an ARP reply.
 _FORGE = r"""
-import socket, struct, sys
+import socket, struct, sys, time
 
 def checksum(data):
     data += bytes(len(data) % 2)
@@ -306,7 +306,11 @@ def mac(text):
 kind, count, args = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 if kind == "ip":
     with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW) as raw:
-        for _ in range(count):
+        # A tight burst can leave too few samples at the seal, even after the
+        # counters settle. Spread the same 20 probes over about a second.
+        for index in range(count):
+            if index:
+                time.sleep(0.05)
             raw.sendto(syn(args[0], args[1], int(args[2])), (args[1], 0))
 else:
     head = mac(args[0]) + mac(args[1])
