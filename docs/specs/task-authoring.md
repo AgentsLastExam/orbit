@@ -263,15 +263,16 @@ agent's disk, shared or snapshot, runs among programs the agent could change
 default, reaches only the Gateway, `allowlist` also the declared hosts, `blocklist` every
 public host but the declared ones, `public` everything. A host entry `pypi.org` is that host
 alone, `*.pypi.org` that host and every name below it, and an address or CIDR range a client
-connecting to that address; an entry reaching the Host itself fails, because the traffic of
-either list leaves from the Host.
+connecting to that address; an entry reaching the Host itself, by its address or a name such
+as `localhost`, fails, because the traffic of either list leaves from the Host.
 
 Both lists go through the Host's egress proxy, which every command's proxy variables and a
 desktop's system proxy name, so they carry TLS from clients that honor those settings, such
 as `pip`, `git` over HTTPS and a browser, and never plain HTTP, raw TCP, UDP or `ssh`. An
-allowlist admits names, never the addresses they resolve to. A blocklist also refuses a name
-that resolves to a blocked, private or Host address, so a host on a private network takes
-an allowlist, and it does not block a mirror of what its hosts serve
+allowlist admits names, not the addresses they resolve to, but no name that resolves to the
+Host itself or its cloud metadata service. A blocklist also refuses a name that resolves to
+a blocked or private address, so a host on a private network takes an allowlist, and it
+does not block a mirror of what its hosts serve
 ([Security](security.md#2-egress-is-a-decision-made-in-our-code)). An open network can hand
 the agent its answer, so `orbit lint` warns when the agent's network is `public` or
 `blocklist` and `[metadata].network_justification` gives no reason, for whoever reviews the

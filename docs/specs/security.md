@@ -104,16 +104,18 @@ address serves many sites, so such a list would block bystanders and miss the ho
 
 Matching is on the requested name: `pypi.org` is that host and `*.pypi.org` that host and
 every name below it. An address or CIDR entry matches a client that asks for that address;
-no name pattern admits an address. An address entry reaching loopback or link-local
-addresses, cloud metadata included, fails when the Task loads, since the proxy connects from
-the Host. An allowlist is not matched on resolved addresses: a Task declares `pypi.org`
-because that is what it means. A blocklist admits what its author did not name, so under
-one the proxy also:
+no name pattern admits an address. The proxy connects from the Host, so an entry reaching
+loopback or link-local addresses, cloud metadata included, fails when the Task loads, by its
+address or by a name that resolves there wherever the Host is, such as `localhost` or
+`metadata.google.internal`. A name is the host its addresses are, so under either list the
+proxy also resolves the name itself, refuses it when any address is such a one, connects to
+the address it checked, and closes a connection that reached the Host itself; otherwise an
+allowed name could lead to the Host's own services. An allowlist is not otherwise matched on
+resolved addresses: a Task declares `pypi.org` because that is what it means. A blocklist
+admits what its author did not name, so under one the proxy also:
 
-- resolves the name itself, refuses it when any address is blocked or not public, and
-  connects to the address it checked; otherwise a blocklist would reach the Host's own
-  networks;
-- closes a connection that reached the Host itself;
+- refuses a name when any address is blocked or not public; otherwise a blocklist would
+  reach the Host's own networks;
 - reads the server names in the client's TLS ClientHello and closes the tunnel when any is
   blocked or the ClientHello cannot be read.
 

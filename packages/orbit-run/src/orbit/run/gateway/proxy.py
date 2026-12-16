@@ -6,12 +6,17 @@ both lists enforceable without privileged rules on the host or filtering tools i
 image we do not control. Traffic that ignores the proxy has nowhere to go, so the failure
 mode is closed.
 
+A name is the host its addresses are, and the tunnel leaves from the Host, so under either
+list the proxy resolves the name itself, refuses it when any of its addresses reaches the
+Host or its cloud metadata service, connects to an address it checked, and closes a
+connection that reached the Host's own address. An allowed ``localhost``, or a name pointed
+at the Host, would otherwise reach every service there.
+
 A blocklist admits every host but the listed ones, so a name alone would let a client
 through by another spelling of a blocked host: one of its addresses, or a name that resolves
-into a blocked range. Under a blocklist the proxy therefore also resolves the name itself,
-refuses it when any of its addresses is blocked, is not public or is the Host's own, connects
-to an address it checked, and reads the server name the client's TLS handshake asks for
-before it forwards that handshake.
+into a blocked range. Under a blocklist the proxy therefore also refuses a name when any of
+its addresses is blocked or not public, and reads the server name the client's TLS
+handshake asks for before it forwards that handshake.
 
 This is a raw TCP server rather than another route on the model gateway because
 ``CONNECT`` is not a path request — its target is ``host:port``, and an HTTP router
@@ -28,7 +33,7 @@ import contextlib
 import ipaddress
 import socket
 
-from orbit.core.taskspec import NetworkMode, NetworkPolicy
+from orbit.core.taskspec import NetworkMode, NetworkPolicy, reaches_host
 from orbit.run.gateway.session import GatewaySession, SessionRegistry
 
 __all__ = ["EgressProxy"]
@@ -103,13 +108,7 @@ class EgressProxy:
 
         blocklist = policy.mode is NetworkMode.BLOCKLIST
         try:
-            port = int(port_text)
-            if blocklist:
-                upstream_reader, upstream = await _connect_admitted(host, port, policy)
-            else:
-                upstream_reader, upstream = await asyncio.wait_for(
-                    asyncio.open_connection(host, port), _CONNECT_TIMEOUT
-                )
+            upstream_reader, upstream = await _connect_admitted(host, int(port_text), policy)
         except _Refused as refused:
             await _refuse(writer, 403, str(refused))
             return
@@ -146,7 +145,7 @@ class EgressProxy:
 
 
 class _Refused(Exception):
-    """A blocklist refuses the host a client asked for, by what it resolves to."""
+    """The policy refuses the host a client asked for, by what it resolves to."""
 
 
 def _refusal(host: str, policy: NetworkPolicy) -> str:
@@ -161,14 +160,12 @@ def _refusal(host: str, policy: NetworkPolicy) -> str:
 async def _connect_admitted(
     host: str, port: int, policy: NetworkPolicy
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    """Connect to ``host`` under a blocklist, at an address it resolves to.
+    """Connect to ``host``, which ``policy`` admits by name, at an address it resolves to.
 
-    Every address must be public and admitted, or the host is refused: a name is the host
-    its addresses are, and the tunnel leaves from the Host, so a private, loopback or
-    link-local one (cloud metadata included) would reach the Host's own networks, which no
-    Sandbox reaches through the proxy. The connection goes to the address checked, never to
-    a second resolution, and one that turns out to have reached the Host's own address, its
-    source and destination alike, is closed.
+    Every address must be one the policy may reach (:func:`_unreachable`), or the host is
+    refused: a name is the host its addresses are, and the tunnel leaves from the Host. The
+    connection goes to the address checked, never to a second resolution, and one that turns
+    out to have reached the Host's own address, its source and destination alike, is closed.
     """
     loop = asyncio.get_running_loop()
     resolved = await asyncio.wait_for(
@@ -196,7 +193,9 @@ async def _connect_admitted(
 
 
 def _unreachable(address: str, policy: NetworkPolicy) -> str | None:
-    """Why a blocklist's tunnel may not go to ``address``, or ``None``."""
+    """Why a tunnel under ``policy`` may not go to ``address``, or ``None``. Neither list
+    reaches the Host itself or its cloud metadata service; an allowlist may name a host on a
+    private network, and a blocklist reaches only public addresses it does not block."""
     try:
         ip = ipaddress.ip_address(address.partition("%")[0])
     except ValueError:
@@ -205,6 +204,10 @@ def _unreachable(address: str, policy: NetworkPolicy) -> str | None:
         ip = ip.ipv4_mapped
     elif ip in _NAT64:
         ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    if reaches_host(ip):
+        return "reaches the Host itself or its cloud metadata service"
+    if policy.mode is not NetworkMode.BLOCKLIST:
+        return None
     if not ip.is_global:
         return "is not a public address"
     if not policy.admits(ip.compressed):
