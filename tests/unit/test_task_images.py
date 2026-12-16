@@ -11,7 +11,12 @@ from tests.support import CONTAINER_BASE, edit_task_config
 
 from orbit.core.capability import Arch, CapabilityProfile
 from orbit.core.config import RunConfig, SandboxRetentionConfig
-from orbit.core.errors import ProviderCapabilityError, ProviderStartError, TaskDefinitionError
+from orbit.core.errors import (
+    ConfigError,
+    ProviderCapabilityError,
+    ProviderStartError,
+    TaskDefinitionError,
+)
 from orbit.core.ids import content_hash
 from orbit.core.sandbox import ExecResult, ImageRef, PreparedTaskImage, Provider
 from orbit.core.task import Task
@@ -637,6 +642,76 @@ async def test_buildx_uses_fixed_context_and_observes_container_identity(
     assert prepared.prepared_identity == "sha256:" + "c" * 64
     assert registry.providers[ImageKind.CONTAINER].inputs == [prepared]
     assert [(prepared.runtime_ref, "user", False)] == LAYERED
+
+
+@pytest.mark.asyncio
+async def test_build_secrets_need_a_grant_and_the_checkout_credential(write_task_repo, monkeypatch):
+    task = _task(write_task_repo, config={"environment": {"build_secrets": ["hf_token"]}})
+    provider = _Registry().providers[ImageKind.CONTAINER]
+    slurm, recipes = _slurm(monkeypatch)
+    monkeypatch.setattr("orbit.run.task_images._run", AsyncMock(side_effect=AssertionError))
+    monkeypatch.setenv("ORBIT_HF_TOKEN", "assets-only")
+    monkeypatch.delenv("ORBIT_BUILD_SECRETS", raising=False)
+    for leaf in (provider, slurm):
+        with pytest.raises(ConfigError, match="ORBIT_BUILD_SECRETS=hf_token"):
+            await prepare_task_image(task, leaf)
+    monkeypatch.setenv("ORBIT_BUILD_SECRETS", "hf_token")
+    monkeypatch.setenv("HF_TOKEN", "personal-login")
+    monkeypatch.delenv("ORBIT_HF_TOKEN")
+    for leaf in (provider, slurm):
+        with pytest.raises(ConfigError, match="ORBIT_HF_TOKEN"):
+            await prepare_task_image(task, leaf)
+    assert not recipes
+    monkeypatch.setenv("ORBIT_HF_TOKEN", "explicit-token")
+    await prepare_task_image(task, slurm)
+    assert recipes[0].build_secrets == ("hf_token",)
+    assert "explicit-token" not in repr(recipes[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_identical_contexts_isolate_secret_requests_even_for_equal_output_images(
+    write_task_repo, monkeypatch, reverse
+):
+    monkeypatch.setattr("orbit.run.cli.tasks.observe_task_assets", lambda task: None)
+    repository = write_task_repo(tasks=("ordinary", "private"))
+    edit_task_config(repository / "tasks/private", {"environment": {"build_secrets": ["hf_token"]}})
+    tasks = load_tasks(repository / "tasks")
+    if reverse:
+        tasks = list(reversed(tasks))
+    assert tasks[0].image_source_digest == tasks[1].image_source_digest
+    builds = []
+    image_id = "sha256:" + "d" * 64
+
+    async def fake_run(*argv, **kwargs):
+        if argv[:3] == ("docker", "context", "show"):
+            return 0, "default", ""
+        if argv[:3] == ("docker", "buildx", "build"):
+            builds.append(argv)
+            Path(argv[argv.index("--metadata-file") + 1]).write_text(
+                json.dumps({"containerimage.config.digest": image_id})
+            )
+        return 0, image_id, ""
+
+    monkeypatch.setattr("orbit.run.task_images._run", fake_run)
+    monkeypatch.setenv("ORBIT_BUILD_SECRETS", "hf_token")
+    monkeypatch.setenv("ORBIT_HF_TOKEN", "first-token")
+    await _prepare_images(tasks, _Registry())
+    assert len(builds) == 2
+    for task, argv in zip(tasks, builds, strict=True):
+        assert ("--secret=type=env,id=hf_token,env=ORBIT_HF_TOKEN" in argv) == bool(
+            task.spec.image.build_secrets
+        )
+        assert "first-token" not in str(argv)
+    first, second = (task.prepared_image for task in tasks)
+    assert first.input_identity != second.input_identity
+    assert first.prepared_identity == second.prepared_identity
+    monkeypatch.setenv("ORBIT_HF_TOKEN", "rotated-token")
+    await _prepare_images(tasks, _Registry())
+    assert len(builds) == 2
+    monkeypatch.delenv("ORBIT_BUILD_SECRETS")
+    with pytest.raises(ConfigError, match="ORBIT_BUILD_SECRETS"):
+        await _prepare_images(tasks, _Registry())
 
 
 @pytest.mark.asyncio

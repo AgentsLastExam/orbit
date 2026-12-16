@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import secrets
 import subprocess
 import time
 from collections.abc import Callable
@@ -12,6 +14,7 @@ import pytest
 from orbit.core.config import RunConfig
 from orbit.core.errors import TaskDefinitionError
 from orbit.core.lock import TaskSource
+from orbit.core.sandbox import SandboxRequest
 from orbit.core.taskspec import ImageKind
 from orbit.core.verdict import Status
 from orbit.run import task_images
@@ -26,7 +29,7 @@ from orbit.run.scaffold import scaffold_task
 from orbit.run.task_images import prepare_task_image, prepare_task_image_result
 from orbit.run.tasksets.manifest import load_tasks
 from tests.integration.conftest import HELLO_BUILD
-from tests.support import VM_BASE, VM_RESOURCES, provider_registry
+from tests.support import CONTAINER_BASE, VM_BASE, VM_RESOURCES, provider_registry, write_task
 
 pytestmark = [pytest.mark.integration, pytest.mark.needs_docker]
 
@@ -121,6 +124,54 @@ async def test_local_container_build_reuse_and_input_boundaries(
     dockerfile.write_text(dockerfile.read_text() + "\nRUN true\n")
     image_edit = await prepare_task_image(load_tasks(task_path)[0], provider)
     assert image_edit.input_identity != first.input_identity
+
+
+@pytest.mark.asyncio
+async def test_build_secret_is_scoped_to_the_requesting_run(
+    tmp_path: Path,
+    isolated_orbit_cache: Path,
+    docker_buildx: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # BuildKit ignores a secret's value in its cache key. A fresh digest exercises the mount.
+    token = "hf_dummy_" + secrets.token_hex(16)
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    monkeypatch.setenv("ORBIT_BUILD_SECRETS", "hf_token")
+    monkeypatch.setenv("ORBIT_HF_TOKEN", token)
+    mount = "RUN --mount=type=secret,id=hf_token,required=true"
+    absent = 'test ! -e /run/secrets/hf_token && test -z "$ORBIT_HF_TOKEN$HF_TOKEN"'
+    path = write_task(
+        tmp_path / "task",
+        config={"environment": {"build_secrets": ["hf_token"]}},
+        dockerfile=(
+            f"FROM {CONTAINER_BASE}\n"
+            f"{mount} echo '{digest}  /run/secrets/hf_token' | sha256sum -c -\n"
+            f"RUN {absent}\n"
+        ),
+    )
+    task = load_tasks(path)[0]
+    provider = DockerProvider()
+    image = await prepare_task_image(task, provider)
+    for command in (["image", "inspect"], ["history", "--no-trunc"]):
+        metadata = subprocess.check_output(["docker", *command, image.runtime_ref])
+        assert token.encode() not in metadata
+    request = SandboxRequest(
+        episode_id="build-secret",
+        prepared_image=image,
+        resources=task.spec.resources,
+        network=task.spec.network,
+    )
+    async with await provider.create(request) as sandbox:
+        assert (await sandbox.exec(["sh", "-c", absent])).ok
+
+    # Even failed commands that print the value must not expose it in Orbit's diagnostics.
+    with (path / "environment" / "Dockerfile").open("a") as dockerfile:
+        dockerfile.write(f"{mount} cat /run/secrets/hf_token >&2 && exit 42\n")
+    with pytest.raises(TaskDefinitionError, match="oci-build") as failure:
+        await prepare_task_image(load_tasks(path)[0], provider)
+    assert token not in str(failure.value)
+    for record in (isolated_orbit_cache / "images").iterdir():
+        assert token.encode() not in record.read_bytes()
 
 
 # Building a VM disk takes minutes even with KVM, so these run with the VM suite.
