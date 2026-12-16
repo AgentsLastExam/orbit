@@ -97,6 +97,7 @@ network_justification = "the Task reads one publisher's live catalog"
 os = "linux"                                # linux | windows | macos; default linux
 # image = "registry.example/image:tag"      # Orbit; used directly, or a build script's base
 build_timeout_sec = 3600                    # seconds the Task's own build may run; default 3600
+# build_secrets = ["hf_token"]              # Orbit, for this Dockerfile only
 cpus = 2                                    # whole CPUs; default 2
 memory_mb = 8192                            # default 8192
 storage_mb = 16384                          # disk over the image; default 16384 (16 GiB)
@@ -255,8 +256,8 @@ A snapshot verifier suits verification that needs all the solver left, such as t
 checkpoints, and more than the solver had, such as more GPUs to train with: a shared one
 cannot have other resources and can change the solver, and a separate one gets only the
 declared artifacts. Its image is the solver's snapshot, so its `[verifier.environment]`
-takes no `image` or `build_timeout_sec`, and a `tests/Dockerfile` fails. A verifier on the
-agent's disk, shared or snapshot, runs among programs the agent could change
+takes no `image`, `build_timeout_sec` or `build_secrets`, and a `tests/Dockerfile` fails.
+A verifier on the agent's disk, shared or snapshot, runs among programs the agent could change
 ([Security](security.md#what-is-not-defended-against)).
 
 ### Resources and network
@@ -468,8 +469,13 @@ moves it ([Sandbox image](sandbox-image.md#versions)).
 
 The submitted initial environment must be reproducible from `environment/`; an exploratory
 Sandbox snapshot is not Task source. `build_timeout_sec` bounds the Task's own build and is
-not part of the image's identity, so changing it rebuilds nothing; a build that fails or
-times out names the log of its output and ends its error with the log's last lines.
+independent of the image's identity, so changing it rebuilds nothing. A failed build
+normally reports its log and last lines. Orbit withholds output from builds with secrets.
+
+`build_secrets` in `[environment]`, `[verifier.environment]` or
+`[verifier.validation.environment]` requests [build secrets](sandbox-image.md#build-secrets)
+for that table's own Dockerfile. Each ID may appear once. A different Dockerfile must
+request its own secrets even if it inherits other settings.
 
 A Dockerfile can take build-only large inputs through read-only BuildKit mounts; runtime
 data belongs in the image.

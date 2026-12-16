@@ -94,6 +94,24 @@ def test_image_spec_is_explicit_strict_and_nonblank() -> None:
         )
 
 
+def test_only_dockerfile_images_can_declare_build_secrets() -> None:
+    for source in (
+        {"kind": None, "ref": IMAGE},
+        {"kind": "container", "ref": IMAGE},
+        {"kind": "vm", "base_ref": IMAGE},
+    ):
+        with pytest.raises(ValidationError, match="build_secrets"):
+            ImageSpec.model_validate({**source, "build_secrets": ["hf_token"]})
+
+
+def test_build_secret_ids_are_known_distinct_and_absent_by_default() -> None:
+    assert "build_secrets" not in make_spec().image.model_dump()
+    assert "build_secrets" not in TaskConfig().environment.model_dump()
+    for invalid in (["other"], ["hf_token", "hf_token"], "hf_token", {"hf_token": "value"}):
+        with pytest.raises(ValidationError, match="build_secrets"):
+            TaskConfig.model_validate({"environment": {"build_secrets": invalid}})
+
+
 def test_only_a_linux_registry_image_leaves_its_kind_open() -> None:
     named = {"kind": None, "ref": IMAGE}
     resources = VerifierResources(cpus=1, memory_mb=512, storage_mb=16384, gpus=0)

@@ -346,8 +346,11 @@ never sends it.
 **Exfiltration through the model service.** An agent can put anything in a prompt. The
 Gateway records calls but does not police their content.
 
-**A compromised image.** The exact image content is recorded, so a change is detectable;
-nothing verifies that its base or build was benign.
+**A compromised image.** The exact image content is recorded, so a change is detectable.
+Nothing verifies that its base or build was benign. Grant a
+[build secret](sandbox-image.md#build-secrets) only to a trusted builder and reviewed
+Task. Code that mounts the secret can copy or transmit it. Downloaded files can persist in
+layers, caches and published images.
 
 **Processes the agent leaves running.** Orbit does not stop them, because a Task may ask
 for a service that verification then checks, except where a validation round saves the

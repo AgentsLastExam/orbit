@@ -202,6 +202,29 @@ def test_validation_dockerfile_builds_the_image_of_a_separate_validation_verifie
         )
 
 
+def test_build_secrets_belong_only_to_the_stage_building_the_image(tmp_path: Path) -> None:
+    files = {**_VALIDATION, "tests/Dockerfile": "FROM scratch\n"}
+    owner = {"environment": {"build_secrets": ["hf_token"]}}
+    task = _folder(tmp_path / "reuse", files, {**owner, "validation": {"timeout_sec": 30}})
+    assert task.spec.verify.image is not None
+    assert task.spec.verify.image.build_secrets == ("hf_token",)
+    assert task.spec.validation_spec.image == task.spec.verify.image
+    with pytest.raises(TaskDefinitionError, match="build_secrets requires validation/Dockerfile"):
+        _folder(tmp_path / "missing", files, {**owner, "validation": owner})
+
+    files["validation/Dockerfile"] = "FROM scratch\n"
+    for name, verifier in (
+        ("implicit", owner),
+        ("resized", {**owner, "validation": {"environment": {"cpus": 2}}}),
+    ):
+        task = _folder(tmp_path / name, files, verifier)
+        image = task.spec.validation_spec.image
+        assert image is not None and not image.build_secrets
+    task = _folder(tmp_path / "declared", files, {**owner, "validation": owner})
+    image = task.spec.validation_spec.image
+    assert image is not None and image.build_secrets == ("hf_token",)
+
+
 def test_without_an_image_of_its_own_it_runs_the_one_tests_dockerfile_builds(
     tmp_path: Path,
 ) -> None:

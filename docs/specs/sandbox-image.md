@@ -149,6 +149,17 @@ Software assets are deployed while the image is built and saved into it; runtime
 downloads them. For assets an image script downloads, Orbit hashes the authored reference,
 not the unseen remote bytes, so the script must pin and verify the expected digest.
 
+### Build secrets
+
+A Task can request a named secret for a Dockerfile. The Host preparing that image must
+authorize the ID and supply its value, including on a cache hit. Orbit gives the builder
+access for that Dockerfile alone. Only `RUN` instructions mounting the secret receive it.
+Secret IDs affect image reuse. Values stay out of Orbit's records and cache keys, so
+rotating a token does not force a download or recheck upstream access.
+
+The supported ID is `hf_token` for
+[gated Hugging Face downloads](../guides/development.md#gated-models).
+
 ## Source selection and identity
 
 Before any solver model call, Orbit prepares the Task's image; failure is terminal. The Task
