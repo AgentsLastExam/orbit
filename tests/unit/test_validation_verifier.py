@@ -152,7 +152,7 @@ def test_a_task_builds_its_validation_verifier_as_it_builds_its_verifier(tmp_pat
             "timeout_sec": 30,
             "env": {"SPLIT": "val"},
             "user": "grader",
-            "network_mode": "no-network",
+            "network_mode": "public",
             "environment": {"image": "registry.example/val:1", "cpus": 2},
         },
     )
@@ -162,8 +162,8 @@ def test_a_task_builds_its_validation_verifier_as_it_builds_its_verifier(tmp_pat
     assert validation.image is not None and validation.image.ref == "registry.example/val:1"
     assert validation.resources is not None
     assert (validation.resources.cpus, validation.resources.memory_mb) == (2, 2048)
-    assert (validation.user, validation.network.mode) == ("grader", NetworkMode.BLOCK)
-    assert spec.verify.network.mode is NetworkMode.OPEN and spec.verify.user is None
+    assert (validation.user, validation.network.mode) == ("grader", NetworkMode.OPEN)
+    assert spec.verify.network.mode is NetworkMode.BLOCK and spec.verify.user is None
     assert spec.validation_timeout == 30 != spec.timeouts.verify
     assert spec.variables.validation == {"SPLIT": "val"}
     assert spec.variables.verification(VerificationMode.SEPARATE, validation=True)["SPLIT"] == "val"
@@ -233,7 +233,7 @@ async def test_rounds_run_with_its_limit_variables_and_network_and_the_runlock_r
         tmp_path,
         rounds=1,
         environment={"cpus": 1, "memory_mb": 1024, "env": {"SPLIT": "test"}},
-        validation={"timeout_sec": 45, "env": {"SPLIT": "val"}, "network_mode": "no-network"},
+        validation={"timeout_sec": 45, "env": {"SPLIT": "val"}, "network_mode": "public"},
     )
     resolve_task_variables([task], oracle=False, protected={})
     assert {item.table for item in task.variables.provenance} == {  # type: ignore[union-attr]
@@ -245,19 +245,19 @@ async def test_rounds_run_with_its_limit_variables_and_network_and_the_runlock_r
     assert [env["SPLIT"] for env in verifiers.envs] == ["val", "test"]
     assert ("validate", 45) in limits and ("verify", task.spec.timeouts.verify) in limits
     (validator,) = provider.booted(SandboxRole.VERIFIER)
-    assert validator.network.mode is NetworkMode.BLOCK
+    assert validator.network.mode is NetworkMode.OPEN
     first = provider.booted(SandboxRole.SHARED)[0]
     assert (first.verifier_network_mode, first.round_verifier_network_mode) == (
-        NetworkMode.OPEN,
         NetworkMode.BLOCK,
+        NetworkMode.OPEN,
     )
     lock = result.lock
     assert lock is not None and lock.validation is not None
     assert (lock.validation.mode, lock.validation.network.mode) == (
         VerificationMode.SHARED,
-        NetworkMode.BLOCK,
+        NetworkMode.OPEN,
     )
-    assert lock.verification.network.mode is NetworkMode.OPEN
+    assert lock.verification.network.mode is NetworkMode.BLOCK
 
 
 @pytest.mark.asyncio

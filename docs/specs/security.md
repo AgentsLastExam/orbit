@@ -29,8 +29,9 @@ Provider's mechanism is in the
   and on a desktop the agent account's system proxy names it too. The proxy decides
   every connection; direct traffic stays blocked.
 - **`open`** is a deliberate escape hatch with ordinary egress. A Task must declare it for
-  its agent; a verifier is open unless the Task seals it. The RunLock records both
-  policies, `sandbox.network` and `verification.network`.
+  its agent and for its verifier, whose network is otherwise the agent's, since it runs over
+  the agent's work. The RunLock records both policies, `sandbox.network` and
+  `verification.network`.
 
 Each phase applies its own policy: the agent's for its turns and the oracle, the
 verifier's for `tests/` and `validation/`
@@ -352,9 +353,12 @@ nothing verifies that its base or build was benign.
 **Processes the agent leaves running.** Orbit does not stop them, because a Task may ask
 for a service that verification then checks, except where a validation round saves the
 solver, which stops every process in it. In shared verification such a process keeps
-running while the verifier runs with its own network and can change the Sandbox before or
-during scoring. A snapshot verifier boots fresh, but whatever the agent set to start at
-boot starts again. A Task that needs a strict boundary uses separate verification.
+running while the verifier runs, with the verifier's network, and can change the Sandbox
+before or during scoring. A snapshot verifier boots fresh, but whatever the agent set to
+start at boot starts again. A verifier's network is the agent's unless the Task declares
+another, so such a process reaches nothing the agent could not, and `orbit lint` flags a
+`public` verifier there beside an agent that is not. A Task that needs a strict boundary
+uses separate verification.
 
 **Programs on the agent's disk.** A shared or snapshot verifier, and a validation round's
 verifier there, runs as root, or as the Task's `[verifier].user`, on the disk the agent
