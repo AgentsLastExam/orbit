@@ -2,7 +2,7 @@
 name = "codex-cli"
 authentication = "auto"
 model = "gpt-5.6-luna"
-version = "0.146.0"
+version = "0.173.0"
 skills = []
 mcp_servers = []
 

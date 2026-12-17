@@ -418,7 +418,7 @@ class Sandbox:
         *,
         machine: str = "x86_64",
         cpuinfo: str = "flags : sse avx avx2",
-        version: str = "0.146.0",
+        version: str = "0.173.0",
         installed: bool = False,
         fetches: bool = False,
     ) -> None:
@@ -477,23 +477,23 @@ def codex_archives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tupl
     return resolved
 
 
-CODEX = "codex/0.146.0/vendor/x86_64-unknown-linux-musl/bin/codex"
+CODEX = "codex/0.173.0/vendor/x86_64-unknown-linux-musl/bin/codex"
 
 
 async def test_the_host_uploads_a_native_program_and_the_agent_unpacks_it(
     codex_archives: list[tuple],
 ) -> None:
     sandbox = Sandbox()
-    assert await CodexCliHarness().install(sandbox) == "0.146.0"  # type: ignore[arg-type]
+    assert await CodexCliHarness().install(sandbox) == "0.173.0"  # type: ignore[arg-type]
     private = "/home/user/.local/share/orbit"
-    assert codex_archives == [("@openai/codex", "0.146.0", "@openai/codex-linux-x64", CODEX[14:])]
+    assert codex_archives == [("@openai/codex", "0.173.0", "@openai/codex-linux-x64", CODEX[14:])]
     assert sandbox.uploads == [(["0"], f"{private}/.orbit-unpack", Identity.AGENT)]
     assert sandbox.manifest() == {
         "archives": [
             {
                 "digest": "sha512:abc",
                 "unpack": "package",
-                "into": "codex/0.146.0",
+                "into": "codex/0.173.0",
                 "members": [],
                 "name": "",
             }
@@ -528,14 +528,14 @@ async def test_a_sandbox_that_fetches_files_downloads_the_archives_itself(
 
 async def test_a_program_already_in_place_is_used_as_it_is(codex_archives: list[tuple]) -> None:
     sandbox = Sandbox(installed=True)
-    assert await CodexCliHarness().install(sandbox) == "0.146.0"  # type: ignore[arg-type]
+    assert await CodexCliHarness().install(sandbox) == "0.173.0"  # type: ignore[arg-type]
     assert codex_archives == [] and sandbox.uploads == [] and not sandbox.unpacked
 
 
 async def test_a_program_that_reports_another_version_fails_the_install(
     codex_archives: list[tuple],
 ) -> None:
-    with pytest.raises(AgentError, match=r"does not name 0\.146\.0: 'cli 0\.145\.0'"):
+    with pytest.raises(AgentError, match=r"does not name 0\.173\.0: 'cli 0\.145\.0'"):
         await CodexCliHarness().install(Sandbox(version="0.145.0"))  # type: ignore[arg-type]
 
 
@@ -553,7 +553,7 @@ async def test_a_windows_program_unpacks_on_the_framework_python_behind_a_git_ba
     assert argv[0] == "C:/ProgramData/Orbit/python/python.exe"
     assert not [argv for argv, _, _ in sandbox.commands if argv[0] in ("chmod", "mkdir")]
     assert sandbox.files["C:/Users/agent/.local/bin/codex"] == (
-        b"#!/bin/sh\nexec C:/Users/agent/.local/share/orbit/codex/0.146.0/"
+        b"#!/bin/sh\nexec C:/Users/agent/.local/share/orbit/codex/0.173.0/"
         b'vendor/x86_64-pc-windows-msvc/bin/codex.exe "$@"\n'
     )
 
@@ -616,7 +616,7 @@ async def test_the_agent_judge_gets_its_own_copy_as_the_framework(
     executable = await install_agent_judge(
         sandbox,  # type: ignore[arg-type]
         "codex-cli",
-        "0.146.0",
+        "0.173.0",
         "/opt/orbit/judge",
         fetch=False,
     )
@@ -631,7 +631,7 @@ async def test_the_agent_judge_gets_its_own_copy_as_the_framework(
     await install_agent_judge(
         installed,  # type: ignore[arg-type]
         "codex-cli",
-        "0.146.0",
+        "0.173.0",
         "/opt/orbit/judge",
         fetch=True,
     )
@@ -651,7 +651,7 @@ async def test_a_verifier_stage_gets_the_judge_program_only_when_it_calls_the_ju
     judge = AgentJudgeConfig(
         provider="openai",
         adapter="codex-cli",
-        version="0.146.0",
+        version="0.173.0",
         model="judge-model",
         reasoning_effort="high",
     )
@@ -675,11 +675,11 @@ async def test_a_verifier_stage_gets_the_judge_program_only_when_it_calls_the_ju
     await stage(ctx, sandbox, Stage.TESTS, plain, fetch=False)  # type: ignore[arg-type]
     assert installed == [] and "executable" not in staged()
     await stage(ctx, sandbox, Stage.TESTS, calling, fetch=True)  # type: ignore[arg-type]
-    assert installed == [("codex-cli", "0.146.0", "/opt/orbit/judge", True)]
-    assert staged()["executable"] == "/opt/orbit/judge/codex/0.146.0/codex"
+    assert installed == [("codex-cli", "0.173.0", "/opt/orbit/judge", True)]
+    assert staged()["executable"] == "/opt/orbit/judge/codex/0.173.0/codex"
 
     async def unreachable(*args: object, **kwargs: object) -> str:
-        raise AgentError("could not read @openai/codex@0.146.0 from the registry")
+        raise AgentError("could not read @openai/codex@0.173.0 from the registry")
 
     # The Judge's program is the verification's to provide, never the agent's fault.
     monkeypatch.setattr(episode_protocol, "install_agent_judge", unreachable)
