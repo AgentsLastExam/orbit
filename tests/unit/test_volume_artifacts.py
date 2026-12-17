@@ -216,8 +216,8 @@ async def test_a_verifier_refused_its_views_gets_the_volumes_copied_from_the_sna
         ),
     )
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    assert [item.reward for item in result.record.validation_rounds] == [0.33]
-    assert result.verdict.rewards == {"reward": 0.67}
+    assert [item.reward for item in result.record.validation_rounds] == [0.333]
+    assert result.verdict.rewards == {"reward": 0.667}
     verifiers_asked = [r for r in provider.requests if r.role is SandboxRole.VERIFIER]
     # For the round and for tests/: a viewer refused, a reader of the snapshot with the
     # solver's size, and a verifier of its own size that mounts nothing.

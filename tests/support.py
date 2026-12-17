@@ -1380,7 +1380,7 @@ class Verifiers:
             if sum(stage == cwd for stage, _ in self.runs) in self.failing:
                 return False
         lines = sandbox.files.get(ROUNDS_WORK, b"").count(b"\n")
-        reward = round(min(1.0, lines / 3), 2)
+        reward = min(1.0, lines / 3)
         sandbox.files["/logs/verifier/reward.json"] = json.dumps({"reward": reward}).encode()
         text = self.feedback[cwd].format(lines=lines)
         sandbox.files["/logs/verifier/feedback.md"] = text.encode()

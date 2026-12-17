@@ -111,13 +111,13 @@ def test_feedback_is_bounded_text(verify_env, feedback, problem):
     [
         (0, 0.0),
         (1, 1.0),
-        (0.004, 0.0),
-        (0.005, 0.01),
-        (0.125, 0.13),
-        (0.145, 0.15),
-        (0.994, 0.99),
-        (0.995, 1.0),
-        (0.999, 1.0),
+        (0.0004, 0.0),
+        (0.0005, 0.001),
+        (0.1245, 0.125),
+        (0.145, 0.145),
+        (0.995, 0.995),
+        (0.9994, 0.999),
+        (0.9995, 1.0),
     ],
 )
 def test_result_precision_is_identical_for_sdk_and_direct_json(verify_env, raw_score, expected):
@@ -181,6 +181,7 @@ def test_direct_json_has_the_same_contract():
         ("[1]", None),
         ('{"reward":1}', '{"details":"no reward"}'),
         ('{"reward":1}', '{"reward":0.5}'),
+        ('{"reward":0.9995}', '{"reward":1}'),
         ('{"reward":1}', '{"reward":true}'),
         ('{"reward":1}', '{"reward":1,"reward":1}'),
         ('{"reward":1}', "[]"),

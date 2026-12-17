@@ -813,7 +813,7 @@ _EXPECTATIONS: TypeAdapter[Expectations] = TypeAdapter(Expectations)
 #: A calibration case's name: a lowercase slug, as each part of a Task id is.
 _CASE_NAME = r"^[a-z0-9][a-z0-9_-]*$"
 #: The precision of a stored reward.
-_CENT = Decimal("0.01")
+_REWARD_QUANTUM = Decimal("0.001")
 #: The case of the Task's reference solution, the Task root's ``solution/``.
 SOLUTION_CASE = "solution"
 
@@ -874,13 +874,12 @@ class CalibrationCase(BaseModel):
         bounds = reward if isinstance(reward, tuple) else (reward,)
         if not all(0 <= bound <= 1 for bound in bounds):
             raise ValueError("reward must lie from 0 through 1")
-        # A stored reward has two decimals, so a reward with more, or an interval holding
-        # none with two, could never match.
+        # Each expectation must admit at least one reward at the stored precision.
         low, high = (Decimal(repr(bound)) for bound in (bounds[0], bounds[-1]))
-        if not isinstance(reward, tuple) and low != low.quantize(_CENT):
-            raise ValueError("an exact reward has at most two decimals, as a stored reward does")
-        if low.quantize(_CENT, rounding=ROUND_CEILING) > high:
-            raise ValueError(f"the reward interval {list(reward)} holds no two-decimal value")
+        if not isinstance(reward, tuple) and low != low.quantize(_REWARD_QUANTUM):
+            raise ValueError("an exact reward has at most three decimals")
+        if low.quantize(_REWARD_QUANTUM, rounding=ROUND_CEILING) > high:
+            raise ValueError(f"the reward interval {list(reward)} holds no three-decimal value")
         return expect
 
 

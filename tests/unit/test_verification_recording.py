@@ -145,7 +145,7 @@ async def test_a_reward_file_alone_is_the_complete_result(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("raw_score", "expected"), [(0.999, 1.0), (0.994, 0.99), (0.004, 0.0)])
+@pytest.mark.parametrize(("raw_score", "expected"), [(0.9995, 1.0), (0.9944, 0.994), (0.0004, 0.0)])
 async def test_the_saved_result_holds_the_rounded_reward(
     tmp_path: Path, raw_score: float, expected: float
 ) -> None:
@@ -187,7 +187,7 @@ async def test_verifier_rejects_bad_result(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("text", "expected"), [(b"1", 1.0), (b" 0.994\n", 0.99), (b"0", 0.0)])
+@pytest.mark.parametrize(("text", "expected"), [(b"1", 1.0), (b" 0.9945\n", 0.995), (b"0", 0.0)])
 async def test_harbor_s_reward_txt_is_read_without_reward_json(
     tmp_path: Path, text: bytes, expected: float
 ) -> None:

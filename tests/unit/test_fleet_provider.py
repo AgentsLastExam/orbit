@@ -994,7 +994,7 @@ class TestValidationRounds:
                 run_dir=tmp_path / "runs",
             )
         assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-        assert [item.reward for item in result.record.validation_rounds] == [0.33, 0.67]
+        assert [item.reward for item in result.record.validation_rounds] == [0.333, 0.667]
         assert fleet.providers["plain"].requests == []
         leaf = fleet.providers["saving"]
         solvers = [item for item in leaf.requests if item.role is SandboxRole.SHARED]

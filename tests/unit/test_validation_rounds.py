@@ -170,8 +170,8 @@ async def test_n_rounds_give_n_validations_and_n_plus_one_turns_then_tests_once(
     ]
     rounds = result.record.validation_rounds
     assert [(item.index, item.status, item.reward) for item in rounds] == [
-        (1, Status.COMPLETED, 0.33),
-        (2, Status.COMPLETED, 0.67),
+        (1, Status.COMPLETED, 0.333),
+        (2, Status.COMPLETED, 0.667),
     ]
     # The feedback is kept as a file of the episode and recorded by digest and size.
     feedback = rounds[0].feedback
@@ -224,7 +224,7 @@ async def test_the_prompts_state_the_terms_and_show_validation_never_tests(
         for unsaid in ("validation set", "test set", "survive", "process", "snapshot"):
             assert unsaid not in prompt.removeprefix(task.spec.instruction).lower()
     assert second.splitlines() == [
-        "Validation round 1 of 2: score 0.33.",
+        "Validation round 1 of 2: score 0.333.",
         "",
         "Feedback:",
         "<feedback>",
@@ -233,7 +233,7 @@ async def test_the_prompts_state_the_terms_and_show_validation_never_tests(
         "",
         _left(1),
     ]
-    assert third.splitlines()[0] == "Validation round 2 of 2: score 0.67."
+    assert third.splitlines()[0] == "Validation round 2 of 2: score 0.667."
     assert third.splitlines()[-1] == _left(0)
     # What tests/ says never reaches the agent.
     assert not any("hidden test detail" in prompt for prompt in harness.prompts)
@@ -463,11 +463,11 @@ async def test_a_turn_that_did_not_end_by_itself_is_the_last_and_its_last_submis
     with the trajectory up to it; the cut turn's work is not scored."""
     provider, harness = RoundsProvider(), TurnsHarness(stops={2: stop})
     result = await _run(tmp_path, provider, _task(tmp_path, rounds=3), harness)
-    # Two turns and one round; the second turn's line, which would score 0.67, is not.
+    # Two turns and one round; the second turn's line, which would score 0.667, is not.
     assert result.verdict.status is status
     assert len(harness.prompts) == 2
     assert [item.index for item in result.record.validation_rounds] == [1]
-    assert result.record.rewards == {"reward": 0.33}
+    assert result.record.rewards == {"reward": 0.333}
     stage, scored = verifiers.runs[-1]
     assert stage == "/opt/orbit/tests" and scored not in harness.sandboxes
     solvers = {sandbox.sandbox_id: sandbox for sandbox in provider.sandboxes}
@@ -506,7 +506,7 @@ async def test_a_turn_cut_before_any_submission_is_scored_as_it_stopped(
     result = await _run(tmp_path, provider, _task(tmp_path, rounds=3), harness)
     assert result.verdict.status is Status.TIMEOUT
     assert result.record.validation_rounds == ()
-    assert result.record.rewards == {"reward": 0.33}
+    assert result.record.rewards == {"reward": 0.333}
     assert verifiers.runs[-1] == ("/opt/orbit/tests", harness.sandboxes[0])
     assert provider.snapshots == {}
     assert all(sandbox.destroyed for sandbox in provider.sandboxes)
@@ -628,7 +628,7 @@ async def test_a_round_without_a_score_is_reported_as_such_and_the_loop_goes_on(
     first, second = result.record.validation_rounds
     assert (first.status, first.reward, first.feedback) == (Status.TASK_ERROR, None, None)
     assert first.failure is not None and first.failure.phase == "validate"
-    assert (second.status, second.reward) == (Status.COMPLETED, 0.67)
+    assert (second.status, second.reward) == (Status.COMPLETED, 0.667)
     assert harness.prompts[1].splitlines() == [
         "Validation round 1 of 2: no score (task_error).",
         "",
@@ -822,8 +822,8 @@ async def test_separate_validation_restores_the_rounds_artifacts_into_a_fresh_ve
     result = await _run(tmp_path, provider, task, harness)
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     # The round's verifier saw turn 1's work, the final one turn 2's.
-    assert [item.reward for item in result.record.validation_rounds] == [0.33]
-    assert result.verdict.rewards == {"reward": 0.67}
+    assert [item.reward for item in result.record.validation_rounds] == [0.333]
+    assert result.verdict.rewards == {"reward": 0.667}
     validator, final = provider.booted(SandboxRole.VERIFIER)
     assert validator.snapshot is None and final.snapshot is None
     assert (validator.resources.cpus, validator.retention) == (4, "destroy")
@@ -888,8 +888,8 @@ async def test_without_validation_tests_validates_each_round_as_a_copy_of_it_wou
     assert [stage for stage, _ in verifiers.runs] == ["/opt/orbit/tests"] * 3
     rounds = result.record.validation_rounds
     assert [(item.index, item.status, item.reward) for item in rounds] == [
-        (1, Status.COMPLETED, 0.33),
-        (2, Status.COMPLETED, 0.67),
+        (1, Status.COMPLETED, 0.333),
+        (2, Status.COMPLETED, 0.667),
     ]
     assert result.verdict.rewards == {"reward": 1.0}
     # Each round's run of tests/ has the trajectory so far, as the final one has all of it.
@@ -905,13 +905,13 @@ async def test_without_validation_tests_validates_each_round_as_a_copy_of_it_wou
     # The prompts read as they do where validation/ validates.
     assert first.removeprefix(task.spec.instruction).startswith("\n\n---\n\n" + _TERMS + "\n")
     assert second.splitlines()[:5] == [
-        "Validation round 1 of 2: score 0.33.",
+        "Validation round 1 of 2: score 0.333.",
         "",
         "Feedback:",
         "<feedback>",
         "hidden test detail",
     ]
-    assert third.splitlines()[0] == "Validation round 2 of 2: score 0.67."
+    assert third.splitlines()[0] == "Validation round 2 of 2: score 0.667."
 
     # The RunLock says the agent's rounds were the test set's.
     assert result.lock is not None
@@ -1632,7 +1632,7 @@ async def test_a_later_turn_that_cannot_start_in_what_the_agent_left_is_its_stop
     trajectory = json.loads((result.run_dir / "trajectory.json").read_text())
     assert not (trajectory.get("extra") or {}).get("orbit", {}).get("parse_issues")
     assert [item.index for item in result.record.validation_rounds] == [1]
-    assert result.verdict.rewards == {"reward": 0.33}
+    assert result.verdict.rewards == {"reward": 0.333}
     assert verifiers.runs[-1][0] == "/opt/orbit/tests"
 
 
@@ -1666,8 +1666,8 @@ async def test_a_turn_that_ended_after_a_gateway_limit_is_the_last(
     assert result.verdict.status is Status.BUDGET_EXCEEDED, result.verdict.failure
     assert len(harness.prompts) == refused
     assert len(result.record.validation_rounds) == refused - 1
-    # The state as it stopped, or round 1's submission, never the second turn's 0.67.
-    assert result.verdict.rewards == {"reward": 0.33}
+    # The state as it stopped, or round 1's submission, never the second turn's 0.667.
+    assert result.verdict.rewards == {"reward": 0.333}
 
 
 @pytest.mark.asyncio
@@ -1770,7 +1770,7 @@ async def test_a_rounds_verifier_that_cannot_be_destroyed_ends_the_episode(
     assert verifiers_[0].reason is not None and "stuck" in verifiers_[0].reason
     # It scored before its verifier was left: the round is recorded.
     assert [(item.status, item.reward) for item in result.record.validation_rounds] == [
-        (Status.COMPLETED, 0.33)
+        (Status.COMPLETED, 0.333)
     ]
 
 
@@ -2045,7 +2045,7 @@ async def test_a_turn_that_reports_no_native_session_is_the_last(
     assert result.verdict.failure is not None
     assert result.verdict.failure.error_class == "NativeContinuationError"
     assert len(harness.prompts) == 1 and result.record.validation_rounds == ()
-    assert result.verdict.rewards == {"reward": 0.33}
+    assert result.verdict.rewards == {"reward": 0.333}
 
 
 @pytest.mark.asyncio

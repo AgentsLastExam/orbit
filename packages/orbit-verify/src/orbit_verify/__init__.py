@@ -123,7 +123,7 @@ def read_result(reward: str | bytes, verification: str | bytes | None = None) ->
     ``reward`` is the content of ``reward.json``: a flat object of numbers whose ``reward``
     is from 0 through 1. ``verification`` is the content of ``verification.json`` when one
     was written: any object whose ``reward`` equals ``reward.json``'s. Only ``reward`` is
-    rounded, to two decimal places, half up.
+    rounded, to three decimal places, half up.
     """
     rewards = json_object(reward)
     for name, value in rewards.items():
@@ -173,7 +173,7 @@ def _rounded(value: object) -> float:
         raise ValueError("reward must be a number")
     if not 0 <= value <= 1 or not math.isfinite(value):
         raise ValueError("reward must be finite and between 0 and 1")
-    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return float(Decimal(str(value)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP))
 
 
 def _json_types(value: Any) -> None:

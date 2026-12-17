@@ -215,7 +215,7 @@ async def test_a_turn_that_outlasts_its_sandbox_goes_on_in_one_episode(
     result = await _run(tmp_path, provider, _task(tmp_path), harness)
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    assert result.verdict.rewards == {"reward": round(1 / 3, 2)}
+    assert result.verdict.rewards == {"reward": 0.333}
     assert _moved(harness.prompts) == [False, True, True]
     # Each run in a solver of its own, the next booted from a snapshot of the one before.
     solvers = _solvers(provider)
@@ -291,9 +291,7 @@ async def test_rounds_and_moves_share_the_turns_of_one_session(
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     assert _moved(harness.prompts) == [False, True, False]
     assert harness.prompts[2].startswith("Validation round 1 of 1: score")
-    assert [(item.index, item.reward) for item in result.record.validation_rounds] == [
-        (1, round(1 / 3, 2))
-    ]
+    assert [(item.index, item.reward) for item in result.record.validation_rounds] == [(1, 0.333)]
     assert [(item.began, item.round) for item in result.record.segments] == [
         ("provisioned", None),
         ("moved", None),
@@ -328,7 +326,7 @@ async def test_a_submission_outlives_the_moves_of_the_turn_after_it(
 
     assert result.verdict.status is Status.TIMEOUT, result.verdict.failure
     assert _moved(harness.prompts) == [False, False, True]
-    assert result.verdict.rewards == {"reward": round(1 / 3, 2)}
+    assert result.verdict.rewards == {"reward": 0.333}
     stage, scored = verifiers.runs[-1]
     assert stage == "/opt/orbit/tests" and scored not in harness.sandboxes
     solvers = {box.sandbox_id: box for box in _solvers(provider)}
@@ -517,9 +515,9 @@ async def test_a_round_whose_verifier_lost_its_allocation_runs_again_on_its_snap
     validated = [sandbox for stage, sandbox in verifiers.runs if stage == "/opt/orbit/validation"]
     assert len(validated) == 2 and validated[0] == lost[0] != validated[1]
     assert [(item.index, item.status, item.reward) for item in result.record.validation_rounds] == [
-        (1, Status.COMPLETED, round(1 / 3, 2))
+        (1, Status.COMPLETED, 0.333)
     ]
-    assert harness.prompts[1].startswith("Validation round 1 of 1: score 0.33.")
+    assert harness.prompts[1].startswith("Validation round 1 of 1: score 0.333.")
 
 
 @pytest.mark.asyncio

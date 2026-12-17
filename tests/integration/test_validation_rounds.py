@@ -57,7 +57,7 @@ turns = {
 }
 trajectory = load_trajectory()
 prompts = sum(step["source"] == "user" for step in trajectory.document["steps"])
-reward = round(min(1.0, len(lines) / 3), 2)
+reward = min(1.0, len(lines) / 3)
 result = {
     "reward": reward,
     "lines": lines,
@@ -124,8 +124,8 @@ def _check(result: Any, rounds: int = 2, *, shown: bool = False) -> None:
     every turn read the copy of the stage that validates where it was ``shown``, and none
     changed it."""
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    assert result.verdict.rewards == {"reward": round(min(1.0, (rounds + 1) / 3), 2)}
-    scores = [round(min(1.0, index / 3), 2) for index in range(1, rounds + 1)]
+    assert result.verdict.rewards == {"reward": round(min(1.0, (rounds + 1) / 3), 3)}
+    scores = [round(min(1.0, index / 3), 3) for index in range(1, rounds + 1)]
     assert [(item.index, item.status, item.reward) for item in result.record.validation_rounds] == [
         (index, Status.COMPLETED, score) for index, score in enumerate(scores, start=1)
     ]
@@ -141,7 +141,7 @@ def _check(result: Any, rounds: int = 2, *, shown: bool = False) -> None:
     assert verification["lines"] == [
         INSTRUCTION.strip(),
         *(
-            f"Validation round {index} of {rounds}: score {score:.2f}."
+            f"Validation round {index} of {rounds}: score {score:.3f}."
             for index, score in enumerate(scores, start=1)
         ),
     ]
@@ -265,8 +265,8 @@ async def test_a_turn_the_agents_time_cuts_scores_its_last_submission_in_docker(
         run_dir=tmp_path / "runs",
     )
     assert result.verdict.status is Status.TIMEOUT, result.verdict.failure
-    assert [(item.index, item.reward) for item in result.record.validation_rounds] == [(1, 0.33)]
-    assert result.verdict.rewards == {"reward": 0.33}
+    assert [(item.index, item.reward) for item in result.record.validation_rounds] == [(1, 0.333)]
+    assert result.verdict.rewards == {"reward": 0.333}
     verification = json.loads((result.run_dir / "verification.json").read_text())
     assert len(verification["lines"]) == 1
     # The trajectory up to the submission holds the instruction alone; the episode's has the
@@ -466,8 +466,8 @@ async def test_calibration_checks_validation_on_each_cases_final_state_in_docker
                 {"name": "solution", "expect": {"reward": 1}},
                 {
                     "name": "partial",
-                    "expect": {"reward": 0.33},
-                    "expect_validation": {"reward": 0.33},
+                    "expect": {"reward": 0.333},
+                    "expect_validation": {"reward": 0.333},
                 },
             ]
         },
@@ -484,4 +484,4 @@ async def test_calibration_checks_validation_on_each_cases_final_state_in_docker
     assert code == 0, observation
     cases = {case["name"]: case for case in observation["tasks"][0]["cases"]}
     assert cases["solution"]["validation"]["observed"] == {"reward": 1.0}
-    assert cases["partial"]["validation"]["observed"] == {"reward": 0.33}
+    assert cases["partial"]["validation"]["observed"] == {"reward": 0.333}

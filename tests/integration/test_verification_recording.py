@@ -59,8 +59,8 @@ async def test_plain_result_is_accepted_only_after_normal_exit(
         "import json\nfrom pathlib import Path\n"
         "verifier = Path('/logs/verifier')\n"
         "(verifier / 'verification.json').write_text(json.dumps({"
-        "'reward':0.999,'details':{'count':10,'raw':0.999}}))\n"
-        "(verifier / 'reward.json').write_text(json.dumps({'reward':0.999}))\n"
+        "'reward':0.9985,'details':{'count':10,'raw':0.9985}}))\n"
+        "(verifier / 'reward.json').write_text(json.dumps({'reward':0.9985}))\n"
     )
     if mode == "crash":
         script += "raise RuntimeError('after writing result')\n"
@@ -79,10 +79,10 @@ async def test_plain_result_is_accepted_only_after_normal_exit(
     )
     if mode == "direct":
         assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-        assert result.verdict.rewards == {"reward": 1.0}
+        assert result.verdict.rewards == {"reward": 0.999}
         assert json.loads((result.run_dir / "verification.json").read_text()) == {
-            "reward": 1.0,
-            "details": {"count": 10, "raw": 0.999},
+            "reward": 0.999,
+            "details": {"count": 10, "raw": 0.9985},
         }
     else:
         assert result.verdict.status is Status.TASK_ERROR

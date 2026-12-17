@@ -2211,10 +2211,9 @@ def _calibration_check(
 ) -> tuple[dict[str, float | None], tuple[CalibrationNotice, ...]]:
     """What a case's episode observed of each value the case expects, and how it differs.
 
-    ``reward`` is the episode's stored reward, already rounded to two decimals; any other path
-    names a number of the Verification Result in ``episode_dir``, read only for this
-    comparison. An episode that did not complete fails its case, since a failure is not a
-    score.
+    ``reward`` is the episode's stored reward, already rounded. Any other path names a
+    number of the Verification Result in ``episode_dir``, read only for this comparison.
+    An episode that did not complete fails its case, since a failure is not a score.
     """
     if verdict.status is not Status.COMPLETED or verdict.rewards is None:
         message = f"the episode ended with {_episode_outcome(verdict)}"
