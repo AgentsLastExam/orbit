@@ -213,7 +213,7 @@ async def test_reverification_scores_a_solver_whose_run_skipped_verification(
     )
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    assert result.record.rewards == {"reward": 0.33}
+    assert result.record.rewards == {"reward": 0.333}
     assert not result.record.verification_skipped
     assert verifiers.runs == [("/opt/orbit/tests", provider.sandboxes[-1].sandbox_id)]
 

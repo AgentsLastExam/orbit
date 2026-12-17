@@ -104,7 +104,7 @@ async def test_calibration_respects_artifact_policy_for_shared_verification(
     script = (
         "import json, os\n"
         "from pathlib import Path\n"
-        "score = 0.999 if Path('/home/user/output/result.txt').is_file() else 0.004\n"
+        "score = 0.9995 if Path('/home/user/output/result.txt').is_file() else 0.0004\n"
         "result = {'reward':score,'details':{'raw':score}}\n"
     )
     if writer == "sdk":
@@ -129,5 +129,5 @@ async def test_calibration_respects_artifact_policy_for_shared_verification(
         episode = path.parent / Path(attempt["result_path"]).parent
         saved = json.loads((episode / "verification.json").read_text())
         assert saved["reward"] == attempt["rewards"]["reward"]
-        assert saved["details"]["raw"] == (0.004 if name == "start-state" else 0.999)
+        assert saved["details"]["raw"] == (0.0004 if name == "start-state" else 0.9995)
         assert (episode / "artifacts" / "snapshot.json").is_file() is retained

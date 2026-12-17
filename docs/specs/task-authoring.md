@@ -718,11 +718,13 @@ loads. To check that the start state earns nothing, declare a case whose `solve.
 nothing and that expects `{ reward = 0 }`.
 
 `expect` includes `reward`. Each value is a number the result must equal, or `[lo, hi]`, a
-closed interval it must lie in. `reward` is compared with the stored reward, which has two
-decimals ([Result](verification.md#result)), so an exact expected reward has at most two
-decimals and an interval holds at least one two-decimal value. Any other key names a number
-of the Episode's Verification Result, so a measured value takes an interval. A table names
-an object of the result, and its keys name that object's numbers and objects in turn:
+closed interval it must lie in. Orbit compares `reward` with the
+[stored reward](verification.md#result). An exact expected reward has at most three decimal
+places. A reward interval must contain at least one multiple of `0.001`.
+
+Any other key names a number of the Episode's Verification Result, so a measured value
+takes an interval. A table names an object of the result. Its keys name the numbers and
+objects within it. For example,
 `gap_closing.reward = [0.84, 0.88]`, the same as `gap_closing = { reward = [0.84, 0.88] }`,
 checks the `reward` inside `gap_closing`, an ordinary number. A missing path, one through a
 value that is not an object, or a value that is not a number fails the case. No key holds a

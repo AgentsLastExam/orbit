@@ -56,7 +56,7 @@ seen = sorted(name for name in ("link", "fifo", "cache") if os.path.lexists(home
 marker = home / "verifier-was-here"
 leaked = marker.exists()
 marker.write_text("a verifier's own")
-result = {"reward": round(min(1.0, len(lines) / 3), 2), "lines": lines, "seen": seen,
+result = {"reward": min(1.0, len(lines) / 3), "lines": lines, "seen": seen,
           "leaked": leaked}
 write(result, validation_feedback=f"{len(lines)} of 3 lines")
 """
@@ -176,7 +176,7 @@ turns = sorted(path.name for path in volume.glob("scripted/turn-*.md"))
 marker = volume / "verifier-was-here"
 leaked = marker.exists()
 marker.write_text("a verifier's own")
-reward = round(min(1.0, len(turns) / 3), 2)
+reward = min(1.0, len(turns) / 3)
 result = {"reward": reward, "turns": turns, "leaked": leaked}
 write(result, validation_feedback=f"{len(turns)} of 3")
 """
@@ -242,8 +242,8 @@ async def test_an_agent_works_in_a_volume_of_a_windows_vm(
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     assert result.verdict.rewards == {"reward": 1.0}
     assert [(item.index, item.reward) for item in result.record.validation_rounds] == [
-        (1, 0.33),
-        (2, 0.67),
+        (1, 0.333),
+        (2, 0.667),
     ]
     assert json.loads((result.run_dir / "verification.json").read_text())["leaked"] is False
     # Nothing was copied: every separate verifier viewed the solver's disk.
@@ -275,13 +275,13 @@ def _check(result: EpisodeResult, mode: str, validation: str | None) -> None:
     # Each turn resumed the native session it kept in the volume, and wrote to its root.
     assert result.verdict.rewards == {"reward": 1.0}
     assert [(item.index, item.reward) for item in result.record.validation_rounds] == [
-        (1, 0.33),
-        (2, 0.67),
+        (1, 0.333),
+        (2, 0.667),
     ]
     verification = json.loads((result.run_dir / "verification.json").read_text())
     assert verification["lines"][1:] == [
-        "Validation round 1 of 2: score 0.33.",
-        "Validation round 2 of 2: score 0.67.",
+        "Validation round 1 of 2: score 0.333.",
+        "Validation round 2 of 2: score 0.667.",
     ]
     # A separate verifier's view is what copying would have given it; the others see the
     # solver's disk as it is. None sees what an earlier verifier wrote.

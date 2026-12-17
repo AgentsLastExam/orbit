@@ -14,9 +14,9 @@ Orbit scores only `reward` and never averages or treats other values as rewards.
 it, `verification.json` may hold the complete result, any JSON object whose `reward`
 equals `reward.json`'s. NaN, infinity and duplicate keys make either file invalid.
 
-Orbit rounds `reward` half-up to two decimal places after checking its range (`0.995`
-becomes `1.0`), and `run`, `reverify` and `calibrate` all use that value. Other fields keep
-their precision; rounding never makes an out-of-range score valid.
+Orbit checks the range before rounding `reward` half-up to three decimal places.
+For example, `0.995` stays `0.995` and `0.9995` becomes `1.0`. Validation rounds, `run`,
+`reverify` and `calibrate` all use the rounded reward. Other fields keep their precision.
 
 ```python
 from orbit_verify import checks, write

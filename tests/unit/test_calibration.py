@@ -92,6 +92,8 @@ def test_an_exact_value_must_match_and_an_interval_is_closed(
     "expect",
     [
         {"reward": 0.57},
+        {"reward": 0.125},
+        {"reward": [0.1249, 0.1251]},
         {"reward": [0, 1]},
         {"reward": [0.401, 0.41]},
         {"reward": 0, "tflops": [600, 680.5]},
@@ -120,8 +122,8 @@ def test_a_case_accepts_what_a_stored_reward_and_a_result_can_meet(
         ({"reward": -0.1}, "from 0 through 1"),
         ({"reward": 1.5}, "from 0 through 1"),
         ({"reward": [0.5, 1.2]}, "from 0 through 1"),
-        ({"reward": 0.125}, "at most two decimals"),
-        ({"reward": [0.401, 0.409]}, "holds no two-decimal value"),
+        ({"reward": 0.1251}, "at most three decimals"),
+        ({"reward": [0.4001, 0.4009]}, "holds no three-decimal value"),
         ({"reward": {"value": 1}}, "reward is the stored reward"),
         ({"reward": 0, "gap": {"reward": "high"}}, r"expect\.gap\.reward\n.*expected a number"),
         ({"reward": 0, "gap": {"steps": [3]}}, r"expect\.gap\.steps\n.*written \[lo, hi\]"),
@@ -731,8 +733,8 @@ async def test_a_case_meets_its_expectation_by_the_stored_reward_and_the_results
 ) -> None:
     measured = {"reward": [0.4, 0.6], "tflops": [600, 680]}
     entries = {
-        "rounds-down": ({"reward": [0.4, 0.6]}, {"reward": 0.6049}),
-        "rounds-up": ({"reward": [0.4, 0.6]}, {"reward": 0.605}),
+        "rounds-down": ({"reward": [0.4, 0.6]}, {"reward": 0.60049}),
+        "rounds-up": ({"reward": [0.4, 0.6]}, {"reward": 0.6005}),
         "exact-number": ({"reward": 0.5, "count": 3}, {"reward": 0.5, "count": 3}),
         "measured": (measured, {"reward": 0.5, "tflops": 612.5}),
         "missing": (measured, {"reward": 0.5}),
@@ -756,7 +758,7 @@ async def test_a_case_meets_its_expectation_by_the_stored_reward_and_the_results
         for name in entries
     } == {
         "rounds-down": ({"reward": 0.6}, []),
-        "rounds-up": ({"reward": 0.61}, ["unexpected_value"]),
+        "rounds-up": ({"reward": 0.601}, ["unexpected_value"]),
         "exact-number": ({"reward": 0.5, "count": 3.0}, []),
         "measured": ({"reward": 0.5, "tflops": 612.5}, []),
         "missing": ({"reward": 0.5, "tflops": None}, ["missing_value"]),

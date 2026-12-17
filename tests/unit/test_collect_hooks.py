@@ -185,7 +185,7 @@ async def test_a_hook_that_fails_is_logged_and_the_next_runs_and_the_work_is_sco
     result = await _run(tmp_path, RoundsProvider(), task, TurnsHarness())
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    assert result.verdict.rewards == {"reward": 0.33}
+    assert result.verdict.rewards == {"reward": 0.333}
     assert [event[2] for event in events if event[0] == "hook"] == ["exit 3", "sleep 99", "true"]
     trace = [
         json.loads(line)

@@ -293,7 +293,7 @@ async def test_the_next_job_continues_the_same_episode(
 
     assert isinstance(result, EpisodeResult)
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    assert result.verdict.rewards == {"reward": round(1 / 3, 2)}
+    assert result.verdict.rewards == {"reward": 0.333}
     assert result.episode_id == record.episode_id
     assert result.run_dir == _episode_dir(tmp_path, record)
     # The turn went on with what it had left of its time, which no new turn reset.
@@ -358,14 +358,14 @@ async def test_a_hand_off_after_a_round_continues_the_rounds_where_they_were(
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     rounds = result.record.validation_rounds
     assert [(item.index, item.reward) for item in rounds] == [
-        (1, round(1 / 3, 2)),
-        (2, round(2 / 3, 2)),
+        (1, 0.333),
+        (2, 0.667),
     ]
     prompts = first.prompts + second.prompts
     assert _moved(prompts) == [False, False, True, False]
-    assert prompts[1].startswith("Validation round 1 of 2: score 0.33.")
+    assert prompts[1].startswith("Validation round 1 of 2: score 0.333.")
     assert "Validation rounds left: 1." in prompts[1]
-    assert prompts[3].startswith("Validation round 2 of 2: score 0.67.")
+    assert prompts[3].startswith("Validation round 2 of 2: score 0.667.")
     assert "No validation rounds are left: your next submission is final." in prompts[3]
     assert [(item.began, item.round) for item in result.record.segments] == [
         ("provisioned", None),
@@ -392,7 +392,7 @@ async def test_a_round_whose_next_solver_the_job_cannot_hold_hands_off_that_turn
     assert isinstance(record, EpisodeContinuation)
     assert record.turn.began == "round" and record.turn.round == 1
     assert record.turn.prompt is not None
-    assert record.turn.prompt.startswith("Validation round 1 of 1: score 0.33.")
+    assert record.turn.prompt.startswith("Validation round 1 of 1: score 0.333.")
     assert "No validation rounds are left: your next submission is final." in record.turn.prompt
     result = await _job(
         tmp_path, task, JobProvider("job2", store, held=500.0, boots=None), second, record
@@ -401,9 +401,7 @@ async def test_a_round_whose_next_solver_the_job_cannot_hold_hands_off_that_turn
     assert isinstance(result, EpisodeResult)
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     assert second.prompts == [record.turn.prompt]
-    assert [(item.index, item.reward) for item in result.record.validation_rounds] == [
-        (1, round(1 / 3, 2))
-    ]
+    assert [(item.index, item.reward) for item in result.record.validation_rounds] == [(1, 0.333)]
     assert [(item.began, item.round) for item in result.record.segments] == [
         ("provisioned", None),
         ("round", 1),
@@ -434,7 +432,7 @@ async def test_a_round_handed_off_is_the_submission_the_next_job_scores_where_it
 
     assert isinstance(result, EpisodeResult)
     assert result.verdict.status is Status.TIMEOUT, result.verdict.failure
-    assert result.verdict.rewards == {"reward": round(1 / 3, 2)}
+    assert result.verdict.rewards == {"reward": 0.333}
     stage, scored = verifiers.runs[-1]
     assert stage == "/opt/orbit/tests" and scored not in second.sandboxes
     booted = {box.sandbox_id: box for box in provider.sandboxes}

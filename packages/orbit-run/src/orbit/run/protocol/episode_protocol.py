@@ -3964,7 +3964,7 @@ def _round_prompt(
     feedback of the stage that validates verbatim, if it wrote any, the rounds left, or that
     the next submission is final, and the time the agent has left."""
     result = (
-        f"score {record.reward:.2f}"
+        f"score {record.reward:.3f}"
         if record.reward is not None
         else f"no score ({record.status.value})"
     )
