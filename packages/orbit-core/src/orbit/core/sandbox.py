@@ -8,8 +8,9 @@ is no provider-specific path for callers to special-case.
 
 from __future__ import annotations
 
+import contextlib
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from enum import StrEnum
 from typing import ClassVar, Literal, Protocol, Self
@@ -28,8 +29,10 @@ from orbit.core.errors import ProviderCapabilityError
 from orbit.core.taskspec import ImageKind, NetworkMode, NetworkPolicy, OperatingSystem, Resources
 
 __all__ = [
+    "GIT_BASH",
     "SANDBOX_GATEWAY_PORT",
     "SANDBOX_PIDS_LIMIT",
+    "STAGE_ROOTS",
     "DesktopResolution",
     "ExecOutputSink",
     "ExecResult",
@@ -63,6 +66,18 @@ SANDBOX_GATEWAY_PORT = 7412
 #: beside other Sandboxes. Daytona's own limit, which Orbit cannot change, so that a Task gets
 #: the same on every such Provider; a busy Sandbox holds a few hundred.
 SANDBOX_PIDS_LIMIT = 16384
+#: Where the framework stages a Task's material and keeps what it records in a Sandbox, a
+#: directory only the framework may enter, by operating system: every Sandbox's, but where
+#: its Provider gives it one of its own (:attr:`Sandbox.stage_root`).
+STAGE_ROOTS: Mapping[OperatingSystem, str] = {
+    OperatingSystem.LINUX: "/opt/orbit",
+    OperatingSystem.MACOS: "/opt/orbit",
+    OperatingSystem.WINDOWS: "C:\\ProgramData\\Orbit",
+}
+
+#: Where Git for Windows puts its Bash, which a Windows image provides for CLIs to launch
+#: through (:attr:`Sandbox.git_bash`).
+GIT_BASH = "C:/Program Files/Git/bin/bash.exe"
 
 
 class ImageRef(BaseModel):
@@ -328,6 +343,7 @@ class SandboxRequest(BaseModel):
             snapshot=self.saves > 0 or self.snapshot is not None or self.volumes_from is not None,
             saves=self.saves,
             duration_sec=self.duration_sec,
+            shown=self.shown is not None,
             verifier=verifiers_needs(
                 self.image_kind,
                 self.os,
@@ -563,6 +579,28 @@ class Sandbox(ABC):
         """What this Sandbox's Provider names it by in :meth:`Provider.reattach` and
         :meth:`Provider.discard`; None where the Provider cannot reattach to it."""
         return None
+
+    @property
+    def stage_root(self) -> str:
+        """The framework's own directory in it, where the episode stages the Task's material
+        and records which episode's agent ran in it: its operating system's
+        (:data:`STAGE_ROOTS`), unless it shares a machine with other Sandboxes that cannot each
+        have that path, which give it one of its own."""
+        return STAGE_ROOTS[self.request.os]
+
+    @property
+    def git_bash(self) -> str:
+        """The Git Bash a CLI launches through on Windows: Git for Windows' own, which a
+        Windows image provides (:data:`GIT_BASH`), unless the Provider brings one where the
+        machine need not have it."""
+        return GIT_BASH
+
+    def verification_slot(self) -> contextlib.AbstractAsyncContextManager[None]:
+        """What the episode holds while anything writes or reads the verifier directory,
+        whose path Tasks name, so it cannot be one Sandbox's own where several share a
+        machine: those give a slot of the machine's, which one verification holds at a time.
+        Every other Sandbox gives none."""
+        return contextlib.nullcontext()
 
     @abstractmethod
     async def exec(
@@ -803,3 +841,8 @@ class Provider(ABC):
         """Destroy a Sandbox this Provider created on this machine by its handle, when no
         process drives it any more; nothing happens if it is already gone."""
         raise ProviderCapabilityError(f"{self.name} cannot discard a Sandbox by its handle")
+
+    async def close(self) -> None:
+        """Give back what it set up for the Run once the Run's last Sandbox is gone, such as
+        its place on a machine other Runs share; nothing for a Provider that sets up none."""
+        return None

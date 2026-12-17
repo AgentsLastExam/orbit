@@ -1,0 +1,79 @@
+<?xml version="1.0"?>
+<!-- The window manager of a Station Lane whose machine has no X session of its own: one
+     desktop, no menu (programs are started by command), title bars with minimize, maximize
+     and close, click to focus, and a tray listing the windows, from which a minimized one
+     comes back. Every font is the X server's built-in "fixed". -->
+<JWM>
+    <Desktops width="1" height="1">
+        <Background type="solid">#2E3440</Background>
+    </Desktops>
+
+    <Tray x="0" y="-1" height="28" autohide="off">
+        <TaskList maxwidth="320"/>
+    </Tray>
+
+    <FocusModel>click</FocusModel>
+    <SnapMode distance="10">border</SnapMode>
+    <MoveMode>opaque</MoveMode>
+    <ResizeMode>opaque</ResizeMode>
+    <TitleButtonOrder>timx</TitleButtonOrder>
+
+    <WindowStyle decorations="flat">
+        <Font>fixed</Font>
+        <Width>4</Width>
+        <Height>24</Height>
+        <Corner>0</Corner>
+        <Foreground>#D8DEE9</Foreground>
+        <Background>#4C566A</Background>
+        <Outline>#2E3440</Outline>
+        <Opacity>1.0</Opacity>
+        <Active>
+            <Foreground>#FFFFFF</Foreground>
+            <Background>#5E81AC</Background>
+            <Outline>#2E3440</Outline>
+            <Opacity>1.0</Opacity>
+        </Active>
+    </WindowStyle>
+    <TrayStyle decorations="flat">
+        <Font>fixed</Font>
+        <Background>#3B4252</Background>
+        <Foreground>#ECEFF4</Foreground>
+        <Opacity>1.0</Opacity>
+    </TrayStyle>
+    <TaskListStyle list="all" group="false">
+        <Font>fixed</Font>
+        <Foreground>#ECEFF4</Foreground>
+        <Background>#3B4252</Background>
+        <Active>
+            <Foreground>#FFFFFF</Foreground>
+            <Background>#5E81AC</Background>
+        </Active>
+        <Minimized>
+            <Foreground>#D8DEE9</Foreground>
+            <Background>#2E3440</Background>
+        </Minimized>
+    </TaskListStyle>
+    <MenuStyle decorations="flat">
+        <Font>fixed</Font>
+        <Foreground>#ECEFF4</Foreground>
+        <Background>#3B4252</Background>
+        <Active>
+            <Foreground>#FFFFFF</Foreground>
+            <Background>#5E81AC</Background>
+        </Active>
+    </MenuStyle>
+    <PopupStyle enabled="false">
+        <Font>fixed</Font>
+    </PopupStyle>
+
+    <Key mask="A" key="Tab">nextstacked</Key>
+    <Key mask="A" key="F4">close</Key>
+
+    <Mouse context="title" button="1">move</Mouse>
+    <Mouse context="title" button="3">window</Mouse>
+    <Mouse context="title" button="11">maximize</Mouse>
+    <Mouse context="border" button="1">resize</Mouse>
+    <Mouse context="close" button="-1">close</Mouse>
+    <Mouse context="maximize" button="-1">maximize</Mouse>
+    <Mouse context="minimize" button="-1">minimize</Mouse>
+</JWM>

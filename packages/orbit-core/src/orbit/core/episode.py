@@ -31,7 +31,7 @@ from orbit.core.sandbox import (
     SandboxRequest,
 )
 from orbit.core.task import ResolvedVariables, Stage, TaskSourceContext
-from orbit.core.taskspec import NetworkPolicy, TaskSpec
+from orbit.core.taskspec import Artifact, NetworkPolicy, TaskSpec
 from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import Rewards
 
@@ -136,24 +136,21 @@ class ArtifactSink(Protocol):
     """Whether the Run keeps the copy, as ``artifacts.collect = "host"`` asks."""
 
     async def collect(
-        self,
-        sandbox: Sandbox,
-        source: str,
-        name: str,
-        exclude: tuple[str, ...] = (),
-        destination: str | None = None,
-        *,
-        restored: bool = True,
+        self, sandbox: Sandbox, artifact: Artifact, start: str, *, restored: bool = True
     ) -> None:
-        """Copy ``source`` out, kept on the Host at ``destination`` when given; one not
-        ``restored`` reaches no separate verifier, which mounts a view of it instead."""
+        """Copy what ``artifact`` declares out of the solver ``sandbox``, below ``start``, the
+        solver's start directory, when declared relative, and kept on the Host at its
+        ``destination`` when it names one; one not ``restored`` reaches no separate verifier,
+        which mounts a view of it instead."""
         ...
 
-    async def restore(self, sandbox: Sandbox) -> None: ...
+    async def restore(self, sandbox: Sandbox, start: str) -> None:
+        """Write the copies into the verifier ``sandbox``: an artifact declared absolute where
+        it was, and one declared relative below ``start``, the verifier's own start
+        directory, as it was below the solver's."""
+        ...
 
     def cleanup(self) -> None: ...
-
-    def path(self, name: str) -> Path: ...
 
     def for_validation(self, directory: Path) -> ArtifactSink:
         """A sink of its own, below ``directory``, for one validation round's separate

@@ -73,16 +73,20 @@ class GuestEvents:
         self._reading = asyncio.ensure_future(self._read())
 
     @classmethod
-    async def start(cls, argv: list[str], *, counter: str) -> GuestEvents:
+    async def start(cls, argv: list[str], *, counter: str, preamble: bytes = b"") -> GuestEvents:
         """The watcher that ``argv`` runs in the Sandbox, on counts that ``counter`` keeps,
-        such as its cgroup or the Sentry."""
+        such as its cgroup or the Sentry, given ``preamble`` first, such as the password a
+        session through ``sudo`` reads."""
         process = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        assert process.stdout is not None
+        assert process.stdout is not None and process.stdin is not None
+        if preamble:
+            process.stdin.write(preamble)
+            await process.stdin.drain()
         try:
             first = await asyncio.wait_for(process.stdout.readline(), timeout=60)
             counts = _pairs(first)

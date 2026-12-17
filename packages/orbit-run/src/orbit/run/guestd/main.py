@@ -147,10 +147,11 @@ class Handler:
         env.update(params.get("env") or {})
         cwd = params.get("cwd")
         timeout = params.get("timeout_sec")
-        if os.name == "nt" and argv and not os.path.dirname(argv[0]):
+        served = _served_account() if params.get("run_as") else None
+        if os.name == "nt" and argv and not os.path.dirname(argv[0]) and not served:
             # Windows looks for a bare program name in the starting program's own directory
             # first, which is the framework's Python; found on PATH it is the image's, as
-            # on Linux.
+            # on Linux. An account this guestd serves as another finds it on its own PATH.
             argv = [shutil.which(argv[0], path=env.get("PATH")) or argv[0], *argv[1:]]
         acknowledged_output = bool(params.get("output_ack"))
         if acknowledged_output and (os.name == "nt" or self._reader is None):
@@ -187,17 +188,13 @@ class Handler:
                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
                 )
                 assert proc.stdin is not None
+                launch: dict[str, Any] = {"argv": argv, "shell": shell_cmd, "cwd": cwd, "env": env}
+                if served:
+                    # An account this guestd serves as another, as SYSTEM serves a Lane, gets
+                    # its own environment under the request's, never guestd's.
+                    launch.update(env=params.get("env") or {}, account=True)
                 with proc.stdin:
-                    proc.stdin.write(
-                        json.dumps(
-                            {
-                                "argv": argv,
-                                "shell": shell_cmd,
-                                "cwd": cwd,
-                                "env": env,
-                            }
-                        ).encode("utf-8")
-                    )
+                    proc.stdin.write(json.dumps(launch).encode("utf-8"))
             elif shell_cmd:
                 proc = subprocess.Popen(shell_cmd, shell=True, **popen_kwargs)
             else:
@@ -602,6 +599,8 @@ class Handler:
         """Make this connection the sandbox end of the Host's stream tunnel (``tunnel.py``)
         for as long as it lasts: listen on each loopback ``port`` of ``listen`` for the Host
         target it names, answer, and from then on carry frames instead of requests.
+        ``bind`` names the loopback address, a Sandbox's own where several share a machine;
+        127.0.0.1 otherwise.
 
         The Host sends nothing after the request until it has the answer, so no frame waits
         in the request reader's buffer. The session ends with the tunnel, and at once when a
@@ -618,6 +617,7 @@ class Handler:
         from tunnel import ListenerError, Mux, carry, open_listeners
 
         listeners = _listeners(params.get("listen"))
+        bind = _loopback(params.get("bind", "127.0.0.1"))
         connection = self._connection
         if connection is None:
             raise ProtocolError(ERR_UNSUPPORTED, "a tunnel takes a TCP connection of its own")
@@ -629,7 +629,7 @@ class Handler:
             reader, writer = await asyncio.open_connection(sock=connection)
             mux = Mux(reader, writer)
             try:
-                servers = await open_listeners(mux, listeners)
+                servers = await open_listeners(mux, listeners, bind)
             except ListenerError as exc:
                 writer.write((encode(err(req_id, ERR_INTERNAL, str(exc))) + "\n").encode())
                 await writer.drain()
@@ -857,6 +857,19 @@ def _listeners(value: object) -> list[tuple[int, int]]:
             raise ProtocolError(ERR_BAD_REQUEST, f"not a [port, target] pair: {pair!r}")
         listeners.append((pair[0], pair[1]))
     return listeners
+
+
+def _loopback(value: object) -> str:
+    """A tunnel's ``bind``: an IPv4 loopback address, which only the machine itself reaches."""
+    import ipaddress
+
+    try:
+        address = ipaddress.IPv4Address(str(value))
+    except ValueError:
+        address = None
+    if address is None or not address.is_loopback:
+        raise ProtocolError(ERR_BAD_REQUEST, f"not a loopback address: {value!r}")
+    return str(address)
 
 
 def _is_link(info: os.stat_result) -> bool:
@@ -1199,6 +1212,7 @@ def _drop_to(name: str | None, env: dict[str, str]) -> dict[str, Any]:
         if name and name.casefold() not in {
             _current_user().casefold(),
             _current_user().rsplit("\\", 1)[-1].casefold(),
+            (_served_account() or "").casefold(),
         }:
             raise ProtocolError(
                 ERR_UNSUPPORTED,
@@ -1219,9 +1233,12 @@ def _drop_to(name: str | None, env: dict[str, str]) -> dict[str, Any]:
     env["USER"] = env["LOGNAME"] = account.pw_name
     if sys.platform == "darwin":
         # Framework PATH excludes agent-writable tools. Add them only to the child
-        # whose uid and supplementary groups are changed below.
-        env["PATH"] = f"{account.pw_dir}/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + env.get(
-            "PATH", "/usr/bin:/bin:/usr/sbin:/sbin"
+        # whose uid and supplementary groups are changed below, and leave out the
+        # directories the framework's own commands alone are given (ORBIT_FRAMEWORK_PATH).
+        framework_only = set(filter(None, os.environ.get("ORBIT_FRAMEWORK_PATH", "").split(":")))
+        searched = env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").split(":")
+        env["PATH"] = f"{account.pw_dir}/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + ":".join(
+            entry for entry in searched if entry not in framework_only
         )
     else:
         env.setdefault("XDG_RUNTIME_DIR", f"/tmp/runtime-{account.pw_name}")
@@ -1244,6 +1261,12 @@ def _drop_to(name: str | None, env: dict[str, str]) -> dict[str, Any]:
         os.setuid(account.pw_uid)
 
     return {"preexec_fn": preexec}
+
+
+def _served_account() -> str | None:
+    from gui import served_account
+
+    return served_account()
 
 
 def _home_of(name: str) -> str:

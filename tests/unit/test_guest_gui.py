@@ -319,3 +319,157 @@ def test_the_variables_of_the_desktop_session_are_read_by_an_isolated_python(
     gui._session_environment(type("Account", (), {"pw_name": "user"})())
     ((python, isolated, code, *_),) = seen
     assert (python, isolated, code) == (gui.sys.executable, "-I", "-c")
+
+
+def test_an_account_finds_its_own_driver_below_its_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a machine whose desktops are several accounts', each agent's tools reach the Driver
+    of its own desktop, which listens in its home, and never a socket another left in /tmp."""
+    import socket as sockets
+
+    monkeypatch.setattr(gui.sys, "platform", "linux")
+    monkeypatch.setattr(gui.os, "geteuid", lambda: tmp_path.stat().st_uid)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("ORBIT_CUA_DRIVER_SOCKET", raising=False)
+    path = tmp_path / gui.ACCOUNT_SOCKET
+    path.parent.mkdir(parents=True)
+    assert gui._socket() == gui._LINUX_SOCKET
+    path.write_text("")  # not a socket: not the account's Driver
+    assert gui._socket() == gui._LINUX_SOCKET
+    path.unlink()
+    with sockets.socket(sockets.AF_UNIX) as server:
+        server.bind(str(path))
+        assert gui._socket() == str(path)
+        monkeypatch.setattr(gui.os, "geteuid", lambda: 0)  # root is told where by guestd
+        assert gui._socket() == gui._LINUX_SOCKET
+        monkeypatch.setenv("ORBIT_CUA_DRIVER_SOCKET", "/given.sock")
+        assert gui._socket() == "/given.sock"
+
+
+def test_guestd_starts_the_driver_at_the_socket_and_log_its_environment_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The socket and log a machine of several desktops names, both below the account's own
+    home: the account, not root, clears the one and opens the other."""
+    import pwd
+
+    socket = tmp_path / "run" / "cua-driver.sock"
+    socket.parent.mkdir()
+    socket.write_text("stale")
+    monkeypatch.setattr(gui.sys, "platform", "linux")
+    monkeypatch.setattr(gui, "_server", None)
+    monkeypatch.setenv("ORBIT_CUA_DRIVER_SOCKET", str(socket))
+    monkeypatch.setenv("ORBIT_CUA_DRIVER_LOG", str(tmp_path / "driver.log"))
+    monkeypatch.setattr(gui.shutil, "which", lambda name: "/usr/bin/cua-driver")
+    agent = pwd.struct_passwd(("lane", "x", 61184, 61184, "", str(tmp_path), "/bin/sh"))
+    monkeypatch.setattr(gui, "session", lambda: (agent, {"DISPLAY": ":90"}))
+    started: list[dict[str, object]] = []
+
+    class Server:
+        def __init__(self, command: list[str], **kwargs: object) -> None:
+            started.append({"command": command, **kwargs})
+
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr(gui.subprocess, "Popen", Server)
+    assert gui._start_server()
+    [server] = started
+    command = server["command"]
+    assert command[command.index("--socket") + 1] == str(socket)  # type: ignore[union-attr]
+    assert server["stdout"] == server["stderr"] == gui.subprocess.DEVNULL
+    assert callable(server["preexec_fn"])
+    assert socket.read_text() == "stale"  # left for the account's own start to clear
+
+
+def test_the_session_bus_named_in_the_environment_is_used_before_tmp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pwd
+
+    agent = pwd.struct_passwd(("lane", "x", 61184, 61184, "", "/home/lane", "/bin/sh"))
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: agent)
+    monkeypatch.setattr(gui, "_session_environment", lambda account: {"DISPLAY": ":90"})
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/home/lane/.orbit/run/bus")
+    _, env = gui.session()
+    assert env["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/home/lane/.orbit/run/bus"
+    assert env["DISPLAY"] == ":90" and env["HOME"] == "/home/lane"
+
+
+def test_a_windows_account_finds_its_own_driver_pipe_named_in_its_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pipe names are the machine's: on a machine whose desktops are several accounts', each
+    agent's tools reach the Driver of its own desktop by the pipe its own profile names."""
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    path = tmp_path / gui.ACCOUNT_PIPE
+    path.parent.mkdir(parents=True)
+    assert gui._account_pipe() is None
+    path.write_text(gui._WINDOWS_PIPE + "-orbit_0a1b2c3d\n")
+    assert gui._account_pipe() == gui._WINDOWS_PIPE + "-orbit_0a1b2c3d"
+    path.write_text("\\\\.\\pipe\\something-else\n")  # not a Driver's pipe
+    assert gui._account_pipe() is None
+    path.unlink()
+    other = tmp_path / "elsewhere"
+    other.write_text(gui._WINDOWS_PIPE + "-orbit_other\n")
+    path.symlink_to(other)  # a link is never followed
+    assert gui._account_pipe() is None
+
+
+def test_a_guestd_serving_another_account_calls_the_driver_as_that_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cua Driver answers only the account it serves: a guestd that serves the agent as
+    another account (SYSTEM, for a Lane) runs the client through the launcher, which gives it
+    the agent's token and environment and the rest of its input."""
+    calls: list[tuple[list[str], str]] = []
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((command, str(kwargs["input"])))
+        reply = {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"width": 2}}}
+        return subprocess.CompletedProcess(command, 0, json.dumps(reply) + "\n", "")
+
+    monkeypatch.setattr(gui, "_binary", lambda: r"C:\ProgramData\Orbit\cua-driver\cua-driver.exe")
+    monkeypatch.setenv("ORBIT_CUA_DRIVER_SOCKET", r"\\.\pipe\orbit-cua-driver-orbit_0a1b2c3d")
+    monkeypatch.setattr(gui.subprocess, "run", run)
+    monkeypatch.setattr(gui, "served_account", lambda: "orbit_0a1b2c3d")
+    monkeypatch.setattr(gui.os, "name", "nt")
+    gui._invoke("get_screen_size", None)
+    monkeypatch.undo()
+    [(command, given)] = calls
+    assert command[1:3] == ["-I", "-S"] and command[3].endswith("windows.py")
+    first, *messages = given.splitlines()
+    request = json.loads(first)
+    assert request["account"] is True and request["stdin"] is True
+    assert request["argv"][1:] == ["mcp", "--socket", r"\\.\pipe\orbit-cua-driver-orbit_0a1b2c3d"]
+    assert request["env"] == {"CUA_TELEMETRY_ENABLED": "false"}
+    assert json.loads(messages[-1])["params"]["name"] == "get_screen_size"
+
+
+def test_the_windows_launcher_reads_only_its_request_and_merges_the_accounts_variables() -> None:
+    """The command inherits the launcher's input past the request's line, and the account's
+    own variables sit under the request's, whose names Windows compares without case."""
+    import os
+
+    from orbit.run.guestd import windows
+
+    reader, writer = os.pipe()
+    os.write(writer, b'{"argv": ["x"]}\nfor the command\n')
+    os.close(writer)
+    try:
+        assert windows._request(reader) == {"argv": ["x"]}
+        assert os.read(reader, 100) == b"for the command\n"
+    finally:
+        os.close(reader)
+    merged = windows._merged(
+        {"Path": "C:\\Windows", "USERPROFILE": "C:\\Users\\lane", "TEMP": "C:\\t"},
+        {"PATH": "C:\\tools", "ORBIT_EPISODE_ID": "e"},
+    )
+    assert merged == {
+        "USERPROFILE": "C:\\Users\\lane",
+        "TEMP": "C:\\t",
+        "PATH": "C:\\tools",
+        "ORBIT_EPISODE_ID": "e",
+    }
+    assert windows._variable(merged, "path") == "C:\\tools"

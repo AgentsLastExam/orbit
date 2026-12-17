@@ -105,8 +105,10 @@ async def test_the_agent_works_and_no_verifier_runs_or_scores_it(
 ) -> None:
     collected: list[object] = []
 
-    async def collect(self: _Artifacts, sandbox: object, path: str, *_: Any, **__: Any) -> None:
-        collected.append(path)
+    async def collect(
+        self: _Artifacts, sandbox: object, artifact: object, *_: Any, **__: Any
+    ) -> None:
+        collected.append(artifact)
 
     # A separate verifier would have the agent's artifacts copied for it.
     monkeypatch.setattr(_Artifacts, "collect", collect)

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from types import MappingProxyType
@@ -75,11 +75,13 @@ class CommandChannel(Protocol):
 @dataclass(frozen=True)
 class GuestdEndpoint:
     """Where the Host reaches a sandbox's guestd over TCP, such as a forwarded port, and the
-    sandbox's framework token every connection there presents."""
+    sandbox's framework token every connection there presents; ``bind`` is the loopback
+    address the tunnel listens on there, a Sandbox's own where several share a machine."""
 
     host: str
     port: int
     token: str
+    bind: str | None = None
 
 
 @dataclass
@@ -109,8 +111,9 @@ class _Pipe:
 
 class GatewayTunnel:
     """The Host end of the stream tunnel. Its pipe into the sandbox is an SSH session that
-    runs ``tunnel.py`` (a ``CommandChannel``) or a guestd connection of its own (a
-    ``GuestdEndpoint``); it opens a new one when the pipe drops."""
+    runs ``tunnel.py`` (a ``CommandChannel``), by the command ``relay`` makes of the ports to
+    listen on, or a guestd connection of its own (a ``GuestdEndpoint``); it opens a new one
+    when the pipe drops."""
 
     def __init__(
         self,
@@ -118,10 +121,15 @@ class GatewayTunnel:
         *,
         listeners: list[tuple[int, int]],
         targets: list[tuple[str, int]],
+        relay: Callable[[list[tuple[int, int]]], str] | None = None,
+        preamble: bytes = b"",
     ) -> None:
         self._channel = channel
+        #: What a pipe's session reads first, such as the password ``sudo`` asks for.
+        self._preamble = preamble
         self._listeners = listeners
         self._targets = targets
+        self._relay = relay or _relay_command
         self._closing = False
         self._first: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._pipe: _Pipe | None = None
@@ -156,12 +164,14 @@ class GatewayTunnel:
         if isinstance(self._channel, GuestdEndpoint):
             return await _guestd_pipe(self._channel, self._listeners)
         process = await asyncio.create_subprocess_exec(
-            *await self._channel.argv(_relay_command(self._listeners)),
+            *await self._channel.argv(self._relay(self._listeners)),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         assert process.stdin is not None and process.stdout is not None
+        if self._preamble:
+            process.stdin.write(self._preamble)
         return _Pipe(process.stdout, process.stdin, process)
 
     async def _supervise(self) -> None:
@@ -223,7 +233,10 @@ async def _guestd_pipe(endpoint: GuestdEndpoint, listeners: list[tuple[int, int]
         await transport.start(timeout_sec=_GUESTD_TIMEOUT_SEC)
         await GuestClient(transport).call(
             "tunnel",
-            {"listen": [[port, target] for port, target in listeners]},
+            {
+                "listen": [[port, target] for port, target in listeners],
+                **({"bind": endpoint.bind} if endpoint.bind else {}),
+            },
             timeout_sec=_GUESTD_TIMEOUT_SEC,
         )
         reader, writer = transport.detach()

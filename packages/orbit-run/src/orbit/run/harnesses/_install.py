@@ -146,22 +146,24 @@ class Tree:
 async def sandbox_platform(sandbox: Sandbox, home: str) -> Platform:
     """The Sandbox's system and CPU, as its agent sees them."""
     system = sandbox.request.os
-    probe = await sandbox.exec(
-        bash_command(home, "uname -m", login=False), timeout_sec=60, identity=Identity.AGENT
-    )
+    shell = bash_command(sandbox, home, "uname -m", login=False)
+    probe = await sandbox.exec(shell, timeout_sec=60, identity=Identity.AGENT)
     reported = probe.stdout.strip().lower()
+    if not probe.ok or not reported:
+        # A shell that did not run says nothing of the CPU.
+        raise AgentError(
+            f"could not run {shell[0]} in the Sandbox to read its CPU (exit {probe.exit_code}): "
+            f"{(probe.stderr or probe.stdout).strip()[-300:] or 'no output'}"
+        )
     machine = _ARCHITECTURES.get(reported)
     if machine is None:
-        raise AgentUnsupportedError(
-            f"no agent program builds for {system.value}/{reported or '?'}"
-            + (f": {probe.stderr.strip()[-300:]}" if probe.stderr.strip() else "")
-        )
+        raise AgentUnsupportedError(f"no agent program builds for {system.value}/{reported}")
     avx2 = True
     if system is not OperatingSystem.MACOS and machine == "x86_64":
         # Linux's and Git Bash's /proc/cpuinfo; a CPU that cannot be read keeps the
         # ordinary build, as the programs' own installers do.
         flags = await sandbox.exec(
-            bash_command(home, "cat /proc/cpuinfo", login=False),
+            bash_command(sandbox, home, "cat /proc/cpuinfo", login=False),
             timeout_sec=60,
             identity=Identity.AGENT,
         )
@@ -682,7 +684,7 @@ async def _probe(
     sandbox: Sandbox, home: str, argv: Sequence[str], version: str, identity: Identity
 ) -> tuple[str | None, str]:
     probe = await sandbox.exec(
-        bash_command(home, f"{shlex.join(argv)} --version", login=False),
+        bash_command(sandbox, home, f"{shlex.join(argv)} --version", login=False),
         timeout_sec=60,
         identity=identity,
     )

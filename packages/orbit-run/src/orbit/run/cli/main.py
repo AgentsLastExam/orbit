@@ -61,6 +61,10 @@ gce_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(gce_app, name="gce")
+station_app = typer.Typer(
+    help="Look after the machine the station Provider runs Lanes on.", no_args_is_help=True
+)
+app.add_typer(station_app, name="station")
 
 EXIT_PROVIDER = 4
 
@@ -487,12 +491,43 @@ def gce_setup(
     typer.echo(f"ok    {settings.project} is ready for the gce Provider")
 
 
+@station_app.command("uninstall")
+def station_uninstall(
+    config: Annotated[
+        Path | None, typer.Option("--config", help="Run configuration TOML naming the machine")
+    ] = None,
+    overrides: Annotated[list[str] | None, typer.Option("--set", help="key.path=value")] = None,
+) -> None:
+    """Remove Orbit from the machine sandbox.station names.
+
+    That is every engine's framework there, and what it changed on the machine, put back as
+    its record says. Refused while a Run uses the machine or a Lane, kept ones included, is on
+    it: destroy kept Lanes with `orbit sandbox destroy` first.
+    """
+    from orbit.run.providers.station import StationProvider
+
+    settings = _config(config, overrides, agent="oracle", model="").sandbox.station
+    if settings is None:
+        typer.echo("set sandbox.station, the machine", err=True)
+        raise typer.Exit(EXIT_BAD_REFERENCE)
+    provider = StationProvider(settings)
+    try:
+        done = run_async(provider.uninstall())
+    except OrbitError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(EXIT_PROVIDER) from error
+    for line in done:
+        typer.echo(line)
+    typer.echo(f"ok    Orbit is uninstalled from {provider.machine.destination}")
+
+
 #: Where Slurm's cache is and which GCE project holds kept VMs, which a Run configuration
 #: names.
 _RETAINED_CONFIG = typer.Option(
     "--config",
     help="Run configuration TOML, for the cluster cache holding the snapshots, the GCE "
-    "project holding the kept VMs and the Podman store",
+    "project holding the kept VMs, the Podman store and the Station holding the kept "
+    "Lanes",
 )
 
 

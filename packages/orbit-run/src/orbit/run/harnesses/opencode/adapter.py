@@ -227,7 +227,7 @@ class OpenCodeHarness(CliHarness):
         # refuse; the same pinned build goes where OpenCode looks before downloading.
         home = await agent_home(sandbox)
         paths = await sandbox.exec(
-            bash_command(home, "opencode debug paths", login=False),
+            bash_command(sandbox, home, "opencode debug paths", login=False),
             env={**await agent_env(sandbox, home), **_OFFLINE},
             timeout_sec=120,
             identity=Identity.AGENT,

@@ -149,6 +149,9 @@ class SandboxNeeds(BaseModel):
     """How long the leaf may have to hold one Sandbox for it at once: a verifier's limit, a
     shared verifier's in the solver it runs in, or the longest of the verifiers that boot from
     a solver's snapshot, on the leaf that saved it."""
+    shown: bool = False
+    """Whether its agent is shown the stage that validates at the operating system's fixed
+    path (``[verifier.validation].visibility``)."""
 
 
 def solver_saves(validations: int, *, snapshot_verified: bool, kept_as_snapshot: bool) -> int:

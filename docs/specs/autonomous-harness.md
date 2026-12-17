@@ -63,8 +63,9 @@ matching installation is reused. The CLI is installed and configured before the 
 first turn applies the Task's network policy.
 
 Harnesses declare `supported_os` and are checked before Sandbox creation. A release-binary
-adapter supports the systems its table covers. On Windows a CLI is launched through Git
-Bash, which the base provides; WSL is not required. `cua-desktop` and the adapters' helper
+adapter supports the systems its table covers. On Windows a CLI is launched through the
+Sandbox's Git Bash (`Sandbox.git_bash`), the base's or one its Provider brings; WSL is not
+required. `cua-desktop` and the adapters' helper
 scripts run on the framework's Python, which every account may run.
 
 Every CLI adapter supports local Skills, stdio and Streamable HTTP MCP servers and native

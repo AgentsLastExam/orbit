@@ -42,13 +42,9 @@ def is_windows(home: str) -> bool:
     return PureWindowsPath(home).is_absolute()
 
 
-def bash_command(home: str, command: str, *, login: bool = True) -> list[str]:
+def bash_command(sandbox: Sandbox, home: str, command: str, *, login: bool = True) -> list[str]:
     if is_windows(home):
-        return [
-            "C:/Program Files/Git/bin/bash.exe",
-            "-c",
-            'export PATH="/usr/bin:$PATH"; ' + command,
-        ]
+        return [sandbox.git_bash, "-c", 'export PATH="/usr/bin:$PATH"; ' + command]
     return ["bash", "-lc", command] if login else ["sh", "-c", command]
 
 
@@ -70,7 +66,7 @@ async def agent_env(sandbox: Sandbox, home: str) -> dict[str, str]:
         return {
             "PATH": f"{bin_dir};{result.stdout.strip()}",
             "HOME": home,
-            "CLAUDE_CODE_GIT_BASH_PATH": "C:/Program Files/Git/bin/bash.exe",
+            "CLAUDE_CODE_GIT_BASH_PATH": sandbox.git_bash,
         }
     result = await sandbox.exec(["sh", "-c", 'printf %s "$PATH"'], identity=Identity.AGENT)
     if not result.ok or not result.stdout.strip():
