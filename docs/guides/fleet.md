@@ -41,7 +41,7 @@ address works only when the control plane listens on loopback too.
 The agent lends each of `docker:runc`, `qemu` and `orchard` whose preflight passes, and
 offers the machine's CPUs and memory less `--reserve-cpus` (1) and `--reserve-memory-mb`
 (4096). `--provider` names the leaves to lend instead, most preferred first, and each must
-pass: `docker:runc`, `docker:gvisor`, `qemu` or `orchard`. Placement takes a Node's first
+pass. Placement takes a Node's first
 leaf that serves a Sandbox, so this Node keeps gVisor for the Tasks that need a container
 feature runc lacks:
 
@@ -50,14 +50,24 @@ uv run orbit-fleet node --control-plane http://CONTROL:7470 --address http://NOD
   --provider docker:runc --provider docker:gvisor --provider qemu
 ```
 
-For its Docker leaves, `--gpu INDEX` (repeat) names the Host GPUs they may lease, all by
+On a [rootless Linux machine](setup.md#rootless-linux), use Podman. The Node can
+set `--podman-store-dir /path` to a private local directory. Each Node prepares a
+container image in one store, so choose Docker or Podman per Node. Both kinds of
+Node can join the same Fleet.
+
+```bash
+uv run orbit-fleet node --control-plane http://CONTROL:7470 --address http://NODE:7471 \
+  --provider podman:gvisor
+```
+
+For container leaves, `--gpu INDEX` (repeat) names the Host GPUs they may lease, all by
 default, and `--gpu-memory-margin-mb` sets the margin a shared GPU keeps
 ([GPU memory](../../packages/orbit-run/src/orbit/run/providers/README.md#gpu-memory)).
 `--docker-disk-dir /path` selects the daemon Host directory for rootful
 [Docker disk images](../../packages/orbit-run/src/orbit/run/providers/docker/README.md#docker-writable-storage).
 
 The Node prepares the images it serves itself, as a local Run would: it pulls bases from
-GHCR and builds with its own Docker and KVM. It keeps the build contexts Runs send, its
+GHCR and builds with its own container engine or VM tools. It keeps the build contexts Runs send, its
 journal and its upload space under `$ORBIT_CACHE_DIR/fleet`. Keep `$ORBIT_CACHE_DIR` on
 local SSD ([VM overlays](../../packages/orbit-run/src/orbit/run/providers/qemu/README.md#qemu)).
 

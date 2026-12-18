@@ -95,8 +95,9 @@ def node(
     provider: Annotated[
         list[str] | None,
         typer.Option(
-            help="A leaf to lend: docker:runc, docker:gvisor, qemu or orchard (repeat, most "
-            "preferred first). Default: docker:runc, qemu and orchard, where each works."
+            help="A leaf to lend: docker:runc, docker:gvisor, podman:gvisor, qemu or orchard "
+            "(repeat, most preferred first). Default: docker:runc, qemu and orchard, where "
+            "each works."
         ),
     ] = None,
     label: Annotated[
@@ -111,9 +112,12 @@ def node(
         str,
         typer.Option(help="Existing directory on the Docker daemon Host for rootful disk images."),
     ] = "",
+    podman_store_dir: Annotated[
+        str, typer.Option(help="Private local disk directory for the Node's Podman store.")
+    ] = "",
     gpu: Annotated[
         list[int] | None,
-        typer.Option(help="A Host GPU index Docker leaves may lease (repeat). Default: all."),
+        typer.Option(help="A Host GPU index container leaves may lease (repeat). Default: all."),
     ] = None,
     gpu_memory_margin_mb: Annotated[
         int,
@@ -128,7 +132,6 @@ def node(
     import socket
     from urllib.parse import urlsplit
 
-    from orbit.core.config import DockerProviderConfig
     from orbit.core.errors import OrbitError
     from orbit.fleet.node import NodeAgent, NodeSettings, probe
     from orbit.run.cli.main import run_async
@@ -152,11 +155,10 @@ def node(
         reserve_memory_mb=reserve_memory_mb,
         macos_vm_slots=macos_vm_slots,
         state_dir=state,
-        docker=DockerProviderConfig(
-            disk_dir=docker_disk_dir,
-            gpus=tuple(gpu or ()),
-            gpu_memory_margin_mb=gpu_memory_margin_mb,
-        ),
+        podman_store_dir=podman_store_dir,
+        docker_disk_dir=docker_disk_dir,
+        gpus=tuple(gpu or ()),
+        gpu_memory_margin_mb=gpu_memory_margin_mb,
     )
 
     async def main() -> None:

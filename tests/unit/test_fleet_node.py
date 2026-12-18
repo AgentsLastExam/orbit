@@ -18,7 +18,6 @@ from aiohttp.test_utils import TestClient, TestServer, unused_port
 from tests.support import MemoryProvider, MemorySandbox
 
 from orbit.core.capability import Arch, GpuHold, GpuModel, SandboxNeeds
-from orbit.core.config import DockerProviderConfig
 from orbit.core.errors import ProviderCapabilityError, ProviderCapacityError, ProviderStartError
 from orbit.core.fleet import (
     AcquireRequest,
@@ -63,6 +62,7 @@ from orbit.run.guestd.tunnel import Mux
 from orbit.run.providers.docker import DockerProvider
 from orbit.run.providers.fleet.tunnel import NodeListeners, RunTunnel
 from orbit.run.providers.orchard import OrchardProvider
+from orbit.run.providers.podman import PodmanProvider
 from orbit.run.providers.qemu import QemuProvider
 from orbit.run.scaffold import scaffold_task
 from orbit.run.task_images import ImagePreparationResult
@@ -186,6 +186,35 @@ async def create(
 
 
 class TestDeclaration:
+    async def test_podman_uses_the_nodes_store_and_gpu_pool(self, tmp_path, monkeypatch):
+        async def works(_self):
+            return None
+
+        async def no_gpus(_self):
+            return {}
+
+        monkeypatch.setattr(PodmanProvider, "preflight", works)
+        monkeypatch.setattr(PodmanProvider, "_host_gpus", no_gpus)
+        settings = NodeSettings(
+            name="box",
+            control_url="",
+            address="http://box:7471",
+            state_dir=tmp_path,
+            providers=("podman:gvisor",),
+            podman_store_dir=str(tmp_path / "store"),
+            gpus=(2,),
+            gpu_memory_margin_mb=1024,
+        )
+        declaration, providers = await probe(settings)
+        assert {p.provider for p in declaration.profiles} == {"podman:gvisor"}
+        provider = providers["podman:gvisor"]
+        assert isinstance(provider, PodmanProvider)
+        assert provider.config.store_dir == settings.podman_store_dir
+        assert provider.config.gpus == (2,)
+        assert provider.config.gpu_memory_margin_mb == 1024
+        with pytest.raises(ProviderCapabilityError, match="one store"):
+            await probe(dataclasses.replace(settings, providers=("docker:runc", "podman:gvisor")))
+
     async def test_each_operating_system_is_its_own_profile(self, agent: NodeAgent) -> None:
         declaration = agent.declaration
         assert [(p.provider, p.kind, p.os) for p in declaration.profiles] == [
@@ -279,7 +308,9 @@ class TestDeclaration:
             address="http://box:7471",
             providers=("docker:runc", "docker:gvisor"),
             state_dir=tmp_path,
-            docker=DockerProviderConfig(disk_dir="/disks", gpus=(0, 1), gpu_memory_margin_mb=2048),
+            docker_disk_dir="/disks",
+            gpus=(0, 1),
+            gpu_memory_margin_mb=2048,
         )
         declaration, lent = await probe(settings)
         # Its Docker leaves take the Node's settings, as a Run's take its [sandbox.docker].
@@ -1019,8 +1050,8 @@ class TestRecovery:
         restarted = await make_agent(tmp_path, provider, clock)
         restarted._providers.clear()
 
-        def fallback(name: str, docker: DockerProviderConfig) -> MemoryProvider:
-            assert name == "memory" and docker is restarted.settings.docker
+        def fallback(name: str, settings: NodeSettings) -> MemoryProvider:
+            assert name == "memory" and settings is restarted.settings
             return provider
 
         monkeypatch.setattr(node_module, "_provider", fallback)

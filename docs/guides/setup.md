@@ -30,7 +30,7 @@ configuration out of the report.
 nproc
 free -h
 findmnt -T "${ORBIT_CACHE_DIR:-$HOME/.cache/orbit}" -no TARGET,FSTYPE
-for tool in sbatch srun qsub bsub kubectl docker podman newuidmap newgidmap tc ip nsenter
+for tool in sbatch srun qsub bsub kubectl docker podman systemd-run newuidmap newgidmap tc ip nsenter
 do
   command -v "$tool" || printf '%s missing from PATH\n' "$tool"
 done
@@ -54,9 +54,9 @@ awk -F: -v u="$(id -un)" -v n="$(id -u)" '$1==u || $1==n {sum[FILENAME]+=$3}
 | Situation | Select | First check |
 |---|---|---|
 | Managed Linux host, including a Docker leaf on a Fleet Node | **`docker:gvisor`** | [Install the matching runtime](#managed-linux) and check Buildx. |
-| Ordinary Linux account without Docker access | **`podman:gvisor`** | [Rootless requirements](#rootless-linux), especially the filesystem. |
+| Linux account with user scopes, including a Podman Fleet Node | **`podman:gvisor`** | [Rootless requirements](#rootless-linux), especially cgroup v2 and local storage. |
 | Slurm, PBS, LSF or Kubernetes submits and owns the allocation | **Only** `slurm`, `pbs`, `lsf` or `kubernetes` | Use the [site recipe](../../packages/orbit-run/src/orbit/run/providers/cluster/README.md) from the submission host. Verify queues, shared paths, node-local disk and model connectivity. |
-| A pool of always-on machines running Orbit Node agents | **`fleet`** | Follow [Fleet setup](fleet.md). Each Node lends Docker, QEMU or Orchard. |
+| A pool of always-on machines running Orbit Node agents | **`fleet`** | Follow [Fleet setup](fleet.md). Each Node lends Docker or Podman, QEMU or Orchard. |
 | Trusted local smoke test with rootful Docker only | `docker:runc` | This is the CLI's container default. It shares the Host kernel. |
 | Linux or Windows VM | `qemu` | Docker, KVM and `qemu-img`. See [QEMU](../../packages/orbit-run/src/orbit/run/providers/qemu/README.md). |
 | macOS VM | `orchard` | Use the [Apple Silicon setup](macos-orchard.md). For x86-64 Linux Tasks, connect to a Linux host. |
@@ -86,10 +86,15 @@ cluster worker's container operations locally. Orbit can fetch Podman and its gV
 build. Check `newuidmap`, `newgidmap`, 65,536 subordinate IDs of each kind, `tc`, `ip`,
 `nsenter`, `/dev/fuse` and a local disk. With a network home, set
 `[sandbox.podman].store_dir` to a private local directory. GPUs also need CDI and a
-supported driver. Memory is shared (`memory_limited = false`). A surrounding job's cap
-can still apply. If each Sandbox needs its own memory limit, choose Docker with gVisor
-or a scheduler that enforces one per Sandbox. Check the allocation before combining
-results. [See the same Task on both Providers](../why-orbit.md#inspect-a-result).
+supported driver. Check that the account can create a cgroup v2 scope.
+
+```bash
+systemd-run --user --scope --quiet -p MemoryMax=256M -p MemorySwapMax=0 true
+```
+
+Orbit also reads back the limits, then checks the running Sandbox. Where a user scope
+would leave a job's memory boundary, submit through the scheduler's Provider instead.
+[Why resource limits matter](../why-orbit.md#inspect-a-result).
 
 ## 3. Prove the choice
 

@@ -12,7 +12,7 @@ Providers turn prepared Task images into Sandboxes. Orbit ships these backends:
 | [`daytona/`](daytona/README.md) | Daytona cloud container | immutable OCI image identity, pushed by digest |
 | [`gce/`](gce/README.md) | Linux or Windows VM on Google Compute Engine ([GCE](gce/README.md#gce)) | a GCE image made from a qcow2 disk and any build on it ([GCE images](gce/README.md#gce-images)) |
 | [`orchard/`](orchard/README.md) | macOS VM on Orchard/Tart | digest-pinned OCI image, or a local image `build.sh` built |
-| `fleet/` | a Sandbox of a Docker, QEMU or Orchard leaf on a Fleet Node ([Fleet](../../../../../../docs/specs/fleet.md)) | what the Node's leaf takes; each Node prepares its own images |
+| `fleet/` | a Sandbox of a Docker, Podman, QEMU or Orchard leaf on a Fleet Node ([Fleet](../../../../../../docs/specs/fleet.md)) | each Node prepares its own images |
 
 Each package keeps its Provider and Sandbox in `provider.py`. Beside the packages is what
 several Providers share: `runner.py`, the runner container QEMU and Firecracker boot their
@@ -36,7 +36,7 @@ A Provider is the interface the episode uses. The **unit of placement** differs.
 | Selection | Who places the work | Where the episode runs |
 |---|---|---|
 | `podman:gvisor` | This account starts a local Sandbox with rootless Podman and gVisor. | The calling process runs the episode here. |
-| `fleet` | Orbit's control plane leases each Sandbox on a registered Node. The Node runs a Docker, QEMU or Orchard leaf. | The caller runs the episode and reaches remote Sandboxes over the Fleet. |
+| `fleet` | Orbit's control plane leases each Sandbox on a registered Node. The Node runs a Docker, Podman, QEMU or Orchard leaf. | The caller runs the episode and reaches remote Sandboxes over the Fleet. |
 | `slurm`, `pbs`, `lsf` or `kubernetes` | The site's scheduler allocates a job for an episode attempt. `ClusterProvider` starts Sandboxes inside that allocation. | The job runs the episode and Gateway. A planned move can continue in a new job. |
 
 Local Podman and cluster jobs share [worker operations](cluster/worker.py) and
@@ -56,7 +56,7 @@ Each Provider states its capability profiles in `profiles()`, compared by
 |---|---|---|---|---|---|
 | `docker:runc` | Linux containers, on the machine's architecture, under a rootful daemon ([Docker writable storage](docker/README.md#docker-writable-storage)) | the Host's NVIDIA GPUs that `sandbox.docker.gpus` allows, by the models and memory nvidia-smi reports, shared by `gpu_memory_mb` and watched ([GPU memory](#gpu-memory)); none without a working nvidia-smi | yes | `raw_sockets` | — |
 | `docker:gvisor` | Linux containers, on the machine's architecture | as `docker:runc`'s, shared under a limit | yes | `user_namespaces`, `fuse` and `mount`, with `raw_sockets` in one profile and `nested_containers` in another | — |
-| `podman:gvisor` | Linux containers, on the machine's architecture, on as many of Orbit's CPUs as asked, sharing its memory ([Podman](podman/README.md#podman)) | as `docker:gvisor`'s, among those `sandbox.podman.gpus` allows | yes | as `docker:gvisor`'s | — |
+| `podman:gvisor` | Linux containers on the machine's architecture with pinned CPUs and a private memory limit ([Podman](podman/README.md#podman)) | as `docker:gvisor`'s, among those `sandbox.podman.gpus` allows | yes | as `docker:gvisor`'s | — |
 | `slurm`, `pbs`, `lsf`, [`kubernetes`](cluster/README.md#kubernetes) | Linux containers on the cluster's `architecture`, x86-64 by default. Only [Slurm](cluster/README.md#slurm-nodes) can span multiple nodes. | whole GPUs of the partition's model, on each node | yes | as `docker:gvisor`'s | an episode that fits no configured partition, including any verifier booted from the solver's snapshot |
 | `firecracker` | Linux containers on x86-64, up to 32 CPUs | none | eight in a row | `perf`, `bpf`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | — |
 | `qemu` | Linux and Windows VMs on x86-64 | none: no Run or Node setting gives it its VFIO pool | yes | none: a VM takes none | — |
@@ -71,8 +71,7 @@ container is x86-64 unless the Run's cluster names another `architecture`, so a 
 on an arm64 machine serves none. A Docker leaf reads its GPUs' models and memory once, from
 nvidia-smi, so a GPU Task goes to the next listed Provider on a Host whose GPUs it does not
 accept or that lack the memory it needs. A Node's profiles are its leaves', each limited to
-the CPUs and memory the Node lends in all; a Node lends Docker under any of its runtimes,
-QEMU and Orchard.
+the CPUs and memory the Node lends in all. A Node lends Docker or Podman, QEMU and Orchard.
 
 `docker:runc` shares the Host's kernel with its Sandboxes, so a kernel exploit in one
 reaches the Host. `firecracker` gives each Sandbox a VM's kernel and attaches no GPU, so a
@@ -314,7 +313,7 @@ out.
 | `docker:runc` | its cgroup on the Host | killed alone | many processes: the OOM killer reaches supervisord; `/dev/shm`, half its memory, is too small to | Docker's `OOMKilled`, which it sets at any OOM kill in the container and keeps after it stops ([Docker](docker/AGENTS.md#a-sandbox-that-runs-out-of-its-memory)) |
 | `docker:gvisor` | its cgroup on the Host, the Sentry's memory included, which the Sentry keeps 16 MiB below | killed alone, by the Sentry | a mounted tmpfs written full: the Sentry ends every process it may choose, guestd among them | the Sentry's `oom_kill`, which a watcher in the sandbox reports, and Docker's `OOMKilled` for the Host's OOM killer ([gVisor](../../../../../../images/runtimes/gvisor/README.md#out-of-memory)) |
 | `slurm`, `pbs`, `lsf` | the Sandbox's step on Slurm, its cgroup on PBS and LSF (the whole job's where Orbit cannot split the job's cgroup), the Sentry's memory included | killed alone, by the Sentry | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports, or the Sandbox's own step counters where available |
-| `podman:gvisor` | none of its own: a cgroup around Orbit that limits memory, for every Sandbox together, else none | killed alone by the Sentry at that limit | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports |
+| `podman:gvisor` | a systemd user scope per Sandbox, with the same allowance as `docker:gvisor` | killed alone by the Sentry | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports |
 | `firecracker`, `qemu`, Linux | the VM's memory | killed alone | a tmpfs written full; many processes are killed one by one, guestd at times among them | the kernel's OOM-killer lines on the guest's serial console since it booted ([QEMU](qemu/AGENTS.md#a-vm-that-runs-out-of-its-memory)) |
 | `gce`, Linux | the VM's memory, which may be more than `memory_mb` ([GCE machines](gce/README.md#gce-machines)) | as under `qemu` | as under `qemu` | the same lines, read through GCE's API (`getSerialPortOutput`) |
 | `qemu`, `gce`, Windows | the VM's memory and its page file | its allocation fails | nothing measured | none: Windows has no OOM killer, and a lost guestd is an environment error |
