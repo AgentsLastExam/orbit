@@ -50,6 +50,8 @@ def text_regex(path: str | os.PathLike[str], pattern: str, flags: int = 0) -> di
 
 def json_value(path: str | os.PathLike[str], json_path: str, expected: object) -> dict[str, Any]:
     parts = _json_parts(json_path)
+    if not os.path.isfile(path):
+        return _result(0.0, "JSON check requires a regular file")
     try:
         with open(path, encoding="utf-8") as handle:
             value = json.load(handle)
@@ -204,6 +206,8 @@ def http(
 
 
 def _text(path, predicate, success: str, expected: object) -> dict[str, Any]:  # type: ignore[no-untyped-def]
+    if not os.path.isfile(path):
+        return _result(0.0, "text check requires a regular file", expected)
     try:
         with open(path, encoding="utf-8") as handle:
             actual = handle.read()
