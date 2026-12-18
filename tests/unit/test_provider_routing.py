@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import platform
@@ -33,6 +34,7 @@ from orbit.core.sandbox import (
 from orbit.core.taskspec import ContainerFeature, NetworkMode, NetworkPolicy, Resources
 from orbit.core.testkit.provider import INSTALL_DOCKER
 from orbit.run import capprobe
+from orbit.run.cli import tasks as task_cli
 from orbit.run.cli.main import _destroy_retained_sandbox, _list_retained_sandboxes, app
 from orbit.run.episode import _Lease
 from orbit.run.providers import ProviderRegistry, missing_features
@@ -106,6 +108,49 @@ def test_orbit_run_has_no_provider_flag() -> None:
     result = CliRunner().invoke(app, ["run", "--help"])
     assert result.exit_code == 0
     assert "--provider" not in result.output
+
+
+@pytest.mark.asyncio
+async def test_cancelled_preparation_closes_providers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed = []
+
+    class TrackedProvider(MemoryProvider):
+        async def close(self) -> None:
+            closed.append(self.name)
+
+    async def cancel(tasks, providers, continued):
+        providers.get("docker:runc")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(ProviderRegistry, "_build", lambda self, name: TrackedProvider(name))
+    monkeypatch.setattr(task_cli, "_prepare_images", cancel)
+    task = write_task(tmp_path / "task")
+    with pytest.raises(asyncio.CancelledError):
+        await task_cli._run_one(str(task), _settings("docker:runc"), tmp_path)
+    assert closed == ["docker:runc"]
+
+
+@pytest.mark.asyncio
+async def test_one_failing_close_does_not_leak_other_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed = []
+
+    class TrackedProvider(MemoryProvider):
+        async def close(self) -> None:
+            closed.append(self.name)
+            if self.name == "second":
+                raise OSError("connection lost")
+
+    monkeypatch.setattr(ProviderRegistry, "_build", lambda self, name: TrackedProvider(name))
+    registry = ProviderRegistry(RunConfig(), {"borrowed": TrackedProvider("borrowed")})
+    registry.get("first")
+    registry.get("second")
+    with pytest.raises(OSError, match="connection lost"):
+        await registry.close()
+    assert closed == ["second", "first"]
 
 
 # --- selection ---
@@ -882,7 +927,7 @@ def test_a_provider_that_cannot_list_hides_none_of_the_others(
 ) -> None:
     cli = importlib.import_module("orbit.run.cli.main")
 
-    class Retaining:
+    class Retaining(MemoryProvider):
         def __init__(self, name: str, slurm: object = None) -> None:
             self.name = name
 
@@ -917,7 +962,7 @@ async def test_retained_sandbox_commands_route_by_the_provider_named_in_the_hand
     cli = importlib.import_module("orbit.run.cli.main")
     destroyed: list[tuple[str, str]] = []
 
-    class Retaining:
+    class Retaining(MemoryProvider):
         def __init__(self, name: str, slurm: object = None) -> None:
             self.name = name
             self.slurm = slurm
@@ -1079,8 +1124,9 @@ async def test_the_documented_pbs_site_uses_the_native_target_for_solver_and_sna
     tmp_path: Path,
 ) -> None:
     from orbit.core.capability import Arch
+    from orbit.run.image_recipes import key
     from orbit.run.providers import _sandboxes
-    from orbit.run.providers.cluster.images import build_partition, key
+    from orbit.run.providers.cluster.images import build_partition
     from orbit.run.providers.cluster.managers import create_job
 
     # Exercise the exact configuration in the cluster guide.

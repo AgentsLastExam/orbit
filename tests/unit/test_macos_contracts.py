@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
-from tests.support import merged_config, write_task
+from tests.support import MemoryProvider, merged_config, write_task
 
 from orbit.core.config import RunConfig
 from orbit.core.errors import TaskDefinitionError
@@ -102,7 +102,7 @@ def test_the_registry_builds_orchard_once_by_its_id(monkeypatch: pytest.MonkeyPa
     def construct(name):
         def make():
             built.append(name)
-            return object()
+            return MemoryProvider(name)
 
         return make
 

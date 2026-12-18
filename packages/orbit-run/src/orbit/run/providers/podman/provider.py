@@ -69,14 +69,14 @@ from orbit.core.sandbox import (
     SandboxState,
 )
 from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem, Resources
-from orbit.run import guestd
+from orbit.run import guestd, image_recipes
 from orbit.run.framework import container_framework, stage_container_framework
 from orbit.run.guestd.protocol import RESERVE_MB
+from orbit.run.image_recipes import Recipe
 from orbit.run.images import acquire_lock
 from orbit.run.process import run
 from orbit.run.providers import machine_arch, memory, relay, storage
 from orbit.run.providers.cluster import images, worker
-from orbit.run.providers.cluster.images import Recipe
 from orbit.run.providers.cluster.job import exists
 from orbit.run.providers.desktop import CONTAINER_VARIABLE, require_resolution
 from orbit.run.providers.docker import gpu_sharing, gvisor
@@ -528,10 +528,10 @@ class PodmanProvider(Provider):
         if isinstance(image, ImageRef):
             if image.kind is not ImageKind.CONTAINER:
                 raise ProviderCapabilityError(f"{self.id} requires a Linux container image")
-            pinned = await images.pin(image.reference)
+            pinned = await image_recipes.pin(image.reference)
             prepared, _ = await self.prepare_recipe(
                 Recipe(
-                    key=images.key(
+                    key=image_recipes.key(
                         "external-ref",
                         reference=pinned,
                         context=None,

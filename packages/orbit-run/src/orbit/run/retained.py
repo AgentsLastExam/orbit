@@ -408,33 +408,33 @@ async def save_kept_solver(episode_dir: Path, settings: SandboxConfig | None = N
             sudo=lock.resources.effective.sudo,
             user=lock.sandbox.user if lock.sandbox is not None else image.declaration.user,
         )
-        provider = provider_named(kept.provider, settings)
-        sandbox = await provider.attach_retained(
-            kept.handle, request, lock.resources.effective, _recorded_image(lock)
-        )
-        holder = await agent_episode(sandbox, lock.task.os)
-        if holder != result.episode_id:
-            await sandbox.retain(roles=kept.roles, reason=kept.reason or "kept")
-            raise ProviderCapabilityError(
-                f"{kept.handle} holds "
-                + (f"episode {holder}'s" if holder else "no recorded episode's")
-                + f" agent state, not {result.episode_id}'s: save the episode that continued it"
+        async with provider_named(kept.provider, settings) as provider:
+            sandbox = await provider.attach_retained(
+                kept.handle, request, lock.resources.effective, _recorded_image(lock)
             )
-        saved = await sandbox.snapshot(
-            roles=kept.roles, reason="saved after the episode by orbit sandbox save"
-        )
-        sandboxes = list(result.sandboxes)
-        sandboxes[index] = kept.model_copy(
-            update={
-                "outcome": "snapshotted",
-                "handle": saved.handle,
-                "reason": saved.reason,
-                "cleanup_command": saved.cleanup_command,
-                "gpu_devices": saved.gpu_devices,
-            }
-        )
-        atomic_write_json(path, result.model_copy(update={"sandboxes": tuple(sandboxes)}))
-        # The snapshot is recorded first: one whose Sandbox outlives a failed removal still
-        # names what the episode continues from.
-        await sandbox.destroy()
-        return saved.handle
+            holder = await agent_episode(sandbox, lock.task.os)
+            if holder != result.episode_id:
+                await sandbox.retain(roles=kept.roles, reason=kept.reason or "kept")
+                raise ProviderCapabilityError(
+                    f"{kept.handle} holds "
+                    + (f"episode {holder}'s" if holder else "no recorded episode's")
+                    + f" agent state, not {result.episode_id}'s: save the episode that continued it"
+                )
+            saved = await sandbox.snapshot(
+                roles=kept.roles, reason="saved after the episode by orbit sandbox save"
+            )
+            sandboxes = list(result.sandboxes)
+            sandboxes[index] = kept.model_copy(
+                update={
+                    "outcome": "snapshotted",
+                    "handle": saved.handle,
+                    "reason": saved.reason,
+                    "cleanup_command": saved.cleanup_command,
+                    "gpu_devices": saved.gpu_devices,
+                }
+            )
+            atomic_write_json(path, result.model_copy(update={"sandboxes": tuple(sandboxes)}))
+            # The snapshot is recorded first: one whose Sandbox outlives a failed removal still
+            # names what the episode continues from.
+            await sandbox.destroy()
+            return saved.handle

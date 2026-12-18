@@ -10,7 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from tests.support import edit_task_config
+from tests.support import MemoryProvider, edit_task_config
 from tests.unit.test_runtime_contracts import DIGEST, make_lock
 from typer.testing import CliRunner
 
@@ -1188,7 +1188,7 @@ def _saving(monkeypatch: pytest.MonkeyPatch, kept: _Saved) -> list[tuple[str, Sa
     tasks_module = import_module("orbit.run.retained")
     attached: list[tuple[str, SandboxRequest]] = []
 
-    class Keeper:
+    class Keeper(MemoryProvider):
         async def attach_retained(self, handle: str, request: SandboxRequest, *_: Any) -> Any:
             attached.append((handle, request))
             return kept

@@ -10,6 +10,7 @@ import os
 import uuid
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Literal
 
@@ -150,106 +151,103 @@ async def _run_one(
     except OrbitError as error:
         typer.echo(f"{error}", err=True)
         return EXIT_BAD_REFERENCE
-    providers = ProviderRegistry(settings)
-    try:
-        resolved = resolve(reference)
-        tasks = _load(resolved.task_dir)
-        for task in tasks:
-            harness.validate_os(task.spec.os)
-            # Its Sandboxes plan for every round.
-            task.validations = validation_rounds(
-                task,
-                harness,
-                settings.validation_rounds,
-                skip_verification=settings.verification.skip,
+    async with AsyncExitStack() as cleanup:
+        providers = ProviderRegistry(settings)
+        cleanup.push_async_callback(providers.close)
+        try:
+            resolved = resolve(reference)
+            tasks = _load(resolved.task_dir)
+            for task in tasks:
+                harness.validate_os(task.spec.os)
+                # Its Sandboxes plan for every round.
+                task.validations = validation_rounds(
+                    task,
+                    harness,
+                    settings.validation_rounds,
+                    skip_verification=settings.verification.skip,
+                )
+            oracle = settings.agent.name == "oracle"
+            agent_env, agent_mcp_headers = resolve_variables(
+                tasks, settings, oracle=oracle, agent=not oracle
+            ) or (None, ())
+            await preflight_judges(tasks, settings.verification)
+            continued = (
+                load_continued_episode(
+                    continue_from, tasks, settings, restore_native_logs=restore_native_logs
+                )
+                if continue_from is not None
+                else None
             )
-        oracle = settings.agent.name == "oracle"
-        agent_env, agent_mcp_headers = resolve_variables(
-            tasks, settings, oracle=oracle, agent=not oracle
-        ) or (None, ())
-        await preflight_judges(tasks, settings.verification)
-        continued = (
-            load_continued_episode(
-                continue_from, tasks, settings, restore_native_logs=restore_native_logs
+            await _prepare_images(tasks, providers, continued)
+            resume = (
+                build_resume(continued, tasks[0], settings, harness, providers, message)
+                if continued is not None
+                else None
             )
-            if continue_from is not None
-            else None
-        )
-        await _prepare_images(tasks, providers, continued)
-        resume = (
-            build_resume(continued, tasks[0], settings, harness, providers, message)
-            if continued is not None
-            else None
-        )
-        await providers.preflight(tasks)
-    except OrbitError as error:
-        typer.echo(f"{error}", err=True)
-        await providers.close()
-        return EXIT_BAD_REFERENCE
+            await providers.preflight(tasks)
+            services = await start_episode_services(settings, authentication, subscription, tasks)
+        except OrbitError as error:
+            typer.echo(f"{error}", err=True)
+            return EXIT_BAD_REFERENCE
+        cleanup.push_async_callback(services.stop)
 
-    run_id = run_id or uuid.uuid4().hex[:8]
-    run_dir = runs_dir / run_id
-    try:
-        services = await start_episode_services(settings, authentication, subscription, tasks)
-    except OrbitError as error:
-        typer.echo(f"{error}", err=True)
-        await providers.close()
-        return EXIT_BAD_REFERENCE
-
-    profile = authentication.profile_slot_id or "none"
-    typer.echo(
-        f"auth  harness={settings.agent.name} provider={authentication.provider or 'none'} "
-        f"requested={authentication.requested} effective={authentication.mode} "
-        f"source={settings.authentication_source} model={settings.agent.model} profile={profile}"
-    )
-
-    ledger = Ledger(run_dir)
-    ledger.open_run(run_id, settings.config_hash)
-    failures = 0
-    total = len(tasks) * settings.episodes
-    episodes = EpisodeRunner(
-        settings,
-        providers,
-        harness,
-        authentication,
-        services,
-        run_dir,
-        ledger,
-        await _plan_on_fleet(
-            [(task, settings.episodes) for task in tasks], providers, settings, label=run_id
-        ),
-        on_retry=_report_retry,
-        resume=resume,
-        continue_from=continue_from,
-        message=message,
-        restore_native_logs=restore_native_logs,
-    )
-
-    # Episodes of one task are independent by construction — separate sandbox, separate
-    # gateway session, separate run directory — so the only thing bounding them is what
-    # the host can hold. One at a time is the default because a VM guest is measured in
-    # gigabytes, and four of those is a choice an operator should make deliberately.
-    gate = asyncio.Semaphore(settings.concurrency)
-
-    async def one(
-        task: ManifestTask,
-        episode_id: str,
-        inputs: ProvenanceInputs,
-        agent_resources: EffectiveAgentResources,
-    ) -> Status | None:
-        async with gate:
-            result = await episodes.run(task, episode_id, inputs, agent_resources)
-
-        _report(result)
-        reportable = _check_reportable(result)
-        unusable = require_reportable and not reportable
-        return (
-            None
-            if result.verdict.status is Status.COMPLETED and not unusable
-            else result.verdict.status
+        run_id = run_id or uuid.uuid4().hex[:8]
+        run_dir = runs_dir / run_id
+        profile = authentication.profile_slot_id or "none"
+        typer.echo(
+            f"auth  harness={settings.agent.name} provider={authentication.provider or 'none'} "
+            f"requested={authentication.requested} effective={authentication.mode} "
+            f"source={settings.authentication_source} model={settings.agent.model} "
+            f"profile={profile}"
         )
 
-    try:
+        ledger = Ledger(run_dir)
+        cleanup.callback(ledger.close)
+        ledger.open_run(run_id, settings.config_hash)
+        failures = 0
+        total = len(tasks) * settings.episodes
+        episodes = EpisodeRunner(
+            settings,
+            providers,
+            harness,
+            authentication,
+            services,
+            run_dir,
+            ledger,
+            await _plan_on_fleet(
+                [(task, settings.episodes) for task in tasks], providers, settings, label=run_id
+            ),
+            on_retry=_report_retry,
+            resume=resume,
+            continue_from=continue_from,
+            message=message,
+            restore_native_logs=restore_native_logs,
+        )
+
+        # Episodes of one task are independent by construction — separate sandbox, separate
+        # gateway session, separate run directory — so the only thing bounding them is what
+        # the host can hold. One at a time is the default because a VM guest is measured in
+        # gigabytes, and four of those is a choice an operator should make deliberately.
+        gate = asyncio.Semaphore(settings.concurrency)
+
+        async def one(
+            task: ManifestTask,
+            episode_id: str,
+            inputs: ProvenanceInputs,
+            agent_resources: EffectiveAgentResources,
+        ) -> Status | None:
+            async with gate:
+                result = await episodes.run(task, episode_id, inputs, agent_resources)
+
+            _report(result)
+            reportable = _check_reportable(result)
+            unusable = require_reportable and not reportable
+            return (
+                None
+                if result.verdict.status is Status.COMPLETED and not unusable
+                else result.verdict.status
+            )
+
         completed: dict[str, list[Path]] = defaultdict(list)
         if settings.resume:
             for row in ledger.episodes(run_id):
@@ -319,10 +317,6 @@ async def _run_one(
                 failures += 1
             elif outcome is not None:
                 failures += 1
-    finally:
-        ledger.close()
-        await providers.close()
-        await services.stop()
 
     typer.echo(f"run {run_id}: {total - failures}/{total} completed")
     return 0 if failures == 0 else EXIT_SOME_FAILED
@@ -340,65 +334,66 @@ async def _reverify(
     episodes takes the path any Run's episode takes, verifying the solver an earlier episode
     kept in place of an agent.
     """
-    providers = ProviderRegistry(settings)
-    try:
-        authentication = resolve_authentication(settings.agent)
-        harness = build_harness(settings)
-        resolved = resolve(reference)
-        tasks = _load(resolved.task_dir)
-        by_name = {str(task.spec.name): task for task in tasks}
-        sources = retained_source_episodes(source_run)
-        # A kept solver can hold what its agent received, so the Run's [agent.env] and MCP
-        # headers are resolved for their credentials to be redacted; no command here
-        # receives them.
-        resolve_variables(tasks, settings, oracle=False, agent=True)
-        await preflight_judges(tasks, settings.verification)
-        matched = []
-        for source in sources:
-            task = by_name.get(str(source.lock.task.name))
-            if task is None:
-                continue
-            matched.append(task)
-            declared, recorded = task.spec.image, source.lock.image.declaration
-            if declared.kind is None and declared.ref == recorded.ref:
-                # The solver is reused, not prepared: its image is of the kind its run read.
-                declared = declared.model_copy(update={"kind": recorded.kind})
-                task.spec = task.spec.model_copy(update={"image": declared})
-        # Task by Task: an image no registry answers for fails only the Task that names it.
-        unique = list(dict.fromkeys(matched))
-        outcomes = await asyncio.gather(
-            *(resolve_image_kinds([task]) for task in unique), return_exceptions=True
-        )
-        unclassified: dict[str, BaseException] = {}
-        for task, outcome in zip(unique, outcomes, strict=True):
-            if isinstance(outcome, (OrbitError, OSError, ValueError)):
-                unclassified[str(task.spec.name)] = outcome
-            elif isinstance(outcome, BaseException):
-                raise outcome
-        # Each solver is the one its source episode kept, on the Provider that kept it, and
-        # so is a snapshot verifier's, which is selected with its source below.
-        _note(
-            await providers.select(
-                [
-                    task
-                    for task in unique
-                    if str(task.spec.name) not in unclassified
-                    and task.spec.verify.environment_mode is not VerificationMode.SNAPSHOT
-                ],
-                solvers=False,
+    async with AsyncExitStack() as cleanup:
+        providers = ProviderRegistry(settings)
+        cleanup.push_async_callback(providers.close)
+        try:
+            authentication = resolve_authentication(settings.agent)
+            harness = build_harness(settings)
+            resolved = resolve(reference)
+            tasks = _load(resolved.task_dir)
+            by_name = {str(task.spec.name): task for task in tasks}
+            sources = retained_source_episodes(source_run)
+            # A kept solver can hold what its agent received, so the Run's [agent.env] and MCP
+            # headers are resolved for their credentials to be redacted; no command here
+            # receives them.
+            resolve_variables(tasks, settings, oracle=False, agent=True)
+            await preflight_judges(tasks, settings.verification)
+            matched = []
+            for source in sources:
+                task = by_name.get(str(source.lock.task.name))
+                if task is None:
+                    continue
+                matched.append(task)
+                declared, recorded = task.spec.image, source.lock.image.declaration
+                if declared.kind is None and declared.ref == recorded.ref:
+                    # The solver is reused, not prepared: its image is of the kind its run read.
+                    declared = declared.model_copy(update={"kind": recorded.kind})
+                    task.spec = task.spec.model_copy(update={"image": declared})
+            # Task by Task: an image no registry answers for fails only the Task that names it.
+            unique = list(dict.fromkeys(matched))
+            outcomes = await asyncio.gather(
+                *(resolve_image_kinds([task]) for task in unique), return_exceptions=True
             )
-        )
-        services = await start_episode_services(settings, authentication, None, unique)
-    except (OrbitError, OSError, ValueError) as error:
-        typer.echo(str(error), err=True)
-        await providers.close()
-        return EXIT_BAD_REFERENCE
+            unclassified: dict[str, BaseException] = {}
+            for task, outcome in zip(unique, outcomes, strict=True):
+                if isinstance(outcome, (OrbitError, OSError, ValueError)):
+                    unclassified[str(task.spec.name)] = outcome
+                elif isinstance(outcome, BaseException):
+                    raise outcome
+            # Each solver is the one its source episode kept, on the Provider that kept it, and
+            # so is a snapshot verifier's, which is selected with its source below.
+            _note(
+                await providers.select(
+                    [
+                        task
+                        for task in unique
+                        if str(task.spec.name) not in unclassified
+                        and task.spec.verify.environment_mode is not VerificationMode.SNAPSHOT
+                    ],
+                    solvers=False,
+                )
+            )
+            services = await start_episode_services(settings, authentication, None, unique)
+        except (OrbitError, OSError, ValueError) as error:
+            typer.echo(str(error), err=True)
+            return EXIT_BAD_REFERENCE
+        cleanup.push_async_callback(services.stop)
 
-    ledger: Ledger | None = None
-    try:
         run_id = f"reverify-{uuid.uuid4().hex[:8]}"
         run_dir = runs_dir / run_id
         ledger = Ledger(run_dir)
+        cleanup.callback(ledger.close)
         ledger.open_run(run_id, settings.config_hash)
         # The Fleet hears of each episode; its plan is of solvers, and a reverification boots
         # none.
@@ -573,11 +568,6 @@ async def _reverify(
                 failures += 1
         typer.echo(f"reverification run: {run_dir}")
         return 0 if failures == 0 else EXIT_SOME_FAILED
-    finally:
-        if ledger is not None:
-            ledger.close()
-        await providers.close()
-        await services.stop()
 
 
 async def _reused_solver_image(
@@ -668,34 +658,36 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
     is an episode of that Run, which takes the path any Run's episode takes, with the oracle
     making the case's final state in place of an agent.
     """
-    providers = ProviderRegistry(settings)
-    try:
-        if settings.verification.skip:
-            raise ConfigError("calibration verifies every case: verification.skip cannot apply")
-        authentication = resolve_authentication(settings.agent)
-        harness = build_harness(settings)
-        resolved = resolve(reference)
-        tasks = _load(resolved.task_dir)
-        for task in tasks:
-            # Every case checks validation/ too, or tests/ where it validates the agent's
-            # rounds, on a snapshot of the same final state.
-            task.validations = int(
-                task.validation_stage is Stage.VALIDATION or task.spec.validation_rounds > 0
-            )
-        resolve_variables(tasks, settings, oracle=True)
-        await preflight_judges(tasks, settings.verification)
-        await _prepare_images(tasks, providers)
-        await providers.preflight(tasks)
-        services = await start_episode_services(settings, authentication, None, tasks)
-    except OrbitError as error:
-        typer.echo(f"{error}", err=True)
-        await providers.close()
-        return EXIT_BAD_REFERENCE
+    async with AsyncExitStack() as cleanup:
+        providers = ProviderRegistry(settings)
+        cleanup.push_async_callback(providers.close)
+        try:
+            if settings.verification.skip:
+                raise ConfigError("calibration verifies every case: verification.skip cannot apply")
+            authentication = resolve_authentication(settings.agent)
+            harness = build_harness(settings)
+            resolved = resolve(reference)
+            tasks = _load(resolved.task_dir)
+            for task in tasks:
+                # Every case checks validation/ too, or tests/ where it validates the agent's
+                # rounds, on a snapshot of the same final state.
+                task.validations = int(
+                    task.validation_stage is Stage.VALIDATION or task.spec.validation_rounds > 0
+                )
+            resolve_variables(tasks, settings, oracle=True)
+            await preflight_judges(tasks, settings.verification)
+            await _prepare_images(tasks, providers)
+            await providers.preflight(tasks)
+            services = await start_episode_services(settings, authentication, None, tasks)
+        except OrbitError as error:
+            typer.echo(f"{error}", err=True)
+            return EXIT_BAD_REFERENCE
+        cleanup.push_async_callback(services.stop)
 
-    try:
         run_id = f"calibrate-{uuid.uuid4().hex[:8]}"
         run_dir = runs_dir / run_id
         ledger = Ledger(run_dir)
+        cleanup.callback(ledger.close)
         ledger.open_run(run_id, settings.config_hash)
         episodes = EpisodeRunner(
             settings,
@@ -747,70 +739,67 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
             typer.echo(_case_line(str(task.spec.name), observation, task.validation_stage))
             return observation
 
-        try:
-            queued = []
-            for task in tasks:
-                spec = task.spec
-                cases = []
-                for case in spec.calibration:
-                    # Every case is an oracle run of its directory: the same protocol, limits
-                    # and [solution].env as the Task's reference solution.
-                    oracle = OracleHarness(case.name)
-                    episode_id = f"{task_component(spec.name)}-{case.name}-{uuid.uuid4().hex[:8]}"
-                    inputs = ProvenanceInputs(
-                        source=resolved.source,
-                        agent=agent_provenance(oracle, "", settings, resources),
-                        gateway=gateway_provenance(settings),
-                        config_hash=settings.config_hash,
-                        timeouts=settings.timeouts,
-                    )
-                    identity = episode_identity(
-                        spec,
-                        task_digest=task.task_digest,
-                        image_digest=task.prepared_image.prepared_identity,
-                        agent=f"calibration-{case.name}@{oracle.version()}",
-                        seed=settings.seed,
-                        reuse_hash=settings.reuse_hash,
-                        assets=task.asset_observation,
-                    )
-                    ledger.queue_episode(
-                        episode_id=episode_id,
-                        run_id=run_id,
-                        identity=identity,
-                        spec=spec,
-                    )
-                    cases.append((case, episode_id, inputs))
-                queued.append((task, cases))
+        queued = []
+        for task in tasks:
+            spec = task.spec
+            cases = []
+            for case in spec.calibration:
+                # Every case is an oracle run of its directory: the same protocol, limits
+                # and [solution].env as the Task's reference solution.
+                oracle = OracleHarness(case.name)
+                episode_id = f"{task_component(spec.name)}-{case.name}-{uuid.uuid4().hex[:8]}"
+                inputs = ProvenanceInputs(
+                    source=resolved.source,
+                    agent=agent_provenance(oracle, "", settings, resources),
+                    gateway=gateway_provenance(settings),
+                    config_hash=settings.config_hash,
+                    timeouts=settings.timeouts,
+                )
+                identity = episode_identity(
+                    spec,
+                    task_digest=task.task_digest,
+                    image_digest=task.prepared_image.prepared_identity,
+                    agent=f"calibration-{case.name}@{oracle.version()}",
+                    seed=settings.seed,
+                    reuse_hash=settings.reuse_hash,
+                    assets=task.asset_observation,
+                )
+                ledger.queue_episode(
+                    episode_id=episode_id,
+                    run_id=run_id,
+                    identity=identity,
+                    spec=spec,
+                )
+                cases.append((case, episode_id, inputs))
+            queued.append((task, cases))
 
-            # A case that fails is recorded as such; an error no case can record cancels the
-            # others and ends the calibration, as it did when cases ran one at a time.
-            async with asyncio.TaskGroup() as group:
-                running = [
-                    (task, [group.create_task(calibrate_case(task, *entry)) for entry in cases])
-                    for task, cases in queued
-                ]
-                for task, started in running:
-                    # Waiting, unlike awaiting a case, leaves a cancellation to the group,
-                    # which cancels every case at once.
-                    await asyncio.wait(started)
-                    observed = tuple(job.result() for job in started)
-                    passed = all(case.passed for case in observed)
-                    observations.append(
-                        TaskCalibrationObservation(
-                            name=str(task.spec.name),
-                            spec_hash=task.spec.spec_hash,
-                            cases=observed,
-                            passed=passed,
-                        )
+        # A case that fails is recorded as such; an error no case can record cancels the
+        # others and ends the calibration, as it did when cases ran one at a time.
+        async with asyncio.TaskGroup() as group:
+            running = [
+                (task, [group.create_task(calibrate_case(task, *entry)) for entry in cases])
+                for task, cases in queued
+            ]
+            for task, started in running:
+                # Waiting, unlike awaiting a case, leaves a cancellation to the group,
+                # which cancels every case at once.
+                await asyncio.wait(started)
+                observed = tuple(job.result() for job in started)
+                passed = all(case.passed for case in observed)
+                observations.append(
+                    TaskCalibrationObservation(
+                        name=str(task.spec.name),
+                        spec_hash=task.spec.spec_hash,
+                        cases=observed,
+                        passed=passed,
                     )
-                    failures += 0 if passed else 1
-                    as_expected = sum(case.passed for case in observed)
-                    typer.echo(
-                        f"{'ok  ' if passed else 'FAIL'}  {task.spec.name}: "
-                        f"{as_expected}/{len(observed)} cases as expected"
-                    )
-        finally:
-            ledger.close()
+                )
+                failures += 0 if passed else 1
+                as_expected = sum(case.passed for case in observed)
+                typer.echo(
+                    f"{'ok  ' if passed else 'FAIL'}  {task.spec.name}: "
+                    f"{as_expected}/{len(observed)} cases as expected"
+                )
 
         framework = framework_provenance()
         observation = CalibrationObservation(
@@ -821,9 +810,6 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
         atomic_write_json(run_dir / "calibration.json", observation.model_dump(mode="json"))
         typer.echo(f"calibration run: {run_dir}")
         return 0 if failures == 0 else EXIT_SOME_FAILED
-    finally:
-        await providers.close()
-        await services.stop()
 
 
 async def _prepare_only(reference: str, settings: RunConfig) -> int:
@@ -839,7 +825,11 @@ async def _prepare_only(reference: str, settings: RunConfig) -> int:
         for task in tasks:
             # The images its own rounds need too, the validation verifier's among them.
             task.validations = task.spec.validation_rounds
-        results = await _prepare_images(tasks, ProviderRegistry(settings))
+        providers = ProviderRegistry(settings)
+        try:
+            results = await _prepare_images(tasks, providers)
+        finally:
+            await providers.close()
     except OrbitError as error:
         typer.echo(str(error), err=True)
         return EXIT_BAD_REFERENCE

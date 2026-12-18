@@ -10,29 +10,22 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
-import hashlib
 import json
 import logging
 import math
 import shutil
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
-from orbit.core.capability import Arch
 from orbit.core.config import ClusterPartition, ClusterProviderConfig
 from orbit.core.errors import ProviderStartError, TaskDefinitionError
-from orbit.core.ids import content_hash
 from orbit.core.sandbox import ImageKind, PreparedTaskImage
-from orbit.core.taskspec import BuildSecret
 from orbit.run.framework import (
-    KEEP_ALIVE,
     container_framework,
     framework_identity,
     stage_container_framework,
 )
+from orbit.run.image_recipes import Recipe
 from orbit.run.images import acquire_lock
-from orbit.run.oci import Reference, Registry, api, qualified
 from orbit.run.providers.cluster.engine import engine
 from orbit.run.providers.cluster.job import IMAGES, Job, cache, read, tail, write
 from orbit.run.providers.cluster.managers import create_job, schedules_disk
@@ -47,61 +40,6 @@ BUILD_MARGIN_MINUTES = 30
 NFS_SETTLE_SEC = 90
 #: Below the cache: the framework layer's files, staged once per framework.
 FRAMEWORK = "framework"
-
-
-@dataclass(frozen=True)
-class Recipe:
-    """What one image is prepared from: a registry ``reference`` pinned by digest, or a build
-    ``context`` less its ``exclude`` directories, with the framework for ``user``."""
-
-    key: str
-    source: Literal["solver-local", "verifier-local", "validation-local", "external-ref"]
-    reference: str | None = None
-    context: Path | None = None
-    exclude: tuple[str, ...] = ()
-    source_identity: str | None = None
-    user: str = "user"
-    keep_alive: bool = False
-    multinode: bool = False
-    timeout_sec: float = 3600.0
-    build_secrets: tuple[BuildSecret, ...] = ()
-
-
-async def pin(reference: str) -> str:
-    """``reference`` pinned by the digest its registry names it by now, read over HTTP, as
-    no container runtime runs here to pull it."""
-    parsed = Reference.parse(qualified(reference))
-    if parsed.digest is not None:
-        return parsed.pinned(parsed.digest)
-    async with Registry(api(parsed)) as registry:
-        data, _ = await registry.manifest(parsed.tag or "latest")
-    return parsed.pinned("sha256:" + hashlib.sha256(data).hexdigest())
-
-
-def key(
-    source: str,
-    *,
-    reference: str | None,
-    context: str | None,
-    user: str,
-    keep_alive: bool,
-    multinode: bool,
-    arch: Arch = Arch.X86_64,
-    build_secrets: tuple[BuildSecret, ...] = (),
-) -> str:
-    """The key of an image prepared from a pinned ``reference``, or a build context whose
-    identity is ``context``, with the framework for ``user``: everything that goes into it."""
-    return content_hash(
-        {
-            "source": source,
-            "reference": reference,
-            "context": context,
-            "framework": framework_identity(user=user, vm=False, multinode=multinode, arch=arch),
-            # Only when set, so every other image keeps its key.
-            **({"command": KEEP_ALIVE} if keep_alive else {}),
-            **({"build_secrets": build_secrets} if build_secrets else {}),
-        }
-    )
 
 
 def archive(key: str) -> str:

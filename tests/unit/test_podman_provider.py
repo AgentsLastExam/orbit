@@ -19,9 +19,9 @@ from orbit.core.config import PodmanProviderConfig, RunConfig
 from orbit.core.errors import ProviderCapabilityError, ProviderCapacityError, ProviderStartError
 from orbit.core.sandbox import ResourceAllocation
 from orbit.core.taskspec import ContainerFeature, NetworkMode, Resources
+from orbit.run.image_recipes import Recipe
 from orbit.run.providers import ProviderRegistry, provider_named
 from orbit.run.providers.cluster import worker
-from orbit.run.providers.cluster.images import Recipe
 from orbit.run.providers.docker import gpu_sharing
 from orbit.run.providers.podman import PodmanProvider, provider
 from orbit.run.providers.podman import store as podman_store
