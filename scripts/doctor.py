@@ -207,14 +207,14 @@ def check_sandbox_backends() -> list[Result]:
     else:
         results.append(Result(WARN, "docker", "CLI missing", guide))
 
-    missing = [name for name in ("newuidmap", "newgidmap") if not shutil.which(name)]
+    missing = [name for name in ("newuidmap", "newgidmap", "systemd-run") if not shutil.which(name)]
     if not Path("/dev/fuse").exists():
         missing.append("/dev/fuse")
     if missing:
         results.append(Result(WARN, "rootless Podman", f"missing {', '.join(missing)}", guide))
     else:
         binary = shutil.which("podman") or "Orbit can fetch Podman"
-        results.append(Result(OK, "rootless Podman", f"{binary}, check ID ranges and store"))
+        results.append(Result(OK, "rootless Podman", f"{binary}, check user scopes, IDs and store"))
 
     kvm = Path("/dev/kvm")
     if not kvm.exists():

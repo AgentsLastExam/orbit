@@ -303,6 +303,24 @@ async def test_a_volume_layer_goes_once_no_snapshot_keeps_it_nor_a_sandbox_reads
     assert sorted(Path(each).name for each in removed) == ["podman.aaa.1", "podman.ccc.0.top"]
 
 
+@pytest.mark.parametrize(("maximum", "swap"), [("max", "0"), ("123", "0"), ("268435456", "max")])
+def test_scope_requires_the_exact_limit_and_no_swap(monkeypatch, tmp_path, maximum, swap):
+    monkeypatch.setattr(worker, "own_cgroup", lambda: tmp_path)
+    (tmp_path / "memory.max").write_text(maximum)
+    (tmp_path / "memory.swap.max").write_text(swap)
+    with pytest.raises(RuntimeError, match="did not enforce"):
+        worker.memory_scope(256)
+
+
+async def test_a_user_scope_must_stay_within_the_job_limit(tmp_path, monkeypatch):
+    async def outside(*args, **kwargs):
+        return str(tmp_path / "other")
+
+    monkeypatch.setattr(podman_store.Store, "worker", outside)
+    with pytest.raises(ProviderCapabilityError, match="would leave"):
+        await _plain(tmp_path).check_scope(tmp_path / "job")
+
+
 def test_an_allocation_records_memory_it_does_not_hold_and_only_then():
     common = dict(cpus=1, memory_mb=512, storage_mb=1, sudo=False, network_mode="block")
     common |= dict(provider="p", leaf="p")

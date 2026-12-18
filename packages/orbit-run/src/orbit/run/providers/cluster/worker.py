@@ -2213,6 +2213,16 @@ def layer_archive(image_archive: str, layer: str) -> str:
     return f"{image_archive.removesuffix('.tar')}.{layer}.tar"
 
 
+def memory_scope(memory_mb: int) -> Path:
+    """Verify the kernel applied the scope's limits before gVisor reads them."""
+    group = own_cgroup()
+    if (group / "memory.max").read_text().strip() != str(memory_mb << 20) or (
+        group / "memory.swap.max"
+    ).read_text().strip() != "0":
+        raise RuntimeError(f"systemd did not enforce {memory_mb} MiB and zero swap at {group}")
+    return group
+
+
 def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
     """Start a Sandbox of a machine's own store ``directory``, outside any job: its container
     ``name`` under Orbit's runsc, over its disk and volumes, on its own network namespace of
@@ -2223,7 +2233,7 @@ def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
     command = podman(directory)
     name, disk = str(spec["name"]), str(spec["disk_id"])
     stored = dict(directory=directory, runsc=str(spec["runsc"]), ptq=str(spec["ptq"]))
-    limit = spec.get("limit")
+    limit = memory_scope(int(spec["memory_mb"]))  # type: ignore[call-overload]
     flags = creating(
         command,
         stored,
@@ -2232,11 +2242,12 @@ def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
         environment=list(spec["environment"]),  # type: ignore[call-overload]
         shm_mb=int(spec["shm_mb"]),  # type: ignore[call-overload]
         runtime_args=list(spec["runtime_args"]),  # type: ignore[call-overload]
-        limit=Path(str(limit)) if limit else None,
+        limit=limit,
     )
     # pasta's network, on which the gateway's address is not the machine's loopback: a
     # Sandbox never reaches a service that listens there alone.
     flags.append("--network=pasta:--no-map-gw")
+    flags.append("--cgroups=no-conmon")
     if spec.get("gpus"):
         flags += attaching(str(gpu) for gpu in spec["gpus"])  # type: ignore[attr-defined]
     if spec.get("cpus"):
@@ -2247,6 +2258,7 @@ def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
         if spec["sealed"]:
             network(command, name, sealed=True)
         sentry = int(output(*command, "inspect", "--format", "{{.State.Pid}}", name))
+        within(sentry, limit)
     except BaseException:
         with contextlib.suppress(Exception):
             remove(command, directory, name, disk)
@@ -2380,6 +2392,9 @@ def main() -> None:
         return
     # A machine's own store, outside any job, which each of these names first: a Podman
     # Provider's, run by Orbit itself.
+    if mode == "scope":
+        print(memory_scope(int(args[1])))
+        return
     if mode == "boot":
         print(json.dumps(boot(args[0], json.loads(args[1]))))
         return

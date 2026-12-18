@@ -32,10 +32,12 @@ directly.
   Gateway, and under `allowlist` and `blocklist` the egress proxy, reach the Sandbox's
   loopback through `podman exec`.
 - **CPUs and memory.** A Sandbox runs on as many of Orbit's CPUs as it asks for, those the
-  fewest Sandboxes of the store run on, and gVisor counts those. It shares the machine's
-  memory, which its allocation records as `memory_limited = false`; where Orbit runs in a
-  cgroup that limits memory and swap, as a job step does, gVisor keeps every Sandbox below
-  that limit.
+  fewest Sandboxes of the store run on, and gVisor counts those. Each Sandbox needs
+  `systemd-run --user --scope` and cgroup v2 with memory and swap controls. Its limit
+  includes [the same allowance for gVisor as Docker](../docker/README.md#docker-on-gvisor).
+  Orbit checks the hard limit, zero swap and the Sentry's membership. Preflight rejects a
+  user scope outside an enclosing memory limit. For a scheduler's allocation, use the
+  [cluster Provider](../cluster/README.md).
 - **GPUs.** The machine's NVIDIA GPUs that `[sandbox.podman].gpus` names, all by default,
   are leased as Docker's are ([GPU memory](../README.md#gpu-memory)) and attached through gVisor's
   nvproxy as Podman's CDI device `nvidia.com/gpu=<UUID>`. A Sandbox's record holds its lease
@@ -46,10 +48,9 @@ directly.
   --output=/etc/cdi/nvidia.yaml`, or a driver that `runsc nvproxy list-supported-drivers`
   of Orbit's runsc lists.
 - **Retention.** Nothing of Orbit's holds a running Sandbox, so a kept one outlives the
-  process that made it; its record in the store, by its handle `podman:orbit-<id>`, lets
-  another `orbit` on the machine continue it, list it or destroy it. Its processes stay in
-  the cgroup of the process that made it, so a Slurm job step or a systemd service that
-  ends takes it with it. A snapshot, `podman:snapshot:<id>`, is an image of the store and
+  process that made it. Its handle `podman:orbit-<id>` lets another `orbit` on the machine
+  continue it, list it or destroy it. The user's systemd manager must stay up for a
+  retained Sandbox to keep running. A snapshot, `podman:snapshot:<id>`, is an image of the store and
   its volumes' layers there.
 - **A shared file system.** `[sandbox.podman].shared_fs_dir`, unset by default, names a
   directory that other machines share, as a cluster's nodes share a home. Each image the
