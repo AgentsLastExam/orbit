@@ -74,6 +74,11 @@ the daemon, run `images/runtimes/gvisor/install.sh` on the Docker Host. It needs
 and `jq`, writes runtime registrations and reloads Docker. For a rootless daemon,
 follow the [manual installation](../../images/runtimes/gvisor/README.md#install-on-a-host).
 
+A rootful Docker daemon sets memory limits through the Host's cgroups without
+using your account's systemd manager. [Rootless Docker](https://docs.docker.com/engine/security/rootless/tips/#limiting-resources)
+needs systemd and cgroup v2 for resource limits. Check the daemon's Host.
+If `docker info` reports `Cgroup Driver: none`, the daemon ignores memory limits.
+
 A registered `runsc` can still be the wrong build. Compare the build in its path with
 `uv run python -c 'from orbit.run.providers.docker.gvisor import BUILD; print(BUILD)'`.
 The Run checks the actual binary. Check [writable disk limits](../../packages/orbit-run/src/orbit/run/providers/docker/README.md#docker-writable-storage)
@@ -86,14 +91,21 @@ cluster worker's container operations locally. Orbit can fetch Podman and its gV
 build. Check `newuidmap`, `newgidmap`, 65,536 subordinate IDs of each kind, `tc`, `ip`,
 `nsenter`, `/dev/fuse` and a local disk. With a network home, set
 `[sandbox.podman].store_dir` to a private local directory. GPUs also need CDI and a
-supported driver. Check that the account can create a cgroup v2 scope.
+supported driver.
+
+For standalone `podman:gvisor`, Orbit asks your account's systemd manager to
+create a cgroup v2 scope for each Sandbox so one agent cannot spend another's
+memory budget. Run this probe as the account that will run Orbit or the Fleet
+Node agent. It requests a temporary limit of 256 MiB with swap disabled.
 
 ```bash
 systemd-run --user --scope --quiet -p MemoryMax=256M -p MemorySwapMax=0 true
 ```
 
-Orbit also reads back the limits, then checks the running Sandbox. Where a user scope
-would leave a job's memory boundary, submit through the scheduler's Provider instead.
+If the probe fails, check that the account has a running systemd user manager
+and permission to set memory and swap limits. Orbit also reads back the limits
+and checks the running Sandbox. In a managed job, use the scheduler's Provider
+to keep Sandboxes inside the allocation.
 [Why resource limits matter](../why-orbit.md#inspect-a-result).
 
 ## 3. Prove the choice

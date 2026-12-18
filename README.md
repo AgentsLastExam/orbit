@@ -1,29 +1,40 @@
 # Orbit
 
-**Agent evaluation and rollout infrastructure for Agents’ Last Exam and the OpenRSI Index.**
+**Give agents real work. Verify what they achieve.**
 
-From a terminal task to a desktop workflow or a multi-node GPU experiment, you define
-the working conditions and [what counts as success](docs/why-orbit.md#one-experiment).
-Orbit runs the agent, grades its work and records the evidence behind the score.
+Orbit is the agent evaluation and rollout infrastructure for **Agents’ Last Exam**
+and the **OpenRSI Index**.
 
-[Quickstart](#quickstart) · [Set up a machine](docs/guides/setup.md) · [Why Orbit](docs/why-orbit.md) · [Coming from Harbor](docs/why-orbit.md#coming-from-harbor) · [Documentation](docs/README.md) · [Roadmap](ROADMAP.md)
+Ask an agent to repair a spreadsheet or find a better way to train a model.
+An Orbit Task describes the computer the agent starts with, what it may access and
+[how to measure success](docs/why-orbit.md#one-experiment). Orbit prepares the
+Sandbox, runs the agent, checks its work and releases the resources.
 
-## What happened to the run?
+[Quickstart](#quickstart) · [Set up a machine](docs/guides/setup.md) · [Researcher's guide](docs/why-orbit.md) · [Documentation](docs/README.md) · [Roadmap](ROADMAP.md)
 
-An agent spends six hours training a model. It writes a checkpoint, then times out.
-Did it solve the task? Did the machine fail? Should you spend another six hours?
+## Why Orbit?
 
-Orbit keeps **how the attempt ended** separate from **what the submission earned**.
-If the workspace is still usable, the verifier can score the checkpoint. The result
-keeps the timeout and the score. If the machine disappears before grading, the missing
-score stays missing. You decide how that affects the benchmark.
+**Compare agents on equal terms.** Run a Linux, Windows or macOS Task with
+different [agent harnesses](packages/orbit-run/src/orbit/run/harnesses/README.md).
+Each result [records](docs/why-orbit.md#inspect-a-result) the image, actual
+resources, model calls and grading evidence so you can see what changed.
 
-| What you need | What Orbit does |
-|---|---|
-| Recover a long run | [Reuse completed episodes](docs/specs/trace.md#result-and-run-status), retry eligible failures in fresh Sandboxes, or [move a live agent session](docs/specs/episode-protocol.md#moves) before a scheduled deadline. |
-| Trust the grade | Keep model keys on the Host, control network access by phase, and [grade declared files in a separate Sandbox](docs/specs/security.md). |
-| Study improvement | Give the agent [validation feedback](docs/specs/task-authoring.md#validation) under one time budget. Reserve hidden tests for the final submission. |
-| Audit a comparison | Inspect the [RunLock and traces](docs/specs/trace.md) for the Task revision, image, actual allocation, model calls and grading evidence. |
+**Protect the evaluation.** Orbit enforces [network access](docs/specs/security.md)
+outside the agent's control and keeps model keys on the Host. Test your grader
+against known answers, then [grade submitted files in a clean Sandbox](docs/why-orbit.md#who-can-change-the-grade).
+
+**Run many trials in parallel or one experiment for days.** Run batches on one
+machine, Slurm or Kubernetes. On Slurm, a single agent can use multiple GPU nodes.
+[Resume interrupted batches](docs/why-orbit.md#when-work-stops) or carry a compatible
+agent session [across scheduled job deadlines](docs/why-orbit.md#one-experiment-across-jobs).
+
+**Study recursive self-improvement (RSI).** How much faster can an agent make a
+GPU kernel without changing its output? Use [validation rounds](docs/specs/episode-protocol.md#validation-rounds)
+to give it timing and correctness feedback as it revises its code under one time
+budget. Reserve unseen inputs for the final test.
+
+**Coming from Harbor?** [Check Task compatibility](docs/why-orbit.md#coming-from-harbor)
+to see which images and tests you can reuse. Orbit also exports Harbor ATIF trajectories.
 
 ## Quickstart
 
@@ -49,8 +60,11 @@ does nothing and earns **0**. Both episodes complete. Repeat the first run comma
 unchanged and Orbit prints `skip` for the completed episode.
 
 In the printed episode directory, read `result.json` for status and rewards,
-`verification.json` for the check, and `lock.json` for what ran. Expect a
-`not reportable` warning because the example is uncommitted. Use a fetchable,
+`verification.json` for the check, and `lock.json` for what ran. Compare
+`sandbox.network` and `verification.network` in the lock. This example blocks
+direct internet access during the agent turn and allows it during grading.
+
+Expect a `not reportable` warning because the example is uncommitted. Use a fetchable,
 versioned Task and `--require-reportable` for a
 [research run](docs/why-orbit.md#inspect-a-result).
 

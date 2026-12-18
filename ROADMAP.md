@@ -1,42 +1,59 @@
 # Orbit roadmap
 
-**Can a lab reproduce an evaluation on its own infrastructure and explain a change
-in score?** That is the test we want Orbit to pass for Agents' Last Exam, the
-OpenRSI Index and private research.
+**Run the same experiment wherever the right machines are available.** A lab
+should be able to put its hardware to work together and still explain what
+each agent had access to and how it earned its score.
 
 These are proposed priorities. The [documentation](docs/README.md) describes what
 ships today.
 
-## 1. Make comparisons trustworthy
+## 1. Make a site's results independently checkable
 
-Start with a small experiment a researcher can run locally and a lab can repeat
-behind its firewall with its own scheduler, model endpoint and private Tasks.
-Keep the Task and grader fixed. Change one thing at a time.
+Orbit already records [what ran](docs/specs/trace.md) and tests Providers against
+[a shared contract](packages/orbit-core/src/orbit/core/testkit/provider.py).
+The next step is to make those checks easy to repeat on a lab's own deployment.
 
-- **Check the site.** Run the same reference solution, idle agent and interrupted
-  episode across Providers and Harnesses. Test network restrictions, hidden tests,
-  resource limits, recovery and cleanup. Show which conditions the site can enforce
-  before a batch starts. Refuse unmet requirements.
-- **Explain differences.** Compare [RunLocks and traces](docs/specs/trace.md).
-  Show changes in images, enforced limits, tools, model revisions, budgets and
-  grading. Flag unknowns. An 8 GiB request can mean a private limit on one machine
-  and shared memory on another. Keep those results separate.
-- **Measure uncertainty.** Pair results by Task across
-  [repeated trials](https://www.anthropic.com/research/demystifying-evals-for-ai-agents). Report
-  missing grades, retries, cost, elapsed time and uncertainty alongside the score.
-  Count a retried episode once. Make each benchmark's scoring policy explicit.
+- **Qualify a site.** Package a few public Tasks with known outcomes. Exercise
+  network isolation, hidden grading, memory pressure and interrupted runs on the
+  intended machines. Point the same checks at the lab's scheduler and model server.
+  The lab can keep its Tasks, credentials and traces inside its network.
+- **Explain what changed.** Compare two sets of RunLocks. Flag differences in
+  images, runtime, enforced limits, tools and grader revisions, including facts
+  that cannot be verified. A deliberate change to a memory cap should show up
+  [even when the score stays the same](docs/why-orbit.md#inspect-a-result).
+- **Make results easy to consume.** Demonstrate an external notebook or CI job
+  reading one row per episode, with links to attempts, costs and missing grades.
+  Count retries separately from new trials. Leave scoring policy, uncertainty
+  estimates and release thresholds to the benchmark or lab.
 
-The first milestone is a comparison that runs entirely inside a lab. Its CI can
-flag a regression and link it to the underlying episodes. A researcher can share
-the comparison without publishing prompts, screenshots or private tests. A change
-in [resource limits](https://www.anthropic.com/research/infrastructure-noise)
-should be visible [even when scores match](docs/why-orbit.md#inspect-a-result).
+A useful first experiment would hold the model, Harness and Tasks fixed, vary
+memory on each Provider, then compare Providers at matched limits. Report
+infrastructure failures separately from scores across repeated trials. Measure
+setup effort on clean machines before changing the default Linux runtime.
 
-Revisit rootless Podman with gVisor as the Linux default once it enforces memory
-per Sandbox, works on Fleet Nodes and passes the same checks on fresh workstations
-and managed servers. Measure setup time and how often an administrator has to help.
+## 2. Make Fleet a shared rollout service
 
-## 2. Run real desktop experiments
+[Fleet already pools individual machines](docs/guides/fleet.md).
+The next test is a lab running a large benchmark overnight while researchers
+submit small experiments to the same pool of workstations, Macs and rented GPUs.
+
+- **Measure useful throughput.** Compare Fleet with splitting the same batch
+  by hand. Track verified episodes per hour, cost per result and the time the
+  slowest 5% of requests spend waiting. Count missing grades and retries separately.
+- **Make placement explainable.** Show why a request waited, which machines met
+  its requirements and how the estimated start time compared with the actual
+  one. Use that evidence to reduce repeated builds and transfers, and measure
+  how quickly a small Run gets its first result during a large one.
+- **Share capacity across sites.** Start with a trusted private network. Test
+  what happens when a site disconnects or drains its machines. Verify which
+  work can be reassigned, which data may leave each site and when resources
+  are reclaimed. A faster placement must still meet the Task's requirements.
+
+Today a [cluster Run](packages/orbit-run/src/orbit/run/providers/cluster/README.md)
+uses one scheduler. A later experiment could let a lab submit through one service
+while Slurm and Kubernetes retain control of their own queues and quotas.
+
+## 3. Run real desktop experiments
 
 **Station** would let an expert use an existing computer or VM when licensed software
 cannot ship in an image. The [Station proposal](https://github.com/AgentsLastExam/orbit/pull/154)
@@ -60,7 +77,7 @@ Try the same spreadsheet edit with a coding agent, a hosted GUI model and a loca
 open-weight model. A reviewer should see what each model saw, which action reached
 the desktop and which file earned the grade, even if the final model call timed out.
 
-## 3. Test whether rollouts improve agents
+## 4. Test whether rollouts improve agents
 
 Keep inference and optimization in existing systems. Orbit's contribution is the
 experiment that tells us whether a change helped.
