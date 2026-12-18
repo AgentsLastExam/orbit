@@ -6,6 +6,9 @@ this file. `AGENTS.md` is a symlink to this file so every coding agent sees one 
 
 ## Environment
 
+- For a new machine, follow [Host setup](docs/guides/setup.md) to identify the execution
+  host, choose a Provider and verify a real episode before starting a batch.
+
 - **Always** run commands through `uv run <cmd>`. Never activate a virtualenv, never
   `pip install`, never create an environment by hand.
 - **Never** share a `.venv` between worktrees or symlink one into place. Each tree owns

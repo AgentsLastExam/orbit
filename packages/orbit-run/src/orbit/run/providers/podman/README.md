@@ -4,9 +4,10 @@
 
 `podman:gvisor` starts each Sandbox on this machine as a container of rootless Podman under
 Orbit's gVisor, for an ordinary account of a workstation, a VM or a cluster's node where
-there is no Docker and no root ([`podman/`](provider.py)). A Sandbox is what a
-cluster's node runs for one ([Clusters](../cluster/README.md#clusters)), by the worker's own operations
-([`cluster/worker.py`](../cluster/worker.py)), run by Orbit rather than by a job.
+there is no Docker and no root ([`podman/`](provider.py)). Orbit calls the same
+[worker operations](../cluster/worker.py) that [cluster jobs](../cluster/README.md)
+use on compute nodes. Here the calling account owns the store and starts the Sandbox
+directly.
 
 - **Podman** is `[sandbox.podman].podman`, else the first on `PATH`, else podman-static's
   release (`VERSION` in [`cluster/static_podman.py`](../cluster/static_podman.py)), which Orbit

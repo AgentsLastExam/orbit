@@ -56,32 +56,20 @@ as required by the model's terms.
 
 ## When something looks wrong
 
-Run `just doctor` first. It checks the tools, interpreter, lockfile, caches, secrets,
-container runtime, KVM and QEMU, and prints the command that fixes each failure. It uses
-only the standard library, so it works before `uv sync`.
+Run `just doctor` first. It checks the checkout and reports available tools.
+Only a matching episode exercises the selected runtime.
 
 ## Host prerequisites
 
-| Backend | Requirement | Status check |
-|---|---|---|
-| container (`docker:runc`, default) | a rootful Docker Engine reachable, with its `runc` runtime | `just doctor`; a Run passes over it under a rootless daemon |
-| container on gVisor (`docker:gvisor`) | Docker with Orbit's `runsc` registered as `runsc`, `runsc-net-raw` and `runsc-nested` ([install](../../images/runtimes/gvisor/README.md#install-on-a-host)) | the Run's preflight names what is missing |
-| container on rootless Podman (`podman:gvisor`) | setuid `newuidmap` and `newgidmap`, a subordinate ID range for the account, and a store on the machine's own disk; for GPUs, a CDI spec naming them and a driver Orbit's runsc supports; Orbit fetches Podman and runsc itself ([Podman](../../packages/orbit-run/src/orbit/run/providers/podman/README.md#podman)) | the Run's preflight names what is missing |
-| virtual machine (`qemu`, default) | Docker, `/dev/kvm` and `qemu-img` | `just doctor`; the Run's preflight names what is missing |
-| microVM (`firecracker`) | Docker, `/dev/kvm`, `/dev/net/tun` and the runner image `images/build.sh orbit-firecracker-runner` builds | `just doctor` for KVM; the Provider names anything else missing |
-| macOS VM (`orchard`, default) | an Apple Silicon Mac running the local Orchard of `scripts/setup_macos.py` | `uv run scripts/setup_macos.py --check` |
-
-An x86-64 machine without KVM still runs every Linux container Task that `docker:runc` or
-`docker:gvisor` serves, but not one that needs `perf`, `bpf` or `io_uring`, which only
-Firecracker gives here; one without a container runtime cannot run the default path.
-The Linux Tasks of Agents' Last Exam are x86-64, so Docker on an arm64 machine, such as an
-Apple silicon Mac, runs none of them.
+Use the [machine setup guide](setup.md) for the Host inventory, installation and smoke
+test. Check [Provider capabilities](../../packages/orbit-run/src/orbit/run/providers/README.md)
+for Task-specific features such as nested containers, GPU sharing and kernel access.
 
 ## Choose Providers
 
 A Run starts its Sandboxes through the Providers its run configuration lists by provider id,
 most preferred first, as [Provider selection](../specs/sandbox-image.md#provider-selection)
-says. The default sends container Tasks to Docker under runc, Linux and Windows VMs to QEMU
+says. The CLI default sends container Tasks to Docker under runc, Linux and Windows VMs to QEMU
 and macOS VMs to the local Orchard:
 
 ```toml

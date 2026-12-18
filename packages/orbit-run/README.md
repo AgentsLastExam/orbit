@@ -70,4 +70,13 @@ provider API keys belong in the checkout's gitignored `.env` under the `ORBIT_` 
 [`../../.env.example`](../../.env.example); subscription setup is documented in
 [`../../docs/guides/subscription-auth.md`](../../docs/guides/subscription-auth.md).
 
+For a one-off model endpoint, keep its key in the Host environment.
+
+```bash
+uv run orbit run TASK --agent claude-code --auth api-key \
+  --model qwen3.7-max \
+  --base-url https://dashscope.aliyuncs.com/apps/anthropic \
+  --api-key-env ORBIT_QWEN_API_KEY
+```
+
 The durable runtime contracts are indexed by [`../../docs/README.md`](../../docs/README.md).

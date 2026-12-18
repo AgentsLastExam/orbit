@@ -29,6 +29,21 @@ protocol code must use those contracts rather than backend-specific methods. The
 contracts are [Sandbox and image](../../../../../../docs/specs/sandbox-image.md) and
 [Security](../../../../../../docs/specs/security.md).
 
+## Who starts the Sandbox?
+
+A Provider is the interface the episode uses. The **unit of placement** differs.
+
+| Selection | Who places the work | Where the episode runs |
+|---|---|---|
+| `podman:gvisor` | This account starts a local Sandbox with rootless Podman and gVisor. | The calling process runs the episode here. |
+| `fleet` | Orbit's control plane leases each Sandbox on a registered Node. The Node runs a Docker, QEMU or Orchard leaf. | The caller runs the episode and reaches remote Sandboxes over the Fleet. |
+| `slurm`, `pbs`, `lsf` or `kubernetes` | The site's scheduler allocates a job for an episode attempt. `ClusterProvider` starts Sandboxes inside that allocation. | The job runs the episode and Gateway. A planned move can continue in a new job. |
+
+Local Podman and cluster jobs share [worker operations](cluster/worker.py) and
+[image recipes](../image_recipes.py). The allocation, storage lifetime and memory
+limits differ. A Fleet Node cannot lend a Podman leaf. Start with
+[Host setup](../../../../../../docs/guides/setup.md) to select a path.
+
 ## Provider ids and profiles
 
 A Run's `sandbox.providers` and a Node's `--provider` name Providers by id, and a Run gives
