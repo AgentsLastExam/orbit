@@ -35,11 +35,11 @@ from orbit.run.cli.tasks import (
     _prepare_only,
     _reverify,
     _run_one,
-    episode_job,
-    save_kept_solver,
 )
+from orbit.run.execution import episode_job
 from orbit.run.lint import lint_repository
 from orbit.run.providers import RETAINING_PROVIDERS, provider_named
+from orbit.run.retained import save_kept_solver
 from orbit.run.scaffold import scaffold_task
 from orbit.run.secrets import load_env
 

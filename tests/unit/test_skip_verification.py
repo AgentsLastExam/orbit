@@ -30,8 +30,9 @@ from orbit.core.errors import ConfigError, PhaseTimeoutError
 from orbit.core.result import ResultRecord
 from orbit.core.sandbox import PreparedTaskImage, ResolvedImage, SandboxRole
 from orbit.core.verdict import Status, Verdict
-from orbit.run.cli.tasks import _recorded, _report, _retained_source_episodes
+from orbit.run.cli.tasks import _report
 from orbit.run.episode import EpisodeResult, _Artifacts, check_retention, run_episode
+from orbit.run.execution import _services, read_episode_result
 from orbit.run.exporters import prime_verifiers_record, scalar_reward
 from orbit.run.gateway.server import Gateway
 from orbit.run.ledger import Ledger
@@ -42,6 +43,7 @@ from orbit.run.protocol.episode_protocol import (
     validation_rounds,
 )
 from orbit.run.provenance import ProvenanceInputs
+from orbit.run.retained import retained_source_episodes
 from orbit.run.scaffold import scaffold_task
 from orbit.run.tasksets.manifest import ManifestTask
 
@@ -176,7 +178,7 @@ async def test_the_solver_is_kept_as_retention_asks_whatever_the_verification_mo
     assert len(provider.snapshots) == (retention == "snapshot")
     # Listed with the kept solvers a later Run continues or reverifies, as its verification
     # allows.
-    assert [source.directory.name for source in _retained_source_episodes(tmp_path / "runs")] == [
+    assert [source.directory.name for source in retained_source_episodes(tmp_path / "runs")] == [
         result.episode_id
     ]
 
@@ -246,7 +248,7 @@ async def test_no_judge_is_checked_or_given_a_session(
     assert opened == []
     # Nor does a Run of no agent start a Gateway for its Judges.
     nop = SKIPPED.model_copy(update={"agent": SKIPPED.agent.model_copy(update={"name": "nop"})})
-    services = await task_cli._services(nop, None, None, [])
+    services = await _services(nop, None, None, [])
     assert services.gateway is None
 
 
@@ -358,7 +360,7 @@ def test_the_ledger_resumes_past_an_unverified_episode_and_the_console_says_why(
     episode = tmp_path / "e"
     episode.mkdir()
     (episode / "result.json").write_text(record.model_dump_json())
-    result = _recorded(episode)
+    result = read_episode_result(episode)
     assert result.verdict == Verdict.unverified()
 
     ledger = Ledger(tmp_path)

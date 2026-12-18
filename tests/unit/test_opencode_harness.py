@@ -23,11 +23,12 @@ from orbit.core.harness import (
 from orbit.core.sandbox import ExecResult
 from orbit.core.taskspec import OperatingSystem, StdioMcpServer, StreamableHttpMcpServer
 from orbit.run import guestd
-from orbit.run.cli.tasks import PRESET_DIR, _harness
+from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses import _install
 from orbit.run.harnesses.base import INVOCATIONS_PATH, STDERR_PATH, STDOUT_PATH
 from orbit.run.harnesses.opencode import OpenCodeHarness
 from orbit.run.recording import BlobStore
+from orbit.run.solver import build_harness
 
 pytestmark = pytest.mark.unit
 
@@ -38,13 +39,13 @@ CHILD_ID = "ses_child"
 
 def test_preset_is_complete_and_follows_the_gateway_dialect() -> None:
     config = load_run_config(preset_path=PRESET_DIR / "opencode.toml")
-    harness = _harness(config)
+    harness = build_harness(config)
     assert isinstance(harness, OpenCodeHarness)
     assert harness.gateway_dialect == config.gateway.dialect == "openai-chat-completions"
     assert config.gateway.provider == "openai"
     assert harness.integrity() == "npm:@opencode/cli@2.3.2"
     assert harness.settings.web_search == "off"
-    gemini = _harness(
+    gemini = build_harness(
         load_run_config(
             preset_path=PRESET_DIR / "opencode.toml", overrides=['gateway.dialect="gemini"']
         )

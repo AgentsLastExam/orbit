@@ -20,12 +20,12 @@ from orbit.core.config import RunConfig, SandboxRetentionConfig
 from orbit.core.result import FailureInfo, ResultRecord, SandboxOutcome
 from orbit.core.sandbox import PreparedTaskImage, RetainedSandbox, SandboxRequest
 from orbit.core.verdict import Status, Verdict
-from orbit.run.cli.tasks import _retained_source_episodes
 from orbit.run.episode import EpisodeResult, _Lease, run_episode, run_episode_with_retries
 from orbit.run.ledger import Ledger
 from orbit.run.protocol.episode_protocol import SolverSnapshot
 from orbit.run.providers import ProviderRegistry
-from orbit.run.recording import atomic_write_json
+from orbit.run.recording import EpisodeRecording, atomic_write_json
+from orbit.run.retained import RetainedEpisode, retained_source_episodes
 from orbit.run.scaffold import scaffold_task
 from orbit.run.tasksets.manifest import load_tasks
 
@@ -241,8 +241,8 @@ async def test_failed_retry_destroys_even_sanitized_keep_sandboxes() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["blob", "lock", "cancel"])
-async def test_runtime_cleans_sandboxes_for_late_failure_and_cancellation(
+@pytest.mark.parametrize("failure", ["startup", "blob", "lock", "cancel"])
+async def test_runtime_records_and_cleans_up_once_on_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     runtime = import_module("orbit.run.episode")
@@ -274,6 +274,16 @@ async def test_runtime_cleans_sandboxes_for_late_failure_and_cancellation(
         release_resources=lambda: None,
     )
     provider = SimpleNamespace(name="docker", create=AsyncMock(return_value=sandbox))
+    if failure == "startup":
+        provider.create.side_effect = RuntimeError("sandbox startup failed")
+    writes: list[ResultRecord] = []
+    write = EpisodeRecording.write_result
+
+    def record(self: EpisodeRecording, result: ResultRecord) -> None:
+        writes.append(result)
+        write(self, result)
+
+    monkeypatch.setattr(EpisodeRecording, "write_result", record)
 
     async def protocol_run(_task, ctx):  # type: ignore[no-untyped-def]
         acquired = await ctx.sandboxes.acquire(
@@ -288,7 +298,8 @@ async def test_runtime_cleans_sandboxes_for_late_failure_and_cancellation(
         if failure == "cancel":
             raise asyncio.CancelledError
         if failure == "blob":
-            (ctx.run_dir / "trajectory.json").write_text('{"path":"blobs/missing"}')
+            missing = "blobs/text/sha256-" + "a" * 64
+            atomic_write_json(ctx.run_dir / "trajectory.json", {"path": missing})
         return Verdict.completed({"quality": 1.0})
 
     def fail_lock(*args, **kwargs):  # type: ignore[no-untyped-def]
@@ -303,17 +314,28 @@ async def test_runtime_cleans_sandboxes_for_late_failure_and_cancellation(
         episode_id="episode",
         sandbox_retention=SandboxRetentionConfig(solver="keep"),
         destroy_failed_sandboxes=True,
-        provenance=SimpleNamespace(),  # type: ignore[arg-type]
+        provenance=SimpleNamespace() if failure == "lock" else None,  # type: ignore[arg-type]
     )
     if failure == "cancel":
         with pytest.raises(asyncio.CancelledError):
             await episode
+        assert not writes
         sandbox.retain.assert_not_awaited()
     else:
         result = await episode
+        assert writes == [result.record]
+        if failure == "startup":
+            assert result.record.failure is not None
+            assert result.record.failure.message == "sandbox startup failed"
+            assert not result.record.sandboxes
+            sandbox.destroy.assert_not_awaited()
+            return
         assert result.record.status is Status.ENV_ERROR
         assert result.record.failure is not None
         assert result.record.failure.phase == "finalize"
+        assert result.record.failure.message.startswith(
+            "missing blob reference" if failure == "blob" else "invalid final provenance"
+        )
         assert result.record.sandboxes[0].outcome == "destroyed"
         sandbox.retain.assert_awaited_once()
     sandbox.destroy.assert_awaited_once()
@@ -363,7 +385,7 @@ def test_reverification_source_discovery_accepts_three_levels_without_archived_r
         atomic_write_json(root / "result.json", retained)
         atomic_write_json(root / "lock.json", make_lock())
     for source in (runs, runs / "run", episode_dir):
-        found = _retained_source_episodes(source)
+        found = retained_source_episodes(source)
         assert len(found) == 1
         assert found[0].directory == episode_dir
         assert found[0].solver.handle == "docker:source"
@@ -452,13 +474,13 @@ async def test_reverification_retries_only_with_fresh_verifiers(
         AsyncMock(side_effect=AssertionError("must not rebuild solver")),
     )
     monkeypatch.setattr(task_cli, "prepare_verifier_image_result", AsyncMock(return_value=None))
-    monkeypatch.setattr(task_cli, "_attach_retained", attach)
+    monkeypatch.setattr("orbit.run.retained.attach_retained", attach)
     monkeypatch.setattr(
         task_cli,
-        "_retained_source_episodes",
-        lambda _: (task_cli._Retained(source.run_dir, source.record, lock, kept),),
+        "retained_source_episodes",
+        lambda _: (RetainedEpisode(source.run_dir, source.record, lock, kept),),
     )
-    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr("orbit.run.execution.run_episode", execute)
     code = await task_cli._reverify(
         str(task_path),
         source.run_dir,
@@ -525,7 +547,7 @@ async def test_calibration_projects_only_final_episode_attempts(
         return result
 
     monkeypatch.setattr(task_cli, "_prepare_images", prepare)
-    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr("orbit.run.execution.run_episode", execute)
     assert (
         await task_cli._calibrate(
             str(task_path),
@@ -569,7 +591,7 @@ async def test_run_retries_each_episode_independently_and_resumes_only_final_suc
         return write_result(kwargs["run_dir"] / episode_id, status, calls[episode_id])
 
     monkeypatch.setattr(task_cli, "_prepare_images", prepare)
-    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr("orbit.run.execution.run_episode", execute)
     settings = RunConfig(
         episodes=2,
         episode_retries=2,
@@ -614,7 +636,7 @@ async def test_resume_with_new_scheduling_runs_only_missing_episodes(
         return write_result(kwargs["run_dir"] / kwargs["episode_id"], Status.COMPLETED, 1)
 
     monkeypatch.setattr(task_cli, "_prepare_images", prepare)
-    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr("orbit.run.execution.run_episode", execute)
     runs = tmp_path / "runs"
     first = RunConfig(episodes=2, agent={"name": "nop"})
     assert await task_cli._run_one(str(task_path), first, runs, "run") == 0

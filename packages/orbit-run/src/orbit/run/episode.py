@@ -461,6 +461,11 @@ class _Lease:
                 await self._finalize(entry, allow_retention=allow_retention)
             except RetentionFinalizationError as exc:
                 failure = failure or exc
+        # Release any entries left after a failed retention, preserving the first failure.
+        try:
+            await self.release_all()
+        except RetentionFinalizationError as exc:
+            failure = failure or exc
         if failure is not None:
             raise failure
 
@@ -989,6 +994,125 @@ def check_retention(
         )
 
 
+async def _prepare_sandboxes(
+    task: Task,
+    providers: ProviderRegistry,
+    sandbox_retention: SandboxRetentionConfig,
+    *,
+    skipped: bool,
+) -> str:
+    """Prepare missing images and return the selected solver Provider id."""
+    task.asset_observation = observe_task_assets(task)
+    await resolve_image_kinds([task])
+    # A caller that selected Providers for its Tasks has also checked them on this Host, and
+    # their retention.
+    selecting = task.provider is None
+    if selecting:
+        check_retention(
+            task.spec,
+            sandbox_retention,
+            validates=task.validates,
+            skip_verification=skipped,
+        )
+        await providers.select([task], snapshots=sandbox_retention.solver == "snapshot")
+    assert task.provider is not None
+    if task.prepared_image is None:
+        task.prepared_image = await prepare_task_image(task, providers.get(task.provider))
+    if task.prepared_verifier_image is None:
+        task.prepared_verifier_image = await prepare_verifier_image(
+            task, providers.get(task.verifier_provider or task.provider)
+        )
+    if task.prepared_validation_image is None:
+        task.prepared_validation_image = await prepare_validation_image(
+            task, providers.get(task.verifier_provider or task.provider)
+        )
+    if selecting:
+        await providers.preflight([task])
+    return task.provider
+
+
+class _EpisodeSessions:
+    """Own the separate agent, Judge and proxy credentials until teardown."""
+
+    def __init__(
+        self,
+        gateway: Gateway | None,
+        registry: SessionRegistry | None,
+        *,
+        episode_id: str,
+        recording: EpisodeRecording,
+        spec: TaskSpec,
+        secrets: tuple[str, ...],
+        model: str,
+        limits: Limits | None,
+        logging_policy: LoggingPolicy,
+        continuation: EpisodeContinuation | None,
+        verification: VerificationConfig | None,
+        subscription: SubscriptionCredential | None,
+        proxy_url: str,
+    ) -> None:
+        self.gateway = gateway
+        self.registry = registry
+        self.agent: GatewaySession | None = None
+        self.judges: dict[str, GatewaySession] = {}
+        self.egress: GatewaySession | None = None
+        if gateway is None and registry is None:
+            return
+
+        # Open after recording starts so transport calls reach this episode's trace.
+        logs = recording.directory / "logs" / "gateway"
+        candidate = GatewaySession(
+            episode_id=episode_id,
+            model=model,
+            limits=limits or Limits(),
+            provider_web_tools=spec.network.mode is NetworkMode.OPEN,
+            redacted=secrets,
+            payload_dir=logs if logging_policy.transport_payloads == "debug" else None,
+            exact_token_dir=logs / "tokens" if logging_policy.token_data == "exact" else None,
+        )
+        if gateway is not None:
+            self.agent = gateway.open_session(candidate, trace=recording.transport)
+        else:
+            assert registry is not None
+            self.agent = registry.open(candidate)
+        if continuation is not None and continuation.gateway is not None:
+            # Limits span processes. The next agent turn reopens the session.
+            self.agent.restore(continuation.gateway)
+            self.agent.suspended = True
+
+        if gateway is not None and verification is not None:
+            self.judges = open_judge_sessions(
+                gateway,
+                verification,
+                subscription=subscription,
+                episode_id=episode_id,
+                trace=recording.transport,
+            )
+            for judge in self.judges.values():
+                judge.suspended = True
+
+        # Only the relays get this credential. Each phase sets its own proxy policy.
+        networks = (spec.network, spec.verify.network, spec.validation_spec.network)
+        if proxy_url and any(policy.proxied for policy in networks):
+            candidate = GatewaySession(
+                episode_id=episode_id, model="", purpose="egress", suspended=True
+            )
+            if gateway is not None:
+                self.egress = gateway.open_session(candidate)
+            else:
+                assert registry is not None
+                self.egress = registry.open(candidate)
+
+    def close(self) -> None:
+        for session in (self.agent, *self.judges.values(), self.egress):
+            if session is None:
+                continue
+            if self.gateway is not None:
+                self.gateway.close_session(session)
+            elif self.registry is not None:
+                self.registry.close(session)
+
+
 async def run_episode(
     task: Task,
     protocol: EpisodeProtocol,
@@ -1046,33 +1170,10 @@ async def run_episode(
             judge_subscription = await resolve_judge_subscription(verification_config)
         if judge_subscription is not None and gateway is None:
             raise ConfigError("the Agent Judge requires a Host Gateway for its subscription")
-    task.asset_observation = observe_task_assets(task)
-    await resolve_image_kinds([task])
+    skipped = protocol.skip_verification
     sandbox_retention = sandbox_retention or SandboxRetentionConfig()
-    # A caller that selected Providers for its Tasks has also checked them on this Host, and
-    # their retention.
-    alone = task.provider is None
-    if alone:
-        check_retention(
-            task.spec,
-            sandbox_retention,
-            validates=task.validates,
-            skip_verification=protocol.skip_verification,
-        )
-        await providers.select([task], snapshots=sandbox_retention.solver == "snapshot")
-    assert task.provider is not None
-    if task.prepared_image is None:
-        task.prepared_image = await prepare_task_image(task, providers.get(task.provider))
-    if task.prepared_verifier_image is None:
-        task.prepared_verifier_image = await prepare_verifier_image(
-            task, providers.get(task.verifier_provider or task.provider)
-        )
-    if task.prepared_validation_image is None:
-        task.prepared_validation_image = await prepare_validation_image(
-            task, providers.get(task.verifier_provider or task.provider)
-        )
-    if alone:
-        await providers.preflight([task])
+    solver = await _prepare_sandboxes(task, providers, sandbox_retention, skipped=skipped)
+
     if continuation is not None:
         if episode_id not in (None, continuation.episode_id) or trajectory_id not in (
             None,
@@ -1084,73 +1185,23 @@ async def run_episode(
     trajectory_id = trajectory_id or f"trajectory-{uuid.uuid4().hex}"
     episode_dir = run_dir / episode_id
     recording = EpisodeRecording(episode_dir)
-    # The session is opened here, not by the caller, for two reasons that only show up
-    # afterwards: it can carry this episode's own identifier instead of a placeholder,
-    # and it can be given the trace the gateway writes model calls into — which does not
-    # exist until the episode has a directory. Opened earlier, every transport record was
-    # simply never written.
-    session_token, session = token, None
-    if gateway is not None or session_registry is not None:
-        candidate = GatewaySession(
-            episode_id=episode_id,
-            model=model,
-            limits=limits or Limits(),
-            provider_web_tools=task.spec.network.mode is NetworkMode.OPEN,
-            redacted=variables.secrets,
-            payload_dir=(
-                episode_dir / "logs" / "gateway"
-                if (logging_policy or LoggingPolicy()).transport_payloads == "debug"
-                else None
-            ),
-            exact_token_dir=(
-                episode_dir / "logs" / "gateway" / "tokens"
-                if (logging_policy or LoggingPolicy()).token_data == "exact"
-                else None
-            ),
-        )
-        session = (
-            gateway.open_session(
-                candidate,
-                trace=recording.transport,
-            )
-            if gateway is not None
-            else session_registry.open(candidate)  # type: ignore[union-attr]
-        )
-        session_token = session.token
-        if continuation is not None and continuation.gateway is not None:
-            # Its limits cover the whole episode, so they go on counting from there; closed
-            # until the agent's next run opens it.
-            session.restore(continuation.gateway)
-            session.suspended = True
-    skipped = protocol.skip_verification
-    judge_sessions = (
-        open_judge_sessions(
-            gateway,
-            verification_config,
-            subscription=judge_subscription,
-            episode_id=episode_id,
-            trace=recording.transport,
-        )
-        if gateway is not None and not skipped
-        else {}
+    logging_policy = logging_policy or LoggingPolicy()
+    sessions = _EpisodeSessions(
+        gateway,
+        session_registry,
+        episode_id=episode_id,
+        recording=recording,
+        spec=task.spec,
+        secrets=variables.secrets,
+        model=model,
+        limits=limits,
+        logging_policy=logging_policy,
+        continuation=continuation,
+        verification=None if skipped else verification_config,
+        subscription=judge_subscription,
+        proxy_url=proxy_url,
     )
-    for opened in judge_sessions.values():
-        # Usable only while a verifier runs: a token that reaches the agent is no use to it.
-        opened.suspended = True
-    # The relays' credential at the egress proxy, when a phase of this episode has a proxied
-    # policy, the agent's or the verifier's: its policy is that of the phase that runs, and
-    # the agent's model token, which its CLI holds, is never one.
-    egress: GatewaySession | None = None
-    proxied = (task.spec.network, task.spec.verify.network, task.spec.validation_spec.network)
-    if proxy_url and any(policy.proxied for policy in proxied):
-        candidate = GatewaySession(
-            episode_id=episode_id, model="", purpose="egress", suspended=True
-        )
-        if gateway is not None:
-            egress = gateway.open_session(candidate)
-        elif session_registry is not None:
-            egress = session_registry.open(candidate)
-
+    session, egress = sessions.agent, sessions.egress
     separate = task.spec.verify.environment_mode is VerificationMode.SEPARATE and not skipped
     sink = _Artifacts(
         episode_dir, enabled=collect_artifacts or separate, retained=collect_artifacts
@@ -1159,7 +1210,7 @@ async def run_episode(
         providers,
         sandbox_retention,
         desktop_resolution,
-        solver=task.provider,
+        solver=solver,
         verifier=task.verifier_provider,
     )
     if continuation is not None:
@@ -1188,7 +1239,7 @@ async def run_episode(
         session=HarnessSession(
             episode_id=episode_id,
             gateway_url=gateway_url,
-            token=session_token,
+            token=session.token if session is not None else token,
             model=model,
             os=task.spec.os,
             authentication=authentication,
@@ -1215,10 +1266,10 @@ async def run_episode(
         limit_refusal=lambda: _gateway_refusal(session),
         model_provider_failure=lambda: _model_provider_failure(session),
         open_agent_session=None if session is None else partial(_open_sessions, (session,)),
-        logging_policy=logging_policy or LoggingPolicy(),
+        logging_policy=logging_policy,
         verification_config=verification_config,
-        judge_tokens={kind: opened.token for kind, opened in judge_sessions.items()},
-        open_judge_sessions=partial(_open_sessions, tuple(judge_sessions.values())),
+        judge_tokens={kind: opened.token for kind, opened in sessions.judges.items()},
+        open_judge_sessions=partial(_open_sessions, tuple(sessions.judges.values())),
     )
     if continuation is not None:
         _continue(ctx, continuation)
@@ -1230,104 +1281,86 @@ async def run_episode(
     except HandedOff as handing_off:
         handed = handing_off
     except Exception as exc:  # every failure becomes a typed result, not a traceback
-        if isinstance(exc, SandboxHandOff):
-            # Only the agent's work goes on in a later process; a Sandbox its Provider could
-            # not hold anywhere else ends the episode.
-            exc = ProviderCapabilityError(
-                f"the Provider holds no Sandbox booted from snapshot {exc.handle} long enough "
-                "here, and only the agent's work goes on in the episode's next process"
-            )
-        if isinstance(exc, BudgetExceededError):
-            ctx.limit_termination = LimitTermination(
-                layer=exc.layer,  # type: ignore[arg-type]
-                name=exc.limit,
-                configured_value=exc.value,
-                observed_value=exc.observed_value,
-                reason=type(exc).__name__,
-            )
-        phase = _phase_of(exc, ctx.failure_phase)
-        status = status_for(exc, agents=_agents_sandbox(task, ctx, phase))
-        if (exhausted := _exhausted(status, task.spec.resources)) is not None:
-            name, declared = exhausted
-            ctx.limit_termination = LimitTermination(
-                layer="sandbox", name=name, configured_value=declared, reason=type(exc).__name__
-            )
-        verdict = Verdict.failed(
-            status,
-            exc,
-            phase=phase,
-            message=redact(str(exc)),
-            rewards=ctx.stopped_rewards,
-            verification_skipped=skipped,
-        )
+        verdict = _protocol_failure(task, ctx, exc, redact, skipped=skipped)
+        assert verdict.failure is not None
         recording.execution.append(
             ExecutionFailure(
                 episode_id=episode_id,
-                phase=phase,
+                phase=verdict.failure.phase,
                 component="episode",
                 level="error",
-                error_type=type(exc).__name__,
-                message=redact(str(exc)),
+                error_type=verdict.failure.error_class,
+                message=verdict.failure.message,
             ),
             durable=True,
         )
     finally:
-        if gateway is not None:
-            # Tokens die with their episode, so a leaked one is not a standing grant.
-            for opened in (session, *judge_sessions.values(), egress):
-                if opened is not None:
-                    gateway.close_session(opened)
-        elif session_registry is not None:
-            for opened in (session, egress):
-                if opened is not None:
-                    session_registry.close(opened)
-        finalization_error: RetentionFinalizationError | None = None
+        sessions.close()
         try:
             await lease.finalize(
                 allow_retention=verdict is not None
                 and verdict.status is not Status.TIMEOUT
                 and (verdict.status is Status.COMPLETED or not destroy_failed_sandboxes)
             )
+            if continuation is not None:
+                for item in continuation.sandbox_outcomes:
+                    if item.outcome == "not-destroyed":
+                        raise RetentionFinalizationError(
+                            item.reason
+                            or "a Sandbox of the episode's earlier process was not destroyed"
+                        )
         except RetentionFinalizationError as exc:
-            finalization_error = exc
-        try:
-            await lease.release_all()
-        except RetentionFinalizationError as exc:
-            finalization_error = finalization_error or exc
-        ctx.sandbox_outcomes = tuple(lease.outcomes)
-        sink.cleanup()
-        if finalization_error is None and continuation is not None:
-            # As one this process could not destroy, one an earlier process could not.
-            lost = next(
-                (item for item in continuation.sandbox_outcomes if item.outcome == "not-destroyed"),
-                None,
-            )
-            if lost is not None:
-                finalization_error = RetentionFinalizationError(
-                    lost.reason or "a Sandbox of the episode's earlier process was not destroyed"
+            if verdict is not None and verdict.status is Status.COMPLETED:
+                verdict = Verdict.failed(
+                    Status.ENV_ERROR,
+                    exc,
+                    phase="teardown",
+                    message=redact(str(exc)),
+                    verification_skipped=skipped,
                 )
-        if (
-            finalization_error is not None
-            and verdict is not None
-            and verdict.status is Status.COMPLETED
-        ):
-            verdict = Verdict.failed(
-                Status.ENV_ERROR,
-                finalization_error,
-                phase="teardown",
-                message=redact(str(finalization_error)),
-                verification_skipped=skipped,
-            )
+        finally:
+            ctx.sandbox_outcomes = tuple(lease.outcomes)
+            sink.cleanup()
 
     if handed is not None:
         # No result: the episode goes on, and its next process writes it.
         return _continuation(ctx, handed, started_at=started_at, session=session)
     assert verdict is not None
+    return await _finalize_result(
+        task,
+        ctx,
+        verdict,
+        recording,
+        lease,
+        started_at=started_at,
+        resumed=continuation is not None,
+        provenance=provenance,
+        skipped=skipped,
+        destroy_failed_sandboxes=destroy_failed_sandboxes,
+        redact=redact,
+    )
+
+
+async def _finalize_result(
+    task: Task,
+    ctx: EpisodeContext,
+    verdict: Verdict,
+    recording: EpisodeRecording,
+    lease: _Lease,
+    *,
+    started_at: datetime,
+    resumed: bool,
+    provenance: ProvenanceInputs | None,
+    skipped: bool,
+    destroy_failed_sandboxes: bool,
+    redact: Redactor,
+) -> EpisodeResult:
+    """Commit the evidence and reconcile retention if recording itself fails."""
     finalize_started_at = datetime.now(UTC)
     finalize_started = time.monotonic()
     recording.execution.append(
         PhaseStarted(
-            episode_id=episode_id,
+            episode_id=ctx.episode_id,
             phase="finalize",
             component="episode",
         ),
@@ -1338,7 +1371,7 @@ async def run_episode(
     try:
         recording.verify_blob_references()
         lock = (
-            _write_lock(ctx, task, provenance, seed=seed, verification_skipped=skipped)
+            _write_lock(ctx, task, provenance, seed=ctx.seed, verification_skipped=skipped)
             if provenance
             else None
         )
@@ -1355,7 +1388,7 @@ async def run_episode(
         )
         recording.execution.append(
             ExecutionFailure(
-                episode_id=episode_id,
+                episode_id=ctx.episode_id,
                 phase="finalize",
                 component="recording",
                 level="error",
@@ -1390,8 +1423,74 @@ async def run_episode(
             outcome=finalize_outcome,
         )
     )
-    record = ResultRecord(
-        episode_id=episode_id,
+    record = _result_record(ctx, verdict, started_at=started_at, finished_at=finished_at)
+    recording.write_result(record)
+    recording.execution.append(
+        PhaseFinished(
+            episode_id=ctx.episode_id,
+            phase="finalize",
+            component="episode",
+            level="info" if finalize_outcome == "succeeded" else "error",
+            outcome=finalize_outcome,
+            duration_ms=finalize_duration_ms,
+        ),
+        durable=True,
+    )
+    duration = (
+        (finished_at - started_at).total_seconds()
+        if resumed
+        else time.monotonic() - ctx.budget.started_at
+    )
+    return EpisodeResult(
+        episode_id=ctx.episode_id,
+        verdict=verdict,
+        run_dir=ctx.run_dir,
+        duration_sec=duration,
+        record=record,
+        lock=lock,
+    )
+
+
+def _protocol_failure(
+    task: Task, ctx: EpisodeContext, exc: Exception, redact: Redactor, *, skipped: bool
+) -> Verdict:
+    if isinstance(exc, SandboxHandOff):
+        # Only the agent's work goes on in a later process; a Sandbox its Provider could
+        # not hold anywhere else ends the episode.
+        exc = ProviderCapabilityError(
+            f"the Provider holds no Sandbox booted from snapshot {exc.handle} long enough "
+            "here, and only the agent's work goes on in the episode's next process"
+        )
+    if isinstance(exc, BudgetExceededError):
+        ctx.limit_termination = LimitTermination(
+            layer=exc.layer,  # type: ignore[arg-type]
+            name=exc.limit,
+            configured_value=exc.value,
+            observed_value=exc.observed_value,
+            reason=type(exc).__name__,
+        )
+    phase = _phase_of(exc, ctx.failure_phase)
+    status = status_for(exc, agents=_agents_sandbox(task, ctx, phase))
+    if (exhausted := _exhausted(status, task.spec.resources)) is not None:
+        name, declared = exhausted
+        ctx.limit_termination = LimitTermination(
+            layer="sandbox", name=name, configured_value=declared, reason=type(exc).__name__
+        )
+    return Verdict.failed(
+        status,
+        exc,
+        phase=phase,
+        message=redact(str(exc)),
+        rewards=ctx.stopped_rewards,
+        verification_skipped=skipped,
+    )
+
+
+def _result_record(
+    ctx: EpisodeContext, verdict: Verdict, *, started_at: datetime, finished_at: datetime
+) -> ResultRecord:
+    return ResultRecord(
+        episode_id=ctx.episode_id,
         status=verdict.status,
         rewards=verdict.rewards,
         metrics=verdict.metrics,
@@ -1407,37 +1506,12 @@ async def run_episode(
         started_at=started_at,
         finished_at=finished_at,
         phases=tuple(ctx.phases),
-        sandboxes=tuple(lease.outcomes),
+        sandboxes=ctx.sandbox_outcomes,
         continuation=ctx.agent_run.continuation if ctx.agent_run is not None else None,
         validation_rounds=tuple(ctx.validation_rounds),
         scored_round=ctx.scored_round,
         segments=tuple(ctx.segments),
         verification_skipped=verdict.verification_skipped,
-    )
-    recording.write_result(record)
-    recording.execution.append(
-        PhaseFinished(
-            episode_id=episode_id,
-            phase="finalize",
-            component="episode",
-            level="info" if finalize_outcome == "succeeded" else "error",
-            outcome=finalize_outcome,
-            duration_ms=finalize_duration_ms,
-        ),
-        durable=True,
-    )
-    duration = (
-        time.monotonic() - started
-        if continuation is None
-        else (finished_at - continuation.started_at).total_seconds()
-    )
-    return EpisodeResult(
-        episode_id=episode_id,
-        verdict=verdict,
-        run_dir=episode_dir,
-        duration_sec=duration,
-        record=record,
-        lock=lock,
     )
 
 

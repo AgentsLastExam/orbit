@@ -61,7 +61,6 @@ from orbit.core.task import ResolvedVariables, Stage
 from orbit.core.taskspec import NetworkMode, NetworkPolicy, OperatingSystem, Resources, TaskConfig
 from orbit.core.trajectory import AtifAgent, AtifTrajectory, TrajectoryBuilder
 from orbit.core.verdict import Status
-from orbit.run.cli.tasks import _retained_source_episodes
 from orbit.run.episode import check_retention, run_episode
 from orbit.run.gateway.server import Gateway
 from orbit.run.harnesses.builtin import NopHarness, OracleHarness, ScriptedPolicyHarness
@@ -70,6 +69,7 @@ from orbit.run.lint import lint_repository
 from orbit.run.protocol import episode_protocol
 from orbit.run.protocol.episode_protocol import EpisodeProtocol, validation_rounds
 from orbit.run.provenance import ProvenanceInputs
+from orbit.run.retained import retained_source_episodes
 from orbit.run.scaffold import scaffold_task
 from orbit.run.secrets import resolve_task_variables
 from orbit.run.tasksets.manifest import ManifestTask, load_tasks
@@ -717,7 +717,7 @@ async def test_a_rounds_snapshot_that_cannot_be_destroyed_is_recorded_and_never_
     assert {"handle": handle} in await provider.list_retained()
     (kept,) = [item for item in result.record.sandboxes if item.outcome == "snapshotted"]
     assert kept.handle in provider.snapshots and kept.handle != handle
-    (source,) = _retained_source_episodes(result.run_dir)
+    (source,) = retained_source_episodes(result.run_dir)
     assert source.solver == kept
 
 
@@ -860,7 +860,7 @@ async def test_reverification_scores_only_the_trajectory_of_the_retained_submiss
     task = _task(tmp_path, rounds=2, mode=mode)
     harness = TurnsHarness(stops={2: AgentError("second turn failed")})
     result = await _run(tmp_path, provider, task, harness, solver="snapshot")
-    (source,) = _retained_source_episodes(result.run_dir)
+    (source,) = retained_source_episodes(result.run_dir)
     registry = provider_registry(provider)
     protocol = source.protocol(task, RunConfig(), registry, "")
     again = await run_episode(task, protocol, registry, run_dir=tmp_path / "reverify")
@@ -883,8 +883,8 @@ async def test_separate_reverification_reads_the_retained_solver_snapshot(
     provider = RoundsProvider()
     task = _task(tmp_path, rounds=1, mode="separate")
     result = await _run(tmp_path, provider, task, TurnsHarness(), solver="snapshot")
-    assert result.record.rewards == {"reward": 0.67}
-    (source,) = _retained_source_episodes(result.run_dir)
+    assert result.record.rewards == {"reward": 0.667}
+    (source,) = retained_source_episodes(result.run_dir)
 
     registry = provider_registry(provider)
     protocol = source.protocol(task, RunConfig(), registry, "")
@@ -1421,7 +1421,7 @@ async def test_calibrate_checks_the_stage_that_validates_where_there_is_one(
 
     monkeypatch.setattr(ProviderRegistry, "preflight", AsyncMock())
     monkeypatch.setattr(task_cli, "_prepare_images", prepare)
-    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr("orbit.run.execution.run_episode", execute)
     code = await task_cli._calibrate(str(root), oracle_config(), tmp_path / "runs")
     assert checked == [int(stage is not None)]
     output = capsys.readouterr().out
@@ -1569,7 +1569,7 @@ async def test_calibrate_checks_validation_of_every_case_against_its_expectation
 
     monkeypatch.setattr(ProviderRegistry, "preflight", AsyncMock())
     monkeypatch.setattr(task_cli, "_prepare_images", prepare)
-    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr("orbit.run.execution.run_episode", execute)
     code = await task_cli._calibrate(str(root), oracle_config(), tmp_path / "runs")
     assert code == 2
     assert all(checked)

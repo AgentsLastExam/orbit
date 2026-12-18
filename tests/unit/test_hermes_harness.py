@@ -13,11 +13,12 @@ from orbit.core.harness import EffectiveAgentResources, TrajectoryParseContext
 from orbit.core.taskspec import OperatingSystem
 from orbit.core.trajectory import AtifTrajectory
 from orbit.run import guestd
-from orbit.run.cli.tasks import PRESET_DIR, _harness
+from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.base import INVOCATIONS_PATH, STDOUT_PATH
 from orbit.run.harnesses.hermes import HermesHarness
 from orbit.run.harnesses.hermes.adapter import COMMIT
 from orbit.run.recording import BlobStore
+from orbit.run.solver import build_harness
 
 pytestmark = pytest.mark.unit
 
@@ -27,7 +28,7 @@ SESSION_ID = "local-0348e9898df56a45c55bf29ac2e74de9de357de000438db7a45146582053
 
 def test_preset_pins_the_official_commit() -> None:
     config = load_run_config(preset_path=PRESET_DIR / "hermes.toml")
-    harness = _harness(config)
+    harness = build_harness(config)
     assert isinstance(harness, HermesHarness)
     assert harness.gateway_dialect == config.gateway.dialect == "openai-chat-completions"
     assert config.gateway.provider == "openai"

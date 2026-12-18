@@ -20,12 +20,13 @@ from orbit.core.taskspec import OperatingSystem, StreamableHttpMcpServer
 from orbit.core.testkit import AutonomousHarnessConformance
 from orbit.core.trajectory import AtifMetrics
 from orbit.run import guestd
-from orbit.run.cli.tasks import PRESET_DIR, _harness
+from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses import _install
 from orbit.run.harnesses.zcode import ZCodeHarness
 from orbit.run.harnesses.zcode import adapter as zcode_adapter
 from orbit.run.recording import BlobStore
 from orbit.run.secrets import provider_credentials, provider_endpoint
+from orbit.run.solver import build_harness
 
 pytestmark = pytest.mark.unit
 
@@ -39,7 +40,7 @@ PROMPTS = ("delegate", "second")
 
 def test_preset_is_complete_and_speaks_messages_to_zai() -> None:
     config = load_run_config(preset_path=PRESET_DIR / "zcode.toml")
-    harness = _harness(config)
+    harness = build_harness(config)
 
     assert isinstance(harness, ZCodeHarness)
     assert harness.gateway_dialect == "anthropic"

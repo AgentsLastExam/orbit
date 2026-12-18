@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import stat
-from importlib import import_module
 from pathlib import Path
 from typing import ClassVar
 from unittest.mock import AsyncMock
@@ -232,12 +231,14 @@ def test_credentials_carry_the_env_file_and_the_overrides_of_this_process(tmp_pa
 async def test_cluster_gateway_reopens_only_the_dispatched_solver_login(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cli = import_module("orbit.run.cli.tasks")
+    from orbit.run import execution
+    from orbit.run.solver import solver_subscription
+
     directory = isolated_auth_root(tmp_path, monkeypatch)
     profile = directory / "codex-cli" / "auth.json"
     codex_profile(profile)
     monkeypatch.delenv("ORBIT_OPENAI_API_KEY", raising=False)
-    monkeypatch.setattr(cli, "engine", AsyncMock(return_value=Path("/usr/bin/python3")))
+    monkeypatch.setattr(execution, "engine", AsyncMock(return_value=Path("/usr/bin/python3")))
     settings = RunConfig.model_validate(
         {
             "sandbox": {
@@ -256,8 +257,8 @@ async def test_cluster_gateway_reopens_only_the_dispatched_solver_login(
         settings,
         authentication=auth.provenance(source="run", cli_version=harness.version()),
     )
-    services = await cli._episode_services(
-        settings, auth, await cli._solver_subscription(auth, settings, harness), []
+    services = await execution.start_episode_services(
+        settings, auth, await solver_subscription(auth, settings, harness), []
     )
     job_env = tmp_path / "job" / "credentials.env"
     job_env.parent.mkdir()
@@ -265,11 +266,11 @@ async def test_cluster_gateway_reopens_only_the_dispatched_solver_login(
     assert "refresh-1" not in services.secrets
     # The job finds the dispatcher's logins where its spec records them, not beside its own
     # credentials file.
-    shared = Path(str(cli.auth_root().resolve()))
+    shared = Path(str(execution.auth_root().resolve()))
     monkeypatch.setenv("ORBIT_ENV_FILE", str(job_env))
-    assert cli.auth_root() != shared
-    reopened = cli._job_authentication(settings, observed, shared)
-    credential = await cli._solver_subscription(reopened, settings, harness)
+    assert execution.auth_root() != shared
+    reopened = execution._job_authentication(settings, observed, shared)
+    credential = await solver_subscription(reopened, settings, harness)
     assert (await credential.headers())["ChatGPT-Account-ID"] == "account-1"
     assert reopened.profile_slot_id == observed.authentication.profile_slot_id
 
@@ -282,10 +283,10 @@ async def test_cluster_gateway_reopens_only_the_dispatched_solver_login(
             )
         }
     )
-    assert cli._job_authentication(settings, keyed, shared).mode == "api-key"
+    assert execution._job_authentication(settings, keyed, shared).mode == "api-key"
     monkeypatch.setenv("ORBIT_OPENAI_API_KEY", "different-account")
     with pytest.raises(SubscriptionUnavailableError):
-        cli._job_authentication(settings, observed, tmp_path / "missing")
+        execution._job_authentication(settings, observed, tmp_path / "missing")
 
 
 def test_a_cluster_is_the_runs_only_provider():

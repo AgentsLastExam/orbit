@@ -14,6 +14,9 @@ CLI → Task loading/image preparation → Episode → EpisodeProtocol
 |---|---|
 | `src/orbit/run/cli/main.py` | Typer command definitions and presentation |
 | `src/orbit/run/cli/tasks.py` | Task run, calibration and image-preparation composition |
+| `src/orbit/run/execution.py` | shared services and local or cluster dispatch for runs, calibration and reverification |
+| `src/orbit/run/solver.py` | build a Harness and resolve solver resources |
+| `src/orbit/run/retained.py` | find, continue, save and reverify retained episodes |
 | `src/orbit/run/protocol/` | the episode protocol: phase ordering for one Task episode |
 | `src/orbit/run/providers/` | every Sandbox backend and the choice among them; see its local README |
 | `src/orbit/run/harnesses/` | native agent adapters; see its local README |

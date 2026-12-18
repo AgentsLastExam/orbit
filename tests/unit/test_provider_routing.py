@@ -662,7 +662,7 @@ def test_orbit_run_refuses_to_start_when_a_leaf_lacks_a_feature_here(
     monkeypatch.setattr("orbit.run.providers.leaf", lambda _id, **settings: firecracker)
     monkeypatch.setattr("orbit.run.cli.tasks.prepare_task_image_result", prepare)
     monkeypatch.setattr("orbit.run.providers.missing_features", lacking)
-    monkeypatch.setattr("orbit.run.cli.tasks.run_episode", episode)
+    monkeypatch.setattr("orbit.run.execution.run_episode", episode)
     result = CliRunner().invoke(
         app,
         ["run", str(folder), "--agent", "oracle", "--set", 'sandbox.providers=["firecracker"]'],
@@ -1034,8 +1034,9 @@ def test_prepare_uses_selection_and_starts_no_runtime_services(
         raise AssertionError("prepare started a runtime service")
 
     monkeypatch.setattr(task_cli, "_prepare_images", fake_prepare)
-    for name in ("Gateway", "Ledger", "EpisodeProtocol"):
-        monkeypatch.setattr(task_cli, name, forbidden)
+    monkeypatch.setattr(task_cli, "Ledger", forbidden)
+    monkeypatch.setattr("orbit.run.execution.Gateway", forbidden)
+    monkeypatch.setattr("orbit.run.execution.EpisodeProtocol", forbidden)
 
     result = CliRunner().invoke(app, ["prepare", str(repository)])
 

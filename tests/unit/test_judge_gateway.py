@@ -14,7 +14,7 @@ from orbit.core.config import AgentJudgeConfig, VerificationConfig
 from orbit.core.errors import SubscriptionAuthenticationError, SubscriptionEntitlementError
 from orbit.core.trace import read_jsonl
 from orbit.run import subscription
-from orbit.run.cli.tasks import _services
+from orbit.run.execution import _services
 from orbit.run.gateway.server import REQUEST_PATHS, Gateway
 from orbit.run.gateway.session import GatewaySession
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
