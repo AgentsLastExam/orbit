@@ -1,6 +1,6 @@
 # Daytona Provider: problems and decisions
 
-How this Provider works is in the Providers [README](../README.md#daytona). This file
+How this Provider works is in the Providers [README](README.md#daytona). This file
 records the problems peculiar to Daytona and what we decided.
 
 ## Daytona's domain allowlist terminates TLS

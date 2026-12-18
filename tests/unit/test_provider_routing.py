@@ -1083,8 +1083,8 @@ async def test_the_documented_pbs_site_uses_the_native_target_for_solver_and_sna
     from orbit.run.providers.cluster.images import build_partition, key
     from orbit.run.providers.cluster.managers import create_job
 
-    # The Providers README's PBS example, so that the documented configuration stays tested.
-    readme = ENGINE_ROOT / "packages/orbit-run/src/orbit/run/providers/README.md"
+    # Exercise the exact configuration in the cluster guide.
+    readme = ENGINE_ROOT / "packages/orbit-run/src/orbit/run/providers/cluster/README.md"
     blocks = (block.split("\n```", 1)[0] for block in readme.read_text().split("```toml\n")[1:])
     preset = tmp_path / "site.toml"
     preset.write_text(next(block for block in blocks if 'providers = ["pbs"]' in block))

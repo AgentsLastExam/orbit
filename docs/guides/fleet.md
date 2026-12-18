@@ -54,12 +54,12 @@ For its Docker leaves, `--gpu INDEX` (repeat) names the Host GPUs they may lease
 default, and `--gpu-memory-margin-mb` sets the margin a shared GPU keeps
 ([GPU memory](../../packages/orbit-run/src/orbit/run/providers/README.md#gpu-memory)).
 `--docker-disk-dir /path` selects the daemon Host directory for rootful
-[Docker disk images](../../packages/orbit-run/src/orbit/run/providers/README.md#docker-writable-storage).
+[Docker disk images](../../packages/orbit-run/src/orbit/run/providers/docker/README.md#docker-writable-storage).
 
 The Node prepares the images it serves itself, as a local Run would: it pulls bases from
 GHCR and builds with its own Docker and KVM. It keeps the build contexts Runs send, its
 journal and its upload space under `$ORBIT_CACHE_DIR/fleet`. Keep `$ORBIT_CACHE_DIR` on
-local SSD ([VM overlays](../../packages/orbit-run/src/orbit/run/providers/README.md#qemu)).
+local SSD ([VM overlays](../../packages/orbit-run/src/orbit/run/providers/qemu/README.md#qemu)).
 
 To take a Node out of service, `orbit-fleet drain NODE`, wait until `orbit-fleet status`
 shows no running Sandbox on it, then stop the agent: a stopping agent destroys every Sandbox

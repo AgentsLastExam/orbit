@@ -1,6 +1,6 @@
 # Firecracker Provider: problems and decisions
 
-How this Provider works is in the Providers [README](../README.md#firecracker). This file
+How this Provider works is in the Providers [README](README.md#firecracker). This file
 records the problems peculiar to it and what we decided.
 
 ## A microVM booted from a snapshot counts what the snapshot holds

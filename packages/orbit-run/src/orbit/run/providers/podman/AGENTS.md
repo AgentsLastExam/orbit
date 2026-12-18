@@ -1,6 +1,6 @@
 # Podman Provider: problems and decisions
 
-How this Provider works is in the Providers README: [Podman](../README.md#podman). This file
+How this Provider works is in the Providers README: [Podman](README.md#podman). This file
 records its problems and what we decided. Measurements were made in December 2026 on a
 Debian 13 workstation (Linux 6.12), on an Ubuntu 24.04 Slurm compute node (Linux 6.8)
 whose AppArmor forbids an unprivileged user namespace, and on a shared Ubuntu 22.04 host

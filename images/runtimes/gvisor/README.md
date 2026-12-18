@@ -172,7 +172,7 @@ The `docker:gvisor` leaf runs a Sandbox under `runsc`, under `runsc-net-raw` whe
 needs raw sockets, and under `runsc-nested` when it runs a container engine; its preflight
 refuses a Host where a runtime it needs is missing, has other arguments than these, or is
 another build
-([Providers](../../../packages/orbit-run/src/orbit/run/providers/README.md#docker-on-gvisor)).
+([Providers](../../../packages/orbit-run/src/orbit/run/providers/docker/README.md#docker-on-gvisor)).
 
 - Registered by `path`, `runsc` runs under containerd's runc shim, which passes it
   `runtimeArgs`; gVisor's own shim reads `runsc`'s flags only from a TOML file.
