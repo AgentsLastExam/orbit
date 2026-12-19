@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import shutil
@@ -18,7 +19,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from orbit.core.errors import AssetError
 from orbit.core.task import CALIBRATION_DIR, TaskAssetObservation
 from orbit.run.assets import (
+    ASSET_BUNDLE,
     ASSET_ROOTS,
+    MAX_LOOSE_FILES,
     AssetLocation,
     AssetRepositorySelection,
     _asset_inventory,
@@ -30,6 +33,8 @@ from orbit.run.assets import (
     asset_roots,
     ensure_asset_repository,
     observe_task_assets,
+    pack_assets,
+    unpack_assets,
     validate_asset_paths,
 )
 from orbit.run.secrets import hf_token
@@ -122,7 +127,11 @@ def _paths(task_path: str) -> list[str]:
     ``git ls-tree`` matches no wildcard, so the calibration cases' roots are covered by the
     directory above them, which the dataset fills with nothing else.
     """
-    return [*(f"{task_path}/{root}" for root in ASSET_ROOTS), f"{task_path}/{CALIBRATION_DIR}"]
+    return [
+        *(f"{task_path}/{root}" for root in ASSET_ROOTS),
+        f"{task_path}/{CALIBRATION_DIR}",
+        f"{task_path}/{ASSET_BUNDLE}",
+    ]
 
 
 def _dataset_url(repo_id: str) -> str:
@@ -317,19 +326,29 @@ def checkpoint_assets(
             return checkpoint.model_copy(update={"commit": head})
         destination = workspace / checkpoint.task_path
         validate_asset_paths(destination)
+        bundle = destination / ASSET_BUNDLE
+        bundle.unlink(missing_ok=True)
+        packed = sum(item["type"] == "file" for item in inventory) > MAX_LOOSE_FILES
         # A case's assets the Task no longer has go, as a fixed root's do.
         for root in sorted({*asset_roots(task), *asset_roots(destination)}):
             source = task / root
             target = destination / root
             shutil.rmtree(target, ignore_errors=True)
-            if source.is_dir():
+            if not packed and source.is_dir():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(source, target)
+        if packed:
+            destination.mkdir(parents=True, exist_ok=True)
+            pack_assets(task, bundle)
         attributes = workspace / ".gitattributes"
         existing = attributes.read_text() if attributes.exists() else ""
         rule = "**/assets/** filter=lfs diff=lfs merge=lfs -text"
         if rule not in existing.splitlines():
-            attributes.write_text(existing.rstrip("\n") + "\n" + rule + "\n")
+            existing = existing.rstrip("\n") + "\n" + rule + "\n"
+        bundle_rule = f"{ASSET_BUNDLE} filter=lfs diff=lfs merge=lfs -text"
+        if packed and bundle_rule not in existing.splitlines():
+            existing += bundle_rule + "\n"
+        attributes.write_text(existing)
         # Forced, so that no ignore rule, such as a .gitignore among the assets, drops a file.
         _git(workspace, "add", "-A", "--force", "--", ".gitattributes", checkpoint.task_path)
         if _git(workspace, "diff", "--cached", "--name-only"):
@@ -408,7 +427,9 @@ def _materialized(checkpoint: AssetCheckpoint) -> Iterator[Path]:
         try:
             paths = _paths(checkpoint.task_path)
             _git(root, "lfs", "checkout", *paths)
-            include = ",".join(path + "/**" for path in paths)
+            include = ",".join(
+                path if path.endswith("/" + ASSET_BUNDLE) else path + "/**" for path in paths
+            )
             if any(
                 line.split(maxsplit=2)[1] == "-"
                 for line in _git(root, "lfs", "ls-files", f"--include={include}").splitlines()
@@ -419,6 +440,7 @@ def _materialized(checkpoint: AssetCheckpoint) -> Iterator[Path]:
                 for line in _git(root, "lfs", "ls-files", f"--include={include}").splitlines()
             ):
                 raise AssetError("asset checkpoint has missing LFS objects")
+            unpack_assets(root / checkpoint.task_path)
             yield root
         finally:
             _git(checkpoint.workspace, "worktree", "remove", "--force", str(root))
@@ -454,6 +476,21 @@ def restore_assets(task: Path, checkpoint: AssetCheckpoint) -> None:
         _mark_clean(selection, checkpoint.commit or "", root)
 
 
+def _file_signatures(checkpoint: AssetCheckpoint) -> dict[str, tuple[bytes, bool]]:
+    with _materialized(checkpoint) as root:
+        task = root / checkpoint.task_path
+        files = {}
+        for relative in asset_roots(task):
+            for path in _regular_files(task / relative):
+                with path.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").digest()
+                files[path.relative_to(task).as_posix()] = (
+                    digest,
+                    bool(path.stat().st_mode & 0o100),
+                )
+        return files
+
+
 def diff_assets(before: AssetCheckpoint, after: AssetCheckpoint) -> list[str]:
     if (before.repo_id, before.task_path) != (after.repo_id, after.task_path):
         raise AssetError("asset checkpoints refer to different Tasks")
@@ -481,6 +518,9 @@ def diff_assets(before: AssetCheckpoint, after: AssetCheckpoint) -> list[str]:
             "--",
             *_paths(checkpoint.task_path),
         )
+    if f"{checkpoint.task_path}/{ASSET_BUNDLE}" in paths.split("\0"):
+        old, new = _file_signatures(before), _file_signatures(after)
+        return sorted(path for path in old.keys() | new.keys() if old.get(path) != new.get(path))
     return sorted(
         path.removeprefix(checkpoint.task_path + "/") for path in paths.split("\0") if path
     )

@@ -78,6 +78,24 @@ def asset_remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return remote
 
 
+def test_bundle_checkpoint_round_trip(write_task_repo, asset_remote, tmp_path, monkeypatch):
+    monkeypatch.setattr("orbit.run.asset_git.MAX_LOOSE_FILES", 1)
+    repo = write_task_repo(
+        "tasks-example", tasks=("one",), asset_roots=("environment/assets", "tests/assets")
+    )
+    task = repo / "tasks/one"
+    first = checkpoint_assets(task, workspace=tmp_path / "job", branch="jobs/one")
+    assert (first.workspace / "tasks/one/orbit-assets.tar.gz").is_file()
+    (task / "tests/assets/fixture.txt").unlink()
+    second = checkpoint_assets(task, workspace=first.workspace, branch="jobs/one")
+    assert not (first.workspace / "tasks/one/orbit-assets.tar.gz").exists()
+    assert diff_assets(first, second) == ["tests/assets/fixture.txt"]
+    restore_assets(task, first)
+    assert (task / "tests/assets/fixture.txt").read_text() == "tests/assets"
+    restore_assets(task, second)
+    assert not (task / "tests/assets/fixture.txt").exists()
+
+
 def test_checkpoint_restore_and_isolated_task_worktrees(
     write_task_repo, asset_remote: Path, tmp_path: Path
 ) -> None:  # type: ignore[no-untyped-def]
