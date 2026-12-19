@@ -2235,10 +2235,17 @@ class EpisodeProtocol:
             max_steps=self.max_steps,
             stall_limit=self.stall_limit,
         ) as env:
-            with _attributed(ctx):
-                closing = await harness.rollout(
-                    env, ctx.session.model_copy(update={"home": ctx.home})
+            try:
+                with _attributed(ctx):
+                    closing = await harness.rollout(
+                        env, ctx.session.model_copy(update={"home": ctx.home})
+                    )
+            except (asyncio.CancelledError, Exception):
+                self._persist_trajectory(
+                    ctx, _mark_incomplete(builder.build(), "agent_interrupted")
                 )
+                ctx.trajectory_written = True
+                raise
         if closing:
             builder.add(source="agent", message=closing)
         self._persist_trajectory(ctx, builder.build())

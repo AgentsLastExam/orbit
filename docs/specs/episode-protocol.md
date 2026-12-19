@@ -85,6 +85,11 @@ so every Harness receives it alike. A [continuation](#continuation) given a mess
 message alone, verbatim, in place of all three. Later prompts, the oracle and the
 verifier's `instruction.md` never carry the prefix or suffix.
 
+A Policy Harness can request a screenshot with that instruction or after an action batch.
+The environment records each batch as one step and an empty batch ends the rollout.
+The trajectory retains completed decisions on interruption, so a verifier can inspect the
+same prefix that produced the submitted desktop.
+
 Below that text, the first prompt of an autonomous Harness states the terms of the work:
 that ending its turn submits it, what each [validation round](#validation-rounds) gives it,
 its time limit and what is scored if it runs out, and the machine its Sandbox was actually

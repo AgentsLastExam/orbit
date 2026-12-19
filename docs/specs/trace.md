@@ -34,7 +34,10 @@ Orbit's extensions live under `extra.orbit`:
   linked to them;
 - `attachments`: non-image BlobRefs; `mcp`: the logical MCP server and tool;
 - `caller`: on a call a tool's program made, the call that ran the program;
-- `normalized_action`: the CUA action of the same MCP call;
+- `normalized_action`: the desktop action witnessed by the environment or parsed from MCP;
+- `automatic`: a screenshot supplied by a policy's protocol. An initial frame has
+  `llm_call_count: 0` and consumes no action step. Later frames share the decision
+  that requested them, including its public text and provider response ID where available;
 - `incomplete`, `incomplete_reason`: a valid prefix after `agent_interrupted`,
   `collection_failed`, or `conversion_failed` when the parser raised;
 - `parse_issues`: records, each with a `reason`, of evidence the parser could not convert;
