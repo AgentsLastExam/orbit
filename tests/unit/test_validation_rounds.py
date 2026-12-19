@@ -205,6 +205,19 @@ async def test_n_rounds_give_n_validations_and_n_plus_one_turns_then_tests_once(
 
 
 @pytest.mark.asyncio
+async def test_task_precision_reaches_both_verifiers_and_the_validation_prompt(
+    tmp_path: Path, verifiers: Verifiers
+) -> None:
+    harness = TurnsHarness()
+    task = _task(tmp_path, rounds=1, verifier={"reward_decimals": 6})
+    result = await _run(tmp_path, RoundsProvider(), task, harness)
+    assert [env["ORBIT_REWARD_DECIMALS"] for env in verifiers.envs] == ["6", "6"]
+    assert result.record.validation_rounds[0].reward == 0.333333
+    assert "score 0.333333." in harness.prompts[1]
+    assert result.verdict.rewards == {"reward": 0.666667}
+
+
+@pytest.mark.asyncio
 async def test_the_prompts_state_the_terms_and_show_validation_never_tests(
     tmp_path: Path, verifiers: Verifiers
 ) -> None:

@@ -462,14 +462,15 @@ async def test_calibration_checks_validation_on_each_cases_final_state_in_docker
     edit_task_config(
         root,
         {
+            "verifier": {"reward_decimals": 6},
             "calibration": [
                 {"name": "solution", "expect": {"reward": 1}},
                 {
                     "name": "partial",
-                    "expect": {"reward": 0.333},
-                    "expect_validation": {"reward": 0.333},
+                    "expect": {"reward": 0.333333},
+                    "expect_validation": {"reward": 0.333333},
                 },
-            ]
+            ],
         },
     )
     for case, lines in (("solution", "a\\nb\\nc\\n"), ("calibration/partial", "a\\n")):
@@ -484,4 +485,4 @@ async def test_calibration_checks_validation_on_each_cases_final_state_in_docker
     assert code == 0, observation
     cases = {case["name"]: case for case in observation["tasks"][0]["cases"]}
     assert cases["solution"]["validation"]["observed"] == {"reward": 1.0}
-    assert cases["partial"]["validation"]["observed"] == {"reward": 0.333}
+    assert cases["partial"]["validation"]["observed"] == {"reward": 0.333333}

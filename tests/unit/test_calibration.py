@@ -122,8 +122,8 @@ def test_a_case_accepts_what_a_stored_reward_and_a_result_can_meet(
         ({"reward": -0.1}, "from 0 through 1"),
         ({"reward": 1.5}, "from 0 through 1"),
         ({"reward": [0.5, 1.2]}, "from 0 through 1"),
-        ({"reward": 0.1251}, "at most three decimals"),
-        ({"reward": [0.4001, 0.4009]}, "holds no three-decimal value"),
+        ({"reward": 0.1251}, "at most 3 decimal places"),
+        ({"reward": [0.4001, 0.4009]}, "holds no value at 3 decimal places"),
         ({"reward": {"value": 1}}, "reward is the stored reward"),
         ({"reward": 0, "gap": {"reward": "high"}}, r"expect\.gap\.reward\n.*expected a number"),
         ({"reward": 0, "gap": {"steps": [3]}}, r"expect\.gap\.steps\n.*written \[lo, hi\]"),
@@ -139,6 +139,42 @@ def test_a_case_refuses_what_no_stored_reward_or_number_could_meet(
 ) -> None:
     with pytest.raises(ValidationError, match=problem):
         _config({"name": "x", "expect": expect})
+
+
+@pytest.mark.parametrize("decimals", [0, 2, 3, 6, 15])
+def test_reward_precision_applies_to_both_stages(decimals: int) -> None:
+    config = TaskConfig.model_validate(
+        {"verifier": {"reward_decimals": decimals, "validation": {"timeout_sec": 10}}}
+    )
+    assert config.verifier.for_validation().reward_decimals == decimals
+    stored = config.model_dump()["verifier"]
+    if decimals == 3:
+        assert "reward_decimals" not in stored
+    else:
+        assert stored["reward_decimals"] == decimals
+
+
+@pytest.mark.parametrize("invalid", [-1, 16, 2.0, "6", True, None])
+def test_reward_decimals_requires_a_supported_integer(invalid: object) -> None:
+    with pytest.raises(ValidationError, match="reward_decimals"):
+        TaskConfig.model_validate(
+            {"schema_version": "0.2", "verifier": {"reward_decimals": invalid}}
+        )
+
+
+@pytest.mark.parametrize("key", ["expect", "expect_validation"])
+def test_calibration_respects_the_task_reward_precision(key: str) -> None:
+    case = {"name": "solution", "expect": {"reward": 1}, key: {"reward": 0.123401}}
+    config = {"schema_version": "0.2", "verifier": {"reward_decimals": 6}, "calibration": [case]}
+    TaskConfig.model_validate(config)
+    case[key] = {"reward": [0.1234001, 0.123401]}
+    TaskConfig.model_validate(config)
+    case[key] = {"reward": [0.1234001, 0.1234009]}
+    with pytest.raises(ValidationError, match=f"{key}.reward"):
+        TaskConfig.model_validate(config)
+    case[key] = {"reward": 0.1234001}
+    with pytest.raises(ValidationError, match=f"{key}.reward"):
+        TaskConfig.model_validate(config)
 
 
 def test_a_table_expects_numbers_of_the_object_of_its_name_at_any_depth() -> None:

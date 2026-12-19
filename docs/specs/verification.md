@@ -14,9 +14,12 @@ Orbit scores only `reward` and never averages or treats other values as rewards.
 it, `verification.json` may hold the complete result, any JSON object whose `reward`
 equals `reward.json`'s. NaN, infinity and duplicate keys make either file invalid.
 
-Orbit checks the range before rounding `reward` half-up to three decimal places.
-For example, `0.995` stays `0.995` and `0.9995` becomes `1.0`. Validation rounds, `run`,
-`reverify` and `calibrate` all use the rounded reward. Other fields keep their precision.
+Orbit checks the range before rounding `reward` half-up. A Task can set
+`[verifier].reward_decimals` in `task.toml` to preserve differences its verifier measures.
+The default is 3. With the default, `0.123456` becomes `0.123`. With 6, it stays `0.123456`.
+The allowed integers are 0 through 15 so that rewards in this range round-trip through
+floating-point storage. Validation prompts, `run`, `reverify` and `calibrate` use the same
+precision. Other fields keep their precision.
 
 ```python
 from orbit_verify import checks, write
