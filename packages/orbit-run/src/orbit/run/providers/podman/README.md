@@ -31,6 +31,17 @@ directly.
   machine's loopback. A seal drops every packet of its interface, outside gVisor; the
   Gateway, and under `allowlist` and `blocklist` the egress proxy, reach the Sandbox's
   loopback through `podman exec`.
+- **Without `/dev/fuse` and `/dev/net/tun`**, as in an unprivileged Kubernetes Pod's
+  container, set `[sandbox.podman].deviceless`. A Sandbox's disk is then a directory of the
+  store that gVisor's overlay holds to its size (`overlay2=...,size=`), with no ptq. Its
+  network is a namespace the store makes itself, with one end of a veth link; the other end
+  is in a second namespace that has no other interface. A seal takes that end down. Open,
+  `passt` runs as the account on a socket, as the user-mode NAT pasta is on a tap, and a
+  bridge of the worker's carries frames between the link and the socket: ARP, and IPv4 to a
+  public address or to the resolver's port 53. The machine's own addresses, its private
+  networks, a cluster's Services and a cloud's metadata service are never carried. The
+  machine needs `passt`, which the package that has pasta installs. An open Sandbox asks
+  the machine's own resolver, as on pasta's network.
 - **CPUs and memory.** A Sandbox runs on as many of Orbit's CPUs as it asks for, those the
   fewest Sandboxes of the store run on, and gVisor counts those. Each Sandbox needs
   `systemd-run --user --scope` and cgroup v2 with memory and swap controls. Its limit
@@ -72,6 +83,7 @@ shared_fs_dir = "~/orbit"      # shared with other machines, as an NFS home; non
 podman = "/usr/bin/podman"     # by default the first on PATH, else Orbit's static build
 gpus = [0, 1]                  # the GPU indices it may lease; default all
 gpu_memory_margin_mb = 4096    # free beyond a shared Sandbox's gpu_memory_mb; default 4096
+deviceless = true              # no /dev/fuse and no /dev/net/tun, as an unprivileged Pod; default false
 ```
 
 If pasta reports `Couldn't open network namespace ... Permission denied`, check the Host's
@@ -80,6 +92,7 @@ private directory on a permitted local disk. Changing the store selects a separa
 of images and retained Sandboxes.
 
 Its suites run with `uv run pytest -m needs_podman tests`, with the store in
-`ORBIT_TEST_PODMAN_STORE_DIR` where Orbit's cache is on a network filesystem; its GPU suite
+`ORBIT_TEST_PODMAN_STORE_DIR` where Orbit's cache is on a network filesystem, and
+`ORBIT_TEST_PODMAN_DEVICELESS=1` where the machine has neither device; its GPU suite
 also with `ORBIT_TEST_PODMAN_GPU=1` and two GPU indices in `ORBIT_TEST_PODMAN_GPUS`
 (`0,1` by default).

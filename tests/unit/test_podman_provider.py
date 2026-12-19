@@ -830,3 +830,197 @@ async def test_a_sandbox_must_show_exactly_the_gpus_it_leased():
     assert (whole.hold, whole.memory_mb, whole.lease_keys) == (GpuHold.WHOLE, None, (G1,))
     with pytest.raises(ProviderStartError, match=f"leased the GPUs {G0}, {G1} and shows {G1}"):
         await provider._gpu_allocation(guest, (HOST[0], HOST[1]), Resources(gpus=2))  # type: ignore[arg-type]
+
+
+def test_a_deviceless_machine_needs_no_fuse_device(monkeypatch, tmp_path):
+    """An unprivileged Pod's container has neither /dev/fuse nor /dev/net/tun."""
+    _machine(monkeypatch, tmp_path)
+    monkeypatch.setattr(podman_store.os, "access", lambda path, mode: path != "/dev/fuse")
+    with pytest.raises(ProviderCapabilityError, match="needs /dev/fuse"):
+        podman_store.check_machine(tmp_path / "store")
+    podman_store.check_machine(tmp_path / "store", deviceless=True)
+
+
+def _booted(monkeypatch, spec: dict[str, object]) -> tuple[list[str], list[tuple[str, ...]]]:
+    """What ``worker.boot`` gives Podman to create a Sandbox of ``spec``, and what it did to
+    the Sandbox's network, in order."""
+    seen: dict[str, list[str]] = {}
+    did: list[tuple[str, ...]] = []
+
+    def run_container(command, flags, stored, name, disk, node):
+        seen["flags"] = flags
+        did.append(("start", name))
+        return [], [flag for flag in flags if flag.startswith("--runtime-flag=")], 0
+
+    monkeypatch.setattr(worker, "podman", lambda directory: ["podman"])
+    monkeypatch.setattr(worker, "run_container", run_container)
+    monkeypatch.setattr(worker, "network", lambda command, name, sealed: did.append(("tc", name)))
+    monkeypatch.setattr(
+        worker, "in_namespace", lambda command, mode, *args: did.append((mode, *args)) or ""
+    )
+    monkeypatch.setattr(
+        worker, "open_link", lambda command, directory, name: did.append(("open", name))
+    )
+    monkeypatch.setattr(worker, "output", lambda *argv: "4242")
+    given = dict(
+        name="orbit-abc",
+        disk_id="abc",
+        runsc="/store/gvisor/runsc",
+        ptq="/store/gvisor/ptq",
+        environment=[],
+        shm_mb=64,
+        runtime_args=[],
+        memory_mb=512,
+        disk=dict(disk_mb=4096),
+    )
+    scope = Path("/sys/fs/cgroup/test.scope")
+    monkeypatch.setattr(worker, "memory_scope", lambda mb: scope)
+    checked = []
+    monkeypatch.setattr(worker, "within", lambda pid, group: checked.append((pid, group)))
+    worker.boot("/store", {**given, **spec})
+    assert checked == [(4242, scope)]
+    assert "--cgroups=no-conmon" in seen["flags"]
+    assert f"--runtime-flag=enclosing-cgroup={scope}" in seen["flags"]
+    return seen["flags"], did
+
+
+def test_a_sandbox_is_on_pastas_network_which_is_sealed_outside_gvisor(monkeypatch):
+    flags, did = _booted(monkeypatch, dict(sealed=True))
+    assert "--network=pasta:--no-map-gw" in flags
+    assert "--runtime-flag=overlay2=all:dir=/store/q/abc/mnt/store" in flags
+    assert did == [("start", "orbit-abc"), ("tc", "orbit-abc")]
+
+
+@pytest.mark.parametrize("sealed", [True, False])
+def test_a_deviceless_sandbox_is_on_a_link_of_the_stores_own(monkeypatch, sealed):
+    """No tap for pasta, and never the machine's network: a namespace the store lays before
+    the Sandbox starts, whose link is down until it is opened; the resolver is the one passt
+    forwards, with none of the machine's domains to search. gVisor's overlay holds the disk
+    to its size, as no ptq does."""
+    flags, did = _booted(monkeypatch, dict(sealed=sealed, deviceless=True))
+    assert "--network=ns:/store/n/orbit-abc/sandbox" in flags
+    assert {f"--dns={worker.LINK_RESOLVER}", "--dns-search=."} <= set(flags)
+    assert not any(
+        flag.startswith(("--network=pasta", "--network=host", "--network=none")) for flag in flags
+    )
+    assert not any(flag.startswith("--runtime-flag=network=") for flag in flags)
+    assert "--runtime-flag=overlay2=all:dir=/store/q/abc/mnt/store,size=4096m" in flags
+    laid = [("link", "/store", "orbit-abc"), ("start", "orbit-abc")]
+    assert did == (laid if sealed else [*laid, ("open", "orbit-abc")])
+
+
+def _frame(target: str, *, protocol: int = 6, port: int = 443, kind: bytes = b"\x08\x00") -> bytes:
+    """An Ethernet frame of IPv4 to ``target``'s ``port``."""
+    import ipaddress
+
+    ip = bytes([0x45, 0, 0, 40, 0, 0, 0, 0, 64, protocol, 0, 0, 10, 0, 2, 100])
+    ip += ipaddress.IPv4Address(target).packed
+    return bytes(12) + kind + ip + (40000).to_bytes(2, "big") + port.to_bytes(2, "big") + bytes(16)
+
+
+def test_the_bridge_carries_a_sandboxes_frames_to_public_addresses_alone():
+    """passt connects, from the machine, to wherever a frame is addressed: the bridge passes
+    it none for the machine's own networks, a cluster's Services or a metadata service."""
+    import ipaddress
+
+    resolver = ipaddress.IPv4Address(worker.LINK_RESOLVER).packed
+    verdicts: dict[bytes, bool] = {}
+
+    def passes(*args, **kwargs) -> bool:
+        return worker.admitted(_frame(*args, **kwargs), resolver, verdicts)
+
+    for public in ("1.1.1.1", "151.101.0.223", "8.8.8.8"):
+        assert passes(public) and passes(public, protocol=17, port=53) and passes(public, port=80)
+    for inside in (
+        "169.254.169.254",  # a cloud's metadata service
+        "127.0.0.1",
+        "10.0.2.2",  # the link's gateway, which passt would answer for
+        "10.100.0.1",  # a cluster's Services
+        "172.20.0.1",
+        "192.168.1.1",
+        "100.64.0.10",  # shared address space, a cluster's Pods
+        "224.0.0.1",
+        "255.255.255.255",
+        "0.0.0.0",
+    ):
+        assert not passes(inside), inside
+        assert not passes(inside), inside  # nor from what it remembers
+    # The resolver's address takes DNS, and nothing else that passt would carry there.
+    assert passes(worker.LINK_RESOLVER, protocol=17, port=53)
+    assert passes(worker.LINK_RESOLVER, protocol=6, port=53)
+    assert not passes(worker.LINK_RESOLVER, port=443)
+    assert not passes(worker.LINK_RESOLVER, protocol=1, port=53)
+    later = bytearray(_frame(worker.LINK_RESOLVER, protocol=17, port=53))
+    later[20:22] = (185).to_bytes(2, "big")  # a later fragment, which shows no port
+    assert not worker.admitted(bytes(later), resolver, verdicts)
+    assert worker.admitted(_frame("10.0.2.2", kind=b"\x08\x06"), resolver, verdicts)  # ARP
+    assert not worker.admitted(_frame("1.1.1.1", kind=b"\x86\xdd"), resolver, verdicts)  # IPv6
+    assert not worker.admitted(bytes(20), resolver, verdicts)
+
+
+def _mode(monkeypatch, capsys, tmp_path, *argv: str) -> tuple[list[tuple[str, ...]], str]:
+    """What the worker's mode ``argv`` did to a Sandbox's network in the store ``tmp_path``,
+    and what it printed."""
+    did: list[tuple[str, ...]] = []
+    monkeypatch.setattr(worker, "podman", lambda directory: ["podman"])
+    monkeypatch.setattr(worker, "network", lambda command, name, sealed: did.append(("tc", name)))
+    monkeypatch.setattr(worker, "sealed", lambda command, name: did.append(("tc?", name)) or True)
+    monkeypatch.setattr(worker, "open_link", lambda command, *args: did.append(("open", *args)))
+    monkeypatch.setattr(
+        worker, "close_link", lambda command, *args, **kwargs: did.append(("close", *args))
+    )
+    monkeypatch.setattr(
+        worker, "link_sealed", lambda command, *args: did.append(("link?", *args)) or False
+    )
+    monkeypatch.setattr(sys, "argv", ["worker.py", argv[0], str(tmp_path), *argv[1:]])
+    worker.main()
+    return did, capsys.readouterr().out.strip()
+
+
+def test_the_worker_opens_and_seals_a_sandbox_by_its_link_where_it_has_one(
+    monkeypatch, capsys, tmp_path
+):
+    store = str(tmp_path)
+    (tmp_path / worker.LINKS / "orbit-abc").mkdir(parents=True)
+    for order, did in (("open", "open"), ("block", "close")):
+        assert _mode(monkeypatch, capsys, tmp_path, "network", "orbit-abc", order) == (
+            [(did, store, "orbit-abc")],
+            "",
+        )
+    assert _mode(monkeypatch, capsys, tmp_path, "network", "orbit-abc", "state") == (
+        [("link?", store, "orbit-abc")],
+        "false",
+    )
+    # One on pasta's network, in the same store, is sealed with tc as before.
+    assert _mode(monkeypatch, capsys, tmp_path, "network", "orbit-def", "block") == (
+        [("tc", "orbit-def")],
+        "",
+    )
+    assert _mode(monkeypatch, capsys, tmp_path, "network", "orbit-def", "state") == (
+        [("tc?", "orbit-def")],
+        "true",
+    )
+
+
+def test_removing_a_sandbox_ends_what_carried_its_link(monkeypatch, tmp_path):
+    did: list[tuple[str, ...]] = []
+    monkeypatch.setattr(worker, "remove_container", lambda command, name, **_: did.append(("rm",)))
+    monkeypatch.setattr(
+        worker,
+        "close_link",
+        lambda command, directory, name, gone=False: did.append(("close", name, str(gone))),
+    )
+    monkeypatch.setattr(worker, "in_namespace", lambda command, mode, *args: did.append((mode,)))
+    (tmp_path / worker.LINKS / "orbit-abc").mkdir(parents=True)
+    worker.remove(["podman"], str(tmp_path), "orbit-abc", "abc")
+    assert did == [("rm",), ("close", "orbit-abc", "True"), ("unlink",), ("unlay",)]
+    did.clear()
+    worker.remove(["podman"], str(tmp_path), "orbit-def", "def")  # on pasta's network
+    assert did == [("rm",), ("unlay",)]
+
+
+def test_a_process_is_ended_by_its_number_only_while_it_is_that_program(tmp_path):
+    own = str(os.getpid())
+    assert worker._runs(own, b"python") or worker._runs(own, b"pytest")
+    assert not worker._runs(own, b"passt")
+    assert not worker._runs("", b"passt") and not worker._runs("4194304", b"passt")

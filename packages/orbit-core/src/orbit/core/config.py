@@ -400,6 +400,14 @@ class PodmanProviderConfig(BaseModel):
     gpu_memory_margin_mb: int = Field(default=GPU_MEMORY_MARGIN_MB, ge=0, strict=True)
     """The device memory, in MiB, a GPU must have free beyond a shared Sandbox's
     ``gpu_memory_mb`` to admit it: other tenants' jobs grow after they start."""
+    deviceless: bool = False
+    """Run where the account gets neither ``/dev/fuse`` nor ``/dev/net/tun``, as in an
+    unprivileged Kubernetes Pod's container. Each Sandbox's disk is then a plain directory of
+    the store, which gVisor's own overlay limits to its size, rather than ptq's. Its network
+    is a namespace of the store's own in place of pasta's, joined to nothing but a link whose
+    other end is down while it is sealed. Open, passt carries that link's frames out from a
+    socket, and only those addressed to a public host: the machine's own networks, a
+    cluster's Services and a cloud's metadata service stay out of its reach."""
 
     # --- validation ---
 

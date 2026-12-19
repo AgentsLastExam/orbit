@@ -367,12 +367,14 @@ def sibling_checkout(name: str) -> Path:
 
 def podman_provider() -> Provider:
     """The rootless Podman leaf, its store in ``$ORBIT_TEST_PODMAN_STORE_DIR`` where set, as on
-    a machine whose home, Orbit's cache, is a network filesystem."""
+    a machine whose home, Orbit's cache, is a network filesystem; ``deviceless`` where
+    ``$ORBIT_TEST_PODMAN_DEVICELESS`` is set, as in an unprivileged Pod's container."""
     from orbit.core.config import PodmanProviderConfig
     from orbit.run.providers.podman import PodmanProvider
 
     store_dir = os.environ.get("ORBIT_TEST_PODMAN_STORE_DIR", "")
-    return PodmanProvider(PodmanProviderConfig(store_dir=store_dir))
+    deviceless = bool(os.environ.get("ORBIT_TEST_PODMAN_DEVICELESS"))
+    return PodmanProvider(PodmanProviderConfig(store_dir=store_dir, deviceless=deviceless))
 
 
 def provider_registry(*providers: Provider, only: bool = False) -> ProviderRegistry:

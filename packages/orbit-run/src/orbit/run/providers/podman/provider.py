@@ -484,7 +484,9 @@ class PodmanProvider(Provider):
         """The store, on a machine checked once, and Orbit's runsc in it."""
         async with self._ready:
             if self._runtime is None:
-                await asyncio.to_thread(check_machine, store_path(self.config))
+                await asyncio.to_thread(
+                    check_machine, store_path(self.config), deviceless=self.config.deviceless
+                )
                 found = await self._configured()
                 await found.check_scope(_enclosing())
                 mapped = await found.run("unshare", "cat", "/proc/self/uid_map")
@@ -729,6 +731,7 @@ class PodmanProvider(Provider):
         for stack in (stacks or {}).values():
             reads.update(str(layer) for layer in stack["layers"])  # type: ignore[index]
         room = max(0, resources.storage_mb - math.ceil(written / (1 << 20)))
+        deviceless = self.config.deviceless
         gateway, listeners, targets = tunnel_plan(request)
         env = dict(request.env)
         env[CONTAINER_VARIABLE] = str(request.desktop_resolution)
@@ -777,6 +780,7 @@ class PodmanProvider(Provider):
             memory_mb=memory_mb,
             cpus=record["cpus"],
             sealed=request.network.mode is not NetworkMode.OPEN,
+            deviceless=deviceless,
             disk=dict(
                 share=storage.METADATA_SHARE,
                 reserve_mb=storage.HOST_RESERVE_MB,
@@ -786,6 +790,7 @@ class PodmanProvider(Provider):
                 disk_mb=storage.disk_mb(0, room),
                 stacks=stacks,
                 fill=fill.removeprefix("sha256:") if fill else None,
+                deviceless=deviceless,
             ),
         )
         connections = AsyncExitStack()
