@@ -158,6 +158,16 @@ The verifier defaults to open. Setup and Harness installation can use the networ
 Orbit routes model calls through a Host Gateway with episode credentials. Task authors
 still control what they put in images, environment variables and feedback.
 
+**Can an offline agent still search the web through its model?**
+[Verina's sandbox study](https://blog.verina.io/agent-sandbox-layers/#cases) describes
+a gateway that checked only one of four API formats. Orbit checks requests in
+[each supported format](../packages/orbit-run/src/orbit/run/gateway/README.md#provider-side-network-tools).
+Unless the agent's network is `open`, the Gateway refuses recognized provider-side
+network tools and records the refusal. [Gateway tests](../tests/unit/test_gateway_web_tools.py)
+check that refused requests never reach the upstream service. Operators still
+need to account for models with built-in search, newly introduced tools and
+what the model service receives in prompts. Judges have separate permissions.
+
 <details>
 <summary>What is the security claim?</summary>
 

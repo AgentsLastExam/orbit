@@ -154,7 +154,8 @@ async def test_calibration_uses_each_tasks_own_judge_and_records_it(
         await web.TCPSite(runner, "127.0.0.1", 0).start()
         monkeypatch.setenv("ORBIT_OPENAI_BASE_URL", f"http://127.0.0.1:{runner.addresses[0][1]}")
         monkeypatch.setenv("ORBIT_OPENAI_API_KEY", "host-only")
-        assert await _calibrate(str(root), oracle_config(concurrency=2), runs) == 0
+        settings = oracle_config(concurrency=2, sandbox={"providers": ["docker:runc"]})
+        assert await _calibrate(str(root), settings, runs) == 0
     finally:
         await runner.cleanup()
 

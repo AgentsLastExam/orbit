@@ -171,7 +171,9 @@ class _Registry(ProviderRegistry):
     prepare, record what they are asked to prepare."""
 
     def __init__(self) -> None:
-        super().__init__(RunConfig())
+        super().__init__(
+            RunConfig.model_validate({"sandbox": {"providers": ["docker:runc", "qemu", "orchard"]}})
+        )
         self.providers = {kind: _Provider(kind) for kind in ImageKind}
         vm = self.providers[ImageKind.VM]
         self._instances.update(

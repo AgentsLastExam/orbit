@@ -60,7 +60,7 @@ async def test_calibration_checks_every_case_against_its_expectation(
     (task / "calibration" / "start-state").mkdir()
     (task / "calibration" / "start-state" / "solve.sh").write_text("true\n")
 
-    settings = oracle_config(concurrency=concurrency)
+    settings = oracle_config(concurrency=concurrency, sandbox={"providers": ["docker:runc"]})
     assert await _calibrate(str(root), settings, tmp_path / "runs") == 2
 
     path = next((tmp_path / "runs").glob("calibrate-*/calibration.json"))
@@ -115,7 +115,7 @@ async def test_calibration_respects_artifact_policy_for_shared_verification(
             "Path('/logs/verifier/reward.json').write_text(json.dumps({'reward':score}))\n"
         )
     (task_root / "tests" / "verify.py").write_text(script)
-    settings = oracle_config(artifacts={"collect": policy})
+    settings = oracle_config(artifacts={"collect": policy}, sandbox={"providers": ["docker:runc"]})
 
     assert await _calibrate(str(root), settings, tmp_path / "runs") == 0
 

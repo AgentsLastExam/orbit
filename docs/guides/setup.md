@@ -53,11 +53,11 @@ awk -F: -v u="$(id -un)" -v n="$(id -u)" '$1==u || $1==n {sum[FILENAME]+=$3}
 
 | Situation | Select | First check |
 |---|---|---|
-| Managed Linux host, including a Docker leaf on a Fleet Node | **`docker:gvisor`** | [Install the matching runtime](#managed-linux) and check Buildx. |
-| Linux account with user scopes, including a Podman Fleet Node | **`podman:gvisor`** | [Rootless requirements](#rootless-linux), especially cgroup v2 and local storage. |
+| Linux account with user scopes, including a Podman Fleet Node | **`podman:gvisor`** | Default for local container Tasks. Check [rootless requirements](#rootless-linux), especially cgroup v2 and local storage. |
+| Managed Linux host with a Docker daemon | **`docker:gvisor`** | [Install the matching runtime](#managed-linux) and check Buildx. |
 | Slurm, PBS, LSF or Kubernetes submits and owns the allocation | **Only** `slurm`, `pbs`, `lsf` or `kubernetes` | Use the [site recipe](../../packages/orbit-run/src/orbit/run/providers/cluster/README.md) from the submission host. Verify queues, shared paths, node-local disk and model connectivity. |
 | A pool of always-on machines running Orbit Node agents | **`fleet`** | Follow [Fleet setup](fleet.md). Each Node lends Docker or Podman, QEMU or Orchard. |
-| Trusted local smoke test with rootful Docker only | `docker:runc` | This is the CLI's container default. It shares the Host kernel. |
+| Trusted local smoke test with rootful Docker only | `docker:runc` | Select it explicitly. It shares the Host kernel. |
 | Linux or Windows VM | `qemu` | Docker, KVM and `qemu-img`. See [QEMU](../../packages/orbit-run/src/orbit/run/providers/qemu/README.md). |
 | macOS VM | `orchard` | Use the [Apple Silicon setup](macos-orchard.md). For x86-64 Linux Tasks, connect to a Linux host. |
 
@@ -67,8 +67,7 @@ A GPU listed by the driver still needs a supported runtime and device access.
 
 ### Managed Linux
 
-Our recommended baseline for Linux container evaluations is Docker with Orbit's gVisor.
-Docker can enforce a per-Sandbox memory limit and the same runtime works on Fleet Nodes.
+For Docker deployments, use Docker with Orbit's gVisor.
 Use a rootful Engine with Buildx for the simplest installation. With authority to change
 the daemon, run `images/runtimes/gvisor/install.sh` on the Docker Host. It needs `sudo`
 and `jq`, writes runtime registrations and reloads Docker. For a rootless daemon,
@@ -111,9 +110,9 @@ to keep Sandboxes inside the allocation.
 ## 3. Prove the choice
 
 For a local x86-64 container, resume the [Quickstart](../../README.md#quickstart) at
-`new-task`, setting `provider` to the chosen id. Keep that choice explicit. Orbit picks
-the first capable Provider and can stop on preflight failure. Listing a weaker runtime
-as a fallback changes which Tasks may run there.
+`new-task`. Use the commands as written for Podman. For Docker, append
+`--set 'sandbox.providers=["docker:gvisor"]'` to each `orbit run` command.
+Orbit stops if the selected Provider fails preflight. It never adds a fallback.
 
 To reuse the choice, put the following in a local run TOML and pass `--config PATH`
 or set `ORBIT_RUN_CONFIG` to its absolute path. Replace the id for another backend.

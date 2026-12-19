@@ -69,20 +69,21 @@ for Task-specific features such as nested containers, GPU sharing and kernel acc
 
 A Run starts its Sandboxes through the Providers its run configuration lists by provider id,
 most preferred first, as [Provider selection](../specs/sandbox-image.md#provider-selection)
-says. The CLI default sends container Tasks to Docker under runc, Linux and Windows VMs to QEMU
-and macOS VMs to the local Orchard:
+says. Local container Tasks default to rootless Podman with gVisor, Linux and Windows
+VMs to QEMU and macOS VMs to the local Orchard. Fleet Nodes choose their own
+[Providers](fleet.md#add-a-linux-node).
 
 ```toml
 [sandbox]
-providers = ["docker:runc", "qemu", "orchard"]  # the default
+providers = ["podman:gvisor", "qemu", "orchard"]  # the default
 
-[sandbox.docker]
-gpus = [0, 1]  # the Host GPU indices a Docker leaf may lease; default all
+[sandbox.podman]
+gpus = [0, 1]  # Host GPU indices Podman may lease, all by default
 gpu_memory_margin_mb = 4096  # free beyond a shared Sandbox's gpu_memory_mb; default 4096
 ```
 
 A Task that names `gpu_memory_mb` shares each of its GPUs with other such Sandboxes under
-`docker:gvisor`, which limits each to its share, and under `docker:runc`, which only watches
+`podman:gvisor` or `docker:gvisor`, which limit each to its share, and under `docker:runc`, which only watches
 it and kills a process past it; the Run names each Task it watches at its start. On a Host
 whose GPUs other users' jobs share, raise the margin to what their jobs grow by after they
 start ([GPU memory](../../packages/orbit-run/src/orbit/run/providers/README.md#gpu-memory)).

@@ -490,12 +490,10 @@ async def test_reverification_retries_only_with_fresh_verifiers(
     assert calls == (1 if mode == "shared" else 2)
     assert code == (2 if mode == "shared" else 0)
     assert attach.await_count == (0 if snapshot else calls)
-    # Each solver is the one its source kept: only verifiers are selected, a snapshot
-    # verifier with its source, and checked once before any episode.
     # Each solver is the one its source kept, on the Provider that kept it; a separate
     # verifier is chosen by its own needs, and a snapshot verifier boots where its snapshot is.
     assert all(options == {"solvers": False} for options in selections)
-    verifier = {"shared": None, "separate": "docker:runc", "snapshot": "docker:runc"}[mode]
+    verifier = {"shared": None, "separate": "podman:gvisor", "snapshot": "docker:runc"}[mode]
     assert chosen == [("docker:runc", verifier)] * calls
     ((checked,), options) = host_checks.await_args
     assert ([task.spec.name for task in checked], options) == ([task.spec.name], {"solvers": False})

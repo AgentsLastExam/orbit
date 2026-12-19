@@ -367,6 +367,10 @@ for. A leaf's own rules beyond its profiles
 are asked at selection too, so a request that `create` would refuse is refused before the
 Run starts.
 
+The Run's `sandbox.providers` defaults to `podman:gvisor`, `qemu` and `orchard`.
+This gives local Linux containers a user-space kernel under an ordinary account.
+An unavailable default does not silently fall back to a shared-kernel container.
+
 The Run's `sandbox.providers` lists provider ids in order of preference. Each Sandbox, a
 solver and a separate verifier by its own needs, goes to the first Provider with a profile
 that serves it and no rule of its own against it. A snapshot verifier and its solver go

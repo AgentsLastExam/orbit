@@ -29,7 +29,7 @@ The next step is to make those checks easy to repeat on a lab's own deployment.
 A useful first experiment would hold the model, Harness and Tasks fixed, vary
 memory on each Provider, then compare Providers at matched limits. Report
 infrastructure failures separately from scores across repeated trials. Measure
-setup effort on clean machines before changing the default Linux runtime.
+setup effort for rootless Podman and managed Docker on clean machines.
 
 ## 2. Make Fleet a shared rollout service
 

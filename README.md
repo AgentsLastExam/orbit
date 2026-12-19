@@ -10,7 +10,7 @@ An Orbit Task describes the computer the agent starts with, what it may access a
 [how to measure success](docs/why-orbit.md#one-experiment). Orbit prepares the
 Sandbox, runs the agent, checks its work and releases the resources.
 
-[Quickstart](#quickstart) · [Set up a machine](docs/guides/setup.md) · [Researcher's guide](docs/why-orbit.md) · [Documentation](docs/README.md) · [Roadmap](ROADMAP.md)
+[Why Orbit](docs/why-orbit.md) · [Quickstart](#quickstart) · [Set up a machine](docs/guides/setup.md) · [Documentation](docs/README.md) · [Roadmap](ROADMAP.md)
 
 ## Why Orbit?
 
@@ -38,21 +38,25 @@ to see which images and tests you can reuse. Orbit also exports Harbor ATIF traj
 
 ## Quickstart
 
-On Linux x86-64 with Git, [uv](https://docs.astral.sh/uv/), [just](https://just.systems/)
-and Docker Engine with Buildx and [Orbit's gVisor build](images/runtimes/gvisor/README.md#install-on-a-host),
-run the following from a fresh checkout. No model key is needed.
-**New machine or coding agent?** Start with the [setup guide](docs/guides/setup.md)
-for installation, rootless Podman, clusters and alternatives.
+On Linux x86-64, start with Git, [uv](https://docs.astral.sh/uv/) and
+[just](https://just.systems/). The default for local containers is **rootless
+Podman with gVisor**. Orbit can fetch both. Check the [Host requirements](docs/guides/setup.md#rootless-linux)
+first, especially user namespaces and cgroup v2.
+
+`new-task` creates a [self-contained example](packages/orbit-run/src/orbit/run/scaffold.py)
+in `runs/hello` from Orbit's built-in template. No benchmark checkout or model key is needed.
 
 ```bash
 git clone https://github.com/AgentsLastExam/orbit.git
 cd orbit
 just bootstrap
 uv run orbit new-task runs/hello
-provider=docker:gvisor
-uv run orbit run runs/hello --agent oracle --run-id first --set "sandbox.providers=[\"$provider\"]"
-uv run orbit run runs/hello --agent nop --run-id empty --set "sandbox.providers=[\"$provider\"]"
+uv run orbit run runs/hello --agent oracle --run-id first
+uv run orbit run runs/hello --agent nop --run-id empty
 ```
+
+Using [Docker with Orbit's gVisor](docs/guides/setup.md#managed-linux)? Append
+`--set 'sandbox.providers=["docker:gvisor"]'` to each `orbit run` command.
 
 Open `runs/hello/instruction.md`. The Task asks for a file containing `hello`.
 The reference solution (`oracle`) writes it and earns **1**. The idle agent (`nop`)
@@ -75,8 +79,7 @@ its Host credentials using [environment variables](.env.example) or a
 [subscription login](docs/guides/subscription-auth.md). This command uses a model.
 
 ```bash
-uv run orbit run runs/hello --agent claude-code --model claude-sonnet-5 \
-  --set "sandbox.providers=[\"$provider\"]"
+uv run orbit run runs/hello --agent claude-code --model claude-sonnet-5
 ```
 
 ## Where to go next

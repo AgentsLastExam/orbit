@@ -63,7 +63,7 @@ def _task(path: Path, config: dict[str, Any] | None = None, **kwargs: Any) -> Ma
 
 
 def test_a_run_names_its_providers_in_order_by_their_ids() -> None:
-    assert RunConfig().sandbox.providers == ("docker:runc", "qemu", "orchard")
+    assert RunConfig().sandbox.providers == ("podman:gvisor", "qemu", "orchard")
     refused = {
         "names no Provider": [],
         "names qemu more than once": ["qemu", "docker:runc", "qemu"],
