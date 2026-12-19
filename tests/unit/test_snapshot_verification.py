@@ -159,7 +159,7 @@ async def test_the_verifier_boots_from_the_solvers_snapshot_with_its_own_resourc
     assert verifier.prepared_image == IMAGE
     assert verifier.user == solver.user
     assert (verifier.resources.cpus, verifier.resources.memory_mb) == (8, 8192)
-    assert verifier.network.mode is NetworkMode.OPEN
+    assert verifier.network.mode is NetworkMode.BLOCK  # the agent's, as no other is declared
     # Sanitized first: the snapshot names the agent's episode and holds no result.
     booted = provider.sandboxes[1]
     assert booted.files["/opt/orbit/agent-episode"] == result.episode_id.encode()

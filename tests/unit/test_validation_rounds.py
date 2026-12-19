@@ -184,7 +184,7 @@ async def test_n_rounds_give_n_validations_and_n_plus_one_turns_then_tests_once(
 
     # Each turn after the first runs in a solver booted from the round's snapshot, beside a
     # validation verifier booted from the same snapshot with the solver's size, no sudo and
-    # an open network; the solver is requested as one that saves snapshots while a round
+    # the agent's network; the solver is requested as one that saves snapshots while a round
     # follows its turn.
     solvers = provider.booted(SandboxRole.SHARED)
     validators = provider.booted(SandboxRole.VERIFIER)
@@ -195,7 +195,7 @@ async def test_n_rounds_give_n_validations_and_n_plus_one_turns_then_tests_once(
     ]
     for request in validators:
         assert request.resources == solvers[0].resources.model_copy(update={"sudo": False})
-        assert (request.sudo, request.network.mode) == (False, NetworkMode.OPEN)
+        assert (request.sudo, request.network.mode) == (False, NetworkMode.BLOCK)
         assert request.retention == "destroy"
     assert len(set(harness.sandboxes)) == 3
     # Nothing is left: every Sandbox and every round's snapshot is gone.

@@ -229,6 +229,43 @@ def test_a_public_harbor_baseline_without_its_reason_is_a_warning_too(tmp_path: 
     edit(task, {"environment": {"allow_internet": None, "network_mode": "public"}})
     assert "gives no reason" in messages(task)
     edit(task, {"agent": {"network_mode": "no-network"}})
+    assert "gives no reason" not in messages(task)
+    # The baseline is the verifier's too, which the sealed agent's disk is shared with.
+    assert "network_mode 'public' and the agent does not" in messages(task)
+
+
+@pytest.mark.parametrize(
+    ("verifier", "warned"),
+    [
+        ({"network_mode": "public"}, ["verifier"]),
+        (
+            {"environment_mode": "snapshot", "environment": {"cpus": 1}, "network_mode": "public"},
+            ["verifier"],
+        ),
+        ({"validation": {"network_mode": "public"}}, ["verifier.validation"]),
+        ({"environment_mode": "separate", "network_mode": "public"}, []),
+        ({}, []),
+    ],
+)
+def test_an_open_verifier_on_a_sealed_agent_s_disk_is_a_warning(
+    tmp_path: Path, verifier: dict[str, object], warned: list[str]
+) -> None:
+    """What the agent left running on its disk would have the verifier's network while it
+    scores, so an open one beside a sealed agent is for the Task's reviewer to check."""
+    task = scaffold_task(tmp_path / "fresh")
+    if "validation" in verifier:
+        (task / "validation").mkdir()
+        (task / "validation" / "test.sh").write_text("#!/usr/bin/env bash\n")
+    edit(task, {"verifier": verifier})
+    findings = lint_repository(task)
+    assert {finding.severity for finding in findings} <= {"warning"}
+    assert [
+        message.split("[", 1)[1].split("]", 1)[0]
+        for message in (finding.message for finding in findings)
+        if "network_mode 'public' and the agent does not" in message
+    ] == warned
+    # A public agent loses nothing to it.
+    edit(task, {"agent": {"network_mode": "public"}, "metadata": {"network_justification": "x"}})
     assert messages(task) == ""
 
 
