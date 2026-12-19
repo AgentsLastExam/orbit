@@ -19,6 +19,19 @@ Choose the provider that serves the model and the dialect the endpoint accepts.
 | `anthropic` (default) | Claude computer toolset or a generic `computer` tool for other models | Explicit screenshot requests |
 | `openai-responses` | Native `computer` by default or `agent.settings.tools=functions` for individual desktop functions | First screen and the result of each batch |
 | `gemini` | Gemini `generateContent` with desktop `computerUse` | First screen and one result frame for the group of calls |
+| `openai-chat-completions` | One text action in the selected model family's syntax | First screen and each result, keeping five frames |
+
+For a vision model served over Chat Completions, select its action format explicitly.
+Use `agent.settings.family=qwen3-vl` for JSON inside `<tool_call>` tags or
+`agent.settings.family=ui-tars` for an `Action:` line. Both use normalized coordinates.
+`ui-tars-1.5-v1` instead expects pixels on the vision processor's 28-pixel patch grid.
+This assumes the endpoint uses that processor's standard resize settings.
+
+```bash
+orbit run "$TASK" --agent computer-use --model "$MODEL" \
+  --set gateway.provider=qwen --set gateway.dialect=openai-chat-completions \
+  --set agent.settings.family=qwen3-vl
+```
 
 A Responses endpoint can serve several model families. An endpoint that accepts
 image inputs and functions can reject the native tool. Select functions explicitly

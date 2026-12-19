@@ -7,6 +7,7 @@ happened, so each case here pins one shape of the computer-use tool's vocabulary
 from __future__ import annotations
 
 import asyncio
+import json
 import struct
 from collections.abc import Sequence
 
@@ -459,3 +460,93 @@ async def test_invalid_turn_or_partial_execution_stops_the_rollout(monkeypatch, 
     session = HarnessSession(episode_id="e", model="test", gateway_url="http://gateway", token="t")
     with pytest.raises(AgentError, match="malformed" if malformed else "dispatch"):
         await harness.rollout(Env(), session)
+
+
+def desktop_chat(family):
+    return ComputerUseHarness(
+        "custom-vision", dialect="openai-chat-completions", settings={"family": family}
+    ).conversation()
+
+
+def completion(text):
+    return {"id": "r1", "choices": [{"finish_reason": "stop", "message": {"content": text}}]}
+
+
+@pytest.mark.parametrize(
+    ("family", "box"), [("ui-tars", "(500,500)"), ("ui-tars-1.5-v1", "(714,448)")]
+)
+def test_ui_tars_uses_the_selected_coordinate_system(family, box):
+    chat = desktop_chat(family)
+    for step in range(7):
+        request = chat.request(
+            Observation(step=step, instruction="Submit" if step == 0 else None, screenshot_png=PNG)
+        )
+        assert request["model"] == "custom-vision"
+        assert chat.path == "/v1/chat/completions"
+        messages = request["messages"]
+        assert "Submit" in messages[0]["content"][0]["text"]
+        assert messages[-1]["content"][-1]["image_url"]["url"].startswith("data:image/png;base64,")
+        assert len(messages) == min(9, step * 2 + 1)
+        click = f"Thought: submit\nAction: click(start_box='<|box_start|>{box}<|box_end|>')"
+        decision = chat.parse(completion(click))
+        assert decision.actions[0].coordinate == (500, 500)
+        assert decision.response_id == "r1"
+    final = chat.parse(completion("Action: finished(content='receipt')"))
+    assert final.text == "receipt" and not final.actions
+
+
+def test_ui_tars_types_and_submits():
+    chat = desktop_chat("ui-tars")
+    actions = chat.parse(completion(r"Action: type(content='Orbit\n')")).actions
+    assert actions == [
+        DesktopAction(type="type", text="Orbit"),
+        DesktopAction(type="key", keys=("Return",)),
+    ]
+    drag = chat.parse(completion("Action: drag(start_box='(0,0)',end_box='(1000,1000)')"))
+    assert drag.actions[0].to == (1000, 1000)
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "click(start_box='(0,1001)')",
+        "click(start_box=compute())",
+        "tool.click()",
+        "type(content=f'{value}')",
+        "wait(); wait()",
+        "wait()\nAction: wait()",
+        "other()",
+        "wait(seconds='30')",
+        "wait(*args)",
+        "wait(**kwargs)",
+    ],
+)
+def test_ui_tars_only_accepts_a_single_literal_action(action):
+    with pytest.raises(AgentError):
+        desktop_chat("ui-tars").parse(completion("Action: " + action))
+
+
+def qwen_turn(**args):
+    call = json.dumps({"name": "computer_use", "arguments": args})
+    return desktop_chat("qwen3-vl").parse(completion(f"<tool_call>{call}</tool_call>"))
+
+
+def test_qwen_grid_direction_and_answer():
+    assert qwen_turn(action="left_click", coordinate=[600, 100]).actions[0].coordinate == (600, 100)
+    scroll = qwen_turn(action="scroll", pixels=-300).actions[0]
+    assert (scroll.direction, scroll.amount) == ("down", 3)
+    assert qwen_turn(action="hscroll", pixels=300).actions[0].direction == "right"
+    assert qwen_turn(action="key", keys=["Control", "s"]).actions[0].keys == ("ctrl", "s")
+    final = qwen_turn(action="answer", text="receipt")
+    assert not final.actions and final.text == "receipt"
+    with pytest.raises(AgentError):
+        qwen_turn(action="left_click", coordinate=[-1, 10])
+    with pytest.raises(AgentError):
+        qwen_turn(action="other")
+
+
+def test_chat_dialect_requires_a_family_and_other_dialects_reject_it():
+    with pytest.raises(ConfigError, match="family"):
+        ComputerUseHarness(dialect="openai-chat-completions")
+    with pytest.raises(ConfigError, match="family"):
+        ComputerUseHarness(settings={"family": "qwen3-vl"})

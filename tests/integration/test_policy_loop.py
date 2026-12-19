@@ -8,17 +8,22 @@ the part an agent could otherwise walk past.
 
 from __future__ import annotations
 
+import base64
+import json
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from aiohttp import web
 
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import Status
 from orbit.run.episode import run_episode
+from orbit.run.gateway.server import Gateway
 from orbit.run.harnesses.builtin import ScriptedPolicyHarness
+from orbit.run.harnesses.computer_use import ComputerUseHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.providers.docker import DockerProvider
 from orbit.run.tasksets.manifest import load_tasks
@@ -134,6 +139,77 @@ async def test_interruption_preserves_the_witnessed_prefix(tmp_path, write_repo)
     assert record.extra["orbit"]["incomplete_reason"] == "agent_interrupted"
     assert record.steps[-1].tool_calls[0].arguments["type"] == "click"
     assert record.steps[-1].observation.results[-1].content[0].type == "image"
+
+
+async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_path, write_repo):
+    requests = []
+
+    async def complete(request):
+        requests.append(await request.json())
+        turn = len(requests)
+        answer = "click(start_box='(500,500)')" if turn == 1 else "finished(content='done')"
+        return web.json_response(
+            {
+                "id": f"turn-{turn}",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "Action: " + answer},
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", complete)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        gateway = Gateway(
+            api_key="test",
+            upstream=f"http://127.0.0.1:{runner.addresses[0][1]}",
+            dialect="openai-chat-completions",
+            host="127.0.0.1",
+        )
+        await gateway.start()
+        try:
+            harness = ComputerUseHarness(
+                "requested", dialect="openai-chat-completions", settings={"family": "ui-tars"}
+            )
+            result = await run_episode(
+                load_tasks(gui_repo(write_repo, tmp_path / "repo"))[0],
+                FixedRewardProtocol(harness),
+                provider_registry(DockerProvider()),
+                run_dir=tmp_path / "runs",
+                gateway_url=gateway.base_url,
+                gateway=gateway,
+                model="imposed",
+            )
+        finally:
+            await gateway.stop()
+    finally:
+        await runner.cleanup()
+
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert [r["model"] for r in requests] == ["imposed", "imposed"]
+    record = AtifTrajectory.model_validate_json((result.run_dir / "trajectory.json").read_text())
+    initial, click, final = [step for step in record.steps if step.source == "agent"]
+    assert initial.llm_call_count == 0
+    assert click.tool_calls[0].arguments["coordinate"] == [500, 500]
+    assert click.tool_calls[0].extra["orbit"]["accepted"]
+    assert final.message == "done"
+    for request, step in zip(requests, [initial, click], strict=True):
+        image = request["messages"][-1]["content"][-1]["image_url"]["url"]
+        path = step.observation.results[-1].content[0].source.path
+        assert base64.b64decode(image.split(",", 1)[1]) == (result.run_dir / path).read_bytes()
+    trace = (result.run_dir / "trace.transport.jsonl").read_text().splitlines()
+    calls = [record["call_id"] for line in trace if (record := json.loads(line))["kind"] == "call"]
+    assert [step.extra["orbit"]["transport_call_ids"] for step in [click, final]] == [
+        [calls[0]],
+        [calls[1]],
+    ]
 
 
 @pytest.mark.asyncio

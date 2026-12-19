@@ -59,6 +59,16 @@ def point(x: float, y: float, size: tuple[int, int]) -> tuple[float, float]:
     return x * GRID / size[0], y * GRID / size[1]
 
 
+def grid(value: list[int]) -> tuple[float, float]:
+    if (
+        not isinstance(value, list)
+        or len(value) != 2
+        or not all(type(v) in (int, float) and 0 <= v <= GRID for v in value)
+    ):
+        raise AgentError("computer-use coordinates are outside the grid")
+    return value[0], value[1]
+
+
 def wait(seconds: float) -> DesktopAction:
     if type(seconds) not in (int, float) or not 0 <= seconds <= 300:
         raise AgentError("computer-use wait duration must be between 0 and 300 seconds")
