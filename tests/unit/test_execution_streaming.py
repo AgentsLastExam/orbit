@@ -75,7 +75,10 @@ def context(tmp_path: Path):
         home="/home/user",
         session=SimpleNamespace(token=""),
         spec=SimpleNamespace(
-            network=NetworkPolicy(), os=OperatingSystem.LINUX, verify=VerifySpec()
+            network=NetworkPolicy(),
+            os=OperatingSystem.LINUX,
+            verify=VerifySpec(),
+            reward_decimals=3,
         ),
         variables=ResolvedVariables(),
         secrets=(),

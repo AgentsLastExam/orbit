@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 import uuid
 from collections.abc import Mapping, Sequence
@@ -117,13 +118,19 @@ def probe_judge(kind: str, config: Mapping[str, str]) -> None:
         raise ValueError("Judge kind must be 'llm' or 'agent'")
 
 
-def read_result(reward: str | bytes, verification: str | bytes | None = None) -> dict[str, Any]:
+def read_result(
+    reward: str | bytes,
+    verification: str | bytes | None = None,
+    *,
+    reward_decimals: int | None = None,
+) -> dict[str, Any]:
     """Check what a verifier wrote and return the complete result, ``reward`` rounded.
 
     ``reward`` is the content of ``reward.json``: a flat object of numbers whose ``reward``
     is from 0 through 1. ``verification`` is the content of ``verification.json`` when one
     was written: any object whose ``reward`` equals ``reward.json``'s. Only ``reward`` is
-    rounded, to three decimal places, half up.
+    rounded half up. The Host supplies the Task's precision explicitly. Inside a verifier,
+    it defaults to the precision Orbit provided, or three places outside Orbit.
     """
     rewards = json_object(reward)
     for name, value in rewards.items():
@@ -131,7 +138,9 @@ def read_result(reward: str | bytes, verification: str | bytes | None = None) ->
             raise ValueError(f"reward.json values must be numbers: {name}")
     if "reward" not in rewards:
         raise ValueError("reward.json must contain reward")
-    rounded = _rounded(rewards["reward"])
+    if reward_decimals is None:
+        reward_decimals = int(os.environ.get("ORBIT_REWARD_DECIMALS", "3"))
+    rounded = _rounded(rewards["reward"], reward_decimals)
     result = rewards if verification is None else json_object(verification)
     claimed = result.get("reward")
     if isinstance(claimed, bool) or claimed != rewards["reward"]:
@@ -168,12 +177,15 @@ def write(result: dict[str, Any], *, validation_feedback: str | None = None) -> 
     atomic_json(_VERIFIER_DIR / "reward.json", {"reward": normalized["reward"]})
 
 
-def _rounded(value: object) -> float:
+def _rounded(value: object, decimals: int) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("reward must be a number")
     if not 0 <= value <= 1 or not math.isfinite(value):
         raise ValueError("reward must be finite and between 0 and 1")
-    return float(Decimal(str(value)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP))
+    if type(decimals) is not int or not 0 <= decimals <= 15:
+        raise ValueError("reward_decimals must be an integer from 0 through 15")
+    quantum = Decimal(1).scaleb(-decimals)
+    return float(Decimal(str(value)).quantize(quantum, rounding=ROUND_HALF_UP))
 
 
 def _json_types(value: Any) -> None:

@@ -812,8 +812,12 @@ _EXPECTATIONS: TypeAdapter[Expectations] = TypeAdapter(Expectations)
 
 #: A calibration case's name: a lowercase slug, as each part of a Task id is.
 _CASE_NAME = r"^[a-z0-9][a-z0-9_-]*$"
-#: The precision of a stored reward.
-_REWARD_QUANTUM = Decimal("0.001")
+_DEFAULT_REWARD_DECIMALS = 3
+# Up to 15 decimal digits round-trip through a float. Omit the default so existing
+# Tasks keep their configuration digest for reverification.
+_RewardDecimals = Annotated[
+    int, Field(strict=True, ge=0, le=15, exclude_if=lambda n: n == _DEFAULT_REWARD_DECIMALS)
+]
 #: The case of the Task's reference solution, the Task root's ``solution/``.
 SOLUTION_CASE = "solution"
 
@@ -857,6 +861,27 @@ class CalibrationCase(BaseModel):
             return expected[0] <= value <= expected[1]
         return value == expected
 
+    def check_reward_precision(self, decimals: int) -> None:
+        """Each expectation must admit at least one reward the Task can store."""
+        quantum = Decimal(1).scaleb(-decimals)
+        for key, table in (("expect", self.expect), ("expect_validation", self.expect_validation)):
+            if table is None:
+                continue
+            reward = table["reward"]
+            path = f"calibration {self.name!r} {key}.reward"
+            if isinstance(reward, tuple):
+                low, high = (Decimal(repr(bound)) for bound in reward)
+                if low.quantize(quantum, rounding=ROUND_CEILING) > high:
+                    raise ValueError(
+                        f"{path}: {list(reward)} holds no value at {decimals} decimal places"
+                    )
+            else:
+                value = Decimal(repr(reward))
+                if value != value.quantize(quantum):
+                    raise ValueError(
+                        f"{path}: an exact reward has at most {decimals} decimal places"
+                    )
+
     # --- validation ---
 
     @field_validator("expect", "expect_validation")
@@ -874,12 +899,6 @@ class CalibrationCase(BaseModel):
         bounds = reward if isinstance(reward, tuple) else (reward,)
         if not all(0 <= bound <= 1 for bound in bounds):
             raise ValueError("reward must lie from 0 through 1")
-        # Each expectation must admit at least one reward at the stored precision.
-        low, high = (Decimal(repr(bound)) for bound in (bounds[0], bounds[-1]))
-        if not isinstance(reward, tuple) and low != low.quantize(_REWARD_QUANTUM):
-            raise ValueError("an exact reward has at most three decimals")
-        if low.quantize(_REWARD_QUANTUM, rounding=ROUND_CEILING) > high:
-            raise ValueError(f"the reward interval {list(reward)} holds no three-decimal value")
         return expect
 
 
@@ -963,6 +982,8 @@ class TaskSpec(BaseModel):
     """``[agent].workdir``: where the evaluated agent starts, below its home when relative;
     ``None`` for its home."""
     timeouts: PhaseTimeouts = PhaseTimeouts()
+    reward_decimals: _RewardDecimals = _DEFAULT_REWARD_DECIMALS
+    """Decimal places for the stored reward in both validation and final verification."""
     validation_rounds: int = Field(default=0, ge=0)
     """``[agent].validation_rounds``: how many results of ``validation/``, or else ``tests/``,
     the evaluated agent receives, each between two of its turns."""
@@ -1536,6 +1557,7 @@ class VerifierTable(_VerifierKeys):
     """``[verifier]``: the verifier's budget, network and where it runs, and in
     ``[verifier.validation]`` what differs for the verifier of validation rounds."""
 
+    reward_decimals: _RewardDecimals = _DEFAULT_REWARD_DECIMALS
     validation: ValidationTable | None = Field(default=None, exclude_if=lambda value: value is None)
     judges: JudgeDefaults | None = Field(default=None, exclude_if=lambda value: value is None)
     collect: tuple[CollectHook, ...] = Field(default=(), exclude_if=lambda value: not value)
@@ -1564,6 +1586,7 @@ class VerifierTable(_VerifierKeys):
             and self.environment_mode is VerificationMode.SHARED
         ):
             values["environment_mode"] = None
+        values["reward_decimals"] = self.reward_decimals
         values["judges"] = self.judges
         values["env"] = {**self.env, **own.env}
         named = own.environment is not None and bool(
@@ -1761,6 +1784,8 @@ class TaskConfig(BaseModel):
         cases = [case.name for case in self.calibration]
         if len(cases) != len(set(cases)):
             raise ValueError("[[calibration]] names must be unique")
+        for case in self.calibration:
+            case.check_reward_precision(verifier.reward_decimals)
         skills_dir = environment.skills_dir
         if skills_dir is not None and not _task_path(skills_dir, environment.os).is_absolute():
             raise ValueError("[environment].skills_dir must be an absolute path")
