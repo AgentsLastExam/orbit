@@ -23,7 +23,7 @@ Policy Harnesses run an agent-owned rollout against Orbit's stepwise Sandbox env
 | `hermes` | Hermes Agent v0.22.5, installer at commit `bf0203a7` | `openai` | `openai-chat-completions`, `anthropic`, `openai-responses` | no |
 | `antigravity-cli` | Antigravity CLI 1.5.22 release binaries | `gemini` | `gemini` | no |
 | `opencode` | `@opencode/cli@2.3.2` | `openai` | `openai-chat-completions`, `anthropic`, `openai-responses`, `gemini` | no |
-| [`computer-use`](computer_use/README.md) | none (Policy Harness) | `anthropic` (the default) | `anthropic`, `openai-responses`, `gemini` | no |
+| [`computer-use`](computer_use/README.md) | none (Policy Harness) | `anthropic` (the default) | `anthropic`, `openai-responses`, `gemini`, `openai-chat-completions` | no |
 | `oracle`, `nop` | none (built in) | none | none | no |
 
 A pin is its adapter's `DEFAULT_CLI_VERSION`; changing one updates this table. The preset's

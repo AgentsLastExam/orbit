@@ -16,6 +16,7 @@ from orbit.run.recording import Redactor
 
 from .._diagnostics import error_text
 from .anthropic import Messages
+from .chat import Chat, Family
 from .common import Body
 from .gemini import Gemini
 from .openai import Responses
@@ -26,6 +27,7 @@ class Settings(BaseModel):
 
     max_tokens: int = Field(default=2048, gt=0, strict=True)
     tools: Literal["native", "functions"] | None = None
+    family: Family | None = None
 
 
 async def ask(
@@ -76,8 +78,10 @@ class ComputerUseHarness(PolicyHarness):
             self.settings = Settings.model_validate(settings or {})
         except ValidationError as exc:
             raise ConfigError("invalid computer-use settings: " + str(exc)) from exc
-        if dialect not in ("anthropic", "gemini", "openai-responses"):
-            raise ConfigError("computer-use requires anthropic, gemini or openai-responses")
+        if dialect not in ("anthropic", "gemini", "openai-responses", "openai-chat-completions"):
+            raise ConfigError("unsupported computer-use Gateway dialect")
+        if (dialect == "openai-chat-completions") != bool(self.settings.family):
+            raise ConfigError("choose computer-use family exactly for openai-chat-completions")
         if self.settings.tools and dialect != "openai-responses":
             raise ConfigError("computer-use tools selection requires openai-responses")
 
@@ -87,8 +91,10 @@ class ComputerUseHarness(PolicyHarness):
     def integrity(self) -> str:
         return f"builtin:{self.name}:{self.version()}"
 
-    def conversation(self) -> Messages | Gemini | Responses:
+    def conversation(self) -> Messages | Gemini | Responses | Chat:
         limit = self.settings.max_tokens
+        if self.settings.family:
+            return Chat(self.model, limit, self.settings.family)
         if self.dialect == "anthropic":
             return Messages(self.model, limit)
         if self.dialect == "gemini":
