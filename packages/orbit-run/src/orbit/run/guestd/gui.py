@@ -445,7 +445,11 @@ def _to_pixels(coordinate: list[int] | tuple[int, int]) -> tuple[int, int]:
     else:
         width, height = screen_size()
     x, y = coordinate
-    return round(x * width / COORDINATE_SPACE), round(y * height / COORDINATE_SPACE)
+    # The grid includes its upper edge. A display's last pixel is one short of its size.
+    return (
+        min(width - 1, round(x * width / COORDINATE_SPACE)),
+        min(height - 1, round(y * height / COORDINATE_SPACE)),
+    )
 
 
 def cursor_position() -> tuple[int, int]:

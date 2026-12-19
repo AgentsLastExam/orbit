@@ -253,13 +253,20 @@ class TestGuards:
 
 
 class TestWitnessing:
-    async def test_automatic_frames_and_model_decisions(self, tmp_path: Path) -> None:
+    async def test_automatic_frames_and_model_decisions(self, tmp_path: Path, monkeypatch) -> None:
+        delays = []
+
+        async def redraw(delay):
+            delays.append(delay)
+
+        monkeypatch.setattr("orbit.run.envs.asyncio.sleep", redraw)
         env = make_env(tmp_path, FakeSandbox(), max_steps=2)
         assert (await env.reset(screenshot=True)).screenshot_png == b"frame-1"
         result = await env.step(CLICK, screenshot=True, response_id="r1", message="Submit")
         assert result.observation.screenshot_png == b"frame-2"
         assert result.observation.step == 1 and not result.done
         assert (await env.step([], message="Submitted", response_id="r2")).terminated
+        assert len(delays) == 1 and delays[0] > 0
         initial, decision, final = env.trajectory_steps
         assert initial.llm_call_count == 0
         assert decision.message == "Submit"

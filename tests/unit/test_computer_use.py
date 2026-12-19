@@ -9,21 +9,24 @@ from __future__ import annotations
 import asyncio
 import struct
 from collections.abc import Sequence
-from typing import Any
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, web
 
 from orbit.core.env import Observation, StepResult, TaskEnv
-from orbit.core.errors import AgentError
+from orbit.core.errors import AgentError, ConfigError
 from orbit.core.harness import HarnessSession
 from orbit.core.trace import DesktopAction
 from orbit.run.harnesses.computer_use import (
-    GRID,
     ComputerUseHarness,
+    ask,
+)
+from orbit.run.harnesses.computer_use.anthropic import (
+    Messages,
     _computer_tool,
     translate_action,
 )
+from orbit.run.harnesses.computer_use.common import GRID
 
 
 @pytest.mark.parametrize("status", [200, 503])
@@ -42,17 +45,15 @@ async def test_model_error_keeps_native_cause_and_redacts_gateway_token(status: 
     await site.start()
     try:
         port = site._server.sockets[0].getsockname()[1]
-        harness = ComputerUseHarness()
-        await harness.start(
-            HarnessSession(
-                episode_id="episode",
-                model="model",
-                gateway_url=f"http://127.0.0.1:{port}",
-                token="secret-episode-key",
-            )
+        session = HarnessSession(
+            episode_id="e",
+            model="model",
+            gateway_url=f"http://127.0.0.1:{port}",
+            token="secret-episode-key",
         )
-        with pytest.raises(AgentError) as caught:
-            await harness._ask()
+        async with ClientSession() as http:
+            with pytest.raises(AgentError) as caught:
+                await ask(http, session, "/v1/messages", {})
         assert f"HTTP {status}" in str(caught.value)
         assert "capacity exhausted" in str(caught.value)
         assert "secret-episode-key" not in str(caught.value)
@@ -65,28 +66,33 @@ async def test_concurrent_rollouts_keep_their_own_conversation(
 ) -> None:
     seen: list[tuple[str, str, int]] = []
 
-    async def ask(self: ComputerUseHarness) -> dict[str, Any]:
-        assert self._session is not None
-        asked_for = self._session.episode_id
+    async def reply(http, session, path, payload):
         await asyncio.sleep(0.01)
-        seen.append((asked_for, self._session.episode_id, len(self._messages)))
+        messages = payload["messages"]
+        seen.append((session.episode_id, messages[0]["content"][0]["text"], len(messages)))
         return {"content": [{"type": "text", "text": "finished"}]}
 
     class Env(TaskEnv):
-        async def reset(self) -> Observation:
-            return Observation(step=0, instruction="do the task")
+        def __init__(self, instruction):
+            self.instruction = instruction
 
-        async def step(self, actions: Sequence[DesktopAction]) -> StepResult:
+        async def reset(self, *, screenshot=False):
+            return Observation(step=0, instruction=self.instruction)
+
+        async def step(self, actions: Sequence[DesktopAction], **kwargs):
+            assert kwargs["message"] == "finished"
             return StepResult(observation=Observation(step=1), terminated=not actions)
 
-    monkeypatch.setattr(ComputerUseHarness, "_ask", ask)
+    monkeypatch.setattr("orbit.run.harnesses.computer_use.ask", reply)
     harness = ComputerUseHarness()
     sessions = [
         HarnessSession(episode_id=name, model="m", gateway_url="http://gateway", token=name)
         for name in ("a", "b")
     ]
 
-    await asyncio.gather(*(harness.rollout(Env(), session) for session in sessions))
+    await asyncio.gather(
+        *(harness.rollout(Env(session.episode_id), session) for session in sessions)
+    )
 
     assert sorted(seen) == [("a", "a", 1), ("b", "b", 1)]
 
@@ -201,16 +207,21 @@ async def test_computer_protocol_round_trip(model):
     await site.start()
     try:
         port = site._server.sockets[0].getsockname()[1]
-        harness = ComputerUseHarness(model=model)
-        await harness.start(
-            HarnessSession(
-                episode_id="test", model=model, gateway_url=f"http://127.0.0.1:{port}", token="test"
-            )
+        chat = Messages(model, 2048)
+        session = HarnessSession(
+            episode_id="test", model=model, gateway_url=f"http://127.0.0.1:{port}", token="test"
         )
-        actions = await harness.decide(Observation(step=0, instruction="Click", screenshot_png=PNG))
-        assert actions[0].coordinate == ((500, 500) if native else (720, 450))
-        assert (await harness.decide(Observation(step=1)))[0].type == "screenshot"
-        assert await harness.decide(Observation(step=2, screenshot_png=PNG)) == []
+        async with ClientSession() as http:
+
+            async def decide(observation):
+                return chat.parse(
+                    await ask(http, session, chat.path, chat.request(observation))
+                ).actions
+
+            actions = await decide(Observation(step=0, instruction="Click", screenshot_png=PNG))
+            assert actions[0].coordinate == ((500, 500) if native else (720, 450))
+            assert (await decide(Observation(step=1)))[0].type == "screenshot"
+            assert await decide(Observation(step=2, screenshot_png=PNG)) == []
         result = requests[1]["messages"][-1]["content"][0]
         assert result["tool_use_id"] == "click-1"
         assert result.get("toolset_name") == ("computer" if native else None)
@@ -223,19 +234,10 @@ async def test_computer_protocol_round_trip(model):
         await runner.cleanup()
 
 
-async def toolset_decision(monkeypatch, content, screenshot=PNG):
-    harness = ComputerUseHarness(model="claude-opus-5-5")
-    await harness.start(
-        HarnessSession(
-            episode_id="test", model=harness.model, gateway_url="http://gateway", token="test"
-        )
-    )
-
-    async def reply():
-        return {"content": content}
-
-    monkeypatch.setattr(harness, "_ask", reply)
-    return await harness.decide(Observation(step=0, screenshot_png=screenshot))
+def toolset_decision(content, screenshot=PNG):
+    chat = Messages("claude-opus-5-5", 2048)
+    chat.request(Observation(step=0, screenshot_png=screenshot))
+    return chat.parse({"content": content}).actions
 
 
 def member(name, **arguments):
@@ -248,15 +250,15 @@ def member(name, **arguments):
     }
 
 
-async def test_native_drag_repeat_and_wait_keep_their_meaning(monkeypatch):
-    actions = await toolset_decision(
-        monkeypatch, [member("left_click_drag", start_coordinate=[144, 90], coordinate=[720, 450])]
+def test_native_drag_repeat_and_wait_keep_their_meaning():
+    actions = toolset_decision(
+        [member("left_click_drag", start_coordinate=[144, 90], coordinate=[720, 450])]
     )
     assert actions[0].coordinate == (100, 100)
     assert actions[0].to == (500, 500)
-    repeated = await toolset_decision(monkeypatch, [member("key", text="Tab", repeat=3)])
+    repeated = toolset_decision([member("key", text="Tab", repeat=3)])
     assert len(repeated) == 3 and all(a.keys == ("Tab",) for a in repeated)
-    waiting = await toolset_decision(monkeypatch, [member("wait", duration=1.25)])
+    waiting = toolset_decision([member("wait", duration=1.25)])
     assert waiting[0].duration_ms == 1250
 
 
@@ -272,11 +274,188 @@ async def test_native_drag_repeat_and_wait_keep_their_meaning(monkeypatch):
         [member("wait", duration=301)],
     ],
 )
-async def test_unsupported_native_calls_fail_explicitly(monkeypatch, blocks):
+def test_unsupported_native_calls_fail_explicitly(blocks):
     with pytest.raises(AgentError):
-        await toolset_decision(monkeypatch, blocks)
+        toolset_decision(blocks)
 
 
-async def test_native_coordinates_require_observed_dimensions(monkeypatch):
+def test_native_coordinates_require_observed_dimensions():
     with pytest.raises(AgentError, match="screenshot"):
-        await toolset_decision(monkeypatch, [member("left_click", coordinate=[10, 10])], None)
+        toolset_decision([member("left_click", coordinate=[10, 10])], None)
+
+
+@pytest.mark.parametrize("native", [True, False])
+async def test_responses_drives_the_desktop_and_links_each_turn(monkeypatch, native):
+    calls = []
+    actions = []
+
+    class Env(TaskEnv):
+        async def reset(self, *, screenshot=False):
+            assert screenshot
+            return Observation(step=0, instruction="Click", screenshot_png=PNG)
+
+        async def step(self, batch, *, message, response_id, screenshot):
+            assert screenshot
+            actions.append((list(batch), message, response_id))
+            return StepResult(
+                observation=Observation(step=len(actions), screenshot_png=PNG + b"next"),
+                terminated=not batch,
+                info={"applied": len(batch)},
+            )
+
+    async def reply(http, session, path, payload):
+        assert path == "/v1/responses"
+        assert payload["model"] == "test"
+        assert payload["max_output_tokens"] == 123
+        assert payload["tools"][0]["type"] == ("computer" if native else "function")
+        history = payload["input"]
+        calls.append(len(history))
+        if len(calls) == 1:
+            assert history[0]["content"][0]["text"].startswith("Click")
+            call = (
+                {
+                    "type": "computer_call",
+                    "actions": [
+                        {"type": "click", "x": 720, "y": 450},
+                        {"type": "keypress", "keys": ["Control", "s"]},
+                    ],
+                }
+                if native
+                else {"type": "function_call", "name": "click", "arguments": '{"x":720,"y":450}'}
+            )
+            return {"id": "r1", "output": [dict(call, call_id="call-1")]}
+        assert history[2]["call_id"] == "call-1"
+        if native:
+            assert history[2]["type"] == "computer_call_output"
+            image = history[2]["output"]
+        else:
+            assert history[2]["type"] == "function_call_output"
+            image = history[3]["content"][1]
+        assert image["image_url"] != history[0]["content"][1]["image_url"]
+        return {
+            "id": "r2",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "done"}]}],
+        }
+
+    monkeypatch.setattr("orbit.run.harnesses.computer_use.ask", reply)
+    harness = ComputerUseHarness(
+        "test",
+        dialect="openai-responses",
+        settings={
+            "tools": "native" if native else "functions",
+            "max_tokens": 123,
+        },
+    )
+    session = HarnessSession(episode_id="e", model="test", gateway_url="http://gateway", token="t")
+    await harness.rollout(Env(), session)
+    expected = [DesktopAction(type="click", coordinate=(500, 500))]
+    if native:
+        expected.append(DesktopAction(type="key", keys=("ctrl", "s")))
+    assert actions == [(expected, "", "r1"), ([], "done", "r2")]
+
+
+def test_gemini_preserves_signatures_and_groups_results():
+    chat = ComputerUseHarness("model", dialect="gemini").conversation()
+    assert chat.path == "/v1beta/models/model:generateContent"
+    request = chat.request(Observation(step=0, instruction="Type", screenshot_png=PNG))
+    assert request["tools"][0]["computerUse"]["environment"] == "ENVIRONMENT_DESKTOP"
+    turn = {
+        "role": "model",
+        "parts": [
+            {"thought": True, "text": "private"},
+            {"text": "Edit"},
+            {
+                "thoughtSignature": "signature",
+                "functionCall": {
+                    "id": "first",
+                    "name": "click",
+                    "args": {"x": 123, "y": 999},
+                },
+            },
+            {
+                "functionCall": {
+                    "id": "second",
+                    "name": "type",
+                    "args": {"text": "abc", "press_enter": True},
+                }
+            },
+        ],
+    }
+    decision = chat.parse({"candidates": [{"content": turn}], "responseId": "r1"})
+    assert (decision.response_id, decision.text) == ("r1", "Edit")
+    assert [a.type for a in decision.actions] == ["click", "type", "key"]
+    assert decision.actions[0].coordinate == (123, 999)
+    assert decision.actions[-1].keys == ("Return",)
+    history = chat.request(Observation(step=1, screenshot_png=PNG))["contents"]
+    assert history[1] == turn
+    results = [p["functionResponse"] for p in history[2]["parts"]]
+    assert [r["id"] for r in results] == ["first", "second"]
+    assert "parts" not in results[0]
+    assert results[-1]["parts"][0]["inlineData"]["mimeType"] == "image/png"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"actions": []},
+        {"pending_safety_checks": [{"id": "check"}]},
+        {"action": {"type": "click", "x": 1440, "y": 12}},
+        {"action": {"type": "keypress", "keys": []}},
+        {"action": {"type": "unknown"}},
+        {"actions": [{"type": "screenshot"}, {"type": "wait"}]},
+    ],
+)
+def test_responses_refuses_unrepresentable_actions(call):
+    chat = ComputerUseHarness(dialect="openai-responses").conversation()
+    chat.request(Observation(step=0, screenshot_png=PNG))
+    with pytest.raises(AgentError):
+        chat.parse({"output": [dict(call, type="computer_call", call_id="a")]})
+
+
+def test_gemini_cannot_accept_a_confirmation():
+    chat = ComputerUseHarness(dialect="gemini").conversation()
+    call = {"name": "click", "args": {"x": 10, "y": 10, "safety_decision": {"decision": "ask"}}}
+    with pytest.raises(AgentError, match="confirmation"):
+        chat.parse({"candidates": [{"content": {"parts": [{"functionCall": call}]}}]})
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"dialect": "unknown"},
+        {"settings": {"tools": "functions"}},
+        {"settings": {"max_tokens": 0}},
+        {"settings": {"unknown": True}},
+    ],
+)
+def test_invalid_settings_are_refused_before_rollout(options):
+    with pytest.raises(ConfigError):
+        ComputerUseHarness(**options)
+
+
+@pytest.mark.parametrize("malformed", [True, False])
+async def test_invalid_turn_or_partial_execution_stops_the_rollout(monkeypatch, malformed):
+    class Env(TaskEnv):
+        async def reset(self, *, screenshot=False):
+            return Observation(step=0, screenshot_png=PNG)
+
+        async def step(self, actions, **kwargs):
+            assert not malformed
+            return StepResult(observation=Observation(step=1), info={"applied": 0})
+
+    async def reply(*args):
+        return {
+            "output": [
+                {
+                    "type": "computer_call",
+                    "call_id": "a",
+                    "action": {} if malformed else {"type": "wait"},
+                }
+            ]
+        }
+
+    monkeypatch.setattr("orbit.run.harnesses.computer_use.ask", reply)
+    harness = ComputerUseHarness(dialect="openai-responses")
+    session = HarnessSession(episode_id="e", model="test", gateway_url="http://gateway", token="t")
+    with pytest.raises(AgentError, match="malformed" if malformed else "dispatch"):
+        await harness.rollout(Env(), session)
