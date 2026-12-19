@@ -72,7 +72,7 @@ the account's elevated token, so Cua Driver can reach elevated windows.
 Before writing anything, Orbit checks that the disk has the agent account, signs exactly
 that account in, keeps UAC on and was shut down completely, not left hibernated by Fast
 Startup, each failing with the one thing it lacks. How the install works is in
-[Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#qemu).
+[Providers](../../packages/orbit-run/src/orbit/run/providers/qemu/README.md#qemu).
 
 ## What a macOS image needs
 
@@ -83,7 +83,7 @@ a stock macOS has none recent enough, and Cua Driver with the privacy grants mac
 otherwise takes only through its settings. The copy is booted once, so macOS finishes the
 account's first login, whose one-time notices would otherwise appear in every sandbox. What
 else the image must allow is in the
-[Orchard Provider](../../packages/orbit-run/src/orbit/run/providers/README.md#orchard).
+[Orchard Provider](../../packages/orbit-run/src/orbit/run/providers/orchard/README.md#orchard).
 
 ## Desktop resolution
 
@@ -189,7 +189,7 @@ local disk unchanged while it is in use. Any other Linux or Windows VM image is 
 published to an OCI registry with `orbit vm-image push`, identified by its manifest digest
 and stored as separately compressed chunks, since a whole disk in one layer approaches
 registries' limits; every chunk is checked against its digest before the disk is used
-([Registry disks](../../packages/orbit-run/src/orbit/run/providers/README.md#registry-disks)).
+([Registry disks](../../packages/orbit-run/src/orbit/run/providers/qemu/README.md#registry-disks)).
 
 A Provider may keep a prepared VM disk as a chain of layers, each holding only what changed
 on the one below, so a Host stores a base once under all the Tasks built on it. A layer's
@@ -215,7 +215,7 @@ the Task's layer on the base. Linux and Windows share this one path, its cache a
 layers, and a Task never assembles boot or a disk itself; reuse covers the whole build,
 keyed by base, framework, builder and every file staged. A Provider that keeps no layers
 keeps the build VM's whole disk instead
-([GCE images](../../packages/orbit-run/src/orbit/run/providers/README.md#gce-images)). A
+([GCE images](../../packages/orbit-run/src/orbit/run/providers/gce/README.md#gce-images)). A
 macOS Task image builds the same way on the local Orchard and is kept as a local Tart image
 on the Mac.
 
@@ -366,6 +366,10 @@ for. A leaf's own rules beyond its profiles
 ([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#provider-ids-and-profiles))
 are asked at selection too, so a request that `create` would refuse is refused before the
 Run starts.
+
+The Run's `sandbox.providers` defaults to `podman:gvisor`, `qemu` and `orchard`.
+This gives local Linux containers a user-space kernel under an ordinary account.
+An unavailable default does not silently fall back to a shared-kernel container.
 
 The Run's `sandbox.providers` lists provider ids in order of preference. Each Sandbox, a
 solver and a separate verifier by its own needs, goes to the first Provider with a profile

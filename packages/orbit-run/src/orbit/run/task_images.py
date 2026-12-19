@@ -58,6 +58,8 @@ from orbit.run.framework import (
     windows_framework_identity,
     with_framework,
 )
+from orbit.run.image_recipes import Recipe, RecipeProvider, pin
+from orbit.run.image_recipes import key as recipe_key
 from orbit.run.images import (
     BUILD_VM_CPUS,
     BUILD_VM_MEMORY_MB,
@@ -70,15 +72,11 @@ from orbit.run.images import (
     resolve_built_image,
 )
 from orbit.run.process import run, tail
-from orbit.run.providers.cluster import ClusterProvider
-from orbit.run.providers.cluster.images import Recipe, pin
-from orbit.run.providers.cluster.images import key as cluster_key
 from orbit.run.providers.fleet import FleetProvider
 from orbit.run.providers.gce.images import TaskBuild, build_gpus
 from orbit.run.providers.gce.provider import GceProvider
 from orbit.run.providers.orchard import OrchardProvider, OrchardSandbox
 from orbit.run.providers.orchard.client import CONTROL_ACCOUNT
-from orbit.run.providers.podman import PodmanProvider
 from orbit.run.providers.qemu.provider import (
     LINUX_DISCARD,
     NTFS_DISCARD,
@@ -230,7 +228,7 @@ async def prepare_task_image_result(task: Task, provider: Provider) -> ImagePrep
     folder = _task_folder(task)
     if isinstance(provider, FleetProvider):
         return _on_fleet(task, "solver", provider)
-    if isinstance(provider, ClusterProvider | PodmanProvider):
+    if isinstance(provider, RecipeProvider):
         return await _from_recipe(task, "solver", provider)
     if isinstance(provider, GceProvider):
         return await _on_gce(task, "solver", provider)
@@ -375,6 +373,11 @@ def shares_verifier_image(task: Task) -> bool:
     )
 
 
+# Only these Providers share the Host's Docker store. Other Providers can use
+# runtime references private to their machines, even for the same image.
+_HOST_CONTAINERS = {"docker:runc", "docker:gvisor", "firecracker", "daytona"}
+
+
 async def prepare_verifier_image_result(
     task: Task, provider: Provider, *, role: Literal["verifier", "validation"] = "verifier"
 ) -> ImagePreparationResult | None:
@@ -391,15 +394,13 @@ async def prepare_verifier_image_result(
         if image is None:
             raise TaskDefinitionError("solver image must be prepared before verifier image")
         if task.verifier_provider != task.provider:
-            # The solver's image, for the Provider the verifier's own needs selected: the
-            # very image the solver ran, checked by that Provider, unless either is the
-            # Fleet, which prepares an image on its Nodes from what the Task declares, or
-            # GCE, whose images are its own.
+            # A runtime reference cannot cross stores. Prepare the solver's pinned
+            # image in the verifier's store.
             if isinstance(provider, GceProvider):
                 return await _on_gce(_pinned(task, image), role, provider, solvers=True)
-            if isinstance(provider, FleetProvider) or task.provider in (
-                FleetProvider.name,
-                GceProvider.name,
+            if (
+                task.provider not in _HOST_CONTAINERS
+                or task.verifier_provider not in _HOST_CONTAINERS
             ):
                 result = await prepare_task_image_result(_pinned(task, image), provider)
                 return dataclasses.replace(result, role=role)
@@ -425,7 +426,7 @@ async def prepare_verifier_image_result(
     kind = _kind(declared)
     if isinstance(provider, FleetProvider):
         return _on_fleet(task, role, provider)
-    if isinstance(provider, ClusterProvider | PodmanProvider):
+    if isinstance(provider, RecipeProvider):
         return await _from_recipe(task, role, provider)
     if isinstance(provider, GceProvider):
         return await _on_gce(task, role, provider)
@@ -587,11 +588,10 @@ def _on_fleet(task: Task, role: ImageRole, provider: FleetProvider) -> ImagePrep
 
 
 async def _from_recipe(
-    task: Task, role: ImageRole, provider: ClusterProvider | PodmanProvider
+    task: Task, role: ImageRole, provider: RecipeProvider
 ) -> ImagePreparationResult:
-    """One of a Task's images as a Provider of rootless Podman prepares it, a cluster's in a
-    job, as no container runtime runs where Orbit does, and a local one in its own store,
-    from what the Task declares: a named image pinned by the digest its registry gives it
+    """One of a Task's images as its Provider prepares it in its own store from what
+    the Task declares: a named image pinned by the digest its registry gives it
     now, or the Task's own build, with the framework layer.
 
     Its key covers what goes into it: the pinned name, or the build context as
@@ -625,7 +625,7 @@ async def _from_recipe(
     if context is not None and (source_identity is None or not (context / "Dockerfile").is_file()):
         raise TaskDefinitionError(f"the {role} image has no Dockerfile to build")
     build_secret_sources(image.build_secrets)
-    key = cluster_key(
+    key = recipe_key(
         source,
         reference=reference,
         context=_context_identity(context, exclude=exclude) if context else None,

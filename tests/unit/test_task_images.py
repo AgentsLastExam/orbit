@@ -31,9 +31,11 @@ from orbit.core.taskspec import (
 from orbit.run.cli.tasks import _prepare_images
 from orbit.run.framework import QEMU_WINDOWS_PLATFORM, WindowsVmPlatform
 from orbit.run.harnesses.builtin import NopHarness
+from orbit.run.image_recipes import Recipe
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.providers import ProviderRegistry
 from orbit.run.providers.fleet import FleetProvider
+from orbit.run.providers.podman import PodmanProvider
 from orbit.run.sources import cache_root
 from orbit.run.task_images import (
     prepare_task_image,
@@ -169,7 +171,9 @@ class _Registry(ProviderRegistry):
     prepare, record what they are asked to prepare."""
 
     def __init__(self) -> None:
-        super().__init__(RunConfig())
+        super().__init__(
+            RunConfig.model_validate({"sandbox": {"providers": ["docker:runc", "qemu", "orchard"]}})
+        )
         self.providers = {kind: _Provider(kind) for kind in ImageKind}
         vm = self.providers[ImageKind.VM]
         self._instances.update(
@@ -1011,6 +1015,40 @@ async def test_separate_verifier_reuses_complete_solver_image(write_task_repo) -
         await prepare_verifier_image(task, _Registry().providers[ImageKind.VM])
         is task.prepared_image
     )  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_docker_and_podman_exchange_pinned_references(
+    write_task_repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def prepare_recipe(recipe: Recipe) -> tuple[PreparedTaskImage, bool]:
+        assert recipe.reference == pinned
+        return remote, False
+
+    repository = write_task_repo(
+        "ale-tasks-verified",
+        config={
+            "environment": {"image": "ghcr.io/acme/image:1"},
+            "verifier": {"environment_mode": "separate", "environment": {"cpus": 1}},
+        },
+        dockerfile=None,
+    )
+    task = _classified(load_tasks(repository / "tasks/demo")[0], ImageKind.CONTAINER)
+    podman = PodmanProvider()
+    monkeypatch.setattr(podman, "prepare_recipe", prepare_recipe)
+    task.provider, task.verifier_provider = "docker:runc", podman.id
+    task.prepared_image = _prepared(ImageKind.CONTAINER, "external-ref")
+    pinned = task.prepared_image.resolved_reference
+    remote = task.prepared_image.model_copy(update={"runtime_ref": "podman-private"})
+    result = await prepare_verifier_image_result(task, podman)
+    assert result is not None and result.role == "verifier" and result.image == remote
+    assert not LAYERED
+
+    task.provider, task.verifier_provider = podman.id, "docker:runc"
+    task.prepared_image = remote
+    local = _Provider(ImageKind.CONTAINER)
+    await prepare_verifier_image_result(task, local)  # type: ignore[arg-type]
+    assert [image.reference for image in local.inputs] == [pinned]
 
 
 @pytest.mark.asyncio

@@ -358,7 +358,7 @@ def test_validation_dockerfile_builds_its_image_whatever_image_the_verifier_name
 async def test_a_proxied_network_of_the_rounds_alone_starts_the_egress_proxy(
     tmp_path: Path,
 ) -> None:
-    from orbit.run.cli.tasks import _egress_proxy
+    from orbit.run.execution import _egress_proxy
 
     task = rounds_task(
         tmp_path,

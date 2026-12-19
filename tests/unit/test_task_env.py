@@ -130,6 +130,35 @@ class TestStepping:
 
 class TestGuards:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop", ["empty", "ceiling", "stall", "close"])
+    async def test_finished_environment_rejects_input(self, tmp_path: Path, stop: str) -> None:
+        sandbox = FakeSandbox()
+        env = make_env(tmp_path, sandbox, max_steps=1 if stop == "ceiling" else 5, stall_limit=1)
+        await env.reset()
+        await env.step(CLICK)
+        if stop == "empty":
+            await env.step([])
+        elif stop == "stall":
+            await env.step(CLICK)
+        elif stop == "close":
+            await env.close()
+            with pytest.raises(RuntimeError, match="closed"):
+                await env.reset()
+        before = len(sandbox.dispatched)
+        with pytest.raises(RuntimeError, match="finished"):
+            await env.step(CLICK)
+        assert len(sandbox.dispatched) == before
+
+    @pytest.mark.asyncio
+    async def test_reset_preserves_unique_call_ids(self, tmp_path: Path) -> None:
+        env = make_env(tmp_path, FakeSandbox(), max_steps=1)
+        for _ in range(2):
+            await env.reset()
+            assert (await env.step(CLICK_AND_LOOK)).truncated
+        calls = [call for step in env.trajectory_steps for call in step.tool_calls or ()]
+        assert len({call.tool_call_id for call in calls}) == 4
+
+    @pytest.mark.asyncio
     async def test_the_step_ceiling_truncates(self, tmp_path: Path) -> None:
         env = make_env(tmp_path, FakeSandbox(), max_steps=2)
         await env.reset()

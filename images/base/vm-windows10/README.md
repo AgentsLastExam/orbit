@@ -55,7 +55,7 @@ uv run images/base/vm-windows10/compact.sh input.qcow2 output.qcow2
 Qualify the disk with a real visual agent, as the image contract requires of a GUI base,
 then publish it under a new version after `docker login ghcr.io`; `orbit vm-image push`
 refuses a version that exists. How a disk travels is in
-[Registry disks](../../../packages/orbit-run/src/orbit/run/providers/README.md#registry-disks).
+[Registry disks](../../../packages/orbit-run/src/orbit/run/providers/qemu/README.md#registry-disks).
 
 ```bash
 uv run orbit vm-image push output.qcow2 ghcr.io/agentslastexam/vm-windows10-base:<version>

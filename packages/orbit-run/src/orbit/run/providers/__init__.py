@@ -13,6 +13,7 @@ import platform
 import uuid
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -331,6 +332,7 @@ class ProviderRegistry:
         builds its cluster's for the allocation it runs in."""
         self.settings = settings
         self._instances: dict[str, Provider] = dict(instances)
+        self._owned = AsyncExitStack()
         self._fleet: FleetClient | None = None
         #: The leaves whose preflight passed, each with the needs it passed for and the sets
         #: of container features a Sandbox of it was seen to have when it asked for them.
@@ -345,14 +347,15 @@ class ProviderRegistry:
         return self._fleet
 
     async def close(self) -> None:
-        if self._fleet is not None:
-            await self._fleet.close()
+        await self._owned.aclose()
 
     def get(self, provider_id: str) -> Provider:
         """The Provider ``provider_id`` names, whether or not ``sandbox.providers`` does: a
         Sandbox kept earlier is reached through the Provider that kept it."""
         if provider_id not in self._instances:
-            self._instances[provider_id] = self._build(provider_id)
+            provider = self._build(provider_id)
+            self._owned.push_async_callback(provider.close)
+            self._instances[provider_id] = provider
         return self._instances[provider_id]
 
     def _build(self, provider_id: str) -> Provider:

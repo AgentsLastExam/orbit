@@ -75,6 +75,20 @@ fmt:
     @uv run ruff format .
     @uv run ruff check --fix .
 
+# Build distributions from the committed tree with the revision used by RunLock.
+dist:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    revision=$(git rev-parse HEAD)
+    out="$PWD/dist"
+    mkdir -p "$out"
+    tree=$(mktemp -d "$out/source.XXXXXXXX")
+    trap 'rm -rf "$tree"' EXIT
+    git archive "$revision" | tar -x -C "$tree"
+    printf '%s\n' "$revision" > "$tree/packages/orbit-run/src/orbit/run/commit"
+    cd "$tree"
+    uv build --all-packages --out-dir "$out"
+
 # Build the publishable Sandbox images locally (publishing happens in CI).
 images:
     @images/build.sh

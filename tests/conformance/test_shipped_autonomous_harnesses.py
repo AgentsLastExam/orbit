@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-import orbit.run.cli.tasks  # noqa: F401  (imports every shipped adapter)
+import orbit.run.solver  # noqa: F401  (imports every shipped adapter)
 from orbit.core.harness import HarnessSession, ResumeSupport, TrajectoryParseContext
 from orbit.core.sandbox import ExecResult
 from orbit.core.taskspec import OperatingSystem

@@ -1,8 +1,8 @@
-"""The Fleet against the shared Provider contract: a control plane and a Docker Node.
+"""The Fleet against the shared Provider contract: a control plane and a container Node.
 
 Both run as their own processes on this machine, as `orbit-fleet serve` and `orbit-fleet
 node` would, so every Sandbox the suite creates goes through placement, a grant, the node
-agent's API and the Gateway tunnel before it reaches the Node's Docker Provider.
+agent's API and the Gateway tunnel before it reaches the Node's Provider.
 """
 
 from __future__ import annotations
@@ -21,14 +21,15 @@ from pathlib import Path
 import pytest
 from tests.support import CONTAINER_BASE, LIST_POLICIES, check_a_sealed_list
 
-from orbit.core.sandbox import ImageRef
-from orbit.core.taskspec import NetworkPolicy
+from orbit.core.sandbox import ImageRef, SandboxRequest
+from orbit.core.taskspec import NetworkPolicy, Resources
 from orbit.core.testkit import ProviderConformance
 from orbit.run.framework import framework_identity
 from orbit.run.providers import missing_features
 from orbit.run.providers.fleet import FleetClient, FleetProvider
+from orbit.run.sources import cache_root
 
-pytestmark = [pytest.mark.conformance, pytest.mark.needs_docker]
+pytestmark = pytest.mark.conformance
 
 
 def _free_port() -> int:
@@ -52,10 +53,25 @@ def _nodes() -> list[dict]:
         return json.load(response)
 
 
-@pytest.fixture(scope="module", autouse=True)
-def fleet(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+@pytest.fixture(
+    scope="module",
+    autouse=True,
+    params=[
+        pytest.param("docker:runc", marks=pytest.mark.needs_docker),
+        pytest.param("podman:gvisor", marks=pytest.mark.needs_podman),
+    ],
+)
+def fleet(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[str]:
     root = tmp_path_factory.mktemp("fleet")
     env = os.environ | {"ORBIT_FLEET_TOKEN": TOKEN, "ORBIT_CACHE_DIR": str(root / "node-cache")}
+    leaf = request.param
+    extra = []
+    if leaf == "podman:gvisor":
+        env["DOCKER_HOST"] = "unix:///nonexistent/orbit.sock"
+        store = os.environ.get("ORBIT_TEST_PODMAN_STORE_DIR") or str(cache_root() / "podman")
+        extra = ["--podman-store-dir", store]
     logs = [(root / "control.log").open("wb"), (root / "node.log").open("wb")]
     processes = [
         subprocess.Popen(
@@ -66,7 +82,7 @@ def fleet(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
         subprocess.Popen(
             [ORBIT_FLEET, "node", "--control-plane", CONTROL,
              "--address", f"http://127.0.0.1:{NODE_PORT}", "--port", str(NODE_PORT),
-             "--name", "conformance", "--provider", "docker:runc"],
+             "--name", "conformance", "--provider", leaf, *extra],
             env=env, stdout=logs[1], stderr=subprocess.STDOUT,
         ),
     ]  # fmt: skip
@@ -84,7 +100,7 @@ def fleet(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
                     + (root / "node.log").read_text(errors="replace")[-2000:]
                 )
             time.sleep(0.5)
-        yield
+        yield leaf
     finally:
         for process in reversed(processes):
             process.terminate()
@@ -104,7 +120,7 @@ async def close_connections() -> AsyncIterator[None]:
 
 
 class TestFleetProvider(ProviderConformance):
-    """Every assertion in the shared suite, through the Fleet to a Docker Node.
+    """Every assertion in the shared suite, through the Fleet to a container Node.
 
     Its Node prepares every image itself, so a Sandbox runs the image the Node prepared for
     the request's.
@@ -115,6 +131,15 @@ class TestFleetProvider(ProviderConformance):
     gui_image = ImageRef(kind="container", reference=CONTAINER_BASE)
     framework = framework_identity(user="user", vm=False)
     missing_features = staticmethod(missing_features)
+
+    @pytest.fixture(autouse=True)
+    def _leaf(self, fleet: str) -> None:
+        self.leaf = fleet
+
+    async def request(self, **overrides: object) -> SandboxRequest:
+        if self.leaf == "podman:gvisor":
+            overrides.setdefault("resources", Resources(cpus=2, memory_mb=2048))
+        return await super().request(**overrides)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("policy", LIST_POLICIES)
@@ -136,5 +161,5 @@ class TestFleetProvider(ProviderConformance):
             assert sandbox.allocation.memory_mb == request.resources.memory_mb
             assert sandbox.allocation.network_mode is request.network.mode
             assert sandbox.allocation.provider == self.provider.id
-            assert sandbox.allocation.leaf == "docker:runc"
-            assert sandbox.allocation.node == "conformance/docker:runc"
+            assert sandbox.allocation.leaf == self.leaf
+            assert sandbox.allocation.node == f"conformance/{self.leaf}"

@@ -3,7 +3,7 @@
 macOS Tasks run in macOS VMs on the Mac that runs Orbit, through a local Orchard
 controller and Tart worker. A Task with `os = "macos"` goes there with no run settings. How
 the Provider frames images, seals networks and cleans up is in
-[Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#orchard).
+[Providers](../../packages/orbit-run/src/orbit/run/providers/orchard/README.md#orchard).
 
 ## Start the local Orchard
 
@@ -33,7 +33,7 @@ seals the VMs of `no-network`, `allowlist` and `blocklist` Tasks; `--check` says
 worker has it. Without it, as before macOS 26, only `public` Tasks run. Softnet sets the
 DHCP lease time of every VM network on the Mac, Internet Sharing's included, to 10 minutes,
 and that setting stays after cleanup
-([Restricted networking](../../packages/orbit-run/src/orbit/run/providers/README.md#restricted-networking)).
+([Restricted networking](../../packages/orbit-run/src/orbit/run/providers/orchard/README.md#restricted-networking)).
 
 ## Choose an image
 

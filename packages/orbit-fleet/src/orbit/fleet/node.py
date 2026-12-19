@@ -44,7 +44,7 @@ from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from orbit.core.capability import CapabilityProfile
-from orbit.core.config import DockerProviderConfig
+from orbit.core.config import GPU_MEMORY_MARGIN_MB, DockerProviderConfig, PodmanProviderConfig
 from orbit.core.errors import (
     OrbitError,
     ProviderCapabilityError,
@@ -115,11 +115,28 @@ DEFAULT_LEAVES = ("docker:runc", "qemu", "orchard")
 CHECK_IMAGE = orbit_image("container-ubuntu22-base")
 
 
-def _provider(leaf_id: str, docker: DockerProviderConfig) -> Provider:
-    """The leaf a node agent drives, by its provider id: Docker under any of its runtimes,
-    with the Node's Docker settings, QEMU or Orchard."""
-    if leaf_id.startswith("docker:") or leaf_id in {"qemu", "orchard"}:
-        return leaf(leaf_id, docker=docker)
+def _provider(leaf_id: str, settings: NodeSettings) -> Provider:
+    """Recreate a Node's leaf with the same store and GPU pool on recovery."""
+    if leaf_id == "podman:gvisor":
+        return leaf(
+            leaf_id,
+            podman=PodmanProviderConfig(
+                store_dir=settings.podman_store_dir,
+                gpus=settings.gpus,
+                gpu_memory_margin_mb=settings.gpu_memory_margin_mb,
+            ),
+        )
+    if leaf_id.startswith("docker:"):
+        return leaf(
+            leaf_id,
+            docker=DockerProviderConfig(
+                disk_dir=settings.docker_disk_dir,
+                gpus=settings.gpus,
+                gpu_memory_margin_mb=settings.gpu_memory_margin_mb,
+            ),
+        )
+    if leaf_id in {"qemu", "orchard"}:
+        return leaf(leaf_id)
     raise ProviderCapabilityError(f"a node agent cannot drive a {leaf_id!r} Provider")
 
 
@@ -140,8 +157,10 @@ class NodeSettings:
     macos_vm_slots: int = 2
     """At most this many macOS VMs, when the machine runs them; never more than two."""
     state_dir: Path = Path(".")
-    docker: DockerProviderConfig = field(default_factory=DockerProviderConfig)
-    """Its Docker leaves' Host settings, corresponding to a local Run's ``[sandbox.docker]``."""
+    gpus: tuple[int, ...] = ()
+    gpu_memory_margin_mb: int = GPU_MEMORY_MARGIN_MB
+    docker_disk_dir: str = ""
+    podman_store_dir: str = ""
 
 
 # --- probing ------------------------------------------------------------------------------
@@ -160,7 +179,7 @@ def _memory_mb() -> int:
 
 
 def _gpus(indices: tuple[int, ...]) -> tuple[GpuPool, ...]:
-    """The GPUs the Node lends, by model: those at ``indices``, the ones its Docker leaves
+    """The GPUs the Node lends, by model: those at ``indices``, the ones its container leaves
     may lease, or every GPU of the Host when that is empty."""
     if shutil.which("nvidia-smi") is None:
         return ()
@@ -232,8 +251,14 @@ async def probe(
     machine = machine_arch()
     lent: dict[str, Provider] = {}
     offered: list[CapabilityProfile] = []
+    if "podman:gvisor" in settings.providers and any(
+        name.startswith("docker:") for name in settings.providers
+    ):
+        raise ProviderCapabilityError(
+            "a Fleet Node prepares each container image in one store: choose Podman or Docker"
+        )
     for name in settings.providers or DEFAULT_LEAVES:
-        provider = make(name) if make else _provider(name, settings.docker)
+        provider = make(name) if make else _provider(name, settings)
         profiles = await provider.profiles()
         foreign = {profile.arch for profile in profiles} - {machine}
         if foreign:
@@ -252,7 +277,7 @@ async def probe(
         offered.extend(profiles)
     if not lent:
         raise ProviderCapabilityError("no Provider passed its preflight on this machine")
-    gpus = _gpus(settings.docker.gpus) if any(profile.gpus for profile in offered) else ()
+    gpus = _gpus(settings.gpus) if any(profile.gpus for profile in offered) else ()
     cpus = max((os.cpu_count() or 1) - settings.reserve_cpus, 0)
     memory_mb = max(_memory_mb() - settings.reserve_memory_mb, 0)
     # No leaf here starts a Sandbox larger than all the Node lends.
@@ -459,7 +484,13 @@ class NodeAgent:
         self._background: set[asyncio.Future[None]] = set()
 
     def _later(self, work: Coroutine[object, object, None]) -> None:
-        task = asyncio.ensure_future(work)
+        async def cleanup() -> None:
+            try:
+                await work
+            except Exception:
+                _log.exception("background cleanup failed")
+
+        task = asyncio.ensure_future(cleanup())
         self._background.add(task)
         task.add_done_callback(self._background.discard)
 
@@ -564,6 +595,9 @@ class NodeAgent:
         to a later Run, has none."""
         now = self._clock()
         for sandbox_id, held in list(self.held.items()):
+            if held.state == "destroying" and held.destroyed is None:
+                self._later(self._destroy(held))
+                continue
             if (
                 held.state in {"creating", "ready"}
                 and held.retained is None
@@ -630,7 +664,7 @@ class NodeAgent:
         """The handles of the Sandboxes and snapshots Provider ``name`` keeps on this
         machine, or None when it cannot list them."""
         try:
-            provider = self._providers.get(name) or _provider(name)
+            provider = self._providers.get(name) or _provider(name, self.settings)
             return {str(record["handle"]) for record in await provider.list_retained()}
         except Exception:
             _log.warning("could not list what %s keeps", name, exc_info=True)
@@ -683,10 +717,12 @@ class NodeAgent:
                 _log.info("drove %s again, which its Run still holds", sandbox_id)
                 return
         try:
-            await (provider or _provider(entry.provider)).discard(entry.handle)
+            provider = provider or _provider(entry.provider, self.settings)
+            await provider.discard(entry.handle)
             _log.info("destroyed %s, which no Run holds any more", sandbox_id)
         except Exception:
             _log.warning("could not destroy %s", sandbox_id, exc_info=True)
+            return
         path.unlink(missing_ok=True)
 
     def _hold(
@@ -886,14 +922,15 @@ class NodeAgent:
                 await held.provider.destroy_retained(held.retained.handle)
             elif held.sandbox is not None:
                 await held.sandbox.destroy()
-        except Exception:
-            _log.exception("destroying %s failed", sandbox_id)
-        finally:
-            if held.kept is not None:
-                held.kept.release_resources()
-            self.held.pop(sandbox_id, None)
-            self._forget(sandbox_id)
-            await self._forget_run(held.grant.run_id)
+        except BaseException:
+            # Keep the reservation and journal until the next lease check can retry.
+            held.destroyed = None
+            raise
+        if held.kept is not None:
+            held.kept.release_resources()
+        self.held.pop(sandbox_id, None)
+        self._forget(sandbox_id)
+        await self._forget_run(held.grant.run_id)
 
     # --- retention ------------------------------------------------------------------
 
@@ -963,7 +1000,8 @@ class NodeAgent:
         name = snapshot.holding.provider
         self._deleting.add(snapshot_id)
         try:
-            await (self._providers.get(name) or _provider(name)).destroy_retained(snapshot.handle)
+            provider = self._providers.get(name) or _provider(name, self.settings)
+            await provider.destroy_retained(snapshot.handle)
         except OrbitError as error:
             # Tried again at the next heartbeat, as when a Sandbox still boots from it.
             _log.warning("could not delete snapshot %s yet: %s", snapshot_id, error)

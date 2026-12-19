@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import subprocess
 import tomllib
@@ -12,7 +13,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from orbit.core.episode import EpisodeContext
-from orbit.core.errors import TaskDefinitionError
+from orbit.core.errors import TaskDefinitionError, TaskError
 from orbit.core.ids import TaskId, content_hash, in_orbit_form
 from orbit.core.task import (
     CALIBRATION_DIR,
@@ -165,7 +166,6 @@ class TaskFolder:
             return None
         return tree_digest(self.root / Stage.VALIDATION, exclude=("assets",))
 
-    @cached_property
     def content_digest(self) -> str:
         return tree_digest(self.root, exclude=(README, *asset_roots(self.root), _CACHE_DIR))
 
@@ -268,7 +268,7 @@ class ManifestTask(Task):
             source=folder.source,
             harbor=config.harbor,
             warnings=_warnings(config, folder, spec.name),
-            task_digest=folder.content_digest,
+            task_digest=folder.content_digest(),
             non_verifier_digest=folder.non_verifier_digest(config),
             image_source_digest=folder.image_source_digest(spec.image),
             verifier_image_source_digest=folder.verifier_image_source_digest(spec.verify.image),
@@ -283,6 +283,8 @@ class ManifestTask(Task):
                 "verification produced no rewards; tests must write reward.json "
                 "in the platform verifier directory"
             )
+        if await asyncio.to_thread(self.folder.content_digest) != self.task_digest:
+            raise TaskError(f"{self.id}: Task files changed during the episode")
         return {str(key): float(value) for key, value in ctx.verified_rewards.items()}
 
 

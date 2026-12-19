@@ -602,7 +602,7 @@ class Gateway:
                 raw = _hide_secrets(await upstream.read(), secrets)
                 self._retain_payload(session, call_id, None, raw)
                 parsed = _json_object(raw)
-                await self._account(
+                replayable = await self._account(
                     session,
                     parsed,
                     payload,
@@ -622,7 +622,7 @@ class Gateway:
                     "streaming": False,
                     "call_id": call_id,
                 }
-                session.finish(key, cached)
+                session.finish(key, cached, replayable=replayable)
                 return web.Response(
                     body=raw,
                     status=upstream.status,
@@ -680,17 +680,20 @@ class Gateway:
         # without retrying, so a Gemini stream carries the provider's bytes and nothing else.
         keepalive = None if self._dialect_name(session) in _GEMINI_WIRE else self.sse_keepalive_sec
         incoming = _iter_chunks(upstream, keepalive_sec=keepalive)
+        tail = b""
         async for chunk in _redacted_events(incoming, secrets) if secrets else incoming:
             if chunk is None:
                 # Upstream has gone quiet. The heartbeat goes to the connection only: the
                 # recorded body, the usage it is counted from and the bytes a coalesced
                 # retry is replayed are the provider's, untouched.
-                if downstream_open:
+                if downstream_open and (not tail or tail.endswith((b"\n\n", b"\n\r\n"))):
                     try:
                         await response.write(_SSE_KEEPALIVE)
                     except ConnectionResetError:
                         downstream_open = False
                 continue
+            # The blank line ending an SSE event can itself span network chunks.
+            tail = (tail + chunk[-3:])[-3:]
             chunks.append(chunk)
             if downstream_open:
                 try:
@@ -703,7 +706,7 @@ class Gateway:
 
         # Measured to the end of the stream: a streamed call's cost in wall-clock time is
         # how long the agent waited for all of it, not how quickly the first byte arrived.
-        await self._account(
+        replayable = await self._account(
             session,
             {},
             payload,
@@ -725,7 +728,7 @@ class Gateway:
                 "streaming": True,
                 "call_id": call_id,
             },
-            replayable=self._dialect(session).stream_completed(chunks),
+            replayable=replayable,
         )
         return response
 
@@ -854,9 +857,11 @@ class Gateway:
         response_body: bytes = b"",
         provider_response_id: str | None = None,
         path: str | None = None,
-    ) -> None:
-        """Record and count a call the provider took: answered, or failed inside the stream
-        it began, whose tokens count but whose call does not."""
+    ) -> bool:
+        """Record a 2xx reply and return whether a retry may replay it.
+
+        An in-band failure counts its tokens but does not spend a model call.
+        """
         self._retain_exact_tokens(session, call_id, payload, parsed)
         dialect = self._dialect(session)
         failure: UpstreamError | None = None
@@ -866,6 +871,8 @@ class Gateway:
                 failure = self._stream_failure(session, streamed)
         else:
             usage, stop_reason = dialect.extract_usage(parsed)
+            if parsed.get("type") == "error" or parsed.get("error"):
+                failure = _failure_kind(status, parsed, dialect.quota(parsed, {}))
         if failure is None:
             session.upstream_answered()
         else:
@@ -885,6 +892,7 @@ class Gateway:
             latency_ms=latency_ms,
         )
         await session.commit(reservation, usage, answered=failure is None)
+        return failure is None
 
     def _stream_failure(self, session: GatewaySession, chunks: list[bytes]) -> UpstreamError:
         """How the provider failed a stream it began: by the error it sent in it, or, cut off
@@ -1263,7 +1271,7 @@ async def _iter_chunks(
 
 
 def _failure_kind(status: int, error: dict[str, Any], quota: bool) -> UpstreamError | None:
-    """How the provider failed a call that got ``status``, a 2xx one in its stream, with
+    """How the provider failed a call that got ``status``, including a 2xx reply with
     ``error``; ``None`` for a request it refused as the client's fault, such as an invalid one.
     """
     if quota:

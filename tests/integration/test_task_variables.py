@@ -27,6 +27,7 @@ from orbit.run.harnesses.builtin import OracleHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.provenance import ProvenanceInputs, agent_provenance, gateway_provenance
 from orbit.run.providers import ProviderRegistry
+from orbit.run.providers.docker import DockerProvider
 from orbit.run.providers.qemu import QemuProvider
 from orbit.run.secrets import resolve_task_variables
 from orbit.run.tasksets.manifest import ManifestTask, load_task_folder
@@ -143,7 +144,7 @@ def _holding(root: Path, secret: str) -> list[str]:
 
 def _registry(kind: str, tmp_path: Path) -> ProviderRegistry:
     if kind != "windows":
-        return ProviderRegistry(RunConfig())
+        return provider_registry(DockerProvider())
     image = Path(os.environ.get("ORBIT_TEST_WINDOWS_IMAGE", ""))
     if not image.is_file():
         pytest.skip("set ORBIT_TEST_WINDOWS_IMAGE to an Orbit Windows base disk")
@@ -244,7 +245,7 @@ async def test_a_failure_message_does_not_carry_the_secret(
     )
     resolve_task_variables([task], oracle=True, protected={})
     result = await run_episode(
-        task, EpisodeProtocol(OracleHarness()), ProviderRegistry(RunConfig()),
+        task, EpisodeProtocol(OracleHarness()), provider_registry(DockerProvider()),
         run_dir=tmp_path / "runs",
     )  # fmt: skip
     assert result.verdict.status is Status.TASK_ERROR
@@ -330,7 +331,7 @@ async def test_agent_env_reaches_each_turn_and_no_verifier_unrecorded(
     result = await run_episode(
         task,
         EpisodeProtocol(_ObservingCli(), validation_rounds=1),
-        ProviderRegistry(RunConfig()),
+        provider_registry(DockerProvider()),
         run_dir=tmp_path / "runs",
     )
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure

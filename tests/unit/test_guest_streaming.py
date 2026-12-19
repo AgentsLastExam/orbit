@@ -95,6 +95,22 @@ def test_guest_timeout_drains_output_and_returns_a_typed_outcome() -> None:
     assert b"before timeout" in text
 
 
+def test_guest_timeout_still_applies_after_both_streams_close() -> None:
+    result = Handler(lambda event: None).dispatch(
+        1,
+        "exec",
+        {
+            "argv": [
+                sys.executable,
+                "-c",
+                "import os, time; os.close(1); os.close(2); time.sleep(1)",
+            ],
+            "timeout_sec": 0.2,
+        },
+    )
+    assert result["data"] == {"exit_code": None, "timed_out": True}
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group cleanup")
 def test_guest_timeout_reaps_children_after_launcher_exit() -> None:
     started = time.monotonic()

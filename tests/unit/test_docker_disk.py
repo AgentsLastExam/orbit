@@ -423,6 +423,39 @@ losetup() {
 
 
 @linux_shell
+@pytest.mark.parametrize("second", ["7:4", "7:8"])
+def test_cleanup_accepts_only_identical_views_of_the_exported_layer(
+    tmp_path: Path, second: str
+) -> None:
+    (tmp_path / "disk.img").touch()
+    (tmp_path / "layer").write_text("/layer")
+    commands = r"""
+findmnt() {
+  for target do :; done
+  case "$target" in
+    /) return 0 ;;
+    /layer/merged) [ ! -e merged-gone ] ;;
+    /layer)
+      [ ! -e layer-gone ] || return 1
+      printf '%s\n' '7:4 /layer ext4' "$second /layer ext4" ;;
+    *) return 1 ;;
+  esac
+}
+losetup() { if [ "$5" = MAJ:MIN ]; then echo 7:4; fi; }
+umount() {
+  case "$1" in
+    /layer/merged) touch merged-gone ;;
+    /layer) test -e merged-gone && touch layer-gone ;;
+  esac
+}
+"""
+    result = _cleanup(tmp_path, f"second={second}\n" + commands)
+    assert (result.returncode == 0) == (second == "7:4"), result.stderr
+    assert (tmp_path / "merged-gone").exists() == (second == "7:4")
+    assert (tmp_path / "layer-gone").exists() == (second == "7:4")
+
+
+@linux_shell
 def test_unreadable_mount_table_preserves_the_disk(tmp_path: Path) -> None:
     (tmp_path / "disk.img").touch()
     result = _cleanup(tmp_path, "findmnt() { return 1; }; losetup() { touch inspected; }; ")

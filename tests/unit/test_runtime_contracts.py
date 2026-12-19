@@ -579,6 +579,12 @@ def test_a_task_source_is_read_from_its_git_checkout(tmp_path: Path) -> None:
         False,
     )
     assert clean.is_reproducible
+    assert resolve(str(tmp_path)).source.is_reproducible
+    (tmp_path / ".gitignore").write_text("runs/\n")
+    ignored = tmp_path / "runs" / "hello"
+    ignored.mkdir(parents=True)
+    (ignored / "task.toml").write_text((task / "task.toml").read_text())
+    assert not resolve(str(ignored)).source.is_reproducible
     (tmp_path / "unrelated.txt").write_text("outside the Task")
     assert resolve(str(task)).source.is_reproducible
     (task / "instruction.md").write_text("new")

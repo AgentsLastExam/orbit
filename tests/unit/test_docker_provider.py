@@ -1506,7 +1506,7 @@ def test_the_gvisor_build_orbit_runs_is_the_one_its_build_script_makes() -> None
     ).stdout.strip()
     assert (version, made) == (gvisor.VERSION, gvisor.BUILD_ID), "update gvisor.py's BUILD_ID"
     assert f"+orbit.{version}.{made}" == gvisor.BUILD
-    for readme in ("images/runtimes/gvisor", "packages/orbit-run/src/orbit/run/providers"):
+    for readme in ("images/runtimes/gvisor", "packages/orbit-run/src/orbit/run/providers/docker"):
         path = root / readme / "README.md"
         text = path.read_text()
         named = re.findall(r"\+orbit\.([0-9][0-9.]*[0-9])", text)

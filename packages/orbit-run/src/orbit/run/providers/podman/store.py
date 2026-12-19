@@ -115,15 +115,54 @@ class Store:
             raise ProviderStartError(f"podman {' '.join(args[:2])} failed: {err.strip()}")
         return out.strip()
 
+    async def check_scope(self, enclosing: Path | None) -> None:
+        """Probe before preparing images or lending this leaf to a Fleet."""
+        try:
+            group = await self.worker("scope", "256", memory_mb=256, timeout=15)
+        except (FileNotFoundError, ProviderStartError) as error:
+            raise ProviderCapabilityError(
+                "podman:gvisor needs systemd-run --user with the cgroup v2 memory "
+                f"controller and zero swap per Sandbox: {error}"
+            ) from None
+        if enclosing and not Path(group).is_relative_to(enclosing):
+            raise ProviderCapabilityError(
+                f"podman:gvisor would leave the memory limit at {enclosing}. "
+                "Use the scheduler's Provider inside a managed allocation."
+            )
+
     async def worker(
-        self, mode: str, *args: str, cwd: Path | None = None, timeout: float = 600
+        self,
+        mode: str,
+        *args: str,
+        cwd: Path | None = None,
+        timeout: float = 600,
+        memory_mb: int | None = None,
     ) -> str:
         """One of the worker's modes on this machine's store, as a node runs it in a job's
         (``cluster/worker.py``): its output. A failure says what the worker and what it ran
         said last."""
+        command = [sys.executable, "-I", worker.__file__, mode, str(self.path), *args]
+        environment = self.environment()
+        if memory_mb is not None:
+            # systemd-run needs the account's bus. Only Podman uses the store's XDG directory.
+            private = environment["XDG_RUNTIME_DIR"]
+            environment["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+            command = [
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--collect",
+                "--quiet",
+                f"--property=MemoryMax={memory_mb}M",
+                "--property=MemorySwapMax=0",
+                "--",
+                "env",
+                f"XDG_RUNTIME_DIR={private}",
+                *command,
+            ]
         out, err, code = await _ran(
-            [sys.executable, "-I", worker.__file__, mode, str(self.path), *args],
-            self.environment(),
+            command,
+            environment,
             cwd or self.path,
             timeout,
             f"podman's {mode}",

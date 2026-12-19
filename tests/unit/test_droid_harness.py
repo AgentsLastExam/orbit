@@ -11,10 +11,11 @@ from orbit.core.config import load_run_config
 from orbit.core.errors import AgentError, AgentUnsupportedError, ConfigError
 from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, TrajectoryParseContext
 from orbit.core.taskspec import StdioMcpServer, StreamableHttpMcpServer
-from orbit.run.cli.tasks import PRESET_DIR, _harness
+from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.base import INVOCATIONS_PATH, STDOUT_PATH
 from orbit.run.harnesses.droid import DroidHarness
 from orbit.run.recording import BlobStore
+from orbit.run.solver import build_harness
 
 pytestmark = pytest.mark.unit
 
@@ -35,13 +36,13 @@ def mcp(name: str, server: StdioMcpServer | StreamableHttpMcpServer) -> Resolved
 
 def test_preset_is_complete_and_follows_the_gateway_dialect() -> None:
     config = load_run_config(preset_path=PRESET_DIR / "droid.toml")
-    harness = _harness(config)
+    harness = build_harness(config)
     assert isinstance(harness, DroidHarness)
     assert harness.gateway_dialect == config.gateway.dialect == "anthropic"
     assert config.gateway.provider == "anthropic"
     assert harness.version() == "0.249.0"
     assert harness.integrity() == "npm:droid@0.249.0"
-    chat = _harness(
+    chat = build_harness(
         load_run_config(
             preset_path=PRESET_DIR / "droid.toml",
             overrides=['gateway.dialect="openai-chat-completions"'],

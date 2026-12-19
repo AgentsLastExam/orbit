@@ -215,7 +215,7 @@ async def test_reverification_stops_before_sandbox_work_without_its_judge_login(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     task_cli = import_module("orbit.run.cli.tasks")
-    monkeypatch.setattr(task_cli, "_retained_source_episodes", lambda _: ())
+    monkeypatch.setattr(task_cli, "retained_source_episodes", lambda _: ())
     monkeypatch.delenv("ORBIT_CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     monkeypatch.setenv("ORBIT_ANTHROPIC_API_KEY", "different-account")
     task_path = scaffold_task(tmp_path / "task")

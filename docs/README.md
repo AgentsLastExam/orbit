@@ -4,6 +4,9 @@ This directory is the maintained description of Orbit.
 
 | Need | Read |
 |---|---|
+| Decide whether Orbit fits your experiment, including migration from Harbor | [why-orbit.md](why-orbit.md) |
+| See proposed priorities for Orbit | [Roadmap](../ROADMAP.md) |
+| Set up a new machine or guide a coding agent | [guides/setup.md](guides/setup.md) |
 | Durable project principles | [constitution.md](constitution.md) |
 | Canonical terms | [specs/lexicon.md](specs/lexicon.md) |
 | Task definition and quality standard | [specs/task-quality-standard.md](specs/task-quality-standard.md) |

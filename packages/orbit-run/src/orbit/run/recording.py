@@ -234,14 +234,23 @@ class BlobStore:
                 temporary.unlink(missing_ok=True)
 
 
-def copy_trajectory(source: Path, destination: Path) -> None:
+def scoring_trajectory(episode: Path, scored_round: int | None) -> Path | None:
+    """The trajectory of the work being scored. Only a whole episode may lack one."""
+    if scored_round is not None:
+        return episode / "validation" / str(scored_round) / "trajectory.json"
+    trajectory = episode / "trajectory.json"
+    return trajectory if trajectory.is_file() else None
+
+
+def copy_trajectory(source: Path, destination: Path, *, scored_round: int | None = None) -> None:
     """Copy one episode's trajectory into another with every blob it references.
 
     The blobs are published first, as new ones are, so the copy never points at a payload
     that is missing or torn.
     """
-    trajectory = source / "trajectory.json"
-    if not trajectory.is_file():
+    # A submission has its own trajectory, but its blobs still live at the episode root.
+    trajectory = scoring_trajectory(source, scored_round)
+    if trajectory is None:
         return
     blobs = BlobStore(destination)
     for reference in _blob_references(json.loads(trajectory.read_bytes())):

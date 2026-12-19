@@ -5,6 +5,8 @@ import pytest
 from tests.support import SlurmStandIn, edit_task_config, nop_config
 
 from orbit.core.result import SandboxOutcome
+from orbit.run.execution import _REVERIFIED
+from orbit.run.retained import RetainedEpisode
 from orbit.run.scaffold import scaffold_task
 from orbit.run.tasksets.manifest import load_tasks
 
@@ -165,15 +167,15 @@ async def test_reverify_refuses_changed_or_unrecorded_inputs_before_attaching(
         asset.write_text("{}")
     monkeypatch.setattr(
         task_cli,
-        "_retained_source_episodes",
+        "retained_source_episodes",
         lambda _: (
-            task_cli._Retained(
+            RetainedEpisode(
                 tmp_path / "source", SimpleNamespace(episode_id="old"), lock, _kept("docker:old")
             ),
         ),
     )
     attach = AsyncMock(side_effect=AssertionError("must reject before attachment"))
-    monkeypatch.setattr(task_cli, "_attach_retained", attach)
+    monkeypatch.setattr("orbit.run.retained.attach_retained", attach)
     code = await task_cli._reverify(str(root), tmp_path / "source", nop_config(), tmp_path / "runs")
     assert code == 2
     attach.assert_not_called()
@@ -235,9 +237,9 @@ async def test_reverify_takes_the_solver_kind_from_its_run_and_reads_only_the_ve
     )
     monkeypatch.setattr(
         task_cli,
-        "_retained_source_episodes",
+        "retained_source_episodes",
         lambda _: (
-            task_cli._Retained(
+            RetainedEpisode(
                 tmp_path / "source", SimpleNamespace(episode_id="old"), lock, _kept("qemu:old")
             ),
         ),
@@ -294,9 +296,9 @@ async def test_reverify_fails_only_the_task_whose_image_no_registry_answers_for(
     )
     monkeypatch.setattr(
         task_cli,
-        "_retained_source_episodes",
+        "retained_source_episodes",
         lambda _: (
-            task_cli._Retained(
+            RetainedEpisode(
                 tmp_path / "source", SimpleNamespace(episode_id="old"), lock, _kept("docker:old")
             ),
         ),
@@ -365,18 +367,16 @@ async def test_reverify_refuses_a_source_its_verification_cannot_use(
     )
     monkeypatch.setattr(
         task_cli,
-        "_retained_source_episodes",
+        "retained_source_episodes",
         lambda _: (
-            task_cli._Retained(
-                tmp_path / "source", SimpleNamespace(episode_id="old"), lock, outcome
-            ),
+            RetainedEpisode(tmp_path / "source", SimpleNamespace(episode_id="old"), lock, outcome),
         ),
     )
     monkeypatch.setattr(task_cli, "observe_task_assets", lambda task: None)
     attach = AsyncMock(side_effect=AssertionError("must reject before attachment"))
-    monkeypatch.setattr(task_cli, "_attach_retained", attach)
+    monkeypatch.setattr("orbit.run.retained.attach_retained", attach)
     episode = AsyncMock(side_effect=AssertionError("must reject before any episode"))
-    monkeypatch.setattr(task_cli, "run_episode", episode)
+    monkeypatch.setattr("orbit.run.execution.run_episode", episode)
     code = await task_cli._reverify(str(root), tmp_path / "source", nop_config(), tmp_path / "runs")
     assert code == task_cli.EXIT_SOME_FAILED
     attach.assert_not_called()
@@ -479,7 +479,7 @@ async def test_on_a_cluster_each_reverification_runs_in_a_job_of_its_own(
 
     monkeypatch.setattr(ProviderRegistry, "preflight", AsyncMock())
     monkeypatch.setattr(task_cli, "prepare_verifier_image_result", AsyncMock(return_value=None))
-    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr("orbit.run.execution.run_episode", execute)
     settings = nop_config(sandbox=cluster.sandbox)
     code = await task_cli._reverify(str(root), tmp_path / "source", settings, tmp_path / "runs")
     assert code == 0
@@ -487,7 +487,7 @@ async def test_on_a_cluster_each_reverification_runs_in_a_job_of_its_own(
     assert [Path(job.spec.reverifies).name for job in cluster.jobs] == ["first", "second"]
     assert all(job.submitted["argv"][-2:] == ["episode-job", "."] for job in cluster.jobs)
     assert all(job.spec.case is None for job in cluster.jobs)
-    kept_as_it_was = task_cli._REVERIFIED
+    kept_as_it_was = _REVERIFIED
     assert ran == [
         ("slurm:first/0", "first", 11, kept_as_it_was),
         ("slurm:second/0", "second", 12, kept_as_it_was),

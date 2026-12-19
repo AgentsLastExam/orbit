@@ -1,8 +1,8 @@
 # Cluster Provider: problems and decisions
 
-How this Provider works is in the Providers README: [Clusters](../README.md#clusters), a
-Sandbox of several nodes in [Slurm nodes](../README.md#slurm-nodes) and its disk in [Slurm
-writable storage](../README.md#slurm-writable-storage). This file records the problems
+How this Provider works is in the Providers README: [Clusters](README.md#clusters), a
+Sandbox of several nodes in [Slurm nodes](README.md#slurm-nodes) and its disk in [Slurm
+writable storage](README.md#slurm-writable-storage). This file records the problems
 peculiar to clusters and what we decided. Unless an entry says otherwise, measurements were
 made on Slurm clusters' compute nodes with rootless Podman 4.9.3 on Linux 6.8, in November
 2026.
@@ -276,7 +276,7 @@ disk holds once that settles.
 **Decision.** A Sandbox of several nodes runs under gVisor, as one of a single node does,
 with gVisor's RDMA proxy (`--rdmaproxy`), not under a runtime that shares the node's kernel:
 on H100 nodes gVisor kept up with the bare nodes on InfiniBand ([Slurm
-nodes](../README.md#slurm-nodes) gives the figures), and Docker nested in a gVisor Sandbox
+nodes](README.md#slurm-nodes) gives the figures), and Docker nested in a gVisor Sandbox
 ran containers on the nodes' network, which it could not under crun or runc, nor rootless:
 Slurm's cgroups are read-only to it. Orbit's gVisor makes the RDMA proxy work under
 rootless Podman and with a newer rdma-core

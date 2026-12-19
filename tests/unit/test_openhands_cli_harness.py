@@ -14,10 +14,11 @@ from orbit.core.errors import AgentError, ConfigError
 from orbit.core.harness import EffectiveAgentResources, TrajectoryParseContext
 from orbit.core.taskspec import OperatingSystem
 from orbit.core.trajectory import AtifMetrics
-from orbit.run.cli.tasks import PRESET_DIR, _harness
+from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.base import INVOCATIONS_PATH, STDOUT_PATH
 from orbit.run.harnesses.openhands_cli import OpenHandsCliHarness
 from orbit.run.recording import BlobStore
+from orbit.run.solver import build_harness
 
 pytestmark = pytest.mark.unit
 
@@ -27,7 +28,7 @@ SESSION_ID = "0b7c5f1e6f394f0a9d476a0f0c8f3a11"
 
 def test_preset_pins_the_final_linux_release() -> None:
     config = load_run_config(preset_path=PRESET_DIR / "openhands-cli.toml")
-    harness = _harness(config)
+    harness = build_harness(config)
     assert isinstance(harness, OpenHandsCliHarness)
     assert harness.gateway_dialect == config.gateway.dialect == "anthropic"
     assert config.gateway.provider == "anthropic"

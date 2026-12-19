@@ -43,7 +43,7 @@ from orbit.core.taskspec import (
 )
 from orbit.core.trajectory import AtifMetrics, AtifTrajectory
 from orbit.run import guestd
-from orbit.run.cli.tasks import PRESET_DIR, _harness
+from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses._agent import agent_python, reported_version
 from orbit.run.harnesses._install import ReleaseAsset, ReleaseAssets, release_identity
 from orbit.run.harnesses.antigravity_cli import AntigravityCliHarness
@@ -74,6 +74,7 @@ from orbit.run.harnesses.pi_cli import PiCliHarness
 from orbit.run.harnesses.qwen_code import QwenCodeHarness
 from orbit.run.harnesses.zcode import ZCodeHarness
 from orbit.run.recording import BlobStore
+from orbit.run.solver import build_harness
 
 pytestmark = pytest.mark.unit
 
@@ -363,7 +364,7 @@ def resources(tmp_path: Path) -> EffectiveAgentResources:
 )
 def test_presets_are_complete_and_construct_strict_harnesses(name, harness_type) -> None:
     config = load_run_config(preset_path=PRESET_DIR / f"{name}.toml")
-    harness = _harness(config)
+    harness = build_harness(config)
 
     assert isinstance(harness, harness_type)
     assert config.gateway.dialect == "openai-responses"
@@ -381,7 +382,7 @@ def test_grok_backend_follows_gateway_dialect() -> None:
         preset_path=PRESET_DIR / "grok-build.toml",
         overrides=['gateway.dialect="openai-chat-completions"'],
     )
-    harness = _harness(config)
+    harness = build_harness(config)
 
     assert isinstance(harness, GrokBuildHarness)
     assert harness.gateway_dialect == "openai-chat-completions"
@@ -402,7 +403,7 @@ def test_harnesses_reject_unsupported_gateway_dialects(preset: str, dialect: str
     )
 
     with pytest.raises(ConfigError, match=r"requires gateway\.dialect"):
-        _harness(config)
+        build_harness(config)
 
 
 @pytest.mark.parametrize(

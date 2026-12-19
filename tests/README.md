@@ -7,13 +7,34 @@
 | `integration/` | real Sandbox and cross-component behavior | marked by backend |
 | `acceptance/` | live provider, model, GPU or GUI qualification | explicit live markers |
 
+## Checks
+
+From the repository root, run the baseline on the revision under review.
+
 ```bash
-just test             # unit tests
-just test-int         # conformance and integration, without VMs and agent CLI installs
-just test-harnesses   # every pinned agent CLI, really installed (needs_cli_install)
-just test-vm          # VM Sandboxes on KVM (needs_kvm)
-just lint             # formatting, lint and import boundaries
+uv lock --check
+just lint
+just test
+uv run pytest packages/orbit-verify/tests
+just test-int
 ```
+
+Use the [Quickstart](../README.md#quickstart) for a credential-free smoke test. Inspect
+the scores, the episode count and the files in the printed directories. For an affected
+integration, also exercise that integration on a matching host. A skipped case supplies
+no evidence for that path.
+
+| Change | Additional check |
+|---|---|
+| Harness, Gateway dialect or CLI pin | `just test-harnesses` and the affected live acceptance cases |
+| VM or Windows | `just test-vm` with `ORBIT_TEST_WINDOWS_IMAGE` for Windows |
+| macOS | [Orchard suites](../docs/guides/macos-orchard.md) |
+| GCE | [Prepare a project](../docs/guides/gce.md#checking-a-project), then `uv run pytest -m needs_gce` or `-m "needs_gce and not needs_gpu"` without GPU quota. These VMs are billable. |
+| Other Provider or hardware | Run its conformance and integration cases with the matching [markers](../pyproject.toml). Check startup, task result and cleanup. |
+| Documentation | Follow changed examples from a fresh checkout and check links to their owners. |
+
+`just test-int` selects conformance and integration cases except VMs and CLI installs.
+Use `PYTEST_ADDOPTS=-rs` to see why a case was skipped.
 
 A unit test fails after 60 seconds, so one waiting for something its fake never does fails
 with the stack it was waiting in instead of blocking the suite. `just test-int` runs four

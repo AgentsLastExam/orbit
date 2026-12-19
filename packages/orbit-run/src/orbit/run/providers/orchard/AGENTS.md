@@ -1,7 +1,7 @@
 # Orchard Provider: problems and decisions
 
-How this Provider works is in the Providers [README](../README.md#orchard), its sealing in
-[Restricted networking](../README.md#restricted-networking). This file records the problems
+How this Provider works is in the Providers [README](README.md#orchard), its sealing in
+[Restricted networking](README.md#restricted-networking). This file records the problems
 peculiar to it and what we decided.
 
 ## A macOS VM's network needs a filter outside the guest

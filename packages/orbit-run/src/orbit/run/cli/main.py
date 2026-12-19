@@ -19,7 +19,6 @@ import typer
 
 from orbit.core.config import SandboxConfig, load_run_config
 from orbit.core.errors import OrbitError, ProviderCapabilityError
-from orbit.core.sandbox import Provider
 from orbit.run import __version__
 from orbit.run.assets import (
     AssetSyncResult,
@@ -35,11 +34,11 @@ from orbit.run.cli.tasks import (
     _prepare_only,
     _reverify,
     _run_one,
-    episode_job,
-    save_kept_solver,
 )
+from orbit.run.execution import episode_job
 from orbit.run.lint import lint_repository
 from orbit.run.providers import RETAINING_PROVIDERS, provider_named
+from orbit.run.retained import save_kept_solver
 from orbit.run.scaffold import scaffold_task
 from orbit.run.secrets import load_env
 
@@ -123,7 +122,7 @@ def run(
     config: Annotated[Path | None, typer.Option("--config", help="Run configuration TOML")] = None,
     overrides: Annotated[list[str] | None, typer.Option("--set", help="key.path=value")] = None,
     runs_dir: Annotated[Path, typer.Option("--runs-dir")] = Path("runs"),
-    episodes: Annotated[int, typer.Option("-n", "--episodes", min=1)] = 1,
+    episodes: Annotated[int | None, typer.Option("-n", "--episodes", min=1)] = None,
     episode_retries: Annotated[
         int | None,
         typer.Option("--episode-retries", min=0, help="Extra attempts for incomplete episodes"),
@@ -212,7 +211,9 @@ def run(
         raise typer.BadParameter("needs --continue-from", param_hint=hint)
     if restore_native_logs and continue_from is None:
         raise typer.BadParameter("needs --continue-from", param_hint="'--restore-native-logs'")
-    flags = [*(overrides or []), f"episodes={episodes}", f"concurrency={concurrency}"]
+    flags = [*(overrides or []), f"concurrency={concurrency}"]
+    if episodes is not None:
+        flags.append(f"episodes={episodes}")
     if episode_retries is not None:
         flags.append(f"episode_retries={episode_retries}")
     if no_resume:
@@ -564,13 +565,11 @@ async def _list_retained_sandboxes(
             continue  # no Fleet named here
         if name == "kubernetes" and (settings is None or settings.kubernetes is None):
             continue  # no Kubernetes cluster configured here
-        provider = provider_named(name, settings)
         try:
-            records.extend(await provider.list_retained())
+            async with provider_named(name, settings) as provider:
+                records.extend(await provider.list_retained())
         except OrbitError as error:
             failures.append(f"{name}: {error}")
-        finally:
-            await _close(provider)
     return sorted(records, key=lambda item: str(item["handle"])), failures
 
 
@@ -579,19 +578,8 @@ async def _destroy_retained_sandbox(handle: str, settings: SandboxConfig | None 
     if not separator or name not in RETAINING_PROVIDERS:
         offered = ", ".join(f"'{provider}:'" for provider in RETAINING_PROVIDERS)
         raise ProviderCapabilityError(f"retained sandbox handle must start with {offered}")
-    provider = provider_named(name, settings)
-    try:
+    async with provider_named(name, settings) as provider:
         await provider.destroy_retained(handle)
-    finally:
-        await _close(provider)
-
-
-async def _close(provider: Provider) -> None:
-    """Close the Fleet's connections; other Providers hold none between calls."""
-    from orbit.run.providers.fleet import FleetProvider
-
-    if isinstance(provider, FleetProvider):
-        await provider.client.close()
 
 
 def run_async[T](main: Coroutine[Any, Any, T]) -> T:

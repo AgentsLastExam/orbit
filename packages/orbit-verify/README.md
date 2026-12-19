@@ -11,6 +11,7 @@ check = checks.text_equals("/home/user/output/result.txt", "hello world")
 write({"reward": check["score"], "content": check})
 ```
 
+Text and JSON checks score missing files and non-regular paths as zero.
 Task code may write the result files directly without this package. The result contract,
 the Judge tools and their failures are specified in
 [Verification](../../docs/specs/verification.md). The package imports neither `orbit.core`

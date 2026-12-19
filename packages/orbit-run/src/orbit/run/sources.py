@@ -125,12 +125,16 @@ def _observe(path: Path) -> TaskSource:
         return TaskSource(kind="local", path=str(path))
     relative = path.relative_to(Path(root).resolve()).as_posix() or "."
     status = git("status", "--porcelain", "--untracked-files=all", "--", relative, cwd=root)
+    # Git status is also empty for a Task created under an ignored directory.
+    dirty = status != "" or (
+        relative != "." and git("cat-file", "-e", f"{commit}:{relative}", cwd=root) is None
+    )
     return TaskSource(
         kind="git",
         repo=_without_credentials(git("config", "--get", "remote.origin.url") or root),
         commit=commit,
         path=relative,
-        dirty=status is None or bool(status),
+        dirty=dirty,
     )
 
 

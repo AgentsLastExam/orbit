@@ -2,27 +2,17 @@
 
 ## Set up
 
-```bash
-just bootstrap        # uv sync --frozen --all-groups, then the pre-commit hooks
-uv run pytest -m unit
-uv run orbit --help
-```
-
-Every command runs through `uv run`; [`AGENTS.md`](../../AGENTS.md) holds the working rules
-and the checks to run before merging.
-
-## Worktrees
+Start with the [Quickstart](../../README.md#quickstart). For a change, work in a dedicated
+checkout with its own environment. From the main checkout, run
 
 ```bash
-just wt my-change     # ../orbit-worktrees/my-change, its branch and its own .venv
-cd ../orbit-worktrees/my-change
+just wt fix/example
+cd ../orbit-worktrees/fix/example
 just doctor
 ```
 
-Each tree has its own `.venv`: workspace members are installed as editables at absolute
-paths, so a shared one would import another tree's source. A new tree still installs in
-seconds, because uv hardlinks the wheels from its cache, which must therefore be on the
-checkout's filesystem; `just doctor` checks that.
+Run Python commands through `uv run`. Each tree installs its own editable packages into
+`.venv`, so it imports its own code. The uv cache can share the installed dependencies.
 
 ### Shared state, by default
 
@@ -66,45 +56,34 @@ as required by the model's terms.
 
 ## When something looks wrong
 
-Run `just doctor` first. It checks the tools, interpreter, lockfile, caches, secrets,
-container runtime, KVM and QEMU, and prints the command that fixes each failure. It uses
-only the standard library, so it works before `uv sync`.
+Run `just doctor` first. It checks the checkout and reports available tools.
+Only a matching episode exercises the selected runtime.
 
 ## Host prerequisites
 
-| Backend | Requirement | Status check |
-|---|---|---|
-| container (`docker:runc`, default) | a rootful Docker Engine reachable, with its `runc` runtime | `just doctor`; a Run passes over it under a rootless daemon |
-| container on gVisor (`docker:gvisor`) | Docker with Orbit's `runsc` registered as `runsc`, `runsc-net-raw` and `runsc-nested` ([install](../../images/runtimes/gvisor/README.md#install-on-a-host)) | the Run's preflight names what is missing |
-| container on rootless Podman (`podman:gvisor`) | setuid `newuidmap` and `newgidmap`, a subordinate ID range for the account, and a store on the machine's own disk; for GPUs, a CDI spec naming them and a driver Orbit's runsc supports; Orbit fetches Podman and runsc itself ([Podman](../../packages/orbit-run/src/orbit/run/providers/README.md#podman)) | the Run's preflight names what is missing |
-| virtual machine (`qemu`, default) | Docker, `/dev/kvm` and `qemu-img` | `just doctor`; the Run's preflight names what is missing |
-| microVM (`firecracker`) | Docker, `/dev/kvm`, `/dev/net/tun` and the runner image `images/build.sh orbit-firecracker-runner` builds | `just doctor` for KVM; the Provider names anything else missing |
-| macOS VM (`orchard`, default) | an Apple Silicon Mac running the local Orchard of `scripts/setup_macos.py` | `uv run scripts/setup_macos.py --check` |
-
-An x86-64 machine without KVM still runs every Linux container Task that `docker:runc` or
-`docker:gvisor` serves, but not one that needs `perf`, `bpf` or `io_uring`, which only
-Firecracker gives here; one without a container runtime cannot run the default path.
-The Linux Tasks of Agents' Last Exam are x86-64, so Docker on an arm64 machine, such as an
-Apple silicon Mac, runs none of them.
+Use the [machine setup guide](setup.md) for the Host inventory, installation and smoke
+test. Check [Provider capabilities](../../packages/orbit-run/src/orbit/run/providers/README.md)
+for Task-specific features such as nested containers, GPU sharing and kernel access.
 
 ## Choose Providers
 
 A Run starts its Sandboxes through the Providers its run configuration lists by provider id,
 most preferred first, as [Provider selection](../specs/sandbox-image.md#provider-selection)
-says. The default sends container Tasks to Docker under runc, Linux and Windows VMs to QEMU
-and macOS VMs to the local Orchard:
+says. Local container Tasks default to rootless Podman with gVisor, Linux and Windows
+VMs to QEMU and macOS VMs to the local Orchard. Fleet Nodes choose their own
+[Providers](fleet.md#add-a-linux-node).
 
 ```toml
 [sandbox]
-providers = ["docker:runc", "qemu", "orchard"]  # the default
+providers = ["podman:gvisor", "qemu", "orchard"]  # the default
 
-[sandbox.docker]
-gpus = [0, 1]  # the Host GPU indices a Docker leaf may lease; default all
+[sandbox.podman]
+gpus = [0, 1]  # Host GPU indices Podman may lease, all by default
 gpu_memory_margin_mb = 4096  # free beyond a shared Sandbox's gpu_memory_mb; default 4096
 ```
 
 A Task that names `gpu_memory_mb` shares each of its GPUs with other such Sandboxes under
-`docker:gvisor`, which limits each to its share, and under `docker:runc`, which only watches
+`podman:gvisor` or `docker:gvisor`, which limit each to its share, and under `docker:runc`, which only watches
 it and kills a process past it; the Run names each Task it watches at its start. On a Host
 whose GPUs other users' jobs share, raise the margin to what their jobs grow by after they
 start ([GPU memory](../../packages/orbit-run/src/orbit/run/providers/README.md#gpu-memory)).
@@ -117,46 +96,38 @@ Leave room for what each Sandbox writes, up to its `storage_mb`. Orbit refuses a
 when either location has less than 10 GiB free. A rootless
 daemon gives `docker:runc` no disk, so it serves no Task there: list `docker:gvisor` after
 it or in its place
-([Docker writable storage](../../packages/orbit-run/src/orbit/run/providers/README.md#docker-writable-storage)).
+([Docker writable storage](../../packages/orbit-run/src/orbit/run/providers/docker/README.md#docker-writable-storage)).
 
-| Provider id | Starts |
-|---|---|
-| `docker:runc` | Linux containers in local Docker |
-| `pbs`, `lsf` | Linux containers in the single-node batch job each episode runs in, on PBS Professional or Spectrum LSF ([queue configuration](../../packages/orbit-run/src/orbit/run/providers/README.md#pbs-professional-and-spectrum-lsf)) |
-| `kubernetes` | Linux containers in the Job of one Pod each episode runs in, on a Kubernetes cluster ([cluster requirements](../../packages/orbit-run/src/orbit/run/providers/README.md#kubernetes)) |
-| `slurm` | Linux containers, on one node or several, in the batch job each episode runs in, submitted from the login node Orbit runs on ([configure partitions](../../packages/orbit-run/src/orbit/run/providers/README.md#clusters)) |
-| `docker:gvisor` | each Linux container on gVisor's kernel in user space, in local Docker |
-| `podman:gvisor` | each Linux container on gVisor's kernel, in rootless Podman on this machine, without root or Docker |
-| `firecracker` | each Linux container as a Firecracker microVM |
-| `qemu` | Linux and Windows VMs |
-| `gce` | Linux and Windows VMs on Google Compute Engine; see [GCE](gce.md) |
-| `orchard` | macOS VMs on this Mac's local Orchard |
-| `daytona` | Linux containers on Daytona's cloud; see [Daytona](daytona.md) |
-| `fleet` | any Sandbox, on the Nodes of a Fleet; see [Fleet](fleet.md) |
+See [Provider capabilities](../../packages/orbit-run/src/orbit/run/providers/README.md#provider-ids-and-profiles)
+for the full list. For example, add `firecracker` after `docker:runc` for Tasks that need
+`perf`. Run `uv run orbit prepare TASK` to check selection and prepare the images.
+If none of the listed Providers can serve a Sandbox, Orbit explains why before preparation.
 
-What each one gives, [container features](../specs/task-authoring.md#container-features)
-included, is in
-[Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#provider-ids-and-profiles).
-With `["docker:runc", "firecracker", "qemu", "orchard"]`, a Task that needs a feature runc
-lacks, such as `perf`, runs on Firecracker while every other container Task stays on runc.
-`--set 'sandbox.providers=["docker:gvisor", "qemu"]'` replaces the list for one command.
+## Before merging
 
-A Run with a Sandbox that no listed Provider serves is refused before anything is
-prepared, with each Provider's reason. `orbit prepare` prints the Provider chosen for each
-image.
+1. Describe the user-visible change. Fix a bug with a test that fails on the original
+   code. Exercise the public contract, including the relevant failure or cleanup path.
+2. Keep the change in its owner. A new abstraction should replace duplicated behavior
+   in concrete callers. Update the [owning spec](../README.md) for contract changes.
+3. Run the [checks](../../tests/README.md#checks) on the final revision. For a behavior
+   change, exercise the affected path end to end. For example, after changing resume,
+   interrupt a Run and repeat its command with the same `--run-id`. Check that only
+   missing episodes run and that the results and scores match the requested sample.
+4. Review the full diff. In the pull request, include the commands, platform, expected
+   and observed results, and relevant skips. Exclude secrets and raw session logs.
+   Resolve failures and obtain missing evidence for the affected path before merging.
 
-## Workflow
+[CI](../../.github/workflows/ci.yml) runs fast checks on pull requests, plus a Docker
+smoke test for code changes. The full backend jobs run on code pushes to `main` or on
+manual dispatch. Check VM and desktop results individually because those jobs may fail
+without failing the workflow.
 
-This repository is developed primarily by one maintainer, so the process is light:
+## Build a release
 
-- **Commit straight to `main`.** No pull request is required for your own work; CI is the
-  safety net. A pull request runs lint and the unit suites; a push to `main` that changes
-  code also runs the container, VM and desktop suites, and
-  `gh workflow run ci.yml --ref BRANCH` runs them on demand.
-- Use a worktree (`just wt <name>`) for parallel tracks or a risky change.
-- A commit that adds an abstraction says what it buys and what it replaces; one that borrows
-  from an existing implementation says what it changed deliberately.
-- Run the checks [`AGENTS.md`](../../AGENTS.md#checks) lists before pushing.
+Run `just dist` to build all packages into `dist/` from the committed revision.
+It embeds that revision so installed copies can identify the engine. Install the
+wheels together outside the checkout and run the Quickstart's reference solution
+with `--require-reportable`. Check that the recorded framework commit matches `git rev-parse HEAD`.
 
 ## Task repository CI
 

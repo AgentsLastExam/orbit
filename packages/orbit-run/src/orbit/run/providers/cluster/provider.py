@@ -74,12 +74,12 @@ from orbit.core.sandbox import (
     SandboxState,
 )
 from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem, Resources
-from orbit.run import guestd
+from orbit.run import guestd, image_recipes
 from orbit.run.guestd import nodes as ssh
 from orbit.run.guestd.protocol import RESERVE_MB
+from orbit.run.image_recipes import Recipe
 from orbit.run.providers import memory, relay, storage
 from orbit.run.providers.cluster import images, managers, worker
-from orbit.run.providers.cluster.images import Recipe
 from orbit.run.providers.cluster.job import (
     SHARED,
     SNAPSHOTS,
@@ -728,10 +728,10 @@ class ClusterProvider(Provider):
             # For the account Orbit's images run their agent as. No Task says whether one of
             # its Sandboxes spans several nodes, so the image carries the nodes' OpenSSH.
             multinode = managers.spans_nodes(self.config)
-            pinned = await images.pin(image.reference)
+            pinned = await image_recipes.pin(image.reference)
             prepared, _ = await self.prepare_recipe(
                 Recipe(
-                    key=images.key(
+                    key=image_recipes.key(
                         "external-ref",
                         reference=pinned,
                         context=None,

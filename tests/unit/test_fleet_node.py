@@ -18,7 +18,6 @@ from aiohttp.test_utils import TestClient, TestServer, unused_port
 from tests.support import MemoryProvider, MemorySandbox
 
 from orbit.core.capability import Arch, GpuHold, GpuModel, SandboxNeeds
-from orbit.core.config import DockerProviderConfig
 from orbit.core.errors import ProviderCapabilityError, ProviderCapacityError, ProviderStartError
 from orbit.core.fleet import (
     AcquireRequest,
@@ -63,6 +62,7 @@ from orbit.run.guestd.tunnel import Mux
 from orbit.run.providers.docker import DockerProvider
 from orbit.run.providers.fleet.tunnel import NodeListeners, RunTunnel
 from orbit.run.providers.orchard import OrchardProvider
+from orbit.run.providers.podman import PodmanProvider
 from orbit.run.providers.qemu import QemuProvider
 from orbit.run.scaffold import scaffold_task
 from orbit.run.task_images import ImagePreparationResult
@@ -186,6 +186,35 @@ async def create(
 
 
 class TestDeclaration:
+    async def test_podman_uses_the_nodes_store_and_gpu_pool(self, tmp_path, monkeypatch):
+        async def works(_self):
+            return None
+
+        async def no_gpus(_self):
+            return {}
+
+        monkeypatch.setattr(PodmanProvider, "preflight", works)
+        monkeypatch.setattr(PodmanProvider, "_host_gpus", no_gpus)
+        settings = NodeSettings(
+            name="box",
+            control_url="",
+            address="http://box:7471",
+            state_dir=tmp_path,
+            providers=("podman:gvisor",),
+            podman_store_dir=str(tmp_path / "store"),
+            gpus=(2,),
+            gpu_memory_margin_mb=1024,
+        )
+        declaration, providers = await probe(settings)
+        assert {p.provider for p in declaration.profiles} == {"podman:gvisor"}
+        provider = providers["podman:gvisor"]
+        assert isinstance(provider, PodmanProvider)
+        assert provider.config.store_dir == settings.podman_store_dir
+        assert provider.config.gpus == (2,)
+        assert provider.config.gpu_memory_margin_mb == 1024
+        with pytest.raises(ProviderCapabilityError, match="one store"):
+            await probe(dataclasses.replace(settings, providers=("docker:runc", "podman:gvisor")))
+
     async def test_each_operating_system_is_its_own_profile(self, agent: NodeAgent) -> None:
         declaration = agent.declaration
         assert [(p.provider, p.kind, p.os) for p in declaration.profiles] == [
@@ -279,7 +308,9 @@ class TestDeclaration:
             address="http://box:7471",
             providers=("docker:runc", "docker:gvisor"),
             state_dir=tmp_path,
-            docker=DockerProviderConfig(disk_dir="/disks", gpus=(0, 1), gpu_memory_margin_mb=2048),
+            docker_disk_dir="/disks",
+            gpus=(0, 1),
+            gpu_memory_margin_mb=2048,
         )
         declaration, lent = await probe(settings)
         # Its Docker leaves take the Node's settings, as a Run's take its [sandbox.docker].
@@ -626,6 +657,29 @@ class TestSandboxApi:
 
 
 class TestLeases:
+    async def test_failed_delete_keeps_the_sandbox_until_the_next_lease_check(
+        self,
+        client: TestClient,
+        agent: NodeAgent,
+        provider: MemoryProvider,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        assert (await create(client, agent)).status == 200
+        journal = agent.settings.state_dir / "sandboxes" / "sandbox-0001.json"
+
+        async def fail() -> None:
+            raise ProviderStartError("temporarily unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(provider.sandboxes[0], "destroy", fail)
+            failed = await client.delete("/v1/sandboxes/sandbox-0001", headers=HEADERS)
+            assert failed.status == 422
+        assert journal.exists() and agent.roster()[0].state == "destroying"
+        agent.expire()
+        await asyncio.gather(*agent._background)
+        assert provider.destroyed == ["episode-1"]
+        assert not journal.exists() and not agent.roster()
+
     async def test_an_expired_lease_destroys_the_sandbox(
         self, client: TestClient, agent: NodeAgent, provider: MemoryProvider, clock: Clock
     ) -> None:
@@ -973,6 +1027,38 @@ class TestJournal:
 
 
 class TestRecovery:
+    async def test_failed_discard_is_retried_even_for_a_leaf_no_longer_lent(
+        self,
+        tmp_path: Path,
+        agent: NodeAgent,
+        client: TestClient,
+        provider: MemoryProvider,
+        clock: Clock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        assert (await create(client, agent)).status == 200
+        clock.now += 61
+        journal = tmp_path / "sandboxes" / "sandbox-0001.json"
+
+        async def fail(handle: str) -> None:
+            raise OSError("temporarily unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(provider, "discard", fail)
+            await (await make_agent(tmp_path, provider, clock)).recover()
+        assert journal.exists()
+        restarted = await make_agent(tmp_path, provider, clock)
+        restarted._providers.clear()
+
+        def fallback(name: str, settings: NodeSettings) -> MemoryProvider:
+            assert name == "memory" and settings is restarted.settings
+            return provider
+
+        monkeypatch.setattr(node_module, "_provider", fallback)
+        await restarted.recover()
+        assert provider.discarded == ["memory:episode-1"]
+        assert not journal.exists()
+
     async def test_a_restarted_agent_drives_again_what_its_runs_still_hold(
         self, tmp_path: Path, provider: MemoryProvider, clock: Clock
     ) -> None:

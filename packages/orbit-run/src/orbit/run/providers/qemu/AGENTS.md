@@ -1,6 +1,6 @@
 # QEMU Provider: problems and decisions
 
-How this Provider works is in the Providers [README](../README.md#qemu). This file records
+How this Provider works is in the Providers [README](README.md#qemu). This file records
 the problems peculiar to it and what we decided.
 
 ## Windows programs under `allowlist` take their proxy from WinINet
@@ -84,7 +84,7 @@ brought online with a new one.
 mounts each volume as an overlay of the disk's own directory, under a layer on the same
 disk; on Windows a volume stays a directory. A verifier that views a snapshot's volumes gets
 the snapshot's disk hot-plugged once its guest is up ([Volumes in a
-VM](../README.md#volumes-in-a-vm)).
+VM](README.md#volumes-in-a-vm)).
 - A boot unit rather than guestd: guestd starts after the session would have opened the
   directory.
 - The viewed disk is attached after boot, not at it: a copy of a bootable disk of the same
