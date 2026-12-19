@@ -237,3 +237,56 @@ async def test_a_blocklisted_sandbox_reaches_every_public_host_but_its_own(
     # Admitted by address, then closed when the handshake names the blocked host.
     assert by_address[0] == 35, by_address
     assert direct[0] != 0, direct
+
+
+@pytest.mark.asyncio
+async def test_an_allowed_name_that_resolves_to_the_host_is_refused(
+    sandboxes: tuple[DockerProvider, Resources],
+) -> None:
+    """With localhost allowed, an agent that sent its request through the proxy reached a
+    server on the Host's loopback, which the same request under a blocklist did not. The
+    proxy judges where an allowed name resolves, so it refuses the tunnel too."""
+    provider, resources = sandboxes
+
+    async def secret(request: web.Request) -> web.Response:
+        return web.Response(text="a service on the Host")
+
+    app = web.Application()
+    app.router.add_get("/", secret)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    # Built directly: a Task that lists localhost fails to load.
+    allowed = NetworkPolicy(mode=NetworkMode.ALLOWLIST, allowed_hosts=("localhost",))
+    registry = SessionRegistry()
+    proxy = EgressProxy(registry, host="0.0.0.0")
+    proxy_url = await proxy.start()
+    session = registry.open(
+        GatewaySession(episode_id="allowlist", model="", purpose="egress", policy=allowed)
+    )
+    request = SandboxRequest(
+        episode_id="allowlist",
+        prepared_image=await prepare_reference(provider, IMAGE),
+        resources=resources,
+        network=allowed,
+        proxy_url=proxy_url,
+        proxy_token=session.token,
+    )
+    # Through the relay, as a client that does not exempt localhost from its proxy would.
+    through_proxy = (
+        "curl -sS -o /dev/null -w '%{http_code}' --max-time 30 --noproxy '' "
+        f'--proxytunnel --proxy "$HTTPS_PROXY" http://localhost:{port}/'
+    )
+    try:
+        async with await provider.create(request) as sandbox:
+            await sandbox.close_egress()
+            result = await sandbox.exec(
+                ["sh", "-c", through_proxy], identity=Identity.AGENT, timeout_sec=60
+            )
+    finally:
+        await proxy.stop()
+        await runner.cleanup()
+    # Refused when the tunnel is asked for, as curl reports a proxy's 403.
+    assert result.exit_code == 56 and "403" in result.stderr, (result.stdout, result.stderr)

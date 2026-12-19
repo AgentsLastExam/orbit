@@ -191,8 +191,8 @@ class GatewaySession:
 
         Matching is on the name the client asked for, not on a resolved address: a task
         declares ``pypi.org`` because that is what it means, and pinning to whatever IP
-        that resolved to once would break the task rather than tighten it. Under a
-        blocklist the proxy also judges the address it connects to and the name the TLS
+        that resolved to once would break the task rather than tighten it. The proxy also
+        judges the addresses it connects to, and under a blocklist the name the TLS
         handshake asks for (``proxy.py``).
         """
         name = host.partition(":")[0] if host.count(":") == 1 else host
