@@ -50,7 +50,7 @@ from orbit.core.capability import (
     accepts_model,
     unmet,
 )
-from orbit.core.config import ClusterPartition, ClusterProviderConfig
+from orbit.core.config import ClusterPartition, ClusterProviderConfig, KubernetesProviderConfig
 from orbit.core.errors import (
     GuestUnreachableError,
     MemoryExhaustedError,
@@ -137,7 +137,6 @@ def _largest_memory_mb(partition: ClusterPartition) -> int:
 def _profiles(
     partition: ClusterPartition, config: ClusterProviderConfig
 ) -> tuple[CapabilityProfile, ...]:
-    common = {ContainerFeature.FUSE, ContainerFeature.USER_NAMESPACES, ContainerFeature.MOUNT}
     return tuple(
         CapabilityProfile(
             provider=config.workload_manager,
@@ -152,12 +151,14 @@ def _profiles(
             max_cpus=max(1, partition.max_cpus - ENGINE_CPUS),
             max_memory_mb=_largest_memory_mb(partition),
             max_nodes=partition.max_nodes,
-            container_features=frozenset(common | {feature}),
+            container_features=features,
             volumes=True,
             # A job's wall time, less what it keeps to drain.
             max_duration_sec=(config.walltime_minutes - config.drain_minutes) * 60,
         )
-        for feature in (ContainerFeature.RAW_SOCKETS, ContainerFeature.NESTED_CONTAINERS)
+        for features in gvisor.podman_features(
+            deviceless=isinstance(config, KubernetesProviderConfig) and config.deviceless
+        )
     )
 
 

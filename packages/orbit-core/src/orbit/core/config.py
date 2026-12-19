@@ -574,18 +574,21 @@ class KubernetesQueue(SingleNodeQueue):
 
 
 class KubernetesProviderConfig(ClusterProviderConfig):
-    """A namespace of a Kubernetes cluster whose Jobs run Orbit's worker image, with a
+    """A namespace of a Kubernetes cluster whose Pods run Orbit's worker image, with a
     volume that the submitting host and every worker Pod see at ``shared_fs_dir``."""
 
     workload_manager: ClassVar[str] = "kubernetes"
     partitions: tuple[KubernetesQueue, ...] = ()
     kind: Literal["Job", "Pod"] = "Job"
     """Submit a bare worker Pod where the site does not accept Jobs."""
+    deviceless: bool = False
+    """Use gVisor's size-limited overlay and a private link through passt on workers
+    without /dev/fuse and /dev/net/tun. Applies to both Jobs and bare Pods."""
     node_local_dir: str = "/scratch"
     """Where each worker Pod mounts its ``emptyDir``, which holds its Podman store."""
     namespace: str = Field(min_length=1)
     worker_image: str | None = Field(default=None, min_length=1)
-    """The image every Job's Pod runs: by default Orbit's ``orbit-kubernetes-worker`` at the
+    """The image every worker Pod runs: by default Orbit's ``orbit-kubernetes-worker`` at the
     engine's version."""
     shared_claim: str = Field(min_length=1)
     """The PersistentVolumeClaim mounted at ``shared_fs_dir`` in every worker Pod."""

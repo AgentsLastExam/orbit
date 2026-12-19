@@ -126,9 +126,10 @@ try:
             os.fsync(file.fileno())
             written += 32
 except OSError as error:
+    # A full overlay also has no space to flush stdout to the verifier's evidence file.
+    os.unlink("fill")
     print(written, error.errno)
 PYTHON
-rm fill
 echo solved > answer
 """,
         test="""#!/bin/sh
@@ -147,8 +148,7 @@ test "$written" -ge $((room - 64)) && test "$written" -le "$room"
 
 @pytest.mark.parametrize("cpus", [2, 4])
 def test_a_sandbox_counts_its_own_cpus(cluster, cpus: int) -> None:
-    """Under the default CPU manager a Pod sees every CPU of its node, and its Sandboxes run
-    unpinned: each counts the CPUs its quota gives it, not the node's."""
+    """Each Sandbox counts its own CPUs under a quota or a pinned CPU set."""
     config, shared = cluster
     task = write_task(
         shared / f"cpus-{cpus}",

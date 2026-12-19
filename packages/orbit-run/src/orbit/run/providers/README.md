@@ -377,8 +377,8 @@ authoring](../../../../../../docs/specs/task-authoring.md#resources-and-network)
 | Provider | The disk |
 |---|---|
 | `docker:runc`, `docker:gvisor` on a rootful daemon | a sparse ext4 image of its own, laid over its writable layer, its volumes on it and filled from the image ([Docker writable storage](docker/README.md#docker-writable-storage)) |
-| `podman:gvisor` with [`deviceless`](podman/README.md#podman) | gVisor limits each overlay backed by a directory in the store |
-| `docker:gvisor` on a rootless daemon, `podman:gvisor` by default, `slurm`, `pbs`, `lsf`, `kubernetes` | a directory that ptq, Orbit's quota FUSE server, serves as a disk of its own, on which gVisor's overlays of its root and its volumes keep their files ([Docker writable storage](docker/README.md#docker-writable-storage), [Slurm writable storage](cluster/README.md#slurm-writable-storage)) |
+| [`podman:gvisor`](podman/README.md#podman) or [`kubernetes`](cluster/README.md#workers-without-device-mounts) with `deviceless` | gVisor limits each overlay backed by a directory in the store |
+| `docker:gvisor` on a rootless daemon, `podman:gvisor` by default, `slurm`, `pbs`, `lsf`, `kubernetes` by default | a directory that ptq, Orbit's quota FUSE server, serves as a disk of its own, on which gVisor's overlays of its root and its volumes keep their files ([Docker writable storage](docker/README.md#docker-writable-storage), [Slurm writable storage](cluster/README.md#slurm-writable-storage)) |
 | `docker:runc` on a rootless daemon | none, so the leaf refuses every Sandbox ([Docker writable storage](docker/README.md#docker-writable-storage)) |
 | `qemu`, `gce` | the VM's disk, made to hold what its image's root holds, the Sandbox's room and the reserve, and never smaller than the image's disk; the guest extends its root over it when the root is short of that room. A VM image's build has 64 GiB free (`BUILD_VM_STORAGE_MB`) whatever the Task's `storage_mb` |
 | `firecracker` | a sparse ext4 the root overlays, keeping no blocks for root ([Firecracker](firecracker/README.md#firecracker)) |

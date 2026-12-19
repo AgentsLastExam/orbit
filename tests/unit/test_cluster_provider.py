@@ -44,7 +44,13 @@ from orbit.core.sandbox import (
     snapshot_verifier_needs,
     verifiers_needs,
 )
-from orbit.core.taskspec import NetworkMode, NetworkPolicy, OperatingSystem, Resources
+from orbit.core.taskspec import (
+    ContainerFeature,
+    NetworkMode,
+    NetworkPolicy,
+    OperatingSystem,
+    Resources,
+)
 from orbit.run import image_recipes
 from orbit.run.image_recipes import Recipe
 from orbit.run.oci import Reference, api, qualified
@@ -205,6 +211,21 @@ def test_a_cluster_mounts_volumes_and_its_runtime_leaves_each_root_its_own_overl
         _, args = gvisor.podman_runtime(features)
         assert not [arg for arg in args if "overlay2" in arg], args
         assert "--runtime-flag=allow-suid" in args
+
+
+def test_only_a_ptq_disk_can_bound_a_nested_engine_in_a_pod(tmp_path):
+    config = KubernetesProviderConfig(
+        namespace="orbit",
+        shared_claim="shared",
+        shared_fs_dir=str(tmp_path),
+        partitions=[dict(name="cpu", max_cpus=8, max_memory_mb=8192)],
+    )
+    for deviceless in (False, True):
+        config.deviceless = deviceless
+        profiles = _profiles(config.partitions[0], config)
+        features = set().union(*(profile.container_features for profile in profiles))
+        assert ContainerFeature.RAW_SOCKETS in features
+        assert (ContainerFeature.NESTED_CONTAINERS in features) is not config.deviceless
 
 
 def test_each_node_may_write_its_storage_less_what_its_snapshot_holds_there():
@@ -786,8 +807,9 @@ def test_recovery_waits_for_a_killed_steps_disk_helper(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("status", [0, 1])
+@pytest.mark.parametrize("job_cgroup", [True, False])
 def test_job_step_release_depends_on_cleanup_and_the_store_is_always_released(
-    tmp_path, monkeypatch, status
+    tmp_path, monkeypatch, status, job_cgroup
 ):
     monkeypatch.chdir(tmp_path)
     box = tmp_path / worker.SANDBOXES / "1"
@@ -795,6 +817,9 @@ def test_job_step_release_depends_on_cleanup_and_the_store_is_always_released(
     (box / "request.json").write_text("{}")
     Path("allocation.json").write_text('{"gpus": 0}')
     Path("memory.events").write_text("oom_kill 0")
+    if not job_cgroup:
+        # A deviceless step's link can outlive even a private step cgroup.
+        worker.step_lock(str(tmp_path), "1").touch()
     step = SimpleNamespace(
         poll=lambda: -9, returncode=-9, terminate=lambda: None, wait=lambda **kw: -9
     )
@@ -817,7 +842,7 @@ def test_job_step_release_depends_on_cleanup_and_the_store_is_always_released(
             node="node",
             gpu_count=0,
             allocation=allocation,
-            sandboxes_in_job_cgroup=True,
+            sandboxes_in_job_cgroup=job_cgroup,
             open=lambda gpus: None,
             runtime_available=lambda cmd: None,
         ),
@@ -2489,3 +2514,160 @@ async def test_a_sandbox_holds_its_tasks_before_its_agent_is_elevated(monkeypatc
     written = [step for step in order if gvisor.PIDS_MAX in step]
     assert written and written[0][-1] == str(SANDBOX_PIDS_LIMIT)
     assert order.index(written[0]) < order.index(("elevation",))
+
+
+@pytest.mark.parametrize("sealed,fail", [(True, False), (False, False), (False, True)])
+def test_a_deviceless_pod_step_uses_its_link_until_removal(tmp_path, monkeypatch, sealed, fail):
+    """A native Pod step uses the same disk and network as a machine's own store, including
+    when Orbit reopens or seals it from outside its step and when startup fails."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ORBIT_BATCH_CPUS", "0")
+    monkeypatch.setenv("PATH", "/bin")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0})
+    monkeypatch.setattr(worker.shutil, "which", lambda tool: tool)
+    monkeypatch.setattr(worker, "podman", lambda directory: ["podman"])
+    monkeypatch.setattr(worker, "node_store", lambda: dict(directory=str(tmp_path), runsc="runsc"))
+    box = worker.SANDBOXES / "1"
+    box.mkdir(parents=True)
+    worker.write(
+        box / "request.json",
+        dict(
+            nodes=[dict(image="image", disk=dict(disk_mb=512))],
+            cpus=1,
+            gpus=0,
+            env={},
+            shm_mb=64,
+            runtime_args=[],
+            sealed=sealed,
+            max_layers=8,
+            python="python",
+            end_processes="end",
+        ),
+    )
+    (box / "stop").write_text("save")
+    events = []
+
+    def check(pid, limit):
+        assert limit == tmp_path
+        events.append(pid)
+        if fail and pid == 13:
+            raise RuntimeError("Sentry outside the cgroup")
+
+    monkeypatch.setattr(
+        worker,
+        "delegated",
+        SimpleNamespace(
+            workload_manager="kubernetes",
+            deviceless=True,
+            node="pod",
+            join=lambda: tmp_path,
+            sandboxes_in_job_cgroup=True,
+            verify_process=check,
+        ),
+    )
+    monkeypatch.setattr(worker, "output", lambda *args: "12" if "Conmon" in args[-2] else "13")
+    monkeypatch.setattr(worker, "within", lambda *args: pytest.fail("there is no ptq process"))
+
+    def namespace(command, mode, directory, name):
+        assert "step-command" in command
+        events.append(mode)
+        if mode == "link":
+            (Path(directory) / worker.LINKS / name).mkdir(parents=True)
+
+    def start(command, flags, stored, name, disk, node):
+        assert node["disk"]["deviceless"]
+        assert f"--network=ns:{tmp_path}/n/sandbox-1/sandbox" in flags
+        assert f"--runtime-flag=overlay2=all:dir={tmp_path}/q/1.0/mnt/store,size=512m" in flags
+        assert "--cgroups=no-conmon" in flags
+        events.append("start")
+        return [], [], 0
+
+    def open_link(command, directory, name):
+        assert command == ["podman"]  # the bridge must not hold the step's lock
+        events.append("open")
+
+    def save(*args, **kwargs):
+        for mode in ("block", "open"):
+            monkeypatch.setattr(sys, "argv", ["worker.py", mode, "1"])
+            worker.main()
+        events.append("save")
+        return dict(image="snapshot")
+
+    monkeypatch.setattr(worker, "in_namespace", namespace)
+    monkeypatch.setattr(worker, "run_container", start)
+    monkeypatch.setattr(worker, "save", save)
+    monkeypatch.setattr(worker, "open_link", open_link)
+    monkeypatch.setattr(
+        worker, "close_link", lambda *a, gone=False: events.append("gone" if gone else "block")
+    )
+    monkeypatch.setattr(worker, "remove_container", lambda *a, **kw: events.append("remove"))
+    expected = ["link", "start", *([] if sealed else ["open"]), 12, 13]
+    if fail:
+        with pytest.raises(RuntimeError, match="Sentry outside"):
+            worker.start("1")
+        assert not (box / worker.NODES / "0" / "ready").exists()
+    else:
+        worker.start("1")
+        assert json.loads((box / worker.NODES / "0" / "saved").read_text())["image"] == "snapshot"
+        expected += ["block", "open", "save"]
+    assert events == [*expected, "remove", "gone", "unlink", "unlay"]
+
+
+def test_a_deviceless_pod_checks_its_own_network_tools_before_boot(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        worker,
+        "delegated",
+        SimpleNamespace(workload_manager="kubernetes", deviceless=True, node="pod"),
+    )
+    monkeypatch.setattr(worker.shutil, "which", lambda tool: None if tool == "passt" else tool)
+    box = worker.SANDBOXES / "1"
+    box.mkdir(parents=True)
+    worker.write(box / "request.json", dict(nodes=[{}]))
+    with pytest.raises(RuntimeError, match="needs passt on pod"):
+        worker.start("1")
+    worker.write(box / "request.json", dict(nodes=[{}, {}]))
+    with pytest.raises(RuntimeError, match="single Kubernetes node"):
+        worker.start("1")
+
+
+def test_passt_uses_a_short_private_socket_until_the_bridge_connects(tmp_path, monkeypatch):
+    box = tmp_path / worker.LINKS / ("sandbox-" + "x" * 110)
+    box.mkdir(parents=True)
+    sockets = []
+
+    def run(argv, **kwargs):
+        if argv[0] == "passt":
+            path = Path(argv[argv.index("--socket") + 1])
+            assert path.parent.parent == Path("/tmp")
+            assert path.parent.stat().st_mode & 0o777 == 0o700
+            pid_path = Path(argv[argv.index("--pid") + 1])
+            assert pid_path.parent == path.parent
+            pid_path.write_text("17\n")
+            path.touch()
+            sockets.append(path)
+        return subprocess.CompletedProcess(argv, 0)
+
+    def bridge(argv, **kwargs):
+        assert sockets[0].is_file() and str(sockets[0]) in argv
+        worker.write(box / "bridge.pid", 18)
+
+    monkeypatch.setattr(worker, "link_sealed", lambda *args: True)
+    monkeypatch.setattr(worker, "output", lambda *args: "[]")
+    monkeypatch.setattr(worker.subprocess, "run", run)
+    monkeypatch.setattr(worker.subprocess, "Popen", bridge)
+    worker.open_link(["podman"], str(tmp_path), box.name)
+    assert worker.read(box / "passt.pid") == "17"
+    assert not sockets[0].parent.exists()
+
+
+def test_a_failed_reopening_reseals_the_live_pod_step(monkeypatch):
+    def fail(*args):
+        raise RuntimeError("bridge failed")
+
+    closed = []
+    monkeypatch.setattr(worker, "open_link", fail)
+    monkeypatch.setattr(worker, "close_link", lambda *args: closed.append(args))
+    with pytest.raises(RuntimeError, match="bridge failed"):
+        worker.set_network(["podman"], "/store", "sandbox-1", linked=True, sealed=False)
+    assert closed == [(["podman"], "/store", "sandbox-1")]

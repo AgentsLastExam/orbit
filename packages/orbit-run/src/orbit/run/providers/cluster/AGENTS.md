@@ -429,3 +429,12 @@ worker Pod, as did a snapshot-verified episode and a Sandbox whose disk filled.
 **Decision.** Use the same worker Pod spec for both kinds. In direct mode recover the
 Pod by name and verify its Orbit label before use or deletion. The submitting process
 collects finished Pods because there is no Job controller to expire them.
+
+## Workers without FUSE or TUN
+
+**Decision.** Both submission kinds use the same allocation. With `deviceless` the
+worker reuses Podman's overlay and link, seals the link on a failed open and cleans up
+the bridge even if the step dies. Without a writable cgroup subtree the worker still
+checks the job's memory and swap limits. When affinity covers more CPUs than requested,
+require an exact Pod quota and pin disjoint step sets within the allowed CPUs. Offset
+the selection by Pod name so independent Pods do not all start on the first CPU.

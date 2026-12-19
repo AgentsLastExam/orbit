@@ -106,7 +106,7 @@ RUNROOT_LINKS = "/tmp"
 #: quota passthrough FUSE (ptq) of a directory there, with its views' mount points.
 LAYERS, DISKS = "v", "q"
 #: Below each store: the network of each Sandbox that has no pasta's, by its ID
-#: (:func:`lay_link`): its two namespaces, each kept by a mount, and passt's socket.
+#: (:func:`lay_link`): its two namespaces, each kept by a mount, and the link's PID files.
 LINKS = "n"
 #: Such a Sandbox's link: its end and the other end, their MTU, pasta's own, the Sandbox's
 #: address and its gateway's, and the address it asks for names, which passt forwards to
@@ -379,6 +379,8 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
         output(*command, "image", "inspect", "-f", "{{json .Config.Volumes}}", image) or "null"
     )
     engines = list(request["engines"])  # type: ignore[call-overload]
+    if engines and request.get("deviceless"):
+        raise RuntimeError("nested container storage requires the ptq disk")
     stacks: dict[str, dict[str, object]] | None = request["stacks"]  # type: ignore[assignment]
     roots = {
         each: output(*command, "image", "mount", each) for each in dict.fromkeys([image, fill])
@@ -1006,11 +1008,19 @@ def open_link(command: list[str], directory: str, name: str) -> None:
     if not link_sealed(command, directory, name) and _runs(read(box / "bridge.pid"), b"bridge"):
         return
     close_link(command, directory, name)  # what a failed opening or an ended bridge left
+    # Distribution AppArmor profiles let passt write under /tmp but not necessarily
+    # in the store. Keep its socket path short and private until the bridge connects.
+    with tempfile.TemporaryDirectory(prefix="orbit-passt-", dir="/tmp") as scratch:
+        connect_link(command, box, Path(scratch))
+
+
+def connect_link(command: list[str], box: Path, scratch: Path) -> None:
+    endpoint = str(scratch / "passt.sock")
+    pid = scratch / "passt.pid"
     with (box / "passt.out").open("wb") as said:
-        # By its name from the directory: a socket's path holds 108 bytes.
         started = subprocess.run(
-            ["passt", "--ipv4-only", "--one-off", "--socket", "passt.sock",
-             "--pid", str(box / "passt.pid"), "--stderr",
+            ["passt", "--ipv4-only", "--one-off", "--socket", endpoint,
+             "--pid", str(pid), "--stderr",
              "--mtu", str(LINK_MTU), "--address", LINK_ADDRESS, "--netmask", "255.255.255.0",
              "--gateway", LINK_GATEWAY, "--dns-forward", LINK_RESOLVER,
              # The gateway's address is not this machine's loopback, and nothing is offered.
@@ -1019,6 +1029,7 @@ def open_link(command: list[str], directory: str, name: str) -> None:
         )  # fmt: skip
     if started.returncode:
         raise RuntimeError("passt did not start: " + read(box / "passt.out")[-2000:])
+    write(box / "passt.pid", int(read(pid)))
     net = _in_link(command, box)
     subprocess.run([*net, "ip", "link", "set", LINK_OUTER, "up"], check=True)
     # This machine's own addresses, which passt would reach as the machine does.
@@ -1029,7 +1040,7 @@ def open_link(command: list[str], directory: str, name: str) -> None:
     ]
     with (box / "bridge.log").open("wb") as log:
         carrier = subprocess.Popen(
-            [*net, sys.executable, "-I", __file__, "bridge", LINK_OUTER, "passt.sock",
+            [*net, sys.executable, "-I", __file__, "bridge", LINK_OUTER, endpoint,
              LINK_RESOLVER, *own],
             cwd=box, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -1037,7 +1048,6 @@ def open_link(command: list[str], directory: str, name: str) -> None:
     deadline = time.monotonic() + 30
     while not (box / "bridge.pid").exists():
         if carrier.poll() is not None or time.monotonic() > deadline:
-            close_link(command, directory, name)
             raise RuntimeError("the Sandbox's link did not open: " + read(box / "bridge.log"))
         time.sleep(0.05)
 
@@ -1061,7 +1071,6 @@ def close_link(command: list[str], directory: str, name: str, *, gone: bool = Fa
                     os.kill(int(pid), signal.SIGKILL)
             time.sleep(0.05)
         (box / record).unlink(missing_ok=True)
-    (box / "passt.sock").unlink(missing_ok=True)
 
 
 def _runs(pid: str, program: bytes) -> bool:
@@ -1701,6 +1710,9 @@ def clean(command: list[str], directory: str) -> None:
         forget_runroot(directory)
         return
     try:
+        # A failed step's removal may have left a bridge outside its cgroup.
+        for link in (Path(directory) / LINKS).glob("sandbox-*"):
+            close_link(command, directory, link.name, gone=True)
         subprocess.run([*command, "rm", "-a", "-f", "-v", "-t", "1"], check=True)
         release(command, directory)
     except Exception as exc:
@@ -1905,7 +1917,7 @@ def set_up(command: list[str], directory: str, spec: dict[str, object], rank: in
 
 
 def step_lock(directory: str, index: str) -> Path:
-    """A job-cgroup step's foreground commands hold this lock while they can change its store."""
+    """A step's foreground commands hold this lock where cleanup can outlive its cgroup."""
     return Path(directory) / f"step-{index}.lock"
 
 
@@ -1938,9 +1950,10 @@ def finish_step(
     directory: str, index: str, code: int, removals: dict[str, subprocess.Popen]
 ) -> bool:
     if delegated is not None:
-        if delegated.sandboxes_in_job_cgroup and code:
-            # A killed step can leave a disk helper finishing its mounts or a snapshot
-            # holder being created. Keep its resources until cleanup has finished.
+        if code and (delegated.sandboxes_in_job_cgroup or step_lock(directory, index).exists()):
+            # A killed step can leave a disk helper finishing its mounts, a snapshot holder
+            # being created or a link opened by a control process outside the step cgroup.
+            # Keep its resources until cleanup has finished.
             if index not in removals:
                 with (SANDBOXES / index / "step.log").open("ab") as log:
                     removals[index] = subprocess.Popen(
@@ -2133,7 +2146,7 @@ def run_container(
     """Lay a Sandbox node's ``disk`` and its volumes (:func:`lay_disk`), create its container
     ``name`` over them as ``flags`` say, from ``node``'s image, and start it. Its volumes,
     the runtime flags every later command of Podman's gives it, and the pid of its disk's
-    server."""
+    server (zero where gVisor alone limits the disk)."""
     laid = json.loads(
         in_namespace(
             command, "disk", stored["directory"],
@@ -2152,6 +2165,48 @@ def run_container(
     return mounts, runtime_flags, int(laid["server"])
 
 
+def single_network(command: list[str], directory: str, name: str, *, deviceless: bool) -> list[str]:
+    """Set up a single-node Sandbox's network and return the flags to attach it."""
+    if not deviceless:
+        # pasta's network, on which the gateway's address is not the machine's loopback: a
+        # Sandbox never reaches a service that listens there alone.
+        return ["--network=pasta:--no-map-gw"]
+    # No /dev/net/tun for pasta: a namespace of the store's own, whose link is down
+    # until the Sandbox is opened, and the resolver passt forwards, with no domain of
+    # the machine's to search.
+    in_namespace(command, "link", directory, name)
+    return [
+        f"--network=ns:{directory}/{LINKS}/{name}/sandbox",
+        f"--dns={LINK_RESOLVER}",
+        "--dns-search=.",
+    ]
+
+
+def set_network(
+    command: list[str],
+    directory: str,
+    name: str,
+    *,
+    linked: bool,
+    sealed: bool,
+    initial: bool = False,
+) -> None:
+    # A new link starts sealed, a new pasta network open.
+    if initial and linked == sealed:
+        return
+    if not linked:
+        network(command, name, sealed=sealed)
+    elif sealed:
+        close_link(command, directory, name)
+    else:
+        try:
+            open_link(command, directory, name)
+        except BaseException:
+            # A control command can fail after the link came up, with the Sandbox still live.
+            close_link(command, directory, name)
+            raise
+
+
 def start(index: str) -> None:
     """Run node ``SLURM_PROCID`` of the Sandbox ``index``: its share of the group's network
     and the shared directory where it has several nodes or that directory, its disk and its
@@ -2167,6 +2222,15 @@ def start(index: str) -> None:
         time.sleep(0.5)
     spec = json.loads((box / "request.json").read_text())
     node, count = spec["nodes"][rank], len(spec["nodes"])
+    deviceless = delegated is not None and delegated.deviceless
+    if deviceless:
+        if count != 1:
+            raise RuntimeError("deviceless cluster Sandboxes need a single Kubernetes node")
+        tools = ("ip", "nsenter", "unshare", "passt")
+        missing = [tool for tool in tools if shutil.which(tool) is None]
+        if missing:
+            raise RuntimeError(f"deviceless networking needs {', '.join(missing)} on {this_node()}")
+        node["disk"]["deviceless"] = True
     own.mkdir(parents=True, exist_ok=True)
     if job_nodes()[rank] != this_node():
         # Every control step finds a node's part of the Sandbox by the node's place in the job.
@@ -2190,11 +2254,13 @@ def start(index: str) -> None:
             f"The scheduler did not enforce the requested CPU, memory and zero-swap allocation on "
             f"{this_node()}"
         )
-    command = podman(stored["directory"])
+    directory = stored["directory"]
+    command = base_command = podman(directory)
     job_cgroups = delegated is not None and delegated.sandboxes_in_job_cgroup
-    if job_cgroups:
-        lock = str(step_lock(stored["directory"], index))
-        command = [sys.executable, "-I", __file__, "step-command", lock, *command]
+    if job_cgroups or deviceless:
+        lock = step_lock(directory, index)
+        lock.touch()
+        command = [sys.executable, "-I", __file__, "step-command", str(lock), *command]
     name = container(index)
     gpus = devices() if spec["gpus"] else []
     if gpus and delegated is not None:
@@ -2216,6 +2282,7 @@ def start(index: str) -> None:
         shm_mb=int(spec["shm_mb"]),
         runtime_args=list(spec["runtime_args"]),
         limit=limit,
+        size_mb=int(node["disk"]["disk_mb"]) if deviceless else None,
     )
     if delegated is not None:
         # Keep conmon and the runtime in this exact delegated job step.
@@ -2225,7 +2292,7 @@ def start(index: str) -> None:
     try:
         sealing, hcas = name, []
         if count == 1:
-            flags.append("--network=pasta:--no-map-gw")
+            flags += single_network(command, directory, name, deviceless=deviceless)
         else:
             pods = [f"router-{index}", f"group-{index}"]
             pod = group_up(command, box, index, rank, count, spec["shm_mb"])
@@ -2249,9 +2316,17 @@ def start(index: str) -> None:
                 f"--runtime-flag=shared-mount={SHARED}={owner}",
             ]
         mounts, runtime_flags, server = run_container(command, flags, stored, name, disk, node)
-        within(server, limit)
-        if spec["sealed"]:
-            network(command, sealing, sealed=True)
+        if not deviceless:
+            within(server, limit)
+        # A bridge outlives its opener. It must not hold the step lock that removal needs.
+        set_network(
+            base_command if deviceless else command,
+            directory,
+            sealing,
+            linked=deviceless,
+            sealed=spec["sealed"],
+            initial=True,
+        )
         conmon = int(output(*command, "inspect", "--format", "{{.State.ConmonPid}}", name))
         if delegated is not None:
             delegated.verify_process(conmon, limit)
@@ -2263,6 +2338,7 @@ def start(index: str) -> None:
             dict(
                 container=name,
                 network=sealing,
+                deviceless=deviceless,
                 runtime_flags=runtime_flags,
                 image=node["image"],
                 devices=gpus,
@@ -2303,22 +2379,22 @@ def start(index: str) -> None:
         if delegated is None or not delegated.sandboxes_in_job_cgroup:
             # Only a private step cgroup can report a host OOM for this Sandbox.
             (own / "memory").write_text((limit / "memory.events").read_text())
-        if job_cgroups:
-            remove_container(command, name)
+        if job_cgroups or deviceless:
+            remove(command, directory, name, disk, check_lookup=True)
         else:
             subprocess.run(
                 [*command, "rm", "-f", "-t", "1", name],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-        if pods:
-            subprocess.run(
-                [*command, "pod", "rm", "-f", "-t", "1", *pods],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        # Its disk goes with it, but what its snapshot took.
-        in_namespace(command, "unlay", stored["directory"], disk)
+            if pods:
+                subprocess.run(
+                    [*command, "pod", "rm", "-f", "-t", "1", *pods],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            # Its disk goes with it, but what its snapshot took.
+            in_namespace(command, "unlay", stored["directory"], disk)
 
 
 def save(
@@ -2501,19 +2577,6 @@ def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
         limit=limit,
         size_mb=int(spec["disk"]["disk_mb"]) if deviceless else None,  # type: ignore[index]
     )
-    if not deviceless:
-        # pasta's network, on which the gateway's address is not the machine's loopback: a
-        # Sandbox never reaches a service that listens there alone.
-        flags.append("--network=pasta:--no-map-gw")
-    else:
-        # No /dev/net/tun for pasta: a namespace of the store's own, whose link is down
-        # until the Sandbox is opened, and the resolver passt forwards, with no domain of
-        # the machine's to search.
-        flags += [
-            f"--network=ns:{directory}/{LINKS}/{name}/sandbox",
-            f"--dns={LINK_RESOLVER}",
-            "--dns-search=.",
-        ]
     flags.append("--cgroups=no-conmon")
     if spec.get("gpus"):
         flags += attaching(str(gpu) for gpu in spec["gpus"])  # type: ignore[attr-defined]
@@ -2521,13 +2584,11 @@ def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
         # conmon, runsc and the Sentry inherit it, and gVisor counts its CPUs by it.
         os.sched_setaffinity(0, [int(cpu) for cpu in spec["cpus"]])  # type: ignore[attr-defined]
     try:
-        if deviceless:
-            in_namespace(command, "link", directory, name)
+        flags += single_network(command, directory, name, deviceless=deviceless)
         mounts, runtime_flags, server = run_container(command, flags, stored, name, disk, spec)
-        if deviceless and not spec["sealed"]:
-            open_link(command, directory, name)
-        elif spec["sealed"] and not deviceless:
-            network(command, name, sealed=True)
+        set_network(
+            command, directory, name, linked=deviceless, sealed=bool(spec["sealed"]), initial=True
+        )
         sentry = int(output(*command, "inspect", "--format", "{{.State.Pid}}", name))
         within(sentry, limit)
     except BaseException:
@@ -2688,10 +2749,8 @@ def main() -> None:
         if args[2] == "state":
             state = link_sealed(command, *args[:2]) if linked else sealed(command, args[1])
             print(json.dumps(state))
-        elif linked:
-            (close_link if args[2] == "block" else open_link)(command, *args[:2])
         else:
-            network(command, args[1], sealed=args[2] == "block")
+            set_network(command, *args[:2], linked=linked, sealed=args[2] == "block")
         return
     if mode == "save":
         given = json.loads(args[1])
@@ -2728,7 +2787,13 @@ def main() -> None:
         rank = job_nodes().index(this_node())
         box = json.loads((SANDBOXES / args[0] / NODES / str(rank) / "ready").read_text())
     if mode in ("block", "open"):
-        network(command, box["network"], sealed=mode == "block")
+        set_network(
+            command,
+            stored["directory"],
+            box["network"],
+            linked=box.get("deviceless", False),
+            sealed=mode == "block",
+        )
     elif mode == "exec":
         os.execvp(
             command[0],

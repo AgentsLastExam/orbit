@@ -151,8 +151,10 @@ isolated network namespace with a veth link. The worker seals the link from the 
 When open, the bridge filters traffic before it reaches passt. Both modes still verify
 the user scope and the Sentry's cgroup. A Pod-wide limit cannot replace that scope.
 
-On Ubuntu, passt could create its socket and PID file but could not open its own log
-file in the store. The worker opens `passt.out` and captures stderr there.
+On Ubuntu, AppArmor can deny passt access to the store, including a Pod's `/scratch`.
+The worker opens `passt.out` itself, puts the socket and PID file in a private directory
+under `/tmp`, and saves the PID for cleanup. Once the bridge connects it can remove the
+directory. The socket path also stays under the Unix path length limit.
 
 ## pasta, without the gateway's loopback
 

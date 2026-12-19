@@ -303,7 +303,7 @@ Each episode and each image preparation runs on one node. By default Orbit submi
 Job with one worker Pod. Set `kind = "Pod"` to submit that Pod directly on sites that
 do not accept Jobs. Both use `orbit-kubernetes-worker` at the engine's
 version unless `worker_image` names another, and the Sandboxes in rootless gVisor. The Pod
-runs as the account that submits its Job, whose UID and GID the image takes as it starts.
+runs with the submitting account's UID and GID.
 
 ```toml
 [sandbox]
@@ -347,11 +347,30 @@ node_selector = { "node-pool" = "h100" }
 - **Access.** The account that runs Orbit needs `create`, `get`, `list` and `delete` on Jobs,
   `list` on Pods and `get` on the claim. For direct Pods it needs only `create`, `get` and
   `delete` on Pods and `get` on the claim. A Pod gets no service account token. A Sandbox of
-  an `open` Task reaches what its Pod reaches, the cluster's Services and Pods included.
+  an `open` Task normally reaches what its Pod reaches. The deviceless network below
+  allows only public IPv4 destinations and DNS through the configured resolver.
 - **Wall time.** The Pod's `activeDeadlineSeconds` is `walltime_minutes` and
   `drain_minutes`, as it runs from before the worker image is pulled. A Job whose node is
   lost ends its episode once the Job controller fails it. Direct Pods have no Job
   controller or automatic Job expiry. Orbit deletes the Pod when the run ends.
+
+#### Workers without device mounts
+
+For either kind, omit `runtime_class` and set `deviceless = true` in
+`[sandbox.kubernetes]` where Pods have neither `/dev/fuse` nor `/dev/net/tun`. This uses
+the same worker, shared claim, image preparation and snapshot flow. The worker still
+needs unprivileged user and network namespaces, veth pairs, unconfined seccomp and
+AppArmor, and a local store with FIEMAP. Custom worker images must supply `ip`,
+`unshare`, `nsenter` and `passt`. gVisor limits each writable overlay individually.
+Nested container storage needs ptq and is unavailable in this mode.
+
+With a read-only cgroup v2 mount the worker verifies the Pod's effective memory limit
+and requires zero swap on hosts with swap. The Sandboxes share that limit with Orbit
+and report `memory_limited = false`. If the kubelet provides only a CPU quota, Orbit
+checks it against the request and pins disjoint CPU sets within the Pod. Other Pods
+may use the same CPUs.
+
+#### Workers with device mounts (default)
 
 The worker needs nested user namespaces for rootless Podman, a writable cgroup v2 tree in
 which it holds each Sandbox to its share of the Pod, `/dev/net/tun` and `/dev/fuse`. Orbit

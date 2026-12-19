@@ -150,6 +150,30 @@ def test_a_job_whose_cgroup_is_not_delegated_holds_sandboxes_in_its_own(tmp_path
         delegated.verify_process(1, tmp_path / "elsewhere")
 
 
+def test_a_deviceless_pod_without_a_cpuset_verifies_its_quota_before_pinning(tmp_path, monkeypatch):
+    monkeypatch.setenv("JOB", "pod-123")
+    monkeypatch.setattr(worker, "process_cgroup", lambda: tmp_path)
+    (tmp_path / "memory.max").write_text(str(4096 << 20))
+    (tmp_path / "memory.swap.max").write_text("0")
+    allowed = {2, 4, 5, 8, 10, 11}
+    monkeypatch.setattr(worker.os, "sched_getaffinity", lambda pid: allowed)
+    settings = dict(
+        workload_manager="kubernetes", job_variable="JOB", gpus=0, cpus=4, memory_mb=4096
+    )
+    with pytest.raises(RuntimeError, match="sees only its own CPUs"):
+        worker.Delegated(settings).open([])
+    pod = worker.Delegated(dict(settings, deviceless=True))
+    for limit in ("max 100000", "200000 100000", "500000 100000"):
+        (tmp_path / "cpu.max").write_text(limit)
+        with pytest.raises(RuntimeError, match=r"cpu\.max"):
+            pod.open([])
+    (tmp_path / "cpu.max").write_text("200000 50000")
+    pod.open([])
+    assert isinstance(pod.allocation, worker.SharedAllocation)
+    assert pod.allocation.pinned and len(set(pod.allocation.cpus)) == 4
+    assert set(pod.allocation.cpus) <= allowed
+
+
 def test_a_job_whose_cgroup_is_not_delegated_must_pin_and_limit(tmp_path, monkeypatch):
     monkeypatch.setenv("PBS_JOBID", "5.server")
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)

@@ -388,7 +388,6 @@ class PodmanProvider(Provider):
         return self._store
 
     async def profiles(self) -> tuple[CapabilityProfile, ...]:
-        common = {ContainerFeature.FUSE, ContainerFeature.USER_NAMESPACES, ContainerFeature.MOUNT}
         models = await self._models()
         return tuple(
             CapabilityProfile(
@@ -404,10 +403,10 @@ class PodmanProvider(Provider):
                 gpus=bool(models),
                 gpu_models=models,
                 gpu_hold=GpuHold.LIMIT if models else GpuHold.WHOLE,
-                container_features=frozenset(common | {feature}),
+                container_features=features,
                 volumes=True,
             )
-            for feature in (ContainerFeature.RAW_SOCKETS, ContainerFeature.NESTED_CONTAINERS)
+            for features in gvisor.podman_features(deviceless=self.config.deviceless)
         )
 
     async def _host_gpus(self) -> dict[int, GpuDevice]:

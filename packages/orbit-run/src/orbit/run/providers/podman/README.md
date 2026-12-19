@@ -34,7 +34,8 @@ directly.
 - **Without `/dev/fuse` and `/dev/net/tun`**, set `[sandbox.podman].deviceless = true`.
   This requires `unshare` and `passt`. The memory scope requirements below still apply.
   A Pod without a working systemd user manager fails preflight even in this mode.
-  gVisor limits each overlay backed by the store (`overlay2=...,size=`). The worker
+  gVisor limits each overlay backed by the store (`overlay2=...,size=`). Nested
+  container storage needs the ptq disk and is unavailable in this mode. The worker
   connects two network namespaces with a veth pair. To seal the Sandbox it takes the
   outer end down. When open, a bridge carries ARP, public IPv4 traffic and DNS queries
   to `passt` over a Unix socket. It filters out the machine's addresses and private

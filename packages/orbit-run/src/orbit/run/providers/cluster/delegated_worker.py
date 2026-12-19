@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import uuid
+import zlib
 from pathlib import Path
 
 
@@ -87,8 +88,7 @@ class Allocation:
         self.control = group / f"orbit-control-{os.getpid()}"
         self.enabled: set[str] = set()
         self.cpus = sorted(os.sched_getaffinity(0))
-        #: Whether each Sandbox is pinned to its CPUs, which only a job that sees no more
-        #: CPUs than it holds can do.
+        #: Whether each Sandbox is pinned to a disjoint set of CPUs within the job.
         self.pinned = True
         self.gpus = gpu_ids
         self.steps: dict[str, tuple[Path, set[int], set[str]]] = {}
@@ -266,6 +266,7 @@ def job_memory_cgroup(own: Path, memory_mb: int) -> Path:
 class Delegated:
     def __init__(self, config: dict):
         self.workload_manager = config["workload_manager"]
+        self.deviceless = self.workload_manager == "kubernetes" and config.get("deviceless", False)
         self.job = os.environ[config["job_variable"]]
         self.gpu_count = config["gpus"]
         self.cpu_count = config.get("cpus")
@@ -295,9 +296,18 @@ class Delegated:
                 raise RuntimeError(
                     f"job requested {self.cpu_count} CPUs, affinity permits {len(allocation.cpus)}"
                 )
-            # A job that sees more CPUs than it holds, as a Pod does without Kubernetes'
-            # static CPU manager, pins none: other jobs share them, and its quota holds it.
+            # With delegated cgroups a quota suffices even without a private cpuset.
             allocation.pinned = len(allocation.cpus) == self.cpu_count
+            if self.deviceless and self.sandboxes_in_job_cgroup and not allocation.pinned:
+                # A stock kubelet assigns quota instead of a private cpuset. Verify the
+                # grant before pinning disjoint steps within this Pod's allowed CPUs.
+                own = process_cgroup()
+                quota, period = (own / "cpu.max").read_text().split()
+                if quota == "max" or int(period) <= 0 or int(quota) != self.cpu_count * int(period):
+                    raise RuntimeError(f"{own}: cpu.max does not grant {self.cpu_count} CPUs")
+                start = zlib.crc32(self.job.encode()) % len(allocation.cpus)
+                allocation.cpus = allocation.cpus[start:] + allocation.cpus[:start]
+                allocation.pinned = True
             allocation.cpus = allocation.cpus[: self.cpu_count]
         allocation.open()
         self.allocation = allocation

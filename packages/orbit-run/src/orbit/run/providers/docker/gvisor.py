@@ -159,6 +159,15 @@ _SEAL_DROP_PREF = 21
 SEAL_PROBE = tc.show(VETH, "egress", _SEAL_DROP_PREF)
 
 
+def podman_features(*, deviceless: bool) -> tuple[frozenset[ContainerFeature], ...]:
+    """An inner engine's storage is a plain bind mount. Only ptq can limit it."""
+    common = {ContainerFeature.FUSE, ContainerFeature.USER_NAMESPACES, ContainerFeature.MOUNT}
+    raw = frozenset(common | {ContainerFeature.RAW_SOCKETS})
+    if deviceless:
+        return (raw,)
+    return raw, frozenset(common | {ContainerFeature.NESTED_CONTAINERS})
+
+
 def podman_runtime(features: Sequence[ContainerFeature]) -> tuple[str, list[str]]:
     """The runtime Docker would run a Sandbox with ``features`` under, and what gives Podman's
     container of it the same: that runtime's arguments as runtime flags, and its

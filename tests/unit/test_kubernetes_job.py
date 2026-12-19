@@ -10,7 +10,8 @@ from orbit.core.config import KubernetesProviderConfig, KubernetesQueue
 from orbit.core.errors import ProviderStartError
 from orbit.run import orbit_image
 from orbit.run.providers.cluster import delegated
-from orbit.run.providers.cluster.kubernetes import KubernetesJob, status
+from orbit.run.providers.cluster.job import CurrentAllocation
+from orbit.run.providers.cluster.kubernetes import KubernetesAllocation, KubernetesJob, status
 
 pytestmark = pytest.mark.unit
 
@@ -35,6 +36,24 @@ def kubernetes_job(tmp_path, *, min_gpus=0, **settings):
         **settings,
     )
     return KubernetesJob(config, pool)
+
+
+@pytest.mark.parametrize("kind", ["Job", "Pod"])
+@pytest.mark.parametrize("deviceless", [False, True])
+def test_the_worker_uses_only_the_requested_device_mode(tmp_path, kind, deviceless):
+    job = kubernetes_job(tmp_path, kind=kind, deviceless=deviceless)
+    current = CurrentAllocation(
+        job_id=job.name,
+        nodes=("node",),
+        cpus=4,
+        memory_mb=8192,
+        gpus=1,
+        deadline=None,
+    )
+    allocation = KubernetesAllocation(job.config, current)
+    allocation.stage({"seeds": []})
+    settings = json.loads((allocation.directory / "delegated.json").read_text())
+    assert settings.get("deviceless", False) is deviceless
 
 
 async def test_a_job_asks_for_its_disk_and_runs_orbit_as_its_pods_one_process(
