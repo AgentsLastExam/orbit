@@ -299,8 +299,9 @@ refused, naming both reasons.
 ### Kubernetes
 
 Run Orbit with `providers = ["kubernetes"]` on a host whose `kubectl` reaches the cluster.
-As on PBS and LSF, each episode, and each image's preparation, runs in a job of one node: a
-Job of one Pod, which runs Orbit's worker image, `orbit-kubernetes-worker` at the engine's
+Each episode and each image preparation runs on one node. By default Orbit submits a
+Job with one worker Pod. Set `kind = "Pod"` to submit that Pod directly on sites that
+do not accept Jobs. Both use `orbit-kubernetes-worker` at the engine's
 version unless `worker_image` names another, and the Sandboxes in rootless gVisor. The Pod
 runs as the account that submits its Job, whose UID and GID the image takes as it starts.
 
@@ -344,11 +345,13 @@ node_selector = { "node-pool" = "h100" }
   directory and its Tasks belong on it. A Pod sees no registry credentials, so a Task image
   from a private registry is not supported.
 - **Access.** The account that runs Orbit needs `create`, `get`, `list` and `delete` on Jobs,
-  `list` on Pods and `get` on the claim. A Pod gets no service account token. A Sandbox of
+  `list` on Pods and `get` on the claim. For direct Pods it needs only `create`, `get` and
+  `delete` on Pods and `get` on the claim. A Pod gets no service account token. A Sandbox of
   an `open` Task reaches what its Pod reaches, the cluster's Services and Pods included.
 - **Wall time.** The Pod's `activeDeadlineSeconds` is `walltime_minutes` and
   `drain_minutes`, as it runs from before the worker image is pulled. A Job whose node is
-  lost ends its episode once the Job controller fails it.
+  lost ends its episode once the Job controller fails it. Direct Pods have no Job
+  controller or automatic Job expiry. Orbit deletes the Pod when the run ends.
 
 The worker needs nested user namespaces for rootless Podman, a writable cgroup v2 tree in
 which it holds each Sandbox to its share of the Pod, `/dev/net/tun` and `/dev/fuse`. Orbit

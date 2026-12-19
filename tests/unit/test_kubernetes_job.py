@@ -1,4 +1,4 @@
-"""Kubernetes Jobs of one worker Pod: their manifest, their status and their end."""
+"""Kubernetes worker Pods submitted directly or through a Job."""
 
 import json
 import os
@@ -7,6 +7,7 @@ import shlex
 import pytest
 
 from orbit.core.config import KubernetesProviderConfig, KubernetesQueue
+from orbit.core.errors import ProviderStartError
 from orbit.run import orbit_image
 from orbit.run.providers.cluster import delegated
 from orbit.run.providers.cluster.kubernetes import KubernetesJob, status
@@ -14,7 +15,7 @@ from orbit.run.providers.cluster.kubernetes import KubernetesJob, status
 pytestmark = pytest.mark.unit
 
 
-def kubernetes_job(tmp_path, **queue):
+def kubernetes_job(tmp_path, *, min_gpus=0, **settings):
     pool = KubernetesQueue(
         name="gpu",
         max_cpus=16,
@@ -22,7 +23,7 @@ def kubernetes_job(tmp_path, **queue):
         gpu_model={"name": "NVIDIA H100 80GB HBM3"},
         max_gpus=8,
         node_selector={"pool": "h100"},
-        **queue,
+        min_gpus=min_gpus,
     )
     config = KubernetesProviderConfig(
         namespace="research",
@@ -31,6 +32,7 @@ def kubernetes_job(tmp_path, **queue):
         runtime_class="orbit-worker",
         context="lab",
         partitions=(pool,),
+        **settings,
     )
     return KubernetesJob(config, pool)
 
@@ -59,6 +61,7 @@ async def test_a_job_asks_for_its_disk_and_runs_orbit_as_its_pods_one_process(
         "create", "--filename", "-", "--output", "name",
     )  # fmt: skip
     assert job.id == job.name and (job.directory / "job-id").read_text() == job.name
+    assert manifest["kind"] == "Job"
     assert manifest["metadata"]["name"] == job.name
     assert manifest["spec"]["backoffLimit"] == 0
     pod = manifest["spec"]["template"]["spec"]
@@ -101,7 +104,7 @@ async def test_a_job_asks_for_its_disk_and_runs_orbit_as_its_pods_one_process(
 
 
 def _pod(phase, **shown):
-    return {"kind": "Pod", "status": {"phase": phase, **shown}}
+    return {"kind": "Pod", "metadata": {}, "status": {"phase": phase, **shown}}
 
 
 @pytest.mark.parametrize(
@@ -146,6 +149,8 @@ def test_a_jobs_status_is_its_pods(pods, expected):
     """An eviction says what the node ran short of, and is never a preemption."""
     shown = status({"kind": "Job", "metadata": {}}, pods)
     assert (shown.state, shown.ended, shown.reason) == expected
+    if pods:
+        assert status(None, pods) == shown
 
 
 @pytest.mark.parametrize(
@@ -202,3 +207,79 @@ async def test_a_lost_reply_is_recovered_by_name_and_an_ended_job_is_deleted(tmp
         "delete", "job", job.name, "--ignore-not-found", "--cascade=foreground", "--wait=false",
     )  # fmt: skip
     assert not job.directory.exists()
+
+
+def test_a_bare_pod_takes_the_jobs_worker_spec(tmp_path):
+    job = kubernetes_job(tmp_path)
+    kwargs = dict(cpus=4, memory_mb=8192, gpus=1, minutes=90, storage_mb=20480)
+    manifest = json.loads(job.script("orbit", **kwargs))
+    job.config.kind = "Pod"
+    pod = json.loads(job.script("orbit", **kwargs))
+    assert pod == {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": manifest["metadata"],
+        "spec": manifest["spec"]["template"]["spec"],
+    }
+    assert job.submitted(f"job.batch/{job.name}") is None
+    assert job.submitted("pod/other") is None
+
+
+@pytest.mark.parametrize("lost_reply", [False, True])
+async def test_a_bare_pod_needs_no_jobs_api(tmp_path, monkeypatch, lost_reply):
+    """End a finished Pod after a lost reply or cancel a running one."""
+    job = kubernetes_job(tmp_path, kind="Pod")
+    job.stage({})
+    pod = {}
+    deletions = []
+
+    async def run(*args, stdin=None, timeout, env):
+        assert args[:5] == ("kubectl", "--namespace", "research", "--context", "lab")
+        if args[5] == "create":
+            pod.update(json.loads(stdin))
+            assert pod["kind"] == "Pod"
+            if lost_reply:
+                return 1, "", "TLS handshake timeout"
+            return 0, f"pod/{job.name}", ""
+        assert args[6:8] == ("pod", job.name)
+        assert "--ignore-not-found" in args
+        if args[5] == "get":
+            return 0, json.dumps(pod) if pod else "", ""
+        assert args[5] == "delete"
+        deletions.append(job.name)
+        pod.clear()
+        return 0, "", ""
+
+    monkeypatch.setattr(delegated, "run", run)
+    submit = job.submit(cpus=1, memory_mb=512, gpus=0, minutes=10, argv=["true"])
+    if lost_reply:
+        with pytest.raises(ProviderStartError, match="TLS handshake timeout"):
+            await submit
+        assert not job.id
+        pod["status"] = {"phase": "Succeeded"}
+    else:
+        await submit
+        assert job.id == job.name
+        assert await job.state() == "PENDING"
+        pod["status"] = {"phase": "Running"}
+        assert await job.state() == "RUNNING"
+        pod["metadata"]["deletionTimestamp"] = "2026-12-01T00:00:00Z"
+        assert await job.state() == "COMPLETING"
+        del pod["metadata"]["deletionTimestamp"]
+    await job.stop(cancel=not lost_reply)
+    assert job.id == job.name and not job.directory.exists()
+    assert deletions == [job.name]
+    assert not await job.state()
+
+
+async def test_lost_submission_does_not_adopt_an_unrelated_pod(tmp_path, monkeypatch):
+    job = kubernetes_job(tmp_path, kind="Pod")
+    other = {"kind": "Pod", "metadata": {"name": job.name, "labels": {}}}
+
+    async def run(*args, **kwargs):
+        assert args[5:8] == ("get", "pod", job.name)
+        return 0, json.dumps(other), ""
+
+    monkeypatch.setattr(delegated, "run", run)
+    with pytest.raises(ProviderStartError, match=job.name):
+        await job.find()

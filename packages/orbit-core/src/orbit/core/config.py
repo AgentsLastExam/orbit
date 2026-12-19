@@ -579,6 +579,8 @@ class KubernetesProviderConfig(ClusterProviderConfig):
 
     workload_manager: ClassVar[str] = "kubernetes"
     partitions: tuple[KubernetesQueue, ...] = ()
+    kind: Literal["Job", "Pod"] = "Job"
+    """Submit a bare worker Pod where the site does not accept Jobs."""
     node_local_dir: str = "/scratch"
     """Where each worker Pod mounts its ``emptyDir``, which holds its Podman store."""
     namespace: str = Field(min_length=1)

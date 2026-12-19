@@ -1,8 +1,7 @@
-"""Kubernetes Jobs of one worker Pod: ``kubectl create`` submits one, ``kubectl get`` watches
-it and finds it by its unique name, and ``kubectl delete`` ends it (:mod:`delegated` holds
-what a Job shares with PBS and LSF jobs). The Pod runs the worker image with the shared claim
-at the cache's path and an ``emptyDir`` for its Podman store; its RuntimeClass gives it what
-the worker needs (README)."""
+"""Kubernetes worker Pods, submitted in Jobs or directly through ``kubectl``.
+The Pod runs the worker image with the shared claim at the cache's path and an
+``emptyDir`` for its Podman store. Each workload has a unique name for recovery.
+"""
 
 from __future__ import annotations
 
@@ -21,7 +20,7 @@ from orbit.run.providers.cluster.delegated import (
 )
 from orbit.run.providers.cluster.job import cache
 
-#: The label that names a Job's Pod by its Job.
+#: The label that identifies a job's worker Pod with or without a Job controller.
 JOB_LABEL = "orbit.run/job"
 
 
@@ -48,16 +47,18 @@ def _ended(pod: dict) -> str:
     return f"{reason.upper() or 'FAILED'}: {message}" if message else "FAILED"
 
 
-def status(job: dict, pods: Sequence[dict]) -> Status:
-    """The status of ``job``, as ``kubectl get`` shows it and its Pod: by the Pod where it
-    ended, else by the Job's own conditions, as a Pod on a lost node still shows it running
-    while the Job controller fails the Job."""
-    if job["metadata"].get("deletionTimestamp"):
-        return Status("COMPLETING", reason="the Job is being deleted")
+def status(job: dict | None, pods: Sequence[dict]) -> Status:
+    """A terminal Pod reports its own outcome. Where a Job owns it, the controller can
+    also fail the Job while a Pod on a lost node still appears to be running."""
+    if job is None and not pods:
+        return Status()
+    resource = job if job is not None else pods[0]
+    if resource["metadata"].get("deletionTimestamp"):
+        return Status("COMPLETING", reason=f"the {resource['kind']} is being deleted")
     for pod in pods:
         if ended := _ended(pod):
             return Status(ended=ended)
-    for condition in job.get("status", {}).get("conditions", ()):
+    for condition in (job or {}).get("status", {}).get("conditions", ()):
         if condition.get("status") != "True":
             continue
         if condition["type"] == "Complete":
@@ -89,7 +90,7 @@ class KubernetesJob(DelegatedJob):
     async def preflight(
         cls, config: ClusterProviderConfig, partitions: Sequence[ClusterPartition]
     ) -> None:
-        """Check that ``kubectl`` reaches the namespace and the claim every Job mounts."""
+        """Check that ``kubectl`` reaches the namespace and the claim every worker mounts."""
         assert isinstance(config, KubernetesProviderConfig)
         await command(*kubectl(config, "get", "persistentvolumeclaim", config.shared_claim))
 
@@ -101,7 +102,7 @@ class KubernetesJob(DelegatedJob):
     def script(
         self, line: str, *, cpus: int, memory_mb: int, gpus: int, minutes: int, storage_mb: int
     ) -> bytes:
-        """The Job's manifest, whose one Pod runs ``line`` as its first process."""
+        """The manifest for one worker Pod running ``line``."""
         limits = {"cpu": str(cpus), "memory": f"{memory_mb}Mi"}
         if gpus:
             limits["nvidia.com/gpu"] = str(gpus)
@@ -156,10 +157,15 @@ class KubernetesJob(DelegatedJob):
         }
         if self.config.runtime_class:
             pod["runtimeClassName"] = self.config.runtime_class
+        metadata = {"name": self.name, "labels": labels}
+        if self.config.kind == "Pod":
+            return json.dumps(
+                {"apiVersion": "v1", "kind": "Pod", "metadata": metadata, "spec": pod}
+            ).encode()
         manifest = {
             "apiVersion": "batch/v1",
             "kind": "Job",
-            "metadata": {"name": self.name, "labels": labels},
+            "metadata": metadata,
             "spec": {
                 "backoffLimit": 0,
                 "ttlSecondsAfterFinished": 86400,
@@ -169,15 +175,41 @@ class KubernetesJob(DelegatedJob):
         return json.dumps(manifest).encode()
 
     def submitted(self, out: str) -> str | None:
-        return self.name if out == f"job.batch/{self.name}" else None
+        resource = "pod" if self.config.kind == "Pod" else "job.batch"
+        return self.name if out == f"{resource}/{self.name}" else None
+
+    async def _pod(self) -> dict | None:
+        """Look up a bare Pod without list access. Only adopt a Pod carrying our label."""
+        out = await command(
+            *kubectl(self.config, "get", "pod", self.name, "--ignore-not-found", "-o", "json")
+        )
+        if not out:
+            return None
+        try:
+            pod = json.loads(out)
+            metadata = pod["metadata"]
+            if (
+                pod["kind"] == "Pod"
+                and metadata["name"] == self.name
+                and metadata["labels"][JOB_LABEL] == self.name
+            ):
+                return pod
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ProviderStartError(f"kubectl returned no valid Orbit Pod {self.name}") from exc
+        raise ProviderStartError(f"Pod {self.name} does not belong to this job")
 
     async def find(self) -> str:
+        if self.config.kind == "Pod":
+            return self.name if await self._pod() else ""
         out = await command(
             *kubectl(self.config, "get", "job", self.name, "--ignore-not-found", "-o", "name")
         )
         return self.name if out else ""
 
     async def status(self, *, history: bool) -> Status:
+        if self.config.kind == "Pod":
+            pod = await self._pod()
+            return status(None, [pod] if pod else [])
         listing = await command(
             *kubectl(self.config, "get", "jobs,pods", "-l", f"{JOB_LABEL}={self.id}", "-o", "json")
         )
@@ -190,6 +222,15 @@ class KubernetesJob(DelegatedJob):
         return status(jobs[0], pods) if jobs else Status()
 
     async def cancel(self) -> None:
+        if self.config.kind == "Pod":
+            pod = await self._pod()
+            if pod and not pod["metadata"].get("deletionTimestamp"):
+                await command(
+                    *kubectl(
+                        self.config, "delete", "pod", self.id, "--ignore-not-found", "--wait=false"
+                    )
+                )
+            return
         await command(
             *kubectl(
                 self.config, "delete", "job", self.id, "--ignore-not-found",
@@ -200,7 +241,7 @@ class KubernetesJob(DelegatedJob):
     async def stop(self, *, cancel: bool = False) -> None:
         await super().stop(cancel=cancel)
         if self.id:
-            # A Job that ended by itself stays, and its Pod's emptyDir, until it is deleted.
+            # Finished Pods also keep their emptyDir until deletion.
             await self.cancel()
 
 

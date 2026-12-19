@@ -421,3 +421,11 @@ an entry and subordinate IDs, as rootless Podman needs, before it runs Orbit.
 README's RuntimeClass, a containerd handler with `cgroup_writable` and a base spec that adds
 `/dev/fuse` and `/dev/net/tun`, and no privileged Pod, the conformance suite passed in a
 worker Pod, as did a snapshot-verified episode and a Sandbox whose disk filled.
+
+## Direct worker Pods
+
+**Problem.** Some queues admit Pods but deny the Jobs API.
+
+**Decision.** Use the same worker Pod spec for both kinds. In direct mode recover the
+Pod by name and verify its Orbit label before use or deletion. The submitting process
+collects finished Pods because there is no Job controller to expire them.
