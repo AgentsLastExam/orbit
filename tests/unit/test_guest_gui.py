@@ -12,6 +12,12 @@ from orbit.run.guestd import gui
 pytestmark = pytest.mark.unit
 
 
+def test_grid_edge_is_inside_the_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gui.sys, "platform", "linux")
+    monkeypatch.setattr(gui, "screen_size", lambda: (1280, 720))
+    assert gui._to_pixels((1000, 1000)) == (1279, 719)
+
+
 def test_cua_driver_is_the_only_gui_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gui.sys, "platform", "linux")
     calls: list[tuple[str, dict[str, object]]] = []

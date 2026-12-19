@@ -16,6 +16,7 @@ screenshots the model chose to request.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from hashlib import sha256
 from itertools import count
@@ -127,6 +128,10 @@ class SandboxEnv(TaskEnv):
         )
         png = None
         try:
+            # Input acknowledgement can precede the window's redraw. Give it a frame
+            # before returning an automatic observation to the next model call.
+            if screenshot and dispatched and dispatched[-1].type != "wait":
+                await asyncio.sleep(0.3)
             if len(dispatched) < len(actions):
                 png = await self._sandbox.screenshot()  # type: ignore[attr-defined]
         finally:
