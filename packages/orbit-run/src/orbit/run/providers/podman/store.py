@@ -50,6 +50,7 @@ _REMOTE = ("nfs", "nfs4", "cifs", "smb3", "smbfs", "ceph", "glusterfs", "lustre"
 _REMOTE_PREFIXES = ("fuse.", "beegfs", "9p", "afs")
 #: What a Sandbox's network seal and its disk need of the machine, beside Podman.
 TOOLS = ("tc", "ip", "nsenter")
+DEVICELESS_TOOLS = ("ip", "nsenter", "unshare", "passt")
 
 
 @dataclass(frozen=True)
@@ -323,11 +324,12 @@ def check_machine(path: Path, *, deviceless: bool = False) -> None:
                 f"adds one with `usermod --add-subuids 200000-265535 --add-subgids "
                 f"200000-265535 {account}`, which no other account's range may overlap"
             )
-    missing = [tool for tool in TOOLS if shutil.which(tool, path=_path()) is None]
+    tools = DEVICELESS_TOOLS if deviceless else TOOLS
+    missing = [tool for tool in tools if shutil.which(tool, path=_path()) is None]
     if missing:
+        packages = "iproute2, util-linux and passt" if deviceless else "iproute2 and util-linux"
         raise ProviderCapabilityError(
-            f"podman:gvisor needs {', '.join(missing)} (iproute2 and util-linux) to seal a "
-            "Sandbox's network"
+            f"podman:gvisor needs {', '.join(missing)} ({packages}) for a Sandbox's network"
         )
     if not deviceless and not os.access("/dev/fuse", os.R_OK | os.W_OK):
         raise ProviderCapabilityError("podman:gvisor needs /dev/fuse, which a Sandbox's disk uses")

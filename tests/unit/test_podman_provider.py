@@ -34,7 +34,8 @@ def _machine(monkeypatch, tmp_path, *, subuid="me:200000:65536\n", setuid=True, 
     monkeypatch.setattr(podman_store, "_account", lambda: "me")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    for name in ("newuidmap", "newgidmap", *(podman_store.TOOLS if tools else ())):
+    network = set(podman_store.TOOLS + podman_store.DEVICELESS_TOOLS) if tools else set()
+    for name in ("newuidmap", "newgidmap", *network):
         (bin_dir / name).write_text("")
     monkeypatch.setattr(podman_store, "_path", lambda: str(bin_dir))
     monkeypatch.setattr(podman_store, "_privileged", lambda program: setuid and bool(program))
@@ -838,7 +839,16 @@ def test_a_deviceless_machine_needs_no_fuse_device(monkeypatch, tmp_path):
     monkeypatch.setattr(podman_store.os, "access", lambda path, mode: path != "/dev/fuse")
     with pytest.raises(ProviderCapabilityError, match="needs /dev/fuse"):
         podman_store.check_machine(tmp_path / "store")
+    (tmp_path / "bin/tc").unlink()
     podman_store.check_machine(tmp_path / "store", deviceless=True)
+
+
+def test_only_deviceless_networks_need_passt_on_path(monkeypatch, tmp_path):
+    _machine(monkeypatch, tmp_path)
+    (tmp_path / "bin/passt").unlink()
+    podman_store.check_machine(tmp_path / "store")
+    with pytest.raises(ProviderCapabilityError, match="needs passt"):
+        podman_store.check_machine(tmp_path / "store", deviceless=True)
 
 
 def _booted(monkeypatch, spec: dict[str, object]) -> tuple[list[str], list[tuple[str, ...]]]:

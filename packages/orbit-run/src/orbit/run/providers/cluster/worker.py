@@ -1010,7 +1010,7 @@ def open_link(command: list[str], directory: str, name: str) -> None:
         # By its name from the directory: a socket's path holds 108 bytes.
         started = subprocess.run(
             ["passt", "--ipv4-only", "--one-off", "--socket", "passt.sock",
-             "--pid", str(box / "passt.pid"), "--log-file", str(box / "passt.log"),
+             "--pid", str(box / "passt.pid"), "--stderr",
              "--mtu", str(LINK_MTU), "--address", LINK_ADDRESS, "--netmask", "255.255.255.0",
              "--gateway", LINK_GATEWAY, "--dns-forward", LINK_RESOLVER,
              # The gateway's address is not this machine's loopback, and nothing is offered.

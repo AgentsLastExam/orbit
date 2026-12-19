@@ -495,14 +495,14 @@ class PodmanProvider(Provider):
                         "rootless Podman maps only the account itself, not its subordinate "
                         f"IDs: {mapped}"
                     )
-                info = json.loads(await found.run("info", "--format", "json"))
-                if not ((info.get("host") or {}).get("pasta") or {}).get("executable"):
-                    raise ProviderCapabilityError(
-                        f"podman:gvisor gives every Sandbox pasta's network, and {found.program} "
-                        "finds no pasta: an administrator installs the passt package (`sudo "
-                        "apt-get install passt` on Debian and Ubuntu), or [sandbox.podman].podman "
-                        "names a Podman that has it"
-                    )
+                if not self.config.deviceless:
+                    info = json.loads(await found.run("info", "--format", "json"))
+                    if not ((info.get("host") or {}).get("pasta") or {}).get("executable"):
+                        raise ProviderCapabilityError(
+                            f"podman:gvisor needs pasta, and {found.program} finds none. "
+                            "Install the passt package (`sudo apt-get install passt` on Debian "
+                            "and Ubuntu) or set [sandbox.podman].podman to a Podman that has it"
+                        )
                 self._runtime = await found.runtime()
             return self._runtime
 

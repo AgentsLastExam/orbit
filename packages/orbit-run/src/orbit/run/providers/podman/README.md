@@ -25,23 +25,20 @@ directly.
 - **The machine** needs `newuidmap` and `newgidmap` (setuid root or with file capabilities)
   and a range of 65,536 subordinate uids and gids for the account, which an administrator
   adds as for a [Slurm compute node](../cluster/README.md#slurm-compute-nodes); `/etc/subuid` and `/etc/subgid`
-  can name it by its numeric UID. It also needs `tc`, `ip`, `nsenter` and `/dev/fuse`. The
-  preflight names what is missing.
-- **Network.** Each Sandbox has a network namespace of pasta's, whose gateway is not the
+  can name it by its numeric UID. Both modes need `ip` and `nsenter`. The default also
+  needs `tc`, `/dev/fuse` and `/dev/net/tun`. The preflight names missing tools.
+- **Default network.** Each Sandbox has a network namespace of pasta's, whose gateway is not the
   machine's loopback. A seal drops every packet of its interface, outside gVisor; the
   Gateway, and under `allowlist` and `blocklist` the egress proxy, reach the Sandbox's
   loopback through `podman exec`.
-- **Without `/dev/fuse` and `/dev/net/tun`**, as in an unprivileged Kubernetes Pod's
-  container, set `[sandbox.podman].deviceless`. A Sandbox's disk is then a directory of the
-  store that gVisor's overlay holds to its size (`overlay2=...,size=`), with no ptq. Its
-  network is a namespace the store makes itself, with one end of a veth link; the other end
-  is in a second namespace that has no other interface. A seal takes that end down. Open,
-  `passt` runs as the account on a socket, as the user-mode NAT pasta is on a tap, and a
-  bridge of the worker's carries frames between the link and the socket: ARP, and IPv4 to a
-  public address or to the resolver's port 53. The machine's own addresses, its private
-  networks, a cluster's Services and a cloud's metadata service are never carried. The
-  machine needs `passt`, which the package that has pasta installs. An open Sandbox asks
-  the machine's own resolver, as on pasta's network.
+- **Without `/dev/fuse` and `/dev/net/tun`**, set `[sandbox.podman].deviceless = true`.
+  This requires `unshare` and `passt`. The memory scope requirements below still apply.
+  A Pod without a working systemd user manager fails preflight even in this mode.
+  gVisor limits each overlay backed by the store (`overlay2=...,size=`). The worker
+  connects two network namespaces with a veth pair. To seal the Sandbox it takes the
+  outer end down. When open, a bridge carries ARP, public IPv4 traffic and DNS queries
+  to `passt` over a Unix socket. It filters out the machine's addresses and private
+  IPv4 destinations. DNS uses the machine's resolver.
 - **CPUs and memory.** A Sandbox runs on as many of Orbit's CPUs as it asks for, those the
   fewest Sandboxes of the store run on, and gVisor counts those. Each Sandbox needs
   `systemd-run --user --scope` and cgroup v2 with memory and swap controls. Its limit
@@ -83,7 +80,7 @@ shared_fs_dir = "~/orbit"      # shared with other machines, as an NFS home; non
 podman = "/usr/bin/podman"     # by default the first on PATH, else Orbit's static build
 gpus = [0, 1]                  # the GPU indices it may lease; default all
 gpu_memory_margin_mb = 4096    # free beyond a shared Sandbox's gpu_memory_mb; default 4096
-deviceless = true              # no /dev/fuse and no /dev/net/tun, as an unprivileged Pod; default false
+deviceless = false             # set true to use neither /dev/fuse nor /dev/net/tun
 ```
 
 If pasta reports `Couldn't open network namespace ... Permission denied`, check the Host's
