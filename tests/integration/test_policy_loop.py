@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import Status
@@ -117,6 +118,22 @@ async def test_a_stalled_agent_ends_the_episode(
     # agent achieved before it stopped making progress.
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     assert len(harness.observations) < 10
+
+
+async def test_interruption_preserves_the_witnessed_prefix(tmp_path, write_repo):
+    class Interrupted(ScriptedPolicyHarness):
+        async def rollout(self, env, session):
+            await env.reset(screenshot=True)
+            await env.step([DesktopAction(type="click", coordinate=(250, 250))], screenshot=True)
+            raise AgentError("interrupted")
+
+    result = await run_policy(
+        gui_repo(write_repo, tmp_path / "repo"), tmp_path / "runs", Interrupted()
+    )
+    record = AtifTrajectory.model_validate_json((result.run_dir / "trajectory.json").read_text())
+    assert record.extra["orbit"]["incomplete_reason"] == "agent_interrupted"
+    assert record.steps[-1].tool_calls[0].arguments["type"] == "click"
+    assert record.steps[-1].observation.results[-1].content[0].type == "image"
 
 
 @pytest.mark.asyncio

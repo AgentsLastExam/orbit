@@ -10,13 +10,8 @@ The two guards live here for the same reason. A step past the ceiling, or one th
 no difference several rounds running, is refused by the environment — so an agent that has
 never heard of our limits is bound by them anyway.
 
-**Screenshots are asked for, not given.** The environment photographs the screen when the
-agent's batch contains a ``screenshot`` action and at no other time. cua-lite captures
-after every step; we deliberately do not, for three reasons. An image the agent did not
-ask for is one it did not choose to look at, so a trajectory that contains one everywhere
-cannot show when the agent decided it needed to see. Every step pays for a capture and a
-blob whether or not it is read. And an agent that never looks at a screen — most of them —
-drags a screenshot through a context window on every turn of a task that has no desktop.
+Capture only on request. Mark frames a policy automatically supplies separately from
+screenshots the model chose to request.
 """
 
 from __future__ import annotations
@@ -79,11 +74,7 @@ class SandboxEnv(TaskEnv):
     def trajectory_steps(self) -> tuple[AtifStep, ...]:
         return self._trajectory.steps
 
-    async def reset(self) -> Observation:
-        """The instruction, and nothing to look at yet.
-
-        An agent that wants to see the screen asks for it, on this step like any other.
-        """
+    async def reset(self, *, screenshot: bool = False) -> Observation:
         if self._closed:
             raise RuntimeError("cannot reset a closed environment")
         self._done = False
@@ -91,15 +82,29 @@ class SandboxEnv(TaskEnv):
         self._previous = None
         self._previous_actions = None
         self._stalled = 0
-        self._last = Observation(step=0, instruction=self._instruction)
+        png = None
+        if screenshot:
+            png = await self._sandbox.screenshot()  # type: ignore[attr-defined]
+            self._record([DesktopAction(type="screenshot")], 0, png, automatic=True, initial=True)
+        self._last = Observation(step=0, instruction=self._instruction, screenshot_png=png)
         return self._last
 
-    async def step(self, actions: Sequence[DesktopAction]) -> StepResult:
+    async def step(
+        self,
+        actions: Sequence[DesktopAction],
+        *,
+        message: str = "",
+        response_id: str | None = None,
+        screenshot: bool = False,
+    ) -> StepResult:
         if self._closed or self._done:
             raise RuntimeError("cannot step a finished environment")
         # An empty batch is how an agent says it is finished. It is answering the
         # observation it was just given, so that is what the terminal result carries.
+        extra = {"orbit": {"native_event_ids": [response_id]}} if response_id else None
         if not actions:
+            if message or extra:
+                self._trajectory.add(source="agent", message=message, extra=extra)
             self._done = True
             return StepResult(
                 observation=self._last,
@@ -110,27 +115,59 @@ class SandboxEnv(TaskEnv):
         # `screenshot` is served here rather than dispatched: it asks the environment for
         # an observation, it does not do anything to the desktop. Sending it onward would
         # reach a guest that has no such action and record it as rejected.
-        wants_screenshot = any(action.type == "screenshot" for action in actions)
         dispatched = [action for action in actions if action.type != "screenshot"]
+        automatic = screenshot and len(dispatched) == len(actions)
+        if automatic:
+            actions = [*actions, DesktopAction(type="screenshot")]
 
         applied = (
             await self._sandbox.inject_input(dispatched)  # type: ignore[attr-defined]
             if dispatched
             else 0
         )
+        png = None
+        try:
+            if len(dispatched) < len(actions):
+                png = await self._sandbox.screenshot()  # type: ignore[attr-defined]
+        finally:
+            self._record(actions, applied, png, message=message, extra=extra, automatic=automatic)
+
+        self.step_index += 1
+        observation = Observation(step=self.step_index, screenshot_png=png)
+        self._last = observation
+        self._note_progress(actions, observation)
+        info: dict[str, int | str] = {"applied": applied}
+        if self.step_index >= self.max_steps:
+            info["reason"] = f"reached the {self.max_steps}-step ceiling"
+        elif self._stalled >= self.stall_limit:
+            info["reason"] = f"no progress for {self.stall_limit} consecutive steps"
+        self._done = "reason" in info
+        return StepResult(observation=observation, truncated=self._done, info=info)
+
+    def _record(
+        self,
+        actions: Sequence[DesktopAction],
+        applied: int,
+        png: bytes | None,
+        *,
+        automatic: bool,
+        initial: bool = False,
+        message: str = "",
+        extra: dict | None = None,
+    ) -> None:
         index = 0
         calls: list[AtifToolCall] = []
         results: list[AtifObservationResult] = []
         screenshot_ref = None
-        if wants_screenshot:
-            png = await self._sandbox.screenshot()  # type: ignore[attr-defined]
+        if png is not None:
             screenshot_ref = self._blobs.put(png, media_type="image/png")
         # Reset restarts the step budget, but the trajectory still contains earlier calls.
         batch = next(self._batches)
         for action in actions:
             call_id = f"policy-{batch}-{len(calls) + 1}"
             if action.type == "screenshot":
-                accepted, rejection = True, None
+                accepted = png is not None
+                rejection = None if accepted else "capture interrupted"
             else:
                 accepted = index < applied
                 rejection = None if accepted else "not dispatched by the guest"
@@ -144,6 +181,11 @@ class SandboxEnv(TaskEnv):
                         "orbit": {
                             "normalized_action": action.model_dump(mode="json", exclude_none=True),
                             "accepted": accepted,
+                            **(
+                                {"automatic": True}
+                                if automatic and action.type == "screenshot"
+                                else {}
+                            ),
                             **({"rejection": rejection} if rejection else {}),
                         }
                     },
@@ -162,35 +204,12 @@ class SandboxEnv(TaskEnv):
 
         self._trajectory.add(
             source="agent",
-            message="",
+            message=message,
+            extra=extra,
+            llm_call_count=0 if initial else None,
             tool_calls=calls,
             observation=AtifObservation(results=results),
         )
-
-        self.step_index += 1
-        observation = (
-            Observation(step=self.step_index, screenshot_png=png)
-            if wants_screenshot
-            else Observation(step=self.step_index)
-        )
-        self._last = observation
-        self._note_progress(actions, observation)
-
-        if self.step_index >= self.max_steps:
-            self._done = True
-            return StepResult(
-                observation=observation,
-                truncated=True,
-                info={"reason": f"reached the {self.max_steps}-step ceiling"},
-            )
-        if self._stalled >= self.stall_limit:
-            self._done = True
-            return StepResult(
-                observation=observation,
-                truncated=True,
-                info={"reason": (f"no progress for {self.stall_limit} consecutive steps")},
-            )
-        return StepResult(observation=observation)
 
     async def close(self) -> None:
         self._closed = True

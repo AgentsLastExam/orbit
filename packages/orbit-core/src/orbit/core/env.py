@@ -84,16 +84,25 @@ class TaskEnv(ABC):
     """A sandbox, presented one step at a time."""
 
     @abstractmethod
-    async def reset(self) -> Observation:
-        """Begin the episode; the first observation carries the instruction."""
+    async def reset(self, *, screenshot: bool = False) -> Observation:
+        """Begin with the instruction and, if requested, a frame outside the step budget."""
 
     @abstractmethod
-    async def step(self, actions: Sequence[DesktopAction]) -> StepResult:
+    async def step(
+        self,
+        actions: Sequence[DesktopAction],
+        *,
+        message: str = "",
+        response_id: str | None = None,
+        screenshot: bool = False,
+    ) -> StepResult:
         """Dispatch a batch of actions and return what followed.
 
         A batch rather than one action, because that is how agents decide: "click here,
         then type this" is a single thought. An empty batch means the agent considers
-        the task finished and yields a terminated result.
+        the task finished and yields a terminated result. The public message and provider
+        response ID belong to this decision. Request a post-action frame with screenshot
+        when the protocol supplies one automatically.
         """
 
     async def close(self) -> None:

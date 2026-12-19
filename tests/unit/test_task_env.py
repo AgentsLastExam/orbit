@@ -253,6 +253,33 @@ class TestGuards:
 
 
 class TestWitnessing:
+    async def test_automatic_frames_and_model_decisions(self, tmp_path: Path) -> None:
+        env = make_env(tmp_path, FakeSandbox(), max_steps=2)
+        assert (await env.reset(screenshot=True)).screenshot_png == b"frame-1"
+        result = await env.step(CLICK, screenshot=True, response_id="r1", message="Submit")
+        assert result.observation.screenshot_png == b"frame-2"
+        assert result.observation.step == 1 and not result.done
+        assert (await env.step([], message="Submitted", response_id="r2")).terminated
+        initial, decision, final = env.trajectory_steps
+        assert initial.llm_call_count == 0
+        assert decision.message == "Submit"
+        assert decision.extra["orbit"]["native_event_ids"] == ["r1"]
+        assert decision.tool_calls[-1].extra["orbit"]["automatic"] is True
+        assert final.message == "Submitted" and final.extra["orbit"]["native_event_ids"] == ["r2"]
+
+    async def test_capture_failure_keeps_the_dispatched_action(self, tmp_path: Path) -> None:
+        class Unavailable(FakeSandbox):
+            async def screenshot(self) -> bytes:
+                raise TimeoutError
+
+        env = make_env(tmp_path, Unavailable())
+        await env.reset()
+        with pytest.raises(TimeoutError):
+            await env.step(CLICK, screenshot=True)
+        click, capture = env.trajectory_steps[0].tool_calls
+        assert click.extra["orbit"]["accepted"]
+        assert not capture.extra["orbit"]["accepted"]
+
     @pytest.mark.asyncio
     async def test_every_observation_and_action_reaches_the_trace(self, tmp_path: Path) -> None:
         env = make_env(tmp_path, FakeSandbox())
