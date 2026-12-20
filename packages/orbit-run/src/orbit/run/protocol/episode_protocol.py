@@ -1920,6 +1920,7 @@ class EpisodeProtocol:
                     left,
                     feedback,
                     budget.remaining,
+                    reward_decimals=ctx.spec.reward_decimals,
                 )
                 turn = _Turn(prompt, ctx.agent_run.continuation, index)
             try:
@@ -2638,7 +2639,7 @@ class EpisodeProtocol:
         try:
             # As in Harbor, reward.json wins; reward.txt holds the one number alone.
             rewards = raw[reward] if reward in raw else _reward_from_text(raw[text])
-            result = read_result(rewards, raw.get(record))
+            result = read_result(rewards, raw.get(record), reward_decimals=ctx.spec.reward_decimals)
         except (ValueError, TypeError, UnicodeError) as exc:
             raise VerifierOutputError(f"{stage}/ wrote an invalid result: {exc}") from exc
         result = Redactor(ctx.secrets, patterns=False).json(result)
@@ -3190,6 +3191,7 @@ class EpisodeProtocol:
                 {
                     "ORBIT_EPISODE_ID": ctx.episode_id,
                     "ORBIT_LLM_JUDGE_LOG_PATH": str(layout.path(stage, "llm-judge.jsonl")),
+                    "ORBIT_REWARD_DECIMALS": str(ctx.spec.reward_decimals),
                     "ORBIT_VERIFY_CONFIG_PATH": str(layout.path(stage, "config.json")),
                     "ORBIT_TASK_INSTRUCTION_PATH": str(layout.path(stage, "instruction.md")),
                     "ORBIT_AGENT_JUDGE_LOG_PATH": str(layout.path(stage, "agent-judge.jsonl")),
@@ -3733,14 +3735,20 @@ def _terms(rounds: int, seconds: float, *, scored: bool = True) -> str:
 
 
 def _round_prompt(
-    record: ValidationRound, rounds: int, left: int, feedback: str | None, seconds_left: float
+    record: ValidationRound,
+    rounds: int,
+    left: int,
+    feedback: str | None,
+    seconds_left: float,
+    *,
+    reward_decimals: int,
 ) -> str:
     """The prompt that gives the agent one validation round's result: framework-owned and
     minimal, which round it was of how many, and its score, or that it has none and why, the
     feedback of the stage that validates verbatim, if it wrote any, the rounds left, or that
     the next submission is final, and the time the agent has left."""
     result = (
-        f"score {record.reward:.3f}"
+        f"score {record.reward:.{reward_decimals}f}"
         if record.reward is not None
         else f"no score ({record.status.value})"
     )
