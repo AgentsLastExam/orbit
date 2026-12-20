@@ -14,9 +14,10 @@ from orbit.core.errors import AgentError, ConfigError, HarnessLimitError
 from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, TrajectoryParseContext
 from orbit.core.taskspec import StreamableHttpMcpServer
 from orbit.core.testkit import AutonomousHarnessConformance
-from orbit.run.cli.tasks import PRESET_DIR, _harness
+from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.kimi_code import KimiCodeHarness
 from orbit.run.recording import BlobStore
+from orbit.run.solver import build_harness
 
 pytestmark = pytest.mark.unit
 
@@ -28,7 +29,7 @@ PROMPTS = ("delegate", "second")
 
 def test_preset_is_complete_and_selects_the_native_chat_protocol() -> None:
     config = load_run_config(preset_path=PRESET_DIR / "kimi-code.toml")
-    harness = _harness(config)
+    harness = build_harness(config)
 
     assert isinstance(harness, KimiCodeHarness)
     assert harness.gateway_dialect == "openai-chat-completions"

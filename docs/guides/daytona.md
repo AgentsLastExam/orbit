@@ -5,7 +5,7 @@ instead of the local Docker daemon. Use it when the Host cannot run enough sandb
 once. Docker stays on the Host: it builds and checks each Task image, and the Provider
 pushes the result to Daytona. Linux and Windows VMs stay with the QEMU or GCE backend, macOS
 VMs with the local Orchard. How the backend holds Orbit's guarantees on Daytona is in
-[Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#daytona).
+[Providers](../../packages/orbit-run/src/orbit/run/providers/daytona/README.md#daytona).
 
 ## Before the first run
 

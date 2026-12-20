@@ -28,15 +28,17 @@ dialect meets them.
 - An unknown token gets 401, a suspended session's 403, and another dialect's route 404.
 - A dialect's body ceiling is the largest request its provider documents, so the Gateway,
   which holds each body whole, is never the tighter limit.
-- A stream that ends without its terminal event, or with an in-band error, is recorded
-  `failed` and not kept for replay, so the client's retry is forwarded.
+- A reply with an in-band error, including a JSON error under HTTP 200, or a stream that
+  ends without its terminal event is recorded `failed` and not kept for replay, so the
+  client's retry is forwarded.
 - A retry that arrives while its call is in flight waits for that call's answer. If the
   provider has not answered the call and its client has gone, as when a client's idle
   timer gave up on a provider that stalled, the retry is forwarded in its place and the
   stalled call is cancelled and recorded `failed`.
-- Once a provider's stream has begun, after 15 s of upstream silence the Gateway writes an
-  SSE comment line to a streaming client, which event-stream parsers ignore; the recorded
-  body, the usage and any replay stay the provider's bytes. A `gemini` stream gets none:
+- After 15 s of upstream silence between events, the Gateway writes an SSE comment line
+  that event-stream parsers ignore. A pause inside an event gets no comment, so a partial
+  JSON line stays intact. Recording, accounting and replay use only the provider's bytes.
+  A `gemini` stream gets none:
   Antigravity CLI rejects a comment line as an invalid chunk and fails the turn.
 
 Beyond imposing the model, the Gateway changes a request only where its dialect needs it.
@@ -78,7 +80,7 @@ error and, for Anthropic, its headers:
 | `quota` | the account's own limit, as below |
 | `overloaded` | 529, or a 429, 5xx or in-stream error that names overload or capacity |
 | `rate_limited` | another 429, or a 5xx or in-stream error containing `rate_limit` |
-| `server_error` | another 5xx, or another error inside a 2xx stream |
+| `server_error` | another 5xx, or another error inside a 2xx reply |
 | `unreachable` | the provider not reached, or its stream cut off before its end |
 
 Any other 3xx or 4xx is the provider's refusal of the request itself: it has no

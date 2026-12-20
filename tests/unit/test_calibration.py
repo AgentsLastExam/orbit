@@ -538,7 +538,7 @@ async def _calibrate(
         return EpisodeResult(episode_id, Verdict.completed(rewards), directory, 0, record, lock)
 
     monkeypatch.setattr(task_cli, "_prepare_images", prepare)
-    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr("orbit.run.execution.run_episode", execute)
     code = await task_cli._calibrate(
         str(tmp_path / "tasks"),
         oracle_config(episode_retries=retries, concurrency=concurrency),
@@ -715,7 +715,7 @@ async def test_a_stopped_calibration_starts_no_case_that_was_waiting(
         await asyncio.Event().wait()
 
     monkeypatch.setattr(task_cli, "_prepare_images", prepare)
-    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr("orbit.run.execution.run_episode", execute)
     calibration = asyncio.create_task(
         task_cli._calibrate(str(task), oracle_config(concurrency=concurrency), tmp_path / "runs")
     )
@@ -980,7 +980,7 @@ async def test_calibration_passes_artifact_policy_to_episodes(
         raise EpisodeReached
 
     monkeypatch.setattr(task_cli, "_prepare_images", fake_prepare)
-    monkeypatch.setattr(task_cli, "run_episode", fake_episode)
+    monkeypatch.setattr("orbit.run.execution.run_episode", fake_episode)
     settings = oracle_config(seed=42, artifacts={"collect": policy})
     with pytest.RaisesGroup(EpisodeReached):
         await task_cli._calibrate(str(repository), settings, tmp_path / "runs")
@@ -1051,7 +1051,7 @@ async def test_an_oracle_run_gives_a_listed_task_its_egress_proxy(
         raise EpisodeReached
 
     monkeypatch.setattr(task_cli, "_prepare_images", fake_prepare)
-    monkeypatch.setattr(task_cli, "run_episode", fake_episode)
+    monkeypatch.setattr("orbit.run.execution.run_episode", fake_episode)
     if command == "calibrate":
         with pytest.RaisesGroup(EpisodeReached):
             await task_cli._calibrate(str(repository), oracle_config(), tmp_path / "runs")
@@ -1151,7 +1151,7 @@ async def test_a_case_runs_here_as_an_oracle_runs_episode_does(
         return _scored(protocol, kwargs, reward)
 
     monkeypatch.setattr(task_cli, "_prepare_images", _prepared)
-    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr("orbit.run.execution.run_episode", execute)
     monkeypatch.setattr(task_cli, "_plan_on_fleet", plan)
     settings = oracle_config(seed=7, episode_retries=1)
     for command in ("run", "calibrate"):
@@ -1190,7 +1190,7 @@ def cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     stand_in = SlurmStandIn(tmp_path, monkeypatch)
     monkeypatch.setattr(task_cli, "_prepare_images", _prepared)
-    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr("orbit.run.execution.run_episode", execute)
     settings = oracle_config(episode_retries=1, sandbox=stand_in.sandbox)
     return SimpleNamespace(jobs=stand_in.jobs, ran=ran, lose=stand_in.lose, settings=settings)
 

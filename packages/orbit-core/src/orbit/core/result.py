@@ -189,6 +189,8 @@ class ResultRecord(BaseModel):
     from the retained solver."""
     validation_rounds: tuple[ValidationRound, ...] = ()
     """Each validation round in order; ``rewards`` are ``tests/``'s alone."""
+    scored_round: int | None = Field(default=None, ge=1)
+    """The submission restored for tests/ after an interrupted turn, else the final state."""
     segments: tuple[Segment, ...] = ()
     """Each solver Sandbox the agent worked in, in order; none where no agent ran."""
     verification_skipped: bool = False

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import orbit.run.cli.tasks  # noqa: F401  (imports every shipped adapter)
+import orbit.run.solver  # noqa: F401  (imports every shipped adapter)
 from orbit.core.errors import AgentError
 from orbit.core.harness import EffectiveAgentResources, HarnessSession, ResolvedMcpServer
 from orbit.core.sandbox import ExecResult, Identity, SandboxFile

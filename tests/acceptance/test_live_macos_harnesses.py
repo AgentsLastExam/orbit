@@ -23,13 +23,14 @@ from orbit.core.config import LoggingPolicy, load_run_config
 from orbit.core.harness import EffectiveAgentResources
 from orbit.core.taskspec import OperatingSystem
 from orbit.core.verdict import Status
-from orbit.run.cli.tasks import PRESET_DIR, _harness
+from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.episode import run_episode
 from orbit.run.gateway.server import Gateway
 from orbit.run.gateway.session import Limits
 from orbit.run.harnesses.base import STDOUT_PATH
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.secrets import provider_credentials
+from orbit.run.solver import build_harness
 from orbit.run.tasksets.manifest import load_task_folder
 from orbit.run.tools import resolved_cua_desktop
 from tests.support import MACOS_RUNTIME_BUILD, provider_registry, write_task
@@ -95,7 +96,7 @@ async def test_macos_harness_completes_task_and_records_tools(tmp_path: Path, na
         run_path=Path(config_path),
         overrides=[f"agent.name={name}", "agent.authentication=api-key"],
     )
-    harness = _harness(config)
+    harness = build_harness(config)
     harness.validate_os(OperatingSystem.MACOS)
     policy = name == "computer-use"
     resources = EffectiveAgentResources(

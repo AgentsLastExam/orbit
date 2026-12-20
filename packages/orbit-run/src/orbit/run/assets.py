@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import fcntl
+import gzip
 import json
 import os
 import shutil
+import tarfile
 import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -33,6 +35,8 @@ ASSET_ROOTS: tuple[str, ...] = (
     "solution/assets",
 )
 DEFAULT_NAMESPACE = "agents-last-exam"
+ASSET_BUNDLE = "orbit-assets.tar.gz"
+MAX_LOOSE_FILES = 1000
 
 __all__ = [
     "ASSET_ROOTS",
@@ -174,6 +178,72 @@ def select_asset_repositories(paths: Sequence[Path]) -> tuple[AssetRepositorySel
     )
 
 
+def pack_assets(task: Path, output: Path) -> None:
+    """Write a reproducible LFS object independent of host ownership and timestamps."""
+    with (
+        output.open("wb") as raw,
+        gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0, compresslevel=1) as stream,
+        tarfile.open(fileobj=stream, mode="w|") as archive,
+    ):
+        for root in asset_roots(task):
+            for path in _regular_files(task / root):
+                member = tarfile.TarInfo("task/" + path.relative_to(task).as_posix())
+                member.size = path.stat().st_size
+                member.mode = 0o755 if path.stat().st_mode & 0o100 else 0o644
+                with path.open("rb") as source:
+                    archive.addfile(member, source)
+
+
+def unpack_assets(task: Path) -> None:
+    """Expand a bundled dataset in its temporary tree before installing any assets."""
+    bundle = task / ASSET_BUNDLE
+    if not bundle.exists() and not bundle.is_symlink():
+        return
+    validate_asset_paths(task)
+    if (
+        not bundle.is_file()
+        or bundle.is_symlink()
+        or any((task / root).exists() for root in asset_roots(task))
+    ):
+        raise AssetError("Expected a single asset bundle without loose assets")
+    has_files = False
+    try:
+        with gzip.open(bundle, "rb") as stream, tarfile.open(fileobj=stream, mode="r|") as archive:
+            for member in archive:
+                if member.isdir():
+                    continue
+                parts = Path(member.name).parts
+                valid = (len(parts) >= 4 and "/".join(parts[1:3]) in ASSET_ROOTS) or (
+                    len(parts) >= 5 and parts[1] == CALIBRATION_DIR and parts[3] == "assets"
+                )
+                if (
+                    not valid
+                    or parts[0] != "task"
+                    or not member.isfile()
+                    or ".." in parts
+                    or ".git" in parts
+                    or "\\" in member.name
+                ):
+                    raise AssetError(f"Invalid asset bundle entry: {member.name}")
+                path = task.joinpath(*parts[1:])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                source = archive.extractfile(member)
+                if source is None:
+                    raise AssetError(f"Missing asset data: {member.name}")
+                with path.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                path.chmod(0o755 if member.mode & 0o100 else 0o644)
+                has_files = True
+            if not has_files:
+                raise AssetError("Empty asset bundle")
+            # Consume the gzip trailer before replacing local assets.
+            while stream.read(1024 * 1024):
+                pass
+    except (OSError, EOFError, tarfile.TarError) as exc:
+        raise AssetError(f"Invalid asset bundle: {exc}") from exc
+    bundle.unlink()
+
+
 def pull_assets(
     paths: Sequence[Path],
     *,
@@ -216,6 +286,7 @@ def pull_assets(
                         for pattern in (
                             *(f"{_task_path(task)}/{root}/**" for root in ASSET_ROOTS),
                             f"{_task_path(task)}/{CALIBRATION_DIR}/*/assets/**",
+                            f"{_task_path(task)}/{ASSET_BUNDLE}",
                         )
                     ],
                     local_dir=downloaded,
@@ -224,6 +295,8 @@ def pull_assets(
                     remote_repo_id, commit, [_task_path(task) for task in selection.tasks]
                 )
                 _restore_executable_bits(downloaded, selection.tasks, executables)
+                for task in selection.tasks:
+                    unpack_assets(downloaded / _task_path(task))
                 with _repository_lock(selection.repository_root, exclusive=True):
                     if not force:
                         _require_absent_assets(selection.tasks)

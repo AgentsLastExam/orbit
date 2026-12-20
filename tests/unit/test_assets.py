@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import fnmatch
+import io
 import json
 import os
 import shutil
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -157,6 +159,41 @@ class _Dataset:
         return str(local)
 
 
+def test_pull_bundled_assets(write_task_repo, monkeypatch, tmp_path):
+    from orbit.run.assets import ASSET_BUNDLE, pack_assets
+
+    task = write_task_repo("ale-tasks-demo", tasks=("one",)) / "tasks/one"
+    script = tmp_path / "environment/assets/run"
+    script.parent.mkdir(parents=True)
+    script.write_text("run")
+    script.chmod(0o755)
+    target = tmp_path / ASSET_BUNDLE
+    pack_assets(tmp_path, target)
+    dataset = _Dataset({})
+    dataset.install(monkeypatch)
+
+    def download(**kwargs):
+        folder = Path(kwargs["local_dir"]) / "tasks/one"
+        folder.mkdir(parents=True)
+        shutil.copyfile(target, folder / ASSET_BUNDLE)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    pull_assets([task])
+    local = task / "environment/assets/run"
+    assert local.read_text() == "run" and local.stat().st_mode & 0o100
+    assert not (task / ASSET_BUNDLE).exists()
+    assert not asset_status([task])[0].dirty
+    target.write_bytes(target.read_bytes()[:-6])
+    with pytest.raises(AssetError):
+        pull_assets([task], force=True)
+    for name in ["task/instruction.md", "./task/tests/assets/../../other"]:
+        with tarfile.open(target, "w:gz") as archive:
+            archive.addfile(tarfile.TarInfo(name), io.BytesIO())
+        with pytest.raises(AssetError, match="bundle"):
+            pull_assets([task], force=True)
+    assert local.read_text() == "run"
+
+
 def _declare_case(task: Path, name: str) -> None:
     edit_task_config(task, {"calibration": [{"name": name, "expect": {"reward": 0.5}}]})
     (task / "calibration" / name).mkdir(parents=True, exist_ok=True)
@@ -191,6 +228,7 @@ def test_pull_replaces_a_case_s_assets_only_with_force_and_only_for_its_cases(
         "tasks/one/validation/assets/**",
         "tasks/one/solution/assets/**",
         "tasks/one/calibration/*/assets/**",
+        "tasks/one/orbit-assets.tar.gz",
     ]
     assert not local.exists()
     assert (task / "calibration/partial/assets/answer.txt").read_text() == "remote"

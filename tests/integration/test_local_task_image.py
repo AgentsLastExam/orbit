@@ -22,7 +22,6 @@ from orbit.run.episode import run_episode
 from orbit.run.harnesses.builtin import OracleHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.provenance import ProvenanceInputs, agent_provenance, gateway_provenance
-from orbit.run.providers import ProviderRegistry
 from orbit.run.providers.docker import DockerProvider
 from orbit.run.providers.qemu import QemuProvider
 from orbit.run.scaffold import scaffold_task
@@ -326,8 +325,9 @@ async def test_failed_linux_vm_build_leaves_no_partial_disk(
 @pytest.mark.asyncio
 async def test_episode_starts_exact_prepared_local_image(tmp_path: Path) -> None:
     task = load_tasks(scaffold_task(tmp_path / "task"))[0]
-    providers = ProviderRegistry(RunConfig())
-    task.prepared_image = await prepare_task_image(task, providers.get("docker:runc"))
+    provider = DockerProvider()
+    providers = provider_registry(provider)
+    task.prepared_image = await prepare_task_image(task, provider)
     result = await run_episode(
         task,
         EpisodeProtocol(OracleHarness()),

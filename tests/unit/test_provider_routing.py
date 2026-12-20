@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import platform
@@ -33,6 +34,7 @@ from orbit.core.sandbox import (
 from orbit.core.taskspec import ContainerFeature, NetworkMode, NetworkPolicy, Resources
 from orbit.core.testkit.provider import INSTALL_DOCKER
 from orbit.run import capprobe
+from orbit.run.cli import tasks as task_cli
 from orbit.run.cli.main import _destroy_retained_sandbox, _list_retained_sandboxes, app
 from orbit.run.episode import _Lease
 from orbit.run.providers import ProviderRegistry, missing_features
@@ -61,7 +63,7 @@ def _task(path: Path, config: dict[str, Any] | None = None, **kwargs: Any) -> Ma
 
 
 def test_a_run_names_its_providers_in_order_by_their_ids() -> None:
-    assert RunConfig().sandbox.providers == ("docker:runc", "qemu", "orchard")
+    assert RunConfig().sandbox.providers == ("podman:gvisor", "qemu", "orchard")
     refused = {
         "names no Provider": [],
         "names qemu more than once": ["qemu", "docker:runc", "qemu"],
@@ -106,6 +108,49 @@ def test_orbit_run_has_no_provider_flag() -> None:
     result = CliRunner().invoke(app, ["run", "--help"])
     assert result.exit_code == 0
     assert "--provider" not in result.output
+
+
+@pytest.mark.asyncio
+async def test_cancelled_preparation_closes_providers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed = []
+
+    class TrackedProvider(MemoryProvider):
+        async def close(self) -> None:
+            closed.append(self.name)
+
+    async def cancel(tasks, providers, continued):
+        providers.get("docker:runc")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(ProviderRegistry, "_build", lambda self, name: TrackedProvider(name))
+    monkeypatch.setattr(task_cli, "_prepare_images", cancel)
+    task = write_task(tmp_path / "task")
+    with pytest.raises(asyncio.CancelledError):
+        await task_cli._run_one(str(task), _settings("docker:runc"), tmp_path)
+    assert closed == ["docker:runc"]
+
+
+@pytest.mark.asyncio
+async def test_one_failing_close_does_not_leak_other_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed = []
+
+    class TrackedProvider(MemoryProvider):
+        async def close(self) -> None:
+            closed.append(self.name)
+            if self.name == "second":
+                raise OSError("connection lost")
+
+    monkeypatch.setattr(ProviderRegistry, "_build", lambda self, name: TrackedProvider(name))
+    registry = ProviderRegistry(RunConfig(), {"borrowed": TrackedProvider("borrowed")})
+    registry.get("first")
+    registry.get("second")
+    with pytest.raises(OSError, match="connection lost"):
+        await registry.close()
+    assert closed == ["second", "first"]
 
 
 # --- selection ---
@@ -662,7 +707,7 @@ def test_orbit_run_refuses_to_start_when_a_leaf_lacks_a_feature_here(
     monkeypatch.setattr("orbit.run.providers.leaf", lambda _id, **settings: firecracker)
     monkeypatch.setattr("orbit.run.cli.tasks.prepare_task_image_result", prepare)
     monkeypatch.setattr("orbit.run.providers.missing_features", lacking)
-    monkeypatch.setattr("orbit.run.cli.tasks.run_episode", episode)
+    monkeypatch.setattr("orbit.run.execution.run_episode", episode)
     result = CliRunner().invoke(
         app,
         ["run", str(folder), "--agent", "oracle", "--set", 'sandbox.providers=["firecracker"]'],
@@ -882,7 +927,7 @@ def test_a_provider_that_cannot_list_hides_none_of_the_others(
 ) -> None:
     cli = importlib.import_module("orbit.run.cli.main")
 
-    class Retaining:
+    class Retaining(MemoryProvider):
         def __init__(self, name: str, slurm: object = None) -> None:
             self.name = name
 
@@ -917,7 +962,7 @@ async def test_retained_sandbox_commands_route_by_the_provider_named_in_the_hand
     cli = importlib.import_module("orbit.run.cli.main")
     destroyed: list[tuple[str, str]] = []
 
-    class Retaining:
+    class Retaining(MemoryProvider):
         def __init__(self, name: str, slurm: object = None) -> None:
             self.name = name
             self.slurm = slurm
@@ -1034,8 +1079,9 @@ def test_prepare_uses_selection_and_starts_no_runtime_services(
         raise AssertionError("prepare started a runtime service")
 
     monkeypatch.setattr(task_cli, "_prepare_images", fake_prepare)
-    for name in ("Gateway", "Ledger", "EpisodeProtocol"):
-        monkeypatch.setattr(task_cli, name, forbidden)
+    monkeypatch.setattr(task_cli, "Ledger", forbidden)
+    monkeypatch.setattr("orbit.run.execution.Gateway", forbidden)
+    monkeypatch.setattr("orbit.run.execution.EpisodeProtocol", forbidden)
 
     result = CliRunner().invoke(app, ["prepare", str(repository)])
 
@@ -1078,12 +1124,13 @@ async def test_the_documented_pbs_site_uses_the_native_target_for_solver_and_sna
     tmp_path: Path,
 ) -> None:
     from orbit.core.capability import Arch
+    from orbit.run.image_recipes import key
     from orbit.run.providers import _sandboxes
-    from orbit.run.providers.cluster.images import build_partition, key
+    from orbit.run.providers.cluster.images import build_partition
     from orbit.run.providers.cluster.managers import create_job
 
-    # The Providers README's PBS example, so that the documented configuration stays tested.
-    readme = ENGINE_ROOT / "packages/orbit-run/src/orbit/run/providers/README.md"
+    # Exercise the exact configuration in the cluster guide.
+    readme = ENGINE_ROOT / "packages/orbit-run/src/orbit/run/providers/cluster/README.md"
     blocks = (block.split("\n```", 1)[0] for block in readme.read_text().split("```toml\n")[1:])
     preset = tmp_path / "site.toml"
     preset.write_text(next(block for block in blocks if 'providers = ["pbs"]' in block))

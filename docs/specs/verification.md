@@ -146,7 +146,7 @@ limits it only to the request size its dialect's provider accepts.
 `load_trajectory()` returns the agent's [trajectory](trace.md#atif-trajectory) as a
 `Trajectory`, or `None` where the episode recorded none. A validation round receives it up
 to the turn that ended, `tests/` all of it (or up to the agent's last submission where it
-scores that one), and `orbit reverify` its source episode's; an oracle's holds the
+scores that one), and `orbit reverify` that same trajectory. An oracle's holds the
 instruction and its final message. A `Trajectory` holds the ATIF `document` and
 `incomplete`, which names why it is incomplete and is otherwise `None`, so a trajectory cut
 short is not taken for an agent that did little. Task code gives a Judge what it makes of

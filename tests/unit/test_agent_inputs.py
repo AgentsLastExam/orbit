@@ -592,7 +592,7 @@ async def test_the_oracle_never_receives_agent_env(
 # --- the commands ---
 
 
-async def _prepared(tasks: Any, _providers: Any, _continued: Any = None) -> None:
+async def _prepared(tasks: Any, _providers: Any, load_continued_episode: Any = None) -> None:
     for task in tasks:
         task.prepared_image = IMAGE
 
@@ -611,7 +611,7 @@ async def test_orbit_run_gives_the_env_to_an_agent_and_none_to_the_oracle(
         return write_result(kwargs["run_dir"] / kwargs["episode_id"], Status.COMPLETED, 1)
 
     monkeypatch.setattr(task_cli, "_prepare_images", _prepared)
-    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr("orbit.run.execution.run_episode", execute)
     monkeypatch.setattr(ProviderRegistry, "preflight", AsyncMock())
     settings = RunConfig.model_validate(
         {
@@ -651,7 +651,7 @@ async def test_orbit_run_resolves_the_run_s_mcp_headers_before_anything_runs(
         return write_result(kwargs["run_dir"] / kwargs["episode_id"], Status.COMPLETED, 1)
 
     monkeypatch.setattr(task_cli, "_prepare_images", _prepared)
-    monkeypatch.setattr(task_cli, "run_episode", execute)
+    monkeypatch.setattr("orbit.run.execution.run_episode", execute)
     monkeypatch.setattr(ProviderRegistry, "preflight", AsyncMock())
     # Nop takes no resources; what it would be given is what this checks.
     monkeypatch.setattr(NopHarness, "validate_resources", lambda self, resources: None)
@@ -691,9 +691,9 @@ async def test_calibrate_never_resolves_agent_env_and_reverify_does_to_redact(
         agents.append((agent, agent_mcp_headers))
         raise ConfigError("resolution observed")
 
-    monkeypatch.setattr(task_cli, "resolve_task_variables", resolve)
+    monkeypatch.setattr("orbit.run.execution.resolve_task_variables", resolve)
     # A source episode that kept its solver; resolution stops the command before it is read.
-    monkeypatch.setattr(task_cli, "_retained_source_episodes", lambda _source: ((None,) * 4,))
+    monkeypatch.setattr(task_cli, "retained_source_episodes", lambda _source: ((None,) * 4,))
     task, runs = str(scaffold_task(tmp_path / "task")), tmp_path / "runs"
     if command == "calibrate":
         code = await task_cli._calibrate(

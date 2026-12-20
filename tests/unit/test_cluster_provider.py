@@ -45,6 +45,8 @@ from orbit.core.sandbox import (
     verifiers_needs,
 )
 from orbit.core.taskspec import NetworkMode, NetworkPolicy, OperatingSystem, Resources
+from orbit.run import image_recipes
+from orbit.run.image_recipes import Recipe
 from orbit.run.oci import Reference, api, qualified
 from orbit.run.providers import ProviderRegistry
 from orbit.run.providers.cluster import images, managers, worker
@@ -262,9 +264,7 @@ async def test_only_a_job_that_asks_for_disk_needs_its_images_sizes(tmp_path, mo
         return record if size is None else record | {"size": size}
 
     monkeypatch.setattr(images, "_prepare", run_job)
-    recipe = images.Recipe(
-        key=PREPARED, source="external-ref", reference="ghcr.io/a/b@sha256:" + "4" * 64
-    )
+    recipe = Recipe(key=PREPARED, source="external-ref", reference="ghcr.io/a/b@sha256:" + "4" * 64)
     slurm = provider()
     old, _ = await images.prepare(slurm.config, recipe)
     solver = needs(Resources(cpus=2, memory_mb=2048, storage_mb=4096))
@@ -1236,7 +1236,7 @@ def test_a_name_without_a_registry_is_docker_hubs():
 @pytest.mark.asyncio
 async def test_a_reference_pinned_by_digest_needs_no_registry():
     digest = "sha256:" + "a" * 64
-    assert await images.pin(f"python:3.12@{digest}") == f"docker.io/library/python@{digest}"
+    assert await image_recipes.pin(f"python:3.12@{digest}") == f"docker.io/library/python@{digest}"
 
 
 @pytest.mark.asyncio
@@ -1253,9 +1253,7 @@ async def test_an_image_is_prepared_on_the_cluster_once_per_key(tmp_path, monkey
 
     monkeypatch.setattr(images, "_prepare", run_job)
     config = provider().config
-    recipe = images.Recipe(
-        key=PREPARED, source="external-ref", reference="ghcr.io/a/b@sha256:" + "4" * 64
-    )
+    recipe = Recipe(key=PREPARED, source="external-ref", reference="ghcr.io/a/b@sha256:" + "4" * 64)
     first, reused = await images.prepare(config, recipe)
     assert not reused and first.prepared_identity == OTHER
     assert first.runtime_ref == images.archive(PREPARED) and images.recorded(
@@ -2228,13 +2226,13 @@ async def test_a_job_runs_its_command_in_its_directory_as_the_account_and_queue_
 
 def test_only_build_secret_names_change_the_image_key(monkeypatch):
     shape = dict(reference=None, context="abc", user="user", keep_alive=False, multinode=False)
-    ordinary = images.key("solver-local", **shape)
+    ordinary = image_recipes.key("solver-local", **shape)
     monkeypatch.setenv("ORBIT_HF_TOKEN", "first")
-    gated = images.key("solver-local", **shape, build_secrets=("hf_token",))
+    gated = image_recipes.key("solver-local", **shape, build_secrets=("hf_token",))
     assert gated != ordinary
     monkeypatch.setenv("ORBIT_HF_TOKEN", "second")
-    assert images.key("solver-local", **shape, build_secrets=("hf_token",)) == gated
-    assert images.key("solver-local", **shape, build_secrets=()) == ordinary
+    assert image_recipes.key("solver-local", **shape, build_secrets=("hf_token",)) == gated
+    assert image_recipes.key("solver-local", **shape, build_secrets=()) == ordinary
 
 
 @pytest.mark.asyncio
@@ -2270,9 +2268,7 @@ async def test_cancelling_a_queued_build_removes_the_secret_before_stopping_the_
     monkeypatch.setattr(slurm_module.SlurmJob, "submit", submit)
     monkeypatch.setattr(slurm_module.SlurmJob, "state", state)
     monkeypatch.setattr(slurm_module.SlurmJob, "stop", stop)
-    recipe = images.Recipe(
-        key=PREPARED, source="solver-local", context=task, build_secrets=("hf_token",)
-    )
+    recipe = Recipe(key=PREPARED, source="solver-local", context=task, build_secrets=("hf_token",))
     with pytest.raises(asyncio.CancelledError):
         await images._prepare(provider().config, recipe)
 
@@ -2296,9 +2292,7 @@ async def test_an_image_is_prepared_by_the_engines_python_on_the_cluster(tmp_pat
     monkeypatch.setattr(images, "_framework", lambda config, user: (tmp_path, tmp_path))
     monkeypatch.setattr(slurm_module.SlurmJob, "submit", submit)
     monkeypatch.setattr(slurm_module.SlurmJob, "stop", stop)
-    recipe = images.Recipe(
-        key=PREPARED, source="external-ref", reference="ghcr.io/a/b@sha256:" + "4" * 64
-    )
+    recipe = Recipe(key=PREPARED, source="external-ref", reference="ghcr.io/a/b@sha256:" + "4" * 64)
     prepared = await images._prepare(provider().config, recipe)
     assert prepared == {"image": OTHER} and len(stopped) == 1
     (resources,) = submitted
@@ -2335,7 +2329,7 @@ async def test_only_the_tasks_own_build_failing_is_the_tasks(tmp_path, monkeypat
     monkeypatch.setattr(images, "_framework", lambda config, user: (tmp_path, tmp_path))
     monkeypatch.setattr(slurm_module.SlurmJob, "submit", submit)
     monkeypatch.setattr(slurm_module.SlurmJob, "stop", stop)
-    recipe = images.Recipe(key=PREPARED, source="solver-local", reference="")
+    recipe = Recipe(key=PREPARED, source="solver-local", reference="")
     with pytest.raises(expected):
         await images._prepare(provider().config, recipe)
 
@@ -2432,14 +2426,14 @@ async def test_an_image_named_without_a_task_carries_the_nodes_openssh(monkeypat
         asked.append(recipe)
         return "prepared", False
 
-    monkeypatch.setattr(images, "pin", pin)
+    monkeypatch.setattr(image_recipes, "pin", pin)
     monkeypatch.setattr(ClusterProvider, "prepare_recipe", prepare_recipe)
     await provider().prepare_image(ImageRef(kind=ImageKind.CONTAINER, reference="base:1"))
     (recipe,) = asked
     assert recipe.multinode
     shape = dict(reference=recipe.reference, context=None, user=recipe.user, keep_alive=False)
-    assert recipe.key == images.key("external-ref", **shape, multinode=True)
-    assert recipe.key != images.key("external-ref", **shape, multinode=False)
+    assert recipe.key == image_recipes.key("external-ref", **shape, multinode=True)
+    assert recipe.key != image_recipes.key("external-ref", **shape, multinode=False)
 
 
 @pytest.mark.asyncio

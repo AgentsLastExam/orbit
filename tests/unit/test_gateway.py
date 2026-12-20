@@ -53,6 +53,7 @@ class Upstream:
         self.stalls = 0
         self.released = asyncio.Event()
         self.stream_gap = 0.0
+        self.split_event = False
         self.in_band_errors = 0
         self.token_data: dict[str, object] | None = None
         self.seen_keys: list[str] = []
@@ -107,6 +108,9 @@ class Upstream:
             )
         if payload.get("stream"):
             return await self._stream(request, payload)
+        if self.in_band_errors:
+            self.in_band_errors -= 1
+            return web.json_response({"type": "error", "error": {"type": "overloaded_error"}})
         body = {
             "type": "message",
             "content": [{"type": "text", "text": "ok"}],
@@ -130,7 +134,13 @@ class Upstream:
             "type": "message_start",
             "message": {"id": "msg_1", "usage": {"input_tokens": self.counted_input}},
         }
-        await response.write(f"event: message_start\ndata: {json.dumps(start)}\n\n".encode())
+        event = f"event: message_start\ndata: {json.dumps(start)}\n\n".encode()
+        if self.split_event:
+            split = event.index(b"msg_1")
+            await response.write(event[:split])
+            await asyncio.sleep(self.stream_gap)
+            event = event[split:]
+        await response.write(event)
         if self.in_band_errors:
             self.in_band_errors -= 1
             error = {"type": "error", "error": {"type": "overloaded_error"}}
@@ -268,6 +278,19 @@ class TestStreaming:
         _, chunks = await stream_call(gateway, session)
 
         assert not any(chunk.startswith(b":") for _, chunk in chunks)
+
+    async def test_heartbeat_never_splits_an_event(self, stack) -> None:
+        gateway, upstream, session, _ = stack
+        gateway.sse_keepalive_sec = 0.02
+        upstream.stream_gap = 0.1
+        upstream.split_event = True
+
+        _, chunks = await stream_call(gateway, session)
+
+        body = b"".join(chunk for _, chunk in chunks)
+        start, rest = body.split(b"event: message_start\n", 1)[1].split(b"\n\n", 1)
+        assert json.loads(start.split(b"data: ")[1])["message"]["id"] == "msg_1"
+        assert b": keep-alive" in rest
 
 
 class TestCredentialIsolation:
@@ -518,6 +541,21 @@ class TestLimits:
 
 
 class TestRetryIdempotency:
+    async def test_http_200_model_error_is_not_replayed_or_charged(self, stack) -> None:
+        gateway, upstream, session, trace = stack
+        upstream.in_band_errors = 1
+        session.limits = Limits(max_model_calls=1)
+
+        first, error = await call(gateway, session)
+        second, reply = await call(gateway, session)
+
+        assert first == second == 200
+        assert error["type"] == "error" and reply["type"] == "message"
+        assert upstream.calls == 2 and session.usage.model_calls == 1
+        failed, forwarded = read_jsonl(trace.path).records
+        assert failed["disposition"] == "failed" and failed["upstream_error"] == "overloaded"
+        assert forwarded["disposition"] == "forwarded"
+
     async def test_identical_request_is_served_from_cache(self, stack) -> None:
         """An SDK retry must not sample twice, double-count, or fork the conversation."""
         gateway, upstream, session, trace = stack

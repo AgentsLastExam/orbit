@@ -19,10 +19,11 @@ from orbit.core.errors import (
 from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, TrajectoryParseContext
 from orbit.core.taskspec import OperatingSystem, StdioMcpServer, StreamableHttpMcpServer
 from orbit.core.trajectory import AtifMetrics
-from orbit.run.cli.tasks import PRESET_DIR, _harness
+from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.base import INVOCATIONS_PATH, STDOUT_PATH
 from orbit.run.harnesses.forgecode import ForgecodeHarness
 from orbit.run.recording import BlobStore
+from orbit.run.solver import build_harness
 
 pytestmark = pytest.mark.unit
 
@@ -43,7 +44,7 @@ def mcp(name: str, server: StdioMcpServer | StreamableHttpMcpServer) -> Resolved
 
 def test_preset_pins_release_binaries_for_both_systems() -> None:
     config = load_run_config(preset_path=PRESET_DIR / "forgecode.toml")
-    harness = _harness(config)
+    harness = build_harness(config)
     assert isinstance(harness, ForgecodeHarness)
     assert harness.gateway_dialect == config.gateway.dialect == "anthropic"
     assert config.gateway.provider == "anthropic"

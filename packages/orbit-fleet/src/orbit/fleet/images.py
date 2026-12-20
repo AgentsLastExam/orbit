@@ -29,6 +29,7 @@ from orbit.core.task import Task
 from orbit.core.taskspec import ImageKind, ImageSpec, OperatingSystem
 from orbit.core.verdict import Rewards
 from orbit.run.process import run
+from orbit.run.providers.podman import PodmanProvider
 from orbit.run.task_images import prepare_task_image_result, prepare_verifier_image_result
 from orbit.run.tasksets.manifest import TaskFolder
 
@@ -93,8 +94,14 @@ def _built(inputs: ImageInputs) -> bool:
     return image is not None and image.ref is None
 
 
-async def _size(image: PreparedTaskImage) -> int:
+async def _size(image: PreparedTaskImage, provider: Provider) -> int:
     if image.kind is ImageKind.CONTAINER:
+        if isinstance(provider, PodmanProvider):
+            return int(
+                await provider.store.run(
+                    "image", "inspect", "--format", "{{.Size}}", image.prepared_identity, timeout=30
+                )
+            )
         code, out, _ = await run(
             "docker", "image", "inspect", "--format", "{{.Size}}", image.runtime_ref, timeout=30
         )
@@ -163,7 +170,7 @@ class NodeImages:
             if record is None or record.image != image:
                 record = _Record(
                     image=image,
-                    bytes=await _size(image),
+                    bytes=await _size(image, self._lend(image.kind, inputs.os)),
                     prepare_sec=round(time.monotonic() - started, 1),
                 )
                 path = self._folder(key).with_suffix(".json")

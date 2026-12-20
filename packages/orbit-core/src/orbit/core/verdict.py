@@ -52,11 +52,8 @@ class Status(StrEnum):
     """The agent declined the task."""
 
 
-#: The measured agent's own outcomes, which another attempt must not replace: a completed
-#: zero is a score, and a limit, a Sandbox lost to memory or to a disk it filled, or a
-#: refusal ends the agent's work, so retrying would grant a fresh limit, fresh memory or
-#: fresh storage. One of them without rewards, its Sandbox gone before verification, scores
-#: zero, unless its Run skipped verification.
+#: Outcomes that end retries. Scoring also depends on the phase that failed, since a
+#: verifier timeout gives no score even though it ends the episode.
 FINAL_STATUSES = frozenset(
     {
         Status.COMPLETED,

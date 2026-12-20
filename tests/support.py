@@ -146,7 +146,7 @@ class SlurmStandIn:
     calibration case in ``lose``, whose node fails first. ``sandbox`` configures a Run of it."""
 
     def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        from orbit.run.cli import tasks as task_cli
+        from orbit.run import execution
         from orbit.run.providers.cluster import episodes
         from orbit.run.providers.cluster.job import CurrentAllocation
 
@@ -167,12 +167,12 @@ class SlurmStandIn:
                 self.jobs[-1].id, ("node0",), **held, deadline=None, partition="cpu"
             )
 
-        self.run_job = task_cli.episode_job
+        self.run_job = execution.episode_job
         monkeypatch.setattr(episodes, "create_job", create_job)
         monkeypatch.setattr(episodes, "SETTLE_SEC", 0)
         monkeypatch.setattr(episodes, "POLL_SEC", 0)
-        monkeypatch.setattr(task_cli, "engine", engine)
-        monkeypatch.setattr(task_cli, "current_allocation", allocation)
+        monkeypatch.setattr(execution, "engine", engine)
+        monkeypatch.setattr(execution, "current_allocation", allocation)
         # The job loads the Host's credentials into its environment, which this test's own is.
         (root / "host.env").write_text("")
         monkeypatch.setenv("ORBIT_ENV_FILE", str(root / "host.env"))

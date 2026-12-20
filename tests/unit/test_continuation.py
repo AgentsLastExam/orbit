@@ -10,7 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from tests.support import edit_task_config
+from tests.support import MemoryProvider, edit_task_config
 from tests.unit.test_runtime_contracts import DIGEST, make_lock
 from typer.testing import CliRunner
 
@@ -45,13 +45,7 @@ from orbit.core.trajectory import (
     TrajectoryBuilder,
 )
 from orbit.core.verdict import Status
-from orbit.run.cli.tasks import (
-    _continuation,
-    _continued,
-    _prepare_images,
-    _retained_source_episodes,
-    save_kept_solver,
-)
+from orbit.run.cli.tasks import _prepare_images
 from orbit.run.episode import _Lease
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.harnesses.forgecode import ForgecodeHarness
@@ -64,6 +58,12 @@ from orbit.run.protocol.episode_protocol import (
     _require_agent_episode,
 )
 from orbit.run.providers import ProviderRegistry
+from orbit.run.retained import (
+    build_resume,
+    load_continued_episode,
+    retained_source_episodes,
+    save_kept_solver,
+)
 from orbit.run.scaffold import scaffold_task
 from orbit.run.tasksets.manifest import load_tasks
 
@@ -675,9 +675,9 @@ def _source(tmp_path: Path, **changes: Any) -> tuple[Path, Any]:
 def continuation(episode: Path, tasks: list[Any], settings: RunConfig, harness: Any) -> Resume:
     """What continuing ``episode`` resumes, for a Run with this module's Providers that
     selected each Task's ``provider``."""
-    continued = _continued(episode, tasks, settings)
+    continued = load_continued_episode(episode, tasks, settings)
     continued.require_keeper(tasks[0])
-    return _continuation(continued, tasks[0], settings, harness, PROVIDERS)
+    return build_resume(continued, tasks[0], settings, harness, PROVIDERS)
 
 
 def test_the_earlier_episode_names_its_solver_session_and_trajectory(tmp_path: Path) -> None:
@@ -696,11 +696,11 @@ async def test_a_kept_solver_is_attached_through_the_provider_that_kept_it(
 ) -> None:
     episode, task = _source(tmp_path)
     harness = SimpleNamespace(name="claude-code", version=lambda: "2.1.170")
-    continued = _continued(episode, [task], RunConfig())
+    continued = load_continued_episode(episode, [task], RunConfig())
     continued.require_keeper(task)
     provider = SimpleNamespace(attach_retained=AsyncMock(return_value="attached"))
     providers = SimpleNamespace(get=lambda name: provider)
-    resume = _continuation(continued, task, RunConfig(), harness, providers)  # type: ignore[arg-type]
+    resume = build_resume(continued, task, RunConfig(), harness, providers)  # type: ignore[arg-type]
     assert resume.attach is not None
     request = _request()
 
@@ -814,10 +814,10 @@ def test_a_kept_solver_is_not_continued_under_snapshot_verification(tmp_path: Pa
     edit_task_config(task.folder.root, {"verifier": {"environment_mode": "snapshot"}})
     (task,) = load_tasks(task.folder.root)
     with pytest.raises(TaskDefinitionError, match="continue from a snapshot of it instead"):
-        _continued(episode, [task], RunConfig())
+        load_continued_episode(episode, [task], RunConfig())
     # A Run that skips verification saves nothing, so it continues the kept solver.
     skipping = RunConfig.model_validate({"verification": {"skip": True}})
-    assert _continued(episode, [task], skipping).retained == kept
+    assert load_continued_episode(episode, [task], skipping).retained == kept
     snapshot = kept.model_copy(
         update={
             "requested": "snapshot",
@@ -829,7 +829,7 @@ def test_a_kept_solver_is_not_continued_under_snapshot_verification(tmp_path: Pa
     (episode / "result.json").write_text(
         record.model_copy(update={"sandboxes": (snapshot,)}).model_dump_json()
     )
-    assert _continued(episode, [task], RunConfig()).retained == snapshot
+    assert load_continued_episode(episode, [task], RunConfig()).retained == snapshot
 
 
 def test_a_kept_solver_is_not_continued_by_a_run_with_validation_rounds(tmp_path: Path) -> None:
@@ -838,7 +838,7 @@ def test_a_kept_solver_is_not_continued_by_a_run_with_validation_rounds(tmp_path
     episode, task = _source(tmp_path)
     task.validations = 2
     with pytest.raises(TaskDefinitionError, match="which a validation round would save"):
-        _continued(episode, [task], RunConfig())
+        load_continued_episode(episode, [task], RunConfig())
     snapshot = SandboxOutcome(
         roles=("solver",),
         requested="snapshot",
@@ -850,7 +850,7 @@ def test_a_kept_solver_is_not_continued_by_a_run_with_validation_rounds(tmp_path
     (episode / "result.json").write_text(
         record.model_copy(update={"sandboxes": (snapshot,)}).model_dump_json()
     )
-    assert _continued(episode, [task], RunConfig()).retained == snapshot
+    assert load_continued_episode(episode, [task], RunConfig()).retained == snapshot
 
 
 def test_a_validation_rounds_snapshot_that_outlived_its_episode_is_never_continued(
@@ -877,13 +877,13 @@ def test_a_validation_rounds_snapshot_that_outlived_its_episode_is_never_continu
         }
     )
     episode, task = _source(tmp_path, record={"sandboxes": (left, final)})
-    assert _continued(episode, [task], RunConfig()).retained == final
+    assert load_continued_episode(episode, [task], RunConfig()).retained == final
     record = ResultRecord.model_validate_json((episode / "result.json").read_text())
     (episode / "result.json").write_text(
         record.model_copy(update={"sandboxes": (left,)}).model_dump_json()
     )
     with pytest.raises(TaskDefinitionError, match="left no retained solver"):
-        _continued(episode, [task], RunConfig())
+        load_continued_episode(episode, [task], RunConfig())
 
 
 def test_a_solver_kept_as_a_failed_stage_left_it_is_never_continued_or_reverified(
@@ -901,9 +901,9 @@ def test_a_solver_kept_as_a_failed_stage_left_it_is_never_continued_or_reverifie
     )
     episode, task = _source(tmp_path, record={"sandboxes": (held,)})
     with pytest.raises(TaskDefinitionError, match="as a failed verifier stage left it"):
-        _continued(episode, [task], RunConfig())
+        load_continued_episode(episode, [task], RunConfig())
     with pytest.raises(ValueError, match="kept its solver or a snapshot of it"):
-        _retained_source_episodes(episode)
+        retained_source_episodes(episode)
 
 
 def test_the_fleet_checks_a_continued_sandboxs_image_by_its_key(tmp_path: Path) -> None:
@@ -979,7 +979,7 @@ async def test_a_continued_solver_is_selected_to_its_keeper_before_anything_is_p
 
     monkeypatch.setattr("orbit.run.cli.tasks.prepare_task_image_result", prepare)
     monkeypatch.setattr("orbit.run.cli.tasks.observe_task_assets", lambda _task: None)
-    continued = _continued(episode, [task], RunConfig())
+    continued = load_continued_episode(episode, [task], RunConfig())
     registry = ProviderRegistry(
         RunConfig.model_validate({"sandbox": {"providers": ["daytona", "docker:runc"]}})
     )
@@ -1012,9 +1012,9 @@ def test_a_lost_solvers_session_continues_from_its_native_logs_anywhere(tmp_path
     task.provider = "podman"
     copies = _recorded_logs(episode)
     harness = SimpleNamespace(name="claude-code", version=lambda: "2.1.170", session_in_logs=True)
-    continued = _continued(episode, [task], RunConfig(), restore_native_logs=True)
+    continued = load_continued_episode(episode, [task], RunConfig(), restore_native_logs=True)
     continued.require_keeper(task)
-    resume = _continuation(continued, task, RunConfig(), harness, PROVIDERS, "Go on.")
+    resume = build_resume(continued, task, RunConfig(), harness, PROVIDERS, "Go on.")
     assert resume.source == ResumedFrom(
         episode_id="earlier",
         retention="native-logs",
@@ -1027,7 +1027,7 @@ def test_a_lost_solvers_session_continues_from_its_native_logs_anywhere(tmp_path
     # The session is still read by the same program at the same version.
     newer = SimpleNamespace(name="claude-code", version=lambda: "2.2.0", session_in_logs=True)
     with pytest.raises(TaskDefinitionError, match="its CLI version differs"):
-        _continuation(continued, task, RunConfig(), newer, PROVIDERS)  # type: ignore[arg-type]
+        build_resume(continued, task, RunConfig(), newer, PROVIDERS)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("harness", [ForgecodeHarness, HermesHarness, OpenCodeHarness])
@@ -1036,9 +1036,9 @@ def test_a_session_kept_outside_its_logs_is_not_continued_from_them(
 ) -> None:
     episode, task = _source(tmp_path)
     _recorded_logs(episode)
-    continued = _continued(episode, [task], RunConfig(), restore_native_logs=True)
+    continued = load_continued_episode(episode, [task], RunConfig(), restore_native_logs=True)
     with pytest.raises(AgentUnsupportedError, match="keeps its native session outside its logs"):
-        _continuation(continued, task, RunConfig(), harness(), PROVIDERS)
+        build_resume(continued, task, RunConfig(), harness(), PROVIDERS)
 
 
 def test_native_logs_are_restored_only_where_the_episode_kept_them(tmp_path: Path) -> None:
@@ -1046,7 +1046,7 @@ def test_native_logs_are_restored_only_where_the_episode_kept_them(tmp_path: Pat
     # A Run with logging.native_logs = "minimal" deleted them after converting them.
     (episode / "logs" / "claude-code" / ".orbit-harness").mkdir(parents=True)
     with pytest.raises(TaskDefinitionError, match="kept no native logs to restore"):
-        _continued(episode, [task], RunConfig(), restore_native_logs=True)
+        load_continued_episode(episode, [task], RunConfig(), restore_native_logs=True)
     _recorded_logs(episode)
     (episode / "result.json").write_text(
         ResultRecord.model_validate_json((episode / "result.json").read_text())
@@ -1054,7 +1054,7 @@ def test_native_logs_are_restored_only_where_the_episode_kept_them(tmp_path: Pat
         .model_dump_json()
     )
     with pytest.raises(TaskDefinitionError, match="left no native session"):
-        _continued(episode, [task], RunConfig(), restore_native_logs=True)
+        load_continued_episode(episode, [task], RunConfig(), restore_native_logs=True)
 
 
 def test_native_logs_are_restored_only_when_asked(
@@ -1093,9 +1093,9 @@ def test_only_one_episode_of_one_task_continues(tmp_path: Path) -> None:
 def test_a_message_is_recorded_with_the_episode_it_continues(tmp_path: Path) -> None:
     episode, task = _source(tmp_path)
     harness = SimpleNamespace(name="claude-code", version=lambda: "2.1.170")
-    continued = _continued(episode, [task], RunConfig())
+    continued = load_continued_episode(episode, [task], RunConfig())
     continued.require_keeper(task)
-    resume = _continuation(continued, task, RunConfig(), harness, PROVIDERS, "Now add tests.")
+    resume = build_resume(continued, task, RunConfig(), harness, PROVIDERS, "Now add tests.")
     assert resume.source == ResumedFrom(
         episode_id="earlier",
         retention="keep",
@@ -1185,10 +1185,10 @@ class _Saved:
 
 
 def _saving(monkeypatch: pytest.MonkeyPatch, kept: _Saved) -> list[tuple[str, SandboxRequest]]:
-    tasks_module = import_module("orbit.run.cli.tasks")
+    tasks_module = import_module("orbit.run.retained")
     attached: list[tuple[str, SandboxRequest]] = []
 
-    class Keeper:
+    class Keeper(MemoryProvider):
         async def attach_retained(self, handle: str, request: SandboxRequest, *_: Any) -> Any:
             attached.append((handle, request))
             return kept

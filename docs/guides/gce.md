@@ -6,7 +6,7 @@ Each Sandbox is a fresh VM, deleted after its episode. The Gateway, the egress p
 episode stay on your Host, which reaches each VM through Google's Identity-Aware Proxy
 (IAP); a VM has a public address only while its network is open. Container Tasks stay with
 Docker or Daytona, macOS Tasks with Orchard. How the backend works is in
-[Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#gce).
+[Providers](../../packages/orbit-run/src/orbit/run/providers/gce/README.md#gce).
 
 A Task runs as on QEMU: its VM disk and its `build.sh` or `build.ps1` become GCE images in
 your project the first time a Task needs them, reused by every later run that uses the

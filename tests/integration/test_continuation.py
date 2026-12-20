@@ -31,7 +31,6 @@ from orbit.core.sandbox import Provider, SandboxRequest, SandboxRole
 from orbit.core.taskspec import OperatingSystem
 from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import Status
-from orbit.run.cli.tasks import _attach_retained, _continuation, _continued, save_kept_solver
 from orbit.run.episode import EpisodeResult, run_episode
 from orbit.run.gateway.server import Gateway
 from orbit.run.harnesses.pi_cli import PiCliHarness
@@ -41,6 +40,12 @@ from orbit.run.providers import ProviderRegistry
 from orbit.run.providers.docker import DockerProvider
 from orbit.run.providers.podman import PodmanProvider
 from orbit.run.providers.podman.store import store_path
+from orbit.run.retained import (
+    attach_retained,
+    build_resume,
+    load_continued_episode,
+    save_kept_solver,
+)
 from orbit.run.scaffold import scaffold_task
 from orbit.run.task_images import prepare_task_image
 from orbit.run.tasksets.manifest import ManifestTask, load_tasks
@@ -134,7 +139,7 @@ async def _kept_stages(
         network=task.spec.network,
         user=task.spec.image.user,
     )
-    sandbox = await _attach_retained(handle, request, lock=lock, providers=registry)
+    sandbox = await attach_retained(handle, request, lock=lock, providers=registry)
     try:
         if task.spec.os is OperatingSystem.WINDOWS:
             # The base's stage directories stay, empty.
@@ -199,11 +204,9 @@ class _Chain:
         return result
 
     def continuing(self, result: EpisodeResult, message: str | None = None) -> Resume:
-        continued = _continued(result.run_dir, [self.task], RunConfig())
+        continued = load_continued_episode(result.run_dir, [self.task], RunConfig())
         continued.require_keeper(self.task)
-        return _continuation(
-            continued, self.task, RunConfig(), self.harness, self.registry, message
-        )
+        return build_resume(continued, self.task, RunConfig(), self.harness, self.registry, message)
 
 
 @asynccontextmanager
@@ -221,15 +224,13 @@ async def _chain(
         request.getfixturevalue("kvm_host")
         # sandbox save opens a fresh Provider. Give it the chain's private disk store.
         monkeypatch.setattr("orbit.run.providers.qemu.provider.cache_root", lambda: tmp_path)
-    registry = ProviderRegistry(RunConfig())
     provider: Provider = DockerProvider()
     image = ""
     if backend == "podman":
         provider = podman or podman_provider()
-        registry = provider_registry(provider)
     elif backend is not None:
         provider, image = vm_provider(backend, tmp_path, windows=kind == "windows")
-        registry = provider_registry(provider)
+    registry = provider_registry(provider)
     if kind == "windows":
         monkeypatch.setattr("orbit.run.task_images.cache_root", lambda: tmp_path / "cache")
     turns = f"{OUTPUT[kind]}/turns.txt"

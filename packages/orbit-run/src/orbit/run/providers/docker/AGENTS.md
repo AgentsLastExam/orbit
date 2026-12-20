@@ -201,7 +201,7 @@ not the Host's, which leaves the Host through slirp4netns or pasta and which
 only from the Host into that namespace, never out of it. The Fleet's tunnel listens in the
 Node's own namespace and meets the same wall.
 
-**Decision.** [Docker runtimes](../README.md#docker-runtimes): the Provider listens in the
+**Decision.** [Docker runtimes](README.md#docker-runtimes): the Provider listens in the
 daemon's namespace, on every address, at each port of the Gateway and egress proxy its
 Sandboxes reach, and relays each connection to that port on the Host's loopback
 (`rootless.py`).
@@ -458,7 +458,7 @@ gVisor counted 4 everywhere.
 
 **Solution.** The variables OpenMP, Python and Go read before the mask, on every runtime,
 and under runc an online list of the Sandbox's own over the kernel's ([cpus](cpus.py),
-[README](../README.md#docker-cpu-count)).
+[README](README.md#docker-cpu-count)).
 
 Pinning was measured against the quota: a Sandbox of 4 CPUs ran the same work as 4
 independent threads, as 1000 OpenMP regions of 4 threads, and as PyTorch matrix products on
@@ -640,6 +640,9 @@ so `/` and every volume share one limit.
 - Unmounting waits up to 30 minutes rather than going to the background: Linux 6.12's
   `inode_switch_wbs` worker can hold every unmount on the Host that long, and a background
   unmount would need a job that outlives Orbit.
+- Docker export can leave a merged view mounted under the stopped container's layer.
+  Unmount it first. Shared binds can repeat a mount record, so compare distinct sources
+  against the expected disk and refuse any disagreement.
 - The disk records its layer before it is bound, so one a script died laying is unmounted,
   and one never laid is removed directly: removing a mounted disk's volume would delete its
   files.

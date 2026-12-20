@@ -645,6 +645,9 @@ class FleetProvider(Provider):
         self.client = client
         self._profiles: tuple[CapabilityProfile, ...] | None = None
 
+    async def close(self) -> None:
+        await self.client.close()
+
     async def profiles(self) -> tuple[CapabilityProfile, ...]:
         """Those of the leaves lent by its registered Nodes that run this engine's
         framework, online or not, as they were when first asked for; which Node serves a

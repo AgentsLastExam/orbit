@@ -25,6 +25,12 @@ def test_file_text_regex_and_json_checks(tmp_path: Path) -> None:
     assert checks.json_value(data, "nested.value", 8)["score"] == 0
 
 
+def test_non_file_submissions_fail_text_and_json_checks(tmp_path: Path) -> None:
+    for path in (tmp_path, tmp_path / "missing"):
+        assert checks.text_equals(path, "")["score"] == 0
+        assert checks.json_value(path, "room", "Maple")["score"] == 0
+
+
 def test_command_numeric_csv_and_sqlite_checks(tmp_path: Path) -> None:
     csv_path = tmp_path / "value.csv"
     csv_path.write_text("a,b\nx,7\n")

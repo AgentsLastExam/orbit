@@ -13,11 +13,8 @@ prepared here and the snapshots a Run may keep are written out there too, as a c
 jobs write theirs below its shared directory, and another machine of the same setting loads
 one into its own store when it first uses it.
 
-No cgroup is the account's to make without a delegated hierarchy or a systemd manager of
-its own, which cluster nodes lack: each Sandbox runs on as many of Orbit's CPUs as it asks
-for, which gVisor counts, and shares the machine's memory, which its allocation records;
-where Orbit itself runs in a cgroup that limits its memory, as a job step does, gVisor keeps
-every Sandbox below it.
+Each Sandbox runs on as many of Orbit's CPUs as it asks for, with its own memory limit
+in a scope of the user's systemd manager. The Sentry reads that limit from the scope.
 
 A Sandbox that asks for GPUs leases them as a Docker leaf's does (``docker/gpu_sharing.py``):
 whole, or shared by ``gpu_memory_mb``, which gVisor's nvproxy limits it to. Its record holds
@@ -69,14 +66,14 @@ from orbit.core.sandbox import (
     SandboxState,
 )
 from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem, Resources
-from orbit.run import guestd
+from orbit.run import guestd, image_recipes
 from orbit.run.framework import container_framework, stage_container_framework
 from orbit.run.guestd.protocol import RESERVE_MB
+from orbit.run.image_recipes import Recipe
 from orbit.run.images import acquire_lock
 from orbit.run.process import run
 from orbit.run.providers import machine_arch, memory, relay, storage
 from orbit.run.providers.cluster import images, worker
-from orbit.run.providers.cluster.images import Recipe
 from orbit.run.providers.cluster.job import exists
 from orbit.run.providers.desktop import CONTAINER_VARIABLE, require_resolution
 from orbit.run.providers.docker import gpu_sharing, gvisor
@@ -149,39 +146,23 @@ def _write(path: Path, value: dict[str, object]) -> None:
 
 
 def _enclosing() -> Path | None:
-    """The nearest cgroup above Orbit's process that limits its memory and lets it swap
-    none, as a job step's does, which gVisor then keeps every Sandbox below; None where none
-    does, as on a workstation's session."""
+    """The memory boundary a new user scope must stay inside, if any."""
     try:
-        own = next(
-            line[3:]
-            for line in Path("/proc/self/cgroup").read_text().splitlines()
-            if line.startswith("0::")
-        )
+        path = worker.own_cgroup()
     except (OSError, StopIteration):
         return None
-    path = Path("/sys/fs/cgroup") / own.lstrip("/")
     for parent in (path, *path.parents):
         try:
             limit = (parent / "memory.max").read_text().strip()
         except OSError:
             continue
         if limit != "max":
-            swap = parent / "memory.swap.max"
-            swaps = swap.is_file() and swap.read_text().strip() != "0" and _swaps()
-            return None if swaps else parent
+            return parent
     return None
 
 
-def _swaps() -> bool:
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("SwapTotal:"):
-            return int(line.split()[1]) > 0
-    return False
-
-
 def _machine_memory_mb() -> int:
-    """The memory Sandboxes here share: the enclosing cgroup's limit, else the machine's."""
+    """The enclosing cgroup's limit, else the machine's."""
     limit = _enclosing()
     if limit is not None:
         return int((limit / "memory.max").read_text()) >> 20
@@ -505,6 +486,7 @@ class PodmanProvider(Provider):
             if self._runtime is None:
                 await asyncio.to_thread(check_machine, store_path(self.config))
                 found = await self._configured()
+                await found.check_scope(_enclosing())
                 mapped = await found.run("unshare", "cat", "/proc/self/uid_map")
                 if len(mapped.splitlines()) < 2:
                     raise ProviderCapabilityError(
@@ -528,10 +510,10 @@ class PodmanProvider(Provider):
         if isinstance(image, ImageRef):
             if image.kind is not ImageKind.CONTAINER:
                 raise ProviderCapabilityError(f"{self.id} requires a Linux container image")
-            pinned = await images.pin(image.reference)
+            pinned = await image_recipes.pin(image.reference)
             prepared, _ = await self.prepare_recipe(
                 Recipe(
-                    key=images.key(
+                    key=image_recipes.key(
                         "external-ref",
                         reference=pinned,
                         context=None,
@@ -782,7 +764,7 @@ class PodmanProvider(Provider):
             runtime=runtime_name,
         )
         record["cpus"] = self._place(record, resources.cpus)
-        limit = _enclosing()
+        memory_mb = gvisor.memory_mb(resources.memory_mb)
         spec = dict(
             name=name,
             disk_id=identity,
@@ -792,7 +774,7 @@ class PodmanProvider(Provider):
             environment=environment,
             shm_mb=memory.shm_mb(resources.memory_mb),
             runtime_args=runtime_args,
-            limit=str(limit) if limit is not None else None,
+            memory_mb=memory_mb,
             cpus=record["cpus"],
             sealed=request.network.mode is not NetworkMode.OPEN,
             disk=dict(
@@ -811,7 +793,9 @@ class PodmanProvider(Provider):
             admitted = await self._lease(record, resources, candidates) if resources.gpus else ()
             spec["gpus"] = [device.id for device in admitted]
             ready = json.loads(
-                await store.worker("boot", json.dumps(spec), timeout=START_TIMEOUT_SEC)
+                await store.worker(
+                    "boot", json.dumps(spec), timeout=START_TIMEOUT_SEC, memory_mb=memory_mb
+                )
             )
             record.update(
                 mounts=ready["mounts"],
@@ -869,7 +853,6 @@ class PodmanProvider(Provider):
                 allocation=ResourceAllocation(
                     cpus=resources.cpus,
                     memory_mb=resources.memory_mb,
-                    memory_limited=False,
                     storage_mb=free,
                     gpu=gpu,
                     sudo=request.sudo,

@@ -694,6 +694,16 @@ class Provider(ABC):
     name: str
     """What its handles, records and GPU locks are named by."""
 
+    async def close(self) -> None:
+        """Release connections owned by this Provider, leaving retained Sandboxes intact."""
+        return None
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
+
     @property
     def id(self) -> str:
         """The provider id a Run's configuration and a Fleet's Nodes know it by."""

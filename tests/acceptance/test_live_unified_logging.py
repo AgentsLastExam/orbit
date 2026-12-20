@@ -18,15 +18,14 @@ pytestmark = [pytest.mark.needs_docker, pytest.mark.needs_llm, LIVE]
 def test_real_claude_unified_logging_and_llm_trajectory_audit(tmp_path) -> None:
     task = task_path(
         "ORBIT_LIVE_RESOURCE_TASK",
-        WORKSPACE_ROOT / "ale-tasks-base/tasks/demo/resource_injection",
+        WORKSPACE_ROOT / "ale-tasks-base/tasks/03-pickup",
     )
     assert task.is_dir()
     episode = run_task(task, tmp_path, run_id="live-unified-logging")
     transport, steps, _native, lock = audit_episode(episode)
     calls = trajectory_mcp_calls(steps)
     assert any(
-        value["mcp"] == {"server": "task-proof", "tool": "derive_fragment"}
-        and value["result"] is not None
+        value["mcp"] == {"server": "lockers", "tool": "find_locker"} and value["result"] is not None
         for value in calls.values()
     )
     assert any(record["kind"] == "trajectory_link" for record in transport)

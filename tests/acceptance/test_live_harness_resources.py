@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from .trajectory import (
@@ -35,7 +33,7 @@ def test_real_harness_uses_task_skill_and_task_mcp(
 ) -> None:
     task = task_path(
         "ORBIT_LIVE_RESOURCE_TASK",
-        WORKSPACE_ROOT / "ale-tasks-base/tasks/demo/resource_injection",
+        WORKSPACE_ROOT / "ale-tasks-base/tasks/03-pickup",
     )
     episode = run_task(
         task,
@@ -54,27 +52,27 @@ def test_real_harness_uses_task_skill_and_task_mcp(
     calls = [
         value
         for value in trajectory_mcp_calls(steps).values()
-        if value["mcp"] == {"server": "task-proof", "tool": "derive_fragment"}
+        if value["mcp"] == {"server": "lockers", "tool": "find_locker"}
     ]
     assert len(calls) == 1
     call = calls[0]["call"]
     result = calls[0]["result"]
     assert result is not None
-    assert call["arguments"]["nonce"]
+    ticket = call["arguments"]["ticket"]
+    assert len(ticket) == 4 and ticket.isdigit()
     assert native
 
-    receipt = json.loads(artifact(episode, "/home/user/output/mcp-call.json").read_text())
-    answer = artifact(episode, "/home/user/output/result.txt").read_text()
-    assert receipt["nonce"] == call["arguments"]["nonce"]
-    assert answer == f"SKILL-R7::{receipt['nonce']}::{receipt['fragment']}"
+    locker = int(ticket) % 24 + 1
+    assert str(locker) in result["content"]
+    answer = artifact(episode, "/home/user/label.txt").read_text().rstrip("\n")
+    assert answer == f"Ticket {ticket} | Locker {locker}"
     assert {(item["kind"], item["name"]) for item in lock["agent"]["resources"]} == {
-        ("skill", "resource-proof"),
-        ("mcp", "task-proof"),
+        ("mcp", "lockers"),
     }
     llm_audit_episode(
         episode,
         requirement=(
-            f"The {harness} agent used the injected resource-proof Skill and the "
-            "task-proof derive_fragment MCP tool to produce the verifier-approved output."
+            f"The {harness} agent used the injected pickup-label Skill and the "
+            "lockers find_locker MCP tool to produce the verifier-approved output."
         ),
     )

@@ -110,6 +110,8 @@ associated() { losetup --list --noheadings --raw --output "$2" --associated "$1"
 check_source() {
   disk_id=$(associated "$1" MAJ:MIN) || exit 1
   mount_id=$(findmnt -rn -o MAJ:MIN,FSROOT,FSTYPE --mountpoint "$2") || exit 1
+  # A shared overlay2 bind can show the same mount twice. Distinct sources still fail.
+  mount_id=$(printf '%s\n' "$mount_id" | sort -u) || exit 1
   [ -n "$disk_id" ] && [ "$mount_id" = "$disk_id $3 ext4" ] ||
     fail_disk "$2 is not the expected ext4 mount of $1"
 }
@@ -351,7 +353,11 @@ fi
 layer=
 if [ -e "$root/layer" ]; then layer=$(cat "$root/layer"); fi
 if [ -n "$layer" ] && mounted "$layer"; then
-  if [ "$kind" = loop ]; then check_source "$image" "$layer" /layer; fi
+  if [ "$kind" = loop ]; then
+    check_source "$image" "$layer" /layer
+    # Docker export can leave the stopped container's merged view on its layer.
+    unmount "$layer/merged"
+  fi
   unmount "$layer"
 fi
 unmount "$root/image"

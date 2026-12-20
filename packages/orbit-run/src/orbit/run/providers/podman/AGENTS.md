@@ -1,6 +1,6 @@
 # Podman Provider: problems and decisions
 
-How this Provider works is in the Providers README: [Podman](../README.md#podman). This file
+How this Provider works is in the Providers README: [Podman](README.md#podman). This file
 records its problems and what we decided. Measurements were made in December 2026 on a
 Debian 13 workstation (Linux 6.12), on an Ubuntu 24.04 Slurm compute node (Linux 6.8)
 whose AppArmor forbids an unprivileged user namespace, and on a shared Ubuntu 22.04 host
@@ -130,18 +130,16 @@ own store when it first uses it, so its Sandboxes still run on the machine's own
 directory's records are the snapshots `orbit sandbox list` shows, and the store's copy of
 one is dropped once they no longer name it.
 
-## CPUs are pinned, memory is shared
+## CPUs are pinned and each Sandbox has a memory scope
 
-**Problem.** The account may create no cgroup without a delegated hierarchy or a systemd
-manager of its own, and cluster nodes give neither, so neither a CPU quota nor a memory
-limit can be set for a Sandbox.
+**Problem.** Without its own cgroup an 8 GiB Sandbox saw the Host's entire memory.
+A job-wide limit still lets one Sandbox consume another's budget.
 
-**Decision.** A Sandbox runs on as many of Orbit's CPUs as it asks for, chosen where the
-fewest Sandboxes of the store run, so it uses and counts no more; pinning, which Docker
-avoids for its slowness on a busy Host, is the one limit an ordinary account can set. Memory
-is the machine's, or that of a cgroup around Orbit, which runsc's `--enclosing-cgroup` keeps
-every Sandbox below; the allocation records `memory_limited = false` rather than claim a
-limit, and the conformance suite skips what tests one.
+**Decision.** Keep CPU affinity. Boot inside a transient user scope with the same memory
+allowance as Docker on gVisor and zero swap. Give runsc the scope as its enclosing
+cgroup. Probe the scope before lending the leaf, check the kernel limits on every boot
+and verify the Sentry stayed inside. A host without a usable user manager needs a
+different Provider. Scheduler-owned steps continue to use their scheduler's cgroups.
 
 ## pasta, without the gateway's loopback
 

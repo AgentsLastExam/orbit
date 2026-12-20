@@ -16,16 +16,15 @@ from orbit.run.harnesses.builtin import OracleHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.provenance import ProvenanceInputs, agent_provenance, gateway_provenance
 from orbit.run.providers.docker import DockerProvider
+from orbit.run.scaffold import scaffold_task
 from orbit.run.secrets import provider_endpoint
 from orbit.run.tasksets.manifest import load_tasks
 from orbit_verify import judge
-from tests.support import provider_registry, sibling_checkout
+from tests.support import provider_registry
 
 from .trajectory import MODELS
 
 pytestmark = pytest.mark.needs_llm
-
-TASKS = sibling_checkout("ale-tasks-base")
 
 CASES = (
     ("openai", "openai-responses"),
@@ -60,7 +59,15 @@ async def test_live_llm_judge_record_and_transport(
     key_env, base_url = provider_endpoint(provider)
     if not os.environ.get(key_env):
         pytest.skip(f"no {key_env}")
-    task_path = TASKS / "tasks" / "demo" / "verification_llm_judge"
+    task_path = scaffold_task(tmp_path / "verification-llm-judge")
+    (task_path / "tests" / "verify.py").write_text(
+        "from orbit_verify import judge, write\n"
+        'result = judge("llm", prompt="Does the file say hello? Set greeting to true or false.", '
+        'files=["/home/user/output/result.txt"], output_schema={"type": "object", '
+        '"properties": {"greeting": {"type": "boolean"}}, "required": ["greeting"], '
+        '"additionalProperties": False})\n'
+        'write({"reward": float(result["greeting"])})\n'
+    )
     task = load_tasks(task_path)[0]
     verification = VerificationConfig(
         llm=LLMJudgeConfig(

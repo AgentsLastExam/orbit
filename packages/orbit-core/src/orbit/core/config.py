@@ -643,7 +643,7 @@ class SandboxConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    providers: tuple[ProviderId, ...] = ("docker:runc", "qemu", "orchard")
+    providers: tuple[ProviderId, ...] = ("podman:gvisor", "qemu", "orchard")
     """In order of preference: each Sandbox goes to the first one that serves its needs. The
     choice is by capability alone, never by load, so one configuration always chooses the
     same way; a scheduler's own leaves are its deployment's to configure."""

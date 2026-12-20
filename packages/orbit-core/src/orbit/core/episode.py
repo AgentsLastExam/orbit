@@ -315,6 +315,7 @@ class EpisodeContinuation(BaseModel):
     phases: tuple[PhaseTiming, ...] = ()
     segments: tuple[Segment, ...] = ()
     validation_rounds: tuple[ValidationRound, ...] = ()
+    scored_round: int | None = Field(default=None, ge=1)
     validation_prompts: dict[int, str] = Field(default_factory=dict)
     move_prompts: dict[int, str] = Field(default_factory=dict)
     validation_judge_invocations: tuple[dict[str, Any], ...] = ()
@@ -460,6 +461,8 @@ class EpisodeContext:
     """What the Judges of every validation round recorded, in order."""
     validation_rounds: list[ValidationRound] = field(default_factory=list)
     """Each validation round so far; copied into the terminal result."""
+    scored_round: int | None = None
+    """The round whose submission replaces a cut turn for verification."""
     validation_prompts: dict[int, str] = field(default_factory=dict)
     """The prompt that gave the agent each round's result, by round, which marks where the
     round falls in its trajectory."""

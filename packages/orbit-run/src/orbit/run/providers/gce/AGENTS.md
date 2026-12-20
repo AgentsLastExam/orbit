@@ -1,6 +1,6 @@
 # GCE Provider: problems and decisions
 
-How this Provider works, and what it costs, is in the Providers [README](../README.md#gce).
+How this Provider works, and what it costs, is in the Providers [README](README.md#gce).
 This file records the problems peculiar to GCE and what we decided. Measurements were made
 in November 2026 in one project, from a Host in Google Cloud.
 

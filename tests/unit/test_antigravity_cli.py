@@ -22,13 +22,14 @@ from orbit.core.taskspec import OperatingSystem, StreamableHttpMcpServer
 from orbit.core.testkit import AutonomousHarnessConformance
 from orbit.core.trajectory import AtifMetrics
 from orbit.run import guestd
-from orbit.run.cli.tasks import PRESET_DIR, _harness
+from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.framework import MACOS_PYTHON
 from orbit.run.harnesses._install import release_identity
 from orbit.run.harnesses.antigravity_cli import AntigravityCliHarness, _acp_client
 from orbit.run.harnesses.antigravity_cli import adapter as agy
 from orbit.run.provenance import agent_provenance
 from orbit.run.recording import BlobStore
+from orbit.run.solver import build_harness
 
 pytestmark = pytest.mark.unit
 
@@ -41,7 +42,7 @@ MODEL = "gemini-3.8-flash"
 
 def test_preset_is_complete_and_selects_the_gemini_provider() -> None:
     config = load_run_config(preset_path=PRESET_DIR / "antigravity-cli.toml")
-    harness = _harness(config)
+    harness = build_harness(config)
 
     assert isinstance(harness, AntigravityCliHarness)
     assert (config.gateway.provider, config.gateway.dialect) == ("gemini", "gemini")

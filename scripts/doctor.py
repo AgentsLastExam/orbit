@@ -3,14 +3,13 @@
 
 Standard library only, so it runs before (and independently of) `uv sync`.
 
-Every check prints one line and, on failure, the exact command that fixes it. Hard
-failures exit non-zero; advisory findings are warnings. The goal is that nobody ever
-debugs a "works on main but not in my worktree" problem by hand again.
+Local backends are optional. Only a real Run validates a selected Provider.
 """
 
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -162,21 +161,11 @@ def check_secrets(root: Path) -> list[Result]:
             Result(
                 WARN,
                 "secrets",
-                f"{path} missing — live agent runs and gated assets will fail",
-                "cp .env.example .env  (then fill in ORBIT_ANTHROPIC_API_KEY)",
+                f"{path} missing, optional for the Quickstart",
+                "see .env.example for model and asset credentials",
             )
         ]
-    keys = {
-        line.split("=", 1)[0].strip()
-        for line in path.read_text().splitlines()
-        if "=" in line and not line.lstrip().startswith("#")
-    }
-    missing = sorted({"ORBIT_ANTHROPIC_API_KEY"} - {k for k in keys if k})
-    if missing:
-        return [
-            Result(WARN, "secrets", f"{path} lacks {', '.join(missing)}", f"add them to {path}")
-        ]
-    return [Result(OK, "secrets", f"{path} ({len(keys)} keys)")]
+    return [Result(OK, "secrets", f"{path} present, credentials unchecked")]
 
 
 def _group_membership_pending(group: str) -> bool:
@@ -193,41 +182,39 @@ def _group_membership_pending(group: str) -> bool:
 
 
 def check_sandbox_backends() -> list[Result]:
-    results: list[Result] = []
+    system = platform.system()
+    results = [Result(OK, "host", f"{system} {platform.machine()}")]
+    guide = "see docs/guides/setup.md"
+    if system != "Linux":
+        results.append(Result(WARN, "local backends", "check the target OS and CPU", guide))
+        return results
 
-    runtime = next((r for r in ("docker", "podman") if shutil.which(r)), None)
-    if runtime is None:
-        results.append(
-            Result(
-                FAIL,
-                "container runtime",
-                "neither docker nor podman found — the container backend cannot run",
-                "install Docker Engine: https://docs.docker.com/engine/install/",
-            )
+    if shutil.which("docker"):
+        code, out = _run(
+            "docker",
+            "info",
+            "--format",
+            "{{.ServerVersion}} {{range $name, $rt := .Runtimes}}{{$name}}"
+            '{{if eq $name "runsc"}}={{$rt.Path}}{{end}} {{end}}'
+            '{{range .SecurityOptions}}{{if eq . "name=rootless"}}rootless{{end}}{{end}}',
         )
-    else:
-        code, out = _run(runtime, "info", "--format", "{{.ServerVersion}}")
         if code == 0:
-            results.append(Result(OK, "container runtime", f"{runtime} {out.strip()}"))
-        elif _group_membership_pending(runtime):
-            # Classic footgun: usermod succeeded, but this shell predates it.
-            results.append(
-                Result(
-                    FAIL,
-                    "container runtime",
-                    f"you are in the '{runtime}' group, but this shell started before that",
-                    f"log out and back in, or run commands as: sg {runtime} -c '<cmd>'",
-                )
-            )
+            results.append(Result(OK, "docker", f"{out} (runtime builds unchecked)"))
+        elif _group_membership_pending("docker"):
+            results.append(Result(WARN, "docker", "group membership pending", "log in again"))
         else:
-            results.append(
-                Result(
-                    FAIL,
-                    "container runtime",
-                    f"{runtime} present but daemon unreachable",
-                    f"sudo systemctl start {runtime} && sudo usermod -aG {runtime} $USER",
-                )
-            )
+            results.append(Result(WARN, "docker", "daemon unreachable", guide))
+    else:
+        results.append(Result(WARN, "docker", "CLI missing", guide))
+
+    missing = [name for name in ("newuidmap", "newgidmap", "systemd-run") if not shutil.which(name)]
+    if not Path("/dev/fuse").exists():
+        missing.append("/dev/fuse")
+    if missing:
+        results.append(Result(WARN, "rootless Podman", f"missing {', '.join(missing)}", guide))
+    else:
+        binary = shutil.which("podman") or "Orbit can fetch Podman"
+        results.append(Result(OK, "rootless Podman", f"{binary}, check user scopes, IDs and store"))
 
     kvm = Path("/dev/kvm")
     if not kvm.exists():
@@ -243,19 +230,12 @@ def check_sandbox_backends() -> list[Result]:
         # Docker's daemon opens it for the VM containers; this account needs no access.
         results.append(Result(OK, "kvm", "/dev/kvm present"))
 
-    for tool in ("qemu-system-x86_64", "qemu-img"):
-        found = shutil.which(tool)
-        if found is None:
-            results.append(
-                Result(
-                    WARN,
-                    tool,
-                    "not found — qemu backend unavailable",
-                    "sudo apt install qemu-system-x86 qemu-utils",
-                )
-            )
-        else:
-            results.append(Result(OK, tool, found))
+    # The runner container supplies QEMU. Only the disk tool runs on the Host.
+    tool = shutil.which("qemu-img")
+    if tool:
+        results.append(Result(OK, "qemu-img", tool))
+    else:
+        results.append(Result(WARN, "qemu-img", "missing for QEMU", "sudo apt install qemu-utils"))
     return results
 
 
@@ -263,7 +243,7 @@ def check_worktree(root: Path, main: Path) -> list[Result]:
     if root == main:
         return [Result(OK, "worktree", f"main checkout at {root}")]
     expected_parent = main.parent / "orbit-worktrees"
-    if root.parent != expected_parent:
+    if not root.is_relative_to(expected_parent):
         return [
             Result(
                 WARN,

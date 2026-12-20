@@ -13,9 +13,10 @@ from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, Traje
 from orbit.core.taskspec import OperatingSystem, StreamableHttpMcpServer
 from orbit.core.testkit import AutonomousHarnessConformance
 from orbit.core.trajectory import AtifMetrics
-from orbit.run.cli.tasks import PRESET_DIR, _harness
+from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.muse_code import MuseCodeHarness
 from orbit.run.recording import BlobStore
+from orbit.run.solver import build_harness
 
 pytestmark = pytest.mark.unit
 
@@ -28,7 +29,7 @@ SETTINGS = "/home/agent/.config/muse/settings.json"
 
 def test_preset_is_complete_and_speaks_meta_responses() -> None:
     config = load_run_config(preset_path=PRESET_DIR / "muse-code.toml")
-    harness = _harness(config)
+    harness = build_harness(config)
 
     assert isinstance(harness, MuseCodeHarness)
     assert config.gateway.dialect == "openai-responses"
@@ -42,7 +43,7 @@ def test_other_gateway_dialects_are_rejected() -> None:
         overrides=['gateway.dialect="anthropic"'],
     )
     with pytest.raises(ConfigError, match=r"requires gateway\.dialect"):
-        _harness(config)
+        build_harness(config)
 
 
 def test_release_binaries_are_pinned_for_every_system() -> None:

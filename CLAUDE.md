@@ -6,6 +6,9 @@ this file. `AGENTS.md` is a symlink to this file so every coding agent sees one 
 
 ## Environment
 
+- For a new machine, follow [Host setup](docs/guides/setup.md) to identify the execution
+  host, choose a Provider and verify a real episode before starting a batch.
+
 - **Always** run commands through `uv run <cmd>`. Never activate a virtualenv, never
   `pip install`, never create an environment by hand.
 - **Never** share a `.venv` between worktrees or symlink one into place. Each tree owns
@@ -69,22 +72,9 @@ this file. `AGENTS.md` is a symlink to this file so every coding agent sees one 
 - `docs/AGENTS.md` — specifications and guides
 - `images/AGENTS.md` — Sandbox bases, image builders and Provider runtimes
 
-## Checks
+## Before handoff
 
-```bash
-just test
-uv run pytest packages/orbit-verify/tests
-just test-int
-just lint
-```
-
-Also run `just test-harnesses` after changing a Harness, a Gateway dialect or a CLI pin,
-and `just test-vm` after changing VM or Windows behavior. After changing macOS behavior, run
-the Orchard suites the [macOS guide](docs/guides/macos-orchard.md) names on a Mac, and after
-changing GCE behavior the `needs_gce` suites, which create billable VMs, against a project
-the [GCE guide](docs/guides/gce.md#checking-a-project) prepares: `-m "needs_gce and not
-needs_gpu"` without GPU quota, `-m needs_gce` with it.
-
-Mark infrastructure tests with `needs_docker`, `needs_kvm`, `needs_orchard`, `needs_gce`,
-`needs_gui`, `needs_llm`, `needs_cli_install` or the appropriate Hugging Face marker so they
-can be selected deliberately.
+Follow the [development workflow](docs/guides/development.md#before-merging) and run the
+[checks for the change](tests/README.md#checks). A behavior change needs a real smoke
+test on the affected path. Report what ran, what it proved and what was skipped.
+Do not mark a change ready while a required check is missing or failing.

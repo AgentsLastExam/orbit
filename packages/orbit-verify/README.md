@@ -11,6 +11,8 @@ check = checks.text_equals("/home/user/output/result.txt", "hello world")
 write({"reward": check["score"], "content": check})
 ```
 
+Text and JSON checks score missing files and non-regular paths as zero.
+
 Orbit passes the Task's `[verifier].reward_decimals` to the verifier as
 `ORBIT_REWARD_DECIMALS`. Pass the raw reward to `write` so it rounds once at that
 precision. For example, with `reward_decimals = 6`, `write({"reward": 1 / 3})` records

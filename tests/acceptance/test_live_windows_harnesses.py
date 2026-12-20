@@ -11,7 +11,7 @@ from orbit.core.harness import AgentRun, AutonomousHarness, HarnessSession
 from orbit.core.sandbox import Sandbox
 from orbit.core.taskspec import OperatingSystem
 from orbit.core.verdict import Status
-from orbit.run.cli.tasks import PRESET_DIR, _harness
+from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.episode import run_episode
 from orbit.run.gateway.server import Gateway
 from orbit.run.gateway.session import Limits
@@ -19,6 +19,7 @@ from orbit.run.harnesses.base import STDOUT_PATH
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.providers.qemu import QemuProvider
 from orbit.run.secrets import provider_credentials
+from orbit.run.solver import build_harness
 from orbit.run.tasksets.manifest import load_task_folder
 from tests.support import provider_registry
 
@@ -38,7 +39,7 @@ async def test_windows_native_harness_completes_a_file_task(
     if not image.is_file():
         pytest.skip("set ORBIT_TEST_WINDOWS_IMAGE to a prepared Windows base qcow2")
     config = load_run_config(preset_path=PRESET_DIR / f"{name}.toml")
-    harness = _harness(config)
+    harness = build_harness(config)
     if name in {"claude-code", "opencode"}:
         launch = harness.launch
 

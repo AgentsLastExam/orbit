@@ -257,7 +257,7 @@ async def test_retained_episode_is_reverified_without_rerunning_agent(
 
     monkeypatch.setattr(task_cli, "prepare_task_image_result", no_solver_build)
     try:
-        reverify = nop_config(artifacts={"collect": "host"})
+        reverify = nop_config(artifacts={"collect": "host"}, sandbox={"providers": ["docker:runc"]})
         assert await _reverify(str(task_path), first.run_dir, reverify, tmp_path / "second") == 0
         result_path = next((tmp_path / "second").rglob("result.json"))
         result = json.loads(result_path.read_text())

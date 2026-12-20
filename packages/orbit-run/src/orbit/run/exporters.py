@@ -16,7 +16,7 @@ from orbit.core.trajectory import (
     AtifStep,
     AtifTrajectory,
 )
-from orbit.core.verdict import FINAL_STATUSES
+from orbit.core.verdict import FINAL_STATUSES, Status
 
 __all__ = [
     "PrimeRlSample",
@@ -62,7 +62,11 @@ def scalar_reward(
     if result.verification_skipped:
         raise ValueError(f"episode {result.episode_id} has no score: its Run skipped verification")
     if result.rewards is None:
-        if result.status in FINAL_STATUSES:
+        # A timeout can also stop setup or a verifier, neither of which the agent controls.
+        phase = result.failure.phase if result.failure else None
+        if result.status in FINAL_STATUSES and (
+            result.status != Status.TIMEOUT or phase in (None, "agent")
+        ):
             return 0.0
         raise ValueError(f"a {result.status} episode has no score")
     return float(aggregate(dict(result.rewards)))
