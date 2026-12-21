@@ -1502,7 +1502,9 @@ def runtime(command: list[str], cache: Path, version: str, build: str) -> Path:
     with (cache / (name + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not found.is_dir():
-            image = "ghcr.io/agentslastexam/orbit-gvisor:" + version
+            # A later release can replace the version tag while this Run is still queued.
+            arch = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
+            image = f"ghcr.io/agentslastexam/orbit-gvisor:{version}-{build}-{arch}"
             subprocess.run([*command, "pull", "-q", image], check=True, stdout=subprocess.DEVNULL)
             published = output(
                 *command, "image", "inspect", "-f", '{{index .Labels "orbit.gvisor.build"}}', image
