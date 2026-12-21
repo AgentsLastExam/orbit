@@ -194,6 +194,13 @@ class AgentConfig(BaseModel):
             "framework states there"
         ),
     )
+    append_run_info: bool = Field(
+        default=True,
+        description=(
+            "Append the time limit, submission rules and machine details to the "
+            "autonomous agent's first prompt"
+        ),
+    )
     env: TaskEnv = Field(
         default_factory=dict,
         description=(

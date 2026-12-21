@@ -1115,12 +1115,13 @@ def test_a_message_is_the_first_prompt_in_place_of_the_instruction(tmp_path: Pat
         continuation=CONTINUATION,
     )
 
-    def first_prompt(message: str | None) -> str:
+    def first_prompt(message: str | None, *, append_run_info: bool = True) -> str:
         protocol = EpisodeProtocol(
             ClaudeCodeHarness(),
             resume=Resume(source=source.model_copy(update={"message": message}), trajectory=None),
             instruction_prefix="First.",
             instruction_suffix="Last.",
+            append_run_info=append_run_info,
         )
         return protocol._instruction(ctx)  # type: ignore[arg-type]
 
@@ -1128,6 +1129,7 @@ def test_a_message_is_the_first_prompt_in_place_of_the_instruction(tmp_path: Pat
     assert instruction.startswith("First.") and spec.instruction in instruction
     # The message alone, verbatim, with the same terms below it.
     assert first_prompt("Now add tests.\n") == "Now add tests.\n\n\n---\n\n" + terms
+    assert first_prompt("Now add tests.\n", append_run_info=False) == "Now add tests.\n"
 
 
 def test_a_message_is_told_only_to_a_continued_agent(

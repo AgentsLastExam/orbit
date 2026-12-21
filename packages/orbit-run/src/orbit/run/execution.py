@@ -232,6 +232,7 @@ def _protocol(
         check_validation=case is not None and task.validates,
         instruction_prefix=settings.agent.instruction_prefix,
         instruction_suffix=settings.agent.instruction_suffix,
+        append_run_info=settings.agent.append_run_info,
         skip_verification=settings.verification.skip,
     )
 

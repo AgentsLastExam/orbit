@@ -353,17 +353,24 @@ class _Giving(RoundsProvider):
     [
         (
             {"cpus": 8, "memory_mb": 32768, "storage_mb": 102400, "gpu": _gpus(1)},
-            f"Your machine: 8 CPUs, 32 GiB of memory, and 1 GPU (NVIDIA H100 80GB HBM3). {LIMITS}",
+            "Your machine: 8 CPUs, 32 GiB of memory, 100 GiB of writable disk space at startup, "
+            f"and 1 GPU (NVIDIA H100 80GB HBM3). {LIMITS}",
         ),
-        ({"memory_mb": 1536}, f"Your machine: 1 CPU and 1.5 GiB of memory. {LIMITS}"),
+        (
+            {"memory_mb": 1536, "storage_mb": 32},
+            "Your machine: 1 CPU, 1.5 GiB of memory, and 32 MiB of writable disk space "
+            f"at startup. {LIMITS}",
+        ),
         (
             {"gpu": _gpus(1, hold=GpuHold.LIMIT, memory_mb=20480)},
-            "Your machine: 1 CPU, 1 GiB of memory, and 1 GPU (NVIDIA H100 80GB HBM3), with "
+            "Your machine: 1 CPU, 1 GiB of memory, 16 GiB of writable disk space at startup, "
+            "and 1 GPU (NVIDIA H100 80GB HBM3), with "
             f"20 GiB of its memory. {LIMITS}",
         ),
         (
             {"gpu": _gpus(2, hold=GpuHold.WATCHED, memory_mb=10240)},
-            "Your machine: 1 CPU, 1 GiB of memory, and 2 GPUs (NVIDIA H100 80GB HBM3), with "
+            "Your machine: 1 CPU, 1 GiB of memory, 16 GiB of writable disk space at startup, "
+            "and 2 GPUs (NVIDIA H100 80GB HBM3), with "
             f"10 GiB of each one's memory. {LIMITS}",
         ),
         (
@@ -374,8 +381,8 @@ class _Giving(RoundsProvider):
                 "gpu": _gpus(6),
                 "nodes": ("gpu-a", "gpu-b", "gpu-c"),
             },
-            "Each of your 3 machines: 16 CPUs, 64 GiB of memory, and 2 GPUs (NVIDIA H100 80GB "
-            f"HBM3). {LIMITS} They are node0, node1 and "
+            "Each of your 3 machines: 16 CPUs, 64 GiB of memory, 50 GiB of writable disk space "
+            f"at startup, and 2 GPUs (NVIDIA H100 80GB HBM3). {LIMITS} They are node0, node1 and "
             "node2, and you are on node0. ssh NODE COMMAND runs a command on NODE (node1 or "
             "node2), and scp copies to it. /shared is one directory that every machine "
             "sees; every other path is each machine's own. A file created in /shared can take "
@@ -385,7 +392,8 @@ class _Giving(RoundsProvider):
         ),
         (
             {"cpus": 4, "memory_mb": 8192, "nodes": ("gpu-a", "gpu-b")},
-            f"Each of your 2 machines: 4 CPUs and 8 GiB of memory. {LIMITS} They are node0 and "
+            "Each of your 2 machines: 4 CPUs, 8 GiB of memory, and 16 GiB of writable disk space "
+            f"at startup. {LIMITS} They are node0 and "
             "node1, and you are on node0. ssh node1 COMMAND runs a command on node1, and scp "
             "copies to it. /shared is one directory that every machine sees; every other path "
             "is each machine's own. A file created in /shared can take up to half a minute to "
@@ -394,7 +402,7 @@ class _Giving(RoundsProvider):
             "machines at once can lose data.",
         ),
     ],
-    ids=["gpu", "no-storage-or-gpu", "shared-gpu", "shared-gpus", "three-nodes", "two-nodes"],
+    ids=["gpu", "small-disk", "shared-gpu", "shared-gpus", "three-nodes", "two-nodes"],
 )
 async def test_the_first_prompt_states_the_machine_its_solver_was_given(
     tmp_path: Path, verifiers: Verifiers, given: dict[str, Any], machine: str
