@@ -138,7 +138,9 @@ All hits require no builder. Episodes start after image preparation and prefligh
   private registry's credentials are those `~/.docker/config.json` saves, so the compute
   nodes must share the account's home for one. A build's `RUN` steps get the node's proxy
   only while no proxy variable holds credentials. The first job of an engine pulls the
-  gVisor build `docker:gvisor` runs from GHCR into the cache.
+  gVisor build `docker:gvisor` runs from GHCR into the cache. Cluster and local Podman
+  Workers pull the native tag `<version>-<build>-<arch>` and verify its build label.
+  A queued Run can still fill a cold cache after the version tag advances.
 - **Podman** is the static build the [Podman](../podman/README.md#podman) Provider downloads, which the login
   node puts in the cache with the engine and every job runs with Orbit's own configuration
   of it, so a compute node needs no Podman of its own and none of the site's configuration

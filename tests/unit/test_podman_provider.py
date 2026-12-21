@@ -257,6 +257,21 @@ def _plain(path: Path) -> podman_store.Store:
     return podman_store.Store(path, Path("/usr/bin/podman"))
 
 
+@pytest.mark.parametrize(("machine", "arch"), [("x86_64", "amd64"), ("aarch64", "arm64")])
+def test_worker_pulls_the_engines_native_build_and_checks_its_label(
+    monkeypatch, tmp_path, machine, arch
+):
+    pulled = []
+    monkeypatch.setattr(worker.platform, "machine", lambda: machine)
+    monkeypatch.setattr(worker.subprocess, "run", lambda argv, **kw: pulled.append(argv))
+    monkeypatch.setattr(worker, "output", lambda *args: "unexpected")
+    with pytest.raises(RuntimeError, match="on GHCR is build unexpected"):
+        worker.runtime(["podman"], tmp_path, "0.1.0", "abcdef123456")
+    image = f"ghcr.io/agentslastexam/orbit-gvisor:0.1.0-abcdef123456-{arch}"
+    assert pulled == [["podman", "pull", "-q", image]]
+    assert not (tmp_path / f"gvisor-0.1.0.abcdef123456-{machine}").exists()
+
+
 @pytest.mark.asyncio
 async def test_worker_reports_podmans_error_before_a_long_traceback(monkeypatch, tmp_path):
     async def failed(*args):
