@@ -33,7 +33,7 @@ from orbit.core.sandbox import (
 from orbit.core.task import ResolvedVariables, Stage, TaskSourceContext
 from orbit.core.taskspec import NetworkPolicy, TaskSpec
 from orbit.core.trajectory import AtifTrajectory
-from orbit.core.verdict import Rewards
+from orbit.core.verdict import Rewards, Verdict
 
 __all__ = [
     "AgentTime",
@@ -149,6 +149,10 @@ class ArtifactSink(Protocol):
         ``restored`` reaches no separate verifier, which mounts a view of it instead."""
         ...
 
+    def resume(self) -> None:
+        """Read the submission captured by the previous job."""
+        ...
+
     async def restore(self, sandbox: Sandbox) -> None: ...
 
     def cleanup(self) -> None: ...
@@ -231,6 +235,9 @@ class TurnCursor(BaseModel):
     model_config = _STRICT
 
     began: Literal["moved", "round", "validating", "verifying"]
+    verifier_ready: bool = False
+    """The solver already collected the submission. Start directly at the verifier."""
+    views: tuple[str, ...] = ()
     prompt: str | None = None
     continuation: NativeContinuation | None = None
     ran: bool = False
@@ -244,6 +251,8 @@ class TurnCursor(BaseModel):
 
     @model_validator(mode="after")
     def _one_way_on(self) -> Self:
+        if self.verifier_ready and self.began not in ("validating", "verifying"):
+            raise ValueError("only verification can start from a collected submission")
         if self.began == "round" and (
             self.round is None or self.ran or self.prompt is None or self.continuation is None
         ):
@@ -281,8 +290,8 @@ class EpisodeContinuation(BaseModel):
     started_at: datetime
     """When the episode's first process began it, which its result's span starts from."""
 
-    snapshot: RetainedSandbox
-    """The snapshot the solver goes on from, which ``provider`` holds."""
+    snapshot: RetainedSandbox | None
+    """An artifact-only final verifier needs no solver snapshot."""
     provider: str = Field(min_length=1)
     """The id of the Provider that holds ``snapshot``."""
     image: PreparedTaskImage | None = None
@@ -300,6 +309,9 @@ class EpisodeContinuation(BaseModel):
     agent_run: AgentRun | None = None
     """The latest run that returned, which ``result.json``'s continuation names."""
     failure_phase: Phase | None = None
+    stopped: Verdict | None = None
+    """A redacted agent failure awaiting its final score on another Worker."""
+    limit_termination: LimitTermination | None = None
     started_image: PreparedTaskImage | None = None
     resolved_image: ResolvedImage | None = None
     resource_allocation: ResourceAllocation | None = None

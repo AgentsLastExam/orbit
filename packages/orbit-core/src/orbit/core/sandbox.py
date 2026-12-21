@@ -653,6 +653,14 @@ class Sandbox(ABC):
     ) -> RetainedSandbox:
         raise ProviderCapabilityError(f"{type(self).__name__} does not support retention")
 
+    def requires_handoff(self, resources: Resources) -> bool:
+        """Whether the next sequential Sandbox needs another allocation."""
+        return False
+
+    async def export_snapshot(self, handle: str) -> None:
+        """Make a local save available to the next allocation."""
+        raise ProviderCapabilityError(f"{type(self).__name__} cannot export snapshots")
+
     async def snapshot(
         self, *, roles: tuple[Literal["solver", "verifier"], ...], reason: str
     ) -> RetainedSandbox:

@@ -388,7 +388,6 @@ class PodmanProvider(Provider):
         return self._store
 
     async def profiles(self) -> tuple[CapabilityProfile, ...]:
-        common = {ContainerFeature.FUSE, ContainerFeature.USER_NAMESPACES, ContainerFeature.MOUNT}
         models = await self._models()
         return tuple(
             CapabilityProfile(
@@ -404,10 +403,10 @@ class PodmanProvider(Provider):
                 gpus=bool(models),
                 gpu_models=models,
                 gpu_hold=GpuHold.LIMIT if models else GpuHold.WHOLE,
-                container_features=frozenset(common | {feature}),
+                container_features=features,
                 volumes=True,
             )
-            for feature in (ContainerFeature.RAW_SOCKETS, ContainerFeature.NESTED_CONTAINERS)
+            for features in gvisor.podman_features(deviceless=self.config.deviceless)
         )
 
     async def _host_gpus(self) -> dict[int, GpuDevice]:
@@ -484,7 +483,9 @@ class PodmanProvider(Provider):
         """The store, on a machine checked once, and Orbit's runsc in it."""
         async with self._ready:
             if self._runtime is None:
-                await asyncio.to_thread(check_machine, store_path(self.config))
+                await asyncio.to_thread(
+                    check_machine, store_path(self.config), deviceless=self.config.deviceless
+                )
                 found = await self._configured()
                 await found.check_scope(_enclosing())
                 mapped = await found.run("unshare", "cat", "/proc/self/uid_map")
@@ -493,14 +494,14 @@ class PodmanProvider(Provider):
                         "rootless Podman maps only the account itself, not its subordinate "
                         f"IDs: {mapped}"
                     )
-                info = json.loads(await found.run("info", "--format", "json"))
-                if not ((info.get("host") or {}).get("pasta") or {}).get("executable"):
-                    raise ProviderCapabilityError(
-                        f"podman:gvisor gives every Sandbox pasta's network, and {found.program} "
-                        "finds no pasta: an administrator installs the passt package (`sudo "
-                        "apt-get install passt` on Debian and Ubuntu), or [sandbox.podman].podman "
-                        "names a Podman that has it"
-                    )
+                if not self.config.deviceless:
+                    info = json.loads(await found.run("info", "--format", "json"))
+                    if not ((info.get("host") or {}).get("pasta") or {}).get("executable"):
+                        raise ProviderCapabilityError(
+                            f"podman:gvisor needs pasta, and {found.program} finds none. "
+                            "Install the passt package (`sudo apt-get install passt` on Debian "
+                            "and Ubuntu) or set [sandbox.podman].podman to a Podman that has it"
+                        )
                 self._runtime = await found.runtime()
             return self._runtime
 
@@ -729,6 +730,7 @@ class PodmanProvider(Provider):
         for stack in (stacks or {}).values():
             reads.update(str(layer) for layer in stack["layers"])  # type: ignore[index]
         room = max(0, resources.storage_mb - math.ceil(written / (1 << 20)))
+        deviceless = self.config.deviceless
         gateway, listeners, targets = tunnel_plan(request)
         env = dict(request.env)
         env[CONTAINER_VARIABLE] = str(request.desktop_resolution)
@@ -764,7 +766,7 @@ class PodmanProvider(Provider):
             runtime=runtime_name,
         )
         record["cpus"] = self._place(record, resources.cpus)
-        memory_mb = gvisor.memory_mb(resources.memory_mb)
+        memory_mb = resources.memory_mb
         spec = dict(
             name=name,
             disk_id=identity,
@@ -777,6 +779,7 @@ class PodmanProvider(Provider):
             memory_mb=memory_mb,
             cpus=record["cpus"],
             sealed=request.network.mode is not NetworkMode.OPEN,
+            deviceless=deviceless,
             disk=dict(
                 share=storage.METADATA_SHARE,
                 reserve_mb=storage.HOST_RESERVE_MB,
@@ -786,6 +789,7 @@ class PodmanProvider(Provider):
                 disk_mb=storage.disk_mb(0, room),
                 stacks=stacks,
                 fill=fill.removeprefix("sha256:") if fill else None,
+                deviceless=deviceless,
             ),
         )
         connections = AsyncExitStack()

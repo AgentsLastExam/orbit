@@ -473,10 +473,9 @@ if runtime == 'runc':
     v['memory'] = float(int(cgroup('memory.max')[0]) == memory << 20)
 else:
     v['cpus'] = float(os.cpu_count() == 3)
-    # A microVM's kernel keeps some of its memory; gVisor's counts the container's limit,
-    # which adds the Sentry's allowance.
+    # A microVM's kernel keeps some of its memory. gVisor reports the container limit.
     total = next(line for line in open('/proc/meminfo') if line.startswith('MemTotal:'))
-    v['memory'] = float(memory - 512 < int(total.split()[1]) >> 10 <= memory + 256)
+    v['memory'] = float(memory - 512 < int(total.split()[1]) >> 10 <= memory)
 Path('/home/user/verifier-was-here').write_text('verifier')
 v['reward'] = sum(v.values()) / len(v.values())
 write(v)

@@ -154,7 +154,7 @@ class SlurmStandIn:
         self.lose: set[str] = set()
         cache = root / "cache"
 
-        def create_job(_config: object, _partition: object) -> _StandInJob:
+        def create_job(_config: object, _partition: object, _alternatives: object) -> _StandInJob:
             self.jobs.append(_StandInJob(self, cache / f"job-{len(self.jobs)}"))
             return self.jobs[-1]
 
@@ -306,7 +306,7 @@ def provider_in_job(config: ClusterProviderConfig | None = None) -> ClusterProvi
     """The cluster's Provider in the batch job these tests run in, on its first node, as
     Orbit runs each episode in one: an ``sbatch``, ``qsub`` or ``bsub`` job's script, or
     ``srun --overlap --pty`` in an ``salloc``, of a queue ``config`` names, by default
-    ``$ORBIT_TEST_SLURM_CONFIG``'s; or a Kubernetes worker Pod's one process, which names its
+    ``$ORBIT_TEST_SLURM_CONFIG``'s; or the Orbit container in a Kubernetes Pod, which names its
     Job and pool as a Job's Pod does, of ``$ORBIT_TEST_KUBERNETES_CONFIG``'s cluster. It
     holds the job's CPUs and memory of this node, read from Slurm's variables, or elsewhere
     from the job's CPU affinity and cgroup, and ``$ORBIT_TEST_BATCH_GPUS`` there. Close it
@@ -328,6 +328,11 @@ def provider_in_job(config: ClusterProviderConfig | None = None) -> ClusterProvi
         cpus = int(os.environ["SLURM_CPUS_ON_NODE"])
         memory_mb = int(os.environ["SLURM_MEM_PER_NODE"])
         gpus = int(os.environ.get("SLURM_GPUS_ON_NODE") or 0)
+    elif job == "ORBIT_KUBERNETES_JOB":
+        # Conformance runs in the Orbit container. Read the Worker's grant.
+        directory = Path(config.shared_fs_dir) / os.environ[job]
+        grant = json.loads((directory / "delegated.json").read_text())
+        cpus, memory_mb, gpus = grant["cpus"], grant["memory_mb"], grant["gpus"]
     else:
         from orbit.run.providers.cluster.delegated import own_cgroup
 
@@ -367,12 +372,14 @@ def sibling_checkout(name: str) -> Path:
 
 def podman_provider() -> Provider:
     """The rootless Podman leaf, its store in ``$ORBIT_TEST_PODMAN_STORE_DIR`` where set, as on
-    a machine whose home, Orbit's cache, is a network filesystem."""
+    a machine whose home, Orbit's cache, is a network filesystem; ``deviceless`` where
+    ``$ORBIT_TEST_PODMAN_DEVICELESS`` is set, as in an unprivileged Pod's container."""
     from orbit.core.config import PodmanProviderConfig
     from orbit.run.providers.podman import PodmanProvider
 
     store_dir = os.environ.get("ORBIT_TEST_PODMAN_STORE_DIR", "")
-    return PodmanProvider(PodmanProviderConfig(store_dir=store_dir))
+    deviceless = bool(os.environ.get("ORBIT_TEST_PODMAN_DEVICELESS"))
+    return PodmanProvider(PodmanProviderConfig(store_dir=store_dir, deviceless=deviceless))
 
 
 def provider_registry(*providers: Provider, only: bool = False) -> ProviderRegistry:

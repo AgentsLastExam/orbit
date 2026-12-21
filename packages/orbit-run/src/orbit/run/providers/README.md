@@ -37,7 +37,8 @@ A Provider is the interface the episode uses. The **unit of placement** differs.
 |---|---|---|
 | `podman:gvisor` | This account starts a local Sandbox with rootless Podman and gVisor. | The calling process runs the episode here. |
 | `fleet` | Orbit's control plane leases each Sandbox on a registered Node. The Node runs a Docker, Podman, QEMU or Orchard leaf. | The caller runs the episode and reaches remote Sandboxes over the Fleet. |
-| `slurm`, `pbs`, `lsf` or `kubernetes` | The site's scheduler allocates a job for an episode attempt. `ClusterProvider` starts Sandboxes inside that allocation. | The job runs the episode and Gateway. A planned move can continue in a new job. |
+| `slurm`, `pbs`, `lsf` | The site's scheduler allocates a job for an episode attempt. `ClusterProvider` starts Sandboxes inside that allocation. | The job runs the episode and Gateway. A planned move can continue in a new job. |
+| [`kubernetes`](cluster/README.md#kubernetes) | A Job or direct Pod gives the Worker its own container. Sequential Sandboxes with matching resources reuse it. | Orbit and the Gateway run in a second container. A resource change moves the episode to a new Pod. |
 
 Local Podman and cluster jobs share [worker operations](cluster/worker.py) and
 [image recipes](../image_recipes.py). The allocation, storage lifetime and memory
@@ -312,8 +313,8 @@ out.
 |---|---|---|---|---|
 | `docker:runc` | its cgroup on the Host | killed alone | many processes: the OOM killer reaches supervisord; `/dev/shm`, half its memory, is too small to | Docker's `OOMKilled`, which it sets at any OOM kill in the container and keeps after it stops ([Docker](docker/AGENTS.md#a-sandbox-that-runs-out-of-its-memory)) |
 | `docker:gvisor` | its cgroup on the Host, the Sentry's memory included, which the Sentry keeps 16 MiB below | killed alone, by the Sentry | a mounted tmpfs written full: the Sentry ends every process it may choose, guestd among them | the Sentry's `oom_kill`, which a watcher in the sandbox reports, and Docker's `OOMKilled` for the Host's OOM killer ([gVisor](../../../../../../images/runtimes/gvisor/README.md#out-of-memory)) |
-| `slurm`, `pbs`, `lsf` | the Sandbox's step on Slurm, its cgroup on PBS and LSF (the whole job's where Orbit cannot split the job's cgroup), the Sentry's memory included | killed alone, by the Sentry | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports, or the Sandbox's own step counters where available |
-| `podman:gvisor` | a systemd user scope per Sandbox, with the same allowance as `docker:gvisor` | killed alone by the Sentry | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports |
+| `slurm`, `pbs`, `lsf`, `kubernetes` | the worker container on Kubernetes, the Sandbox's step on Slurm, its cgroup on PBS and LSF (the whole job's where Orbit cannot split the job's cgroup), the Sentry's memory included | killed alone, by the Sentry | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports, or the Sandbox's own step counters where available |
+| `podman:gvisor` | a systemd user scope per Sandbox, including the Sentry | killed alone by the Sentry | as under `docker:gvisor` | the Sentry's `oom_kill`, which a watcher reports |
 | `firecracker`, `qemu`, Linux | the VM's memory | killed alone | a tmpfs written full; many processes are killed one by one, guestd at times among them | the kernel's OOM-killer lines on the guest's serial console since it booted ([QEMU](qemu/AGENTS.md#a-vm-that-runs-out-of-its-memory)) |
 | `gce`, Linux | the VM's memory, which may be more than `memory_mb` ([GCE machines](gce/README.md#gce-machines)) | as under `qemu` | as under `qemu` | the same lines, read through GCE's API (`getSerialPortOutput`) |
 | `qemu`, `gce`, Windows | the VM's memory and its page file | its allocation fails | nothing measured | none: Windows has no OOM killer, and a lost guestd is an environment error |
@@ -377,7 +378,9 @@ authoring](../../../../../../docs/specs/task-authoring.md#resources-and-network)
 | Provider | The disk |
 |---|---|
 | `docker:runc`, `docker:gvisor` on a rootful daemon | a sparse ext4 image of its own, laid over its writable layer, its volumes on it and filled from the image ([Docker writable storage](docker/README.md#docker-writable-storage)) |
-| `docker:gvisor` on a rootless daemon, `podman:gvisor`, `slurm`, `pbs`, `lsf`, `kubernetes` | a directory that ptq, Orbit's quota FUSE server, serves as a disk of its own, on which gVisor's overlays of its root and its volumes keep their files ([Docker writable storage](docker/README.md#docker-writable-storage), [Slurm writable storage](cluster/README.md#slurm-writable-storage)) |
+| [`podman:gvisor`](podman/README.md#podman) with `deviceless` | gVisor limits each overlay backed by a directory in the store |
+| [`kubernetes`](cluster/README.md#workers-without-device-mounts) with `deviceless` | one gVisor overlay shares the disk budget across the root and image volume paths |
+| `docker:gvisor` on a rootless daemon, `podman:gvisor` by default, `slurm`, `pbs`, `lsf`, `kubernetes` by default | a directory that ptq, Orbit's quota FUSE server, serves as a disk of its own, on which gVisor's overlays of its root and its volumes keep their files ([Docker writable storage](docker/README.md#docker-writable-storage), [Slurm writable storage](cluster/README.md#slurm-writable-storage)) |
 | `docker:runc` on a rootless daemon | none, so the leaf refuses every Sandbox ([Docker writable storage](docker/README.md#docker-writable-storage)) |
 | `qemu`, `gce` | the VM's disk, made to hold what its image's root holds, the Sandbox's room and the reserve, and never smaller than the image's disk; the guest extends its root over it when the root is short of that room. A VM image's build has 64 GiB free (`BUILD_VM_STORAGE_MB`) whatever the Task's `storage_mb` |
 | `firecracker` | a sparse ext4 the root overlays, keeping no blocks for root ([Firecracker](firecracker/README.md#firecracker)) |

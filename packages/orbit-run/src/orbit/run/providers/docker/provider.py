@@ -749,8 +749,6 @@ class Runtime:
     Providers README), each with what that Sandbox gets for it."""
     confinement: type[_Confinement]
     """How its Sandboxes are kept to the Host's address while they are isolated."""
-    memory_mb: Callable[[int], int] = _as_declared
-    """The container memory that leaves a Sandbox's processes what its Task declared."""
     pids_limit: Callable[[int], int] = _as_declared
     """The container pids limit that leaves a Sandbox so many tasks."""
     hold_tasks: Callable[[GuestClient, int], Awaitable[None]] | None = None
@@ -853,7 +851,6 @@ RUNTIMES: dict[str, Runtime] = {
             ),
         },
         confinement=_GvisorConfinement,
-        memory_mb=gvisor.memory_mb,
         pids_limit=gvisor.pids_limit,
         hold_tasks=gvisor.hold_tasks,
         flags=gvisor.FLAGS,
@@ -2044,7 +2041,7 @@ class DockerProvider(Provider):
             raise
         # No swap: Docker's default lets a container swap as much again, as far as the Host's
         # swap reaches, so the memory a Task gets would vary from Host to Host.
-        memory_limit = f"{runtime.memory_mb(resources.memory_mb)}m"
+        memory_limit = f"{resources.memory_mb}m"
         argv = [
             "create", "--name", container,
             "--label", f"{LABEL}={request.episode_id}",

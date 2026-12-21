@@ -10,8 +10,10 @@ from orbit.core.config import (
     ClusterPartition,
     ClusterProviderConfig,
     KubernetesProviderConfig,
+    KubernetesQueue,
     LSFProviderConfig,
     PBSProviderConfig,
+    SlurmPartition,
     SlurmProviderConfig,
 )
 from orbit.run.providers.cluster.job import Allocation, CurrentAllocation, Job
@@ -35,8 +37,36 @@ ALLOCATIONS: dict[type[ClusterProviderConfig], type[Allocation]] = {
 }
 
 
-def create_job(config: ClusterProviderConfig, partition: ClusterPartition) -> Job:
-    return JOBS[type(config)](config, partition)  # type: ignore[arg-type]
+def allows_cpu(config: ClusterProviderConfig, part: ClusterPartition) -> bool:
+    if part.allow_cpu_jobs is not None:
+        return part.allow_cpu_jobs
+    return not part.max_gpus or all(p.max_gpus for p in config.partitions)
+
+
+def compatible(parts: Sequence[ClusterPartition], gpus: int) -> tuple[ClusterPartition, ...]:
+    """Keep one submission. A Slurm job has one QoS and constraint. A Kubernetes
+    allocation reads its GPU model from the first equivalent queue in the manifest."""
+    if not parts:
+        return ()
+    first = parts[0]
+    if isinstance(first, SlurmPartition):
+        return tuple(
+            p
+            for p in parts
+            if isinstance(p, SlurmPartition)
+            and (p.qos, p.constraint) == (first.qos, first.constraint)
+        )
+    if isinstance(first, KubernetesQueue):
+        return tuple(p for p in parts if not gpus or p.gpu_model == first.gpu_model)
+    return (first,)
+
+
+def create_job(
+    config: ClusterProviderConfig,
+    partition: ClusterPartition,
+    alternatives: tuple[ClusterPartition, ...] = (),
+) -> Job:
+    return JOBS[type(config)](config, partition, alternatives)  # type: ignore[arg-type]
 
 
 def spans_nodes(config: ClusterProviderConfig) -> bool:

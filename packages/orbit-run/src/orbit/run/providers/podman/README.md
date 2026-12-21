@@ -25,16 +25,25 @@ directly.
 - **The machine** needs `newuidmap` and `newgidmap` (setuid root or with file capabilities)
   and a range of 65,536 subordinate uids and gids for the account, which an administrator
   adds as for a [Slurm compute node](../cluster/README.md#slurm-compute-nodes); `/etc/subuid` and `/etc/subgid`
-  can name it by its numeric UID. It also needs `tc`, `ip`, `nsenter` and `/dev/fuse`. The
-  preflight names what is missing.
-- **Network.** Each Sandbox has a network namespace of pasta's, whose gateway is not the
+  can name it by its numeric UID. Both modes need `ip` and `nsenter`. The default also
+  needs `tc`, `/dev/fuse` and `/dev/net/tun`. The preflight names missing tools.
+- **Default network.** Each Sandbox has a network namespace of pasta's, whose gateway is not the
   machine's loopback. A seal drops every packet of its interface, outside gVisor; the
   Gateway, and under `allowlist` and `blocklist` the egress proxy, reach the Sandbox's
   loopback through `podman exec`.
+- **Without `/dev/fuse` and `/dev/net/tun`**, set `[sandbox.podman].deviceless = true`.
+  This requires `unshare` and `passt`. The memory scope requirements below still apply.
+  A Pod without a working systemd user manager fails preflight even in this mode.
+  gVisor limits each overlay backed by the store (`overlay2=...,size=`). Nested
+  container storage needs the ptq disk and is unavailable in this mode. The worker
+  connects two network namespaces with a veth pair. To seal the Sandbox it takes the
+  outer end down. When open, a bridge carries ARP, public IPv4 traffic and DNS queries
+  to `passt` over a Unix socket. It filters out the machine's addresses and private
+  IPv4 destinations. DNS uses the machine's resolver.
 - **CPUs and memory.** A Sandbox runs on as many of Orbit's CPUs as it asks for, those the
   fewest Sandboxes of the store run on, and gVisor counts those. Each Sandbox needs
-  `systemd-run --user --scope` and cgroup v2 with memory and swap controls. Its limit
-  includes [the same allowance for gVisor as Docker](../docker/README.md#docker-on-gvisor).
+  `systemd-run --user --scope` and cgroup v2 with memory and swap controls. The Task's limit
+  includes gVisor and its helpers, as on [Docker](../docker/README.md#docker-on-gvisor).
   Orbit checks the hard limit, zero swap and the Sentry's membership. Preflight rejects a
   user scope outside an enclosing memory limit. For a scheduler's allocation, use the
   [cluster Provider](../cluster/README.md).
@@ -72,6 +81,7 @@ shared_fs_dir = "~/orbit"      # shared with other machines, as an NFS home; non
 podman = "/usr/bin/podman"     # by default the first on PATH, else Orbit's static build
 gpus = [0, 1]                  # the GPU indices it may lease; default all
 gpu_memory_margin_mb = 4096    # free beyond a shared Sandbox's gpu_memory_mb; default 4096
+deviceless = false             # set true to use neither /dev/fuse nor /dev/net/tun
 ```
 
 If pasta reports `Couldn't open network namespace ... Permission denied`, check the Host's
@@ -80,6 +90,7 @@ private directory on a permitted local disk. Changing the store selects a separa
 of images and retained Sandboxes.
 
 Its suites run with `uv run pytest -m needs_podman tests`, with the store in
-`ORBIT_TEST_PODMAN_STORE_DIR` where Orbit's cache is on a network filesystem; its GPU suite
+`ORBIT_TEST_PODMAN_STORE_DIR` where Orbit's cache is on a network filesystem, and
+`ORBIT_TEST_PODMAN_DEVICELESS=1` where the machine has neither device; its GPU suite
 also with `ORBIT_TEST_PODMAN_GPU=1` and two GPU indices in `ORBIT_TEST_PODMAN_GPUS`
 (`0,1` by default).

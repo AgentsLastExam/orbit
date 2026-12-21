@@ -50,6 +50,7 @@ _REMOTE = ("nfs", "nfs4", "cifs", "smb3", "smbfs", "ceph", "glusterfs", "lustre"
 _REMOTE_PREFIXES = ("fuse.", "beegfs", "9p", "afs")
 #: What a Sandbox's network seal and its disk need of the machine, beside Podman.
 TOOLS = ("tc", "ip", "nsenter")
+DEVICELESS_TOOLS = ("ip", "nsenter", "unshare", "passt")
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,10 @@ class Store:
             for variable in (name, name.upper()):
                 if variable in os.environ:
                     environment[variable] = os.environ[variable]
+        # How Buildah isolates a build's RUN steps, where the machine sets it: a container
+        # that may not mount /proc, as an unprivileged Pod's, builds with ``chroot`` alone.
+        if "BUILDAH_ISOLATION" in os.environ:
+            environment["BUILDAH_ISOLATION"] = os.environ["BUILDAH_ISOLATION"]
         return environment
 
     def command(self, *args: str) -> list[str]:
@@ -292,10 +297,11 @@ def store(config: PodmanProviderConfig, arch: Arch) -> Store:
     return Store(path, static_podman.program(tree), tree)
 
 
-def check_machine(path: Path) -> None:
+def check_machine(path: Path, *, deviceless: bool = False) -> None:
     """Refuse, saying what to change, a machine on which rootless Podman cannot keep a store
     at ``path`` or map an image's accounts: Podman would fall back to mapping the account
-    alone, and an image's files of other owners would fail to unpack."""
+    alone, and an image's files of other owners would fail to unpack. A ``deviceless`` store
+    needs no ``/dev/fuse``: gVisor's overlay holds each Sandbox's disk to its size."""
     account = _account()
     lacking = [
         name
@@ -318,13 +324,14 @@ def check_machine(path: Path) -> None:
                 f"adds one with `usermod --add-subuids 200000-265535 --add-subgids "
                 f"200000-265535 {account}`, which no other account's range may overlap"
             )
-    missing = [tool for tool in TOOLS if shutil.which(tool, path=_path()) is None]
+    tools = DEVICELESS_TOOLS if deviceless else TOOLS
+    missing = [tool for tool in tools if shutil.which(tool, path=_path()) is None]
     if missing:
+        packages = "iproute2, util-linux and passt" if deviceless else "iproute2 and util-linux"
         raise ProviderCapabilityError(
-            f"podman:gvisor needs {', '.join(missing)} (iproute2 and util-linux) to seal a "
-            "Sandbox's network"
+            f"podman:gvisor needs {', '.join(missing)} ({packages}) for a Sandbox's network"
         )
-    if not os.access("/dev/fuse", os.R_OK | os.W_OK):
+    if not deviceless and not os.access("/dev/fuse", os.R_OK | os.W_OK):
         raise ProviderCapabilityError("podman:gvisor needs /dev/fuse, which a Sandbox's disk uses")
     path.mkdir(parents=True, exist_ok=True)
     kind = filesystem(path)

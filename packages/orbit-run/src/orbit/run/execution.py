@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from orbit.core.config import (
+    KubernetesProviderConfig,
     RunConfig,
     RunTimeouts,
     SandboxRetentionConfig,
@@ -465,7 +466,31 @@ async def _dispatched(
         message=message,
         restore_native_logs=restore_native_logs,
     )
-    await dispatcher.attempt(spec, size, secrets)
+    if isinstance(provider.config, KubernetesProviderConfig):
+        stages = {}
+        for name, stage in (
+            ("verifying", task.spec.verify),
+            ("validating", task.spec.validation_spec),
+        ):
+            if stage.resources is None or (name == "validating" and not task.validations):
+                continue
+            resources = stage.resources.as_resources()
+            needs = solver.model_copy(
+                update={
+                    "resources": resources,
+                    "verifier": None,
+                    "network_mode": stage.network.mode,
+                }
+            )
+            next_job = provider.episode_job(needs, prepared=prepared)
+            if next_job is None:
+                raise ProviderCapabilityError(
+                    f"no Kubernetes queue holds {name} for {task.spec.name}"
+                )
+            stages[name] = next_job
+        await dispatcher.attempt(spec, size, secrets, stages=stages)
+    else:
+        await dispatcher.attempt(spec, size, secrets)
     return read_episode_result(run_dir / episode_id)
 
 

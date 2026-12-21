@@ -45,6 +45,9 @@ SNAPSHOTS = "snapshots"
 IMAGES = "images"
 SHARED = "shared"
 PODMAN = "podman"
+#: Orbit's protocol, Harness driver and Gateway, on the first node.
+ENGINE_OVERHEAD_MB = 2048
+ENGINE_CPUS = 1
 #: How long the worker may take to load its nodes' seeds and be ready.
 READY_TIMEOUT_SEC = 1800
 #: How long the worker may take to remove each node's store once stopped: about a minute
@@ -204,9 +207,15 @@ class Job:
         ``partitions``."""
         raise NotImplementedError
 
-    def __init__(self, config: ClusterProviderConfig, partition: ClusterPartition) -> None:
+    def __init__(
+        self,
+        config: ClusterProviderConfig,
+        partition: ClusterPartition,
+        alternatives: tuple[ClusterPartition, ...] = (),
+    ) -> None:
         self.config = config
         self.partition = partition
+        self.partitions = (partition, *alternatives)
         self.name = "orbit-" + uuid.uuid4().hex
         self.directory = cache(config) / self.name
         self.id = ""
@@ -416,7 +425,7 @@ class Allocation:
             # A session of its own: a signal to Orbit's process group is not the worker's,
             # whose stores Orbit removes by ``stop`` (:meth:`close`).
             self._worker = await asyncio.create_subprocess_exec(
-                sys.executable, "-I", "worker.py", "supervise",
+                *self.step("supervise", node=self.nodes[0]),
                 cwd=self.directory,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=log,

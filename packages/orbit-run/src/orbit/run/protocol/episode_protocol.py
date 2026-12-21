@@ -575,7 +575,7 @@ class HandedOff(Exception):
     def __init__(
         self,
         *,
-        snapshot: RetainedSandbox,
+        snapshot: RetainedSandbox | None,
         provider: str,
         image: PreparedTaskImage | None,
         planned_saves: int,
@@ -583,7 +583,7 @@ class HandedOff(Exception):
         agent_time: AgentTime,
         session: NativeContinuation | None,
     ) -> None:
-        super().__init__(f"the episode goes on from snapshot {snapshot.handle} in its next process")
+        super().__init__(f"the episode continues at {turn.began} in its next process")
         self.snapshot = snapshot
         self.provider = provider
         self.image = image
@@ -740,6 +740,8 @@ class EpisodeProtocol:
                     "an episode goes on in its next process with the protocol it began with: "
                     "one continuing an earlier episode continues it there too"
                 )
+            if continued.turn.verifier_ready:
+                return await self._resume_verifier(task, ctx, continued)
             solver = await self._timed(ctx, Phase.PROVISION, self._take_over(ctx, continued))
             budget = _AgentTime(continued.agent_time.total, used=continued.agent_time.used)
         logs = (
@@ -820,6 +822,21 @@ class EpisodeProtocol:
                     raise ctx.agent_stop from error
                 raise
             self._record_progress(ctx, budget, "verifying", solver)
+            if self._changes_worker(ctx, solver, validation=False):
+                snapshot = None
+                provider = solver.sandbox.allocation.provider
+                if handle is not None:
+                    await solver.sandbox.export_snapshot(handle)
+                    provider, snapshot = ctx.sandboxes.hand_off(handle)
+                raise HandedOff(
+                    provider=provider,
+                    snapshot=snapshot,
+                    image=solver.image,
+                    planned_saves=0,
+                    turn=TurnCursor(began="verifying", verifier_ready=True, views=viewed),
+                    agent_time=AgentTime(total=budget.total, used=budget.used),
+                    session=solver.continuation,
+                )
             try:
                 rewards = await self._verify_then_release(
                     task,
@@ -1525,10 +1542,87 @@ class EpisodeProtocol:
             turn=_Turn(turn.prompt, turn.continuation, turn.round, turn.segment, moved=True),
         )
 
+    @staticmethod
+    def _changes_worker(ctx: EpisodeContext, solver: _Solver, *, validation: bool) -> bool:
+        stage = ctx.spec.validation_spec if validation else ctx.spec.verify
+        return (
+            stage.environment_mode is not VerificationMode.SHARED
+            and stage.resources is not None
+            and solver.sandbox.requires_handoff(stage.resources.as_resources())
+        )
+
+    async def _resume_verifier(
+        self, task: Task, ctx: EpisodeContext, continued: EpisodeContinuation
+    ) -> Verdict:
+        """Run a collected submission without booting the solver on verifier resources."""
+        cursor = continued.turn
+        saved = continued.snapshot
+        if cursor.began == "verifying":
+            ctx.verified_rewards = await self._verify_then_release(
+                task,
+                ctx,
+                snapshot=saved.handle if saved else None,
+                viewed=cursor.views,
+                image=continued.image
+                if ctx.spec.verify.environment_mode is VerificationMode.SNAPSHOT
+                else None,
+            )
+            return Verdict.completed(await task.score(ctx), metrics=ctx.metrics)
+
+        index = cursor.round
+        assert index is not None and saved is not None
+        directory = ctx.run_dir / "validation" / str(index)
+        trajectory = directory / "trajectory.json"
+        artifacts = None
+        if ctx.spec.validation_spec.environment_mode is VerificationMode.SEPARATE:
+            artifacts = ctx.artifacts.for_validation(directory)
+            artifacts.resume()
+        try:
+            feedback = await self._validate(
+                task,
+                ctx,
+                index,
+                saved.handle,
+                continued.image,
+                artifacts,
+                cursor.views,
+                trajectory if trajectory.is_file() else None,
+            )
+        finally:
+            if artifacts is not None:
+                artifacts.cleanup()
+        if self.validation_rounds:
+            assert ctx.agent_run is not None
+            prompt = _round_prompt(
+                ctx.validation_rounds[-1],
+                self.validation_rounds,
+                self.validation_rounds - index,
+                feedback,
+                continued.agent_time.total - continued.agent_time.used,
+                reward_decimals=ctx.spec.reward_decimals,
+            )
+            turn = TurnCursor(
+                began="round", round=index, prompt=prompt, continuation=ctx.agent_run.continuation
+            )
+        else:
+            # Calibration only checks validation once, then scores the saved solver.
+            turn = TurnCursor(began="verifying")
+        provider, snapshot = ctx.sandboxes.hand_off(saved.handle)
+        raise HandedOff(
+            provider=provider,
+            snapshot=snapshot,
+            image=continued.image,
+            planned_saves=continued.planned_saves,
+            turn=turn,
+            agent_time=continued.agent_time,
+            session=continued.session,
+        )
+
     async def _take_over(self, ctx: EpisodeContext, continued: EpisodeContinuation) -> _Solver:
         """The solver the episode's earlier process handed off, booted from its snapshot, which
         this episode's lease owns as the snapshot of a move, with the request that process
         would have booted it with."""
+        assert continued.snapshot is not None
         handle = continued.snapshot.handle
         sandbox = await self._boot_when_there_is_room(
             ctx, handle, continued.image, validations=continued.planned_saves
@@ -1648,8 +1742,10 @@ class EpisodeProtocol:
         """Move the solver first where its Sandbox would not last a verifier's ``limit``, so
         that the verifier, booted from it or run in it, does; where its Provider boots it only
         in the episode's next process, the episode goes on there, at the verification
-        ``cursor`` names. A verifier of a stopped agent, which a later process would not
-        know stopped, verifies where it is, or fails to."""
+        ``cursor`` names. A stopped agent only hands off its collected submission
+        when the verifier needs a different Worker."""
+        if self._changes_worker(ctx, solver, validation=cursor.began == "validating"):
+            return
         if _lasts(solver.sandbox, limit) or ctx.agent_stop is not None:
             return
         earlier = ctx.continued.turn if ctx.continued is not None else None
@@ -1885,6 +1981,15 @@ class EpisodeProtocol:
                     extra={"orbit_data": {"round": index, "handle": handle}},
                 )
                 await self._release_rounds(ctx, earlier)
+            if self._changes_worker(ctx, solver, validation=True):
+                await solver.sandbox.export_snapshot(handle)
+                raise self._handing_off(
+                    ctx,
+                    solver,
+                    budget,
+                    _HandedOff(handle, planned),
+                    TurnCursor(began="validating", round=index, verifier_ready=True, views=viewed),
+                )
             try:
                 feedback = await self._validate(
                     task, ctx, index, handle, solver.image, artifacts, viewed, trajectory

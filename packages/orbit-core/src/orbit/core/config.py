@@ -400,6 +400,14 @@ class PodmanProviderConfig(BaseModel):
     gpu_memory_margin_mb: int = Field(default=GPU_MEMORY_MARGIN_MB, ge=0, strict=True)
     """The device memory, in MiB, a GPU must have free beyond a shared Sandbox's
     ``gpu_memory_mb`` to admit it: other tenants' jobs grow after they start."""
+    deviceless: bool = False
+    """Run where the account gets neither ``/dev/fuse`` nor ``/dev/net/tun``, as in an
+    unprivileged Kubernetes Pod's container. Each Sandbox's disk is then a plain directory of
+    the store, which gVisor's own overlay limits to its size, rather than ptq's. Its network
+    is a namespace of the store's own in place of pasta's, joined to nothing but a link whose
+    other end is down while it is sealed. Open, passt carries that link's frames out from a
+    socket, and only those addressed to a public host: the machine's own networks, a
+    cluster's Services and a cloud's metadata service stay out of its reach."""
 
     # --- validation ---
 
@@ -425,6 +433,8 @@ class ClusterPartition(BaseModel):
     max_memory_mb: int = Field(ge=1)
     gpu_model: GpuModel | None = None
     max_gpus: int = Field(default=0, ge=0)
+    allow_cpu_jobs: bool | None = None
+    """Allow zero-GPU jobs here. By default use CPU pools if configured, else GPU pools."""
     max_nodes: int = Field(default=1, ge=1)
     """How many of its nodes one job, and one Sandbox, may span."""
 
@@ -505,14 +515,18 @@ class ClusterProviderConfig(BaseModel):
     drain_minutes: int = Field(default=10, ge=1)
     """What saving a solver and writing it out for the episode's next job takes at most,
     which each job keeps before its wall time ends."""
-    queue_timeout_sec: int = Field(default=900, ge=1)
-    """How long an episode's first job, or an image's preparation, waits in the queue; a
-    later job of the episode waits as long as the queue keeps it, as that spends none of the
-    agent's time."""
+    queue_timeout_sec: int | None = Field(default=None, ge=1)
+    """Maximum queue wait for a builder or the first job of an episode, unlimited by
+    default. Continuations always wait as long as the queue takes."""
     architecture: Arch = Arch.X86_64
     """The compute nodes' architecture, which the engine and every image are prepared for."""
+    build_cpus: int | None = Field(default=None, ge=1)
+    build_memory_mb: int | None = Field(default=None, ge=1)
+    build_storage_mb: int | None = Field(default=None, ge=1)
+    build_concurrency: int = Field(default=1, ge=1)
+    """Simultaneous recipes sharing one allocation and its total build resources."""
     build_queue: str | None = None
-    """The partition images are prepared in: by default the first without GPUs."""
+    """Pin the builder to one partition. Otherwise use eligible pools."""
     build_gpus: int = Field(default=0, ge=0)
     """The GPUs an image's preparation asks for, where its partition charges them."""
     podman: str | None = None
@@ -534,6 +548,8 @@ class ClusterProviderConfig(BaseModel):
             raise ValueError("partition names must be unique within a cluster")
         if self.build_queue is not None and self.build_queue not in partitions:
             raise ValueError("build_queue must name a configured partition")
+        if self.build_storage_mb and self.workload_manager not in ("slurm", "kubernetes"):
+            raise ValueError("build_storage_mb requires Kubernetes or Slurm")
         if self.build_gpus and (
             not self.build_queue or self.build_gpus > partitions[self.build_queue].max_gpus
         ):
@@ -566,16 +582,21 @@ class KubernetesQueue(SingleNodeQueue):
 
 
 class KubernetesProviderConfig(ClusterProviderConfig):
-    """A namespace of a Kubernetes cluster whose Jobs run Orbit's worker image, with a
+    """A namespace of a Kubernetes cluster whose Pods run Orbit's worker image, with a
     volume that the submitting host and every worker Pod see at ``shared_fs_dir``."""
 
     workload_manager: ClassVar[str] = "kubernetes"
     partitions: tuple[KubernetesQueue, ...] = ()
+    kind: Literal["Job", "Pod"] = "Job"
+    """Submit a bare worker Pod where the site does not accept Jobs."""
+    deviceless: bool = False
+    """Use gVisor's size-limited overlay and a private link through passt on workers
+    without /dev/fuse and /dev/net/tun. Applies to both Jobs and bare Pods."""
     node_local_dir: str = "/scratch"
     """Where each worker Pod mounts its ``emptyDir``, which holds its Podman store."""
     namespace: str = Field(min_length=1)
     worker_image: str | None = Field(default=None, min_length=1)
-    """The image every Job's Pod runs: by default Orbit's ``orbit-kubernetes-worker`` at the
+    """The image every worker Pod runs: by default Orbit's ``orbit-kubernetes-worker`` at the
     engine's version."""
     shared_claim: str = Field(min_length=1)
     """The PersistentVolumeClaim mounted at ``shared_fs_dir`` in every worker Pod."""

@@ -319,8 +319,8 @@ a loaded rootless daemon.
 
 **Decision.** Orbit's runtime keeps a sandbox's memory below its cgroup's limit and kills in
 the Sentry, one process at a time, as a guest kernel would, and a watcher
-reports those kills ([below](#a-sandbox-that-runs-out-of-its-memory)). The Provider adds the
-Sentry's memory to `--memory` (`gvisor.memory_mb`), passes `--oom-score-adj 500` for the
+reports those kills ([below](#a-sandbox-that-runs-out-of-its-memory)). The Provider sets
+`--memory` to the Task's budget, passes `--oom-score-adj 500` for the
 Host's OOM killer, which still acts on memory the Sentry does not see, and, on every Docker
 leaf, waits on a container whose guestd session ended unasked and reports from its state why
 the sandbox died.
@@ -333,10 +333,8 @@ the sandbox died.
   `oom_score_adj` -1000, which the Sentry grants, so that it outlives the kills it reports.
   It reads the count every second, since the Sentry announces no change of it, for about
   5 MiB and 0.07% of a core.
-- The Sentry's allowance puts runc's share in the middle of gVisor's, measured beside the
-  framework's processes alone, since a desktop's memory varies too much between runs. The
-  Sentry's own memory makes one process's share vary by up to 48 MiB, so the parity test
-  allows 32 MiB either way.
+- Charge the Sentry inside the declared limit, as on cluster workers. A process's
+  usable share varies with kernel overhead. Check the enforced limit on both runtimes.
 - `--oom-score-adj 500` for every gVisor sandbox, rootful or rootless: it ranks every stub
   above the Sentry and the gofer wherever the shim's value is below it.
 - `docker wait` with a 30 s deadline, outside the timeout of the call whose session ended,
@@ -434,8 +432,6 @@ and a POSIX semaphore there works between processes under Orbit's runsc.
   way, and half is what a Linux machine of that memory gives, so a Task has the same room in
   a container as in a VM. A fixed size would be too small for a large Task or most of a small
   one's memory.
-- Half the Task's `memory_mb`, not of `--memory`, which under gVisor adds the Sentry's
-  allowance.
 - Under gVisor, a tmpfs on the Host rather than the Sentry's: a DataLoader passed about
   twice as many samples per second through it.
 

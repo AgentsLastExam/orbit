@@ -18,7 +18,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
 
-from orbit.core.config import ClusterPartition, ClusterProviderConfig, PBSQueue, SingleNodeQueue
+from orbit.core.config import (
+    ClusterPartition,
+    ClusterProviderConfig,
+    KubernetesProviderConfig,
+    PBSQueue,
+    SingleNodeQueue,
+)
 from orbit.core.errors import ProviderStartError
 from orbit.run.images import acquire_lock
 from orbit.run.process import run
@@ -337,19 +343,17 @@ class DelegatedAllocation(Allocation):
 
     def stage(self, spec: Mapping[str, object]) -> None:
         super().stage(spec)
-        write(
-            self.directory / SPEC,
-            json.dumps(
-                {
-                    "workload_manager": self.workload_manager,
-                    "job_variable": self.JOB_VARIABLE,
-                    "cpus": self.current.cpus,
-                    "memory_mb": self.current.memory_mb,
-                    "gpus": self.current.gpus,
-                    "cgroup": str(self.group) if self.group is not None else None,
-                }
-            ).encode(),
-        )
+        settings = {
+            "workload_manager": self.workload_manager,
+            "job_variable": self.JOB_VARIABLE,
+            "cpus": self.current.cpus,
+            "memory_mb": self.current.memory_mb,
+            "gpus": self.current.gpus,
+            "cgroup": str(self.group) if self.group is not None else None,
+        }
+        if isinstance(self.config, KubernetesProviderConfig) and self.config.deviceless:
+            settings["deviceless"] = True
+        write(self.directory / SPEC, json.dumps(settings).encode())
 
     async def close(self) -> None:
         await super().close()

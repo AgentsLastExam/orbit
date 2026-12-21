@@ -1,5 +1,5 @@
 """A cluster's conformance, run as Orbit runs each episode, in a batch job of an explicitly
-configured cluster, on its first node, or as the one process of a Kubernetes worker Pod
+configured cluster, on its first node, or in the Orbit container of a Kubernetes Pod
 (``tests.support.provider_in_job``)."""
 
 from __future__ import annotations

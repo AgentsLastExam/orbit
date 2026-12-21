@@ -2,15 +2,111 @@
 
 [All Providers](../README.md)
 
-On a cluster of Slurm, PBS Professional, Spectrum LSF or Kubernetes, one Provider,
-`ClusterProvider`, named by the workload manager, runs each episode in a batch job of its
-own; each workload manager's commands are its module's (`cluster/slurm.py`,
-`cluster/pbs.py`, `cluster/lsf.py`, `cluster/kubernetes.py`). Orbit runs on a login node,
-where the workload manager's commands work, and keeps its files in `shared_fs_dir`, a
-directory of the cluster's shared file system that every compute node sees at the same
-path; a Run drives that one cluster. The login node starts no Sandbox. Slurm stands for all
-four below; [PBS Professional and Spectrum LSF](#pbs-professional-and-spectrum-lsf) and
-[Kubernetes](#kubernetes) say what differs.
+Orbit runs on the submitter, usually a login node or development Pod. It prepares images,
+submits episodes and collects results. Sandboxes run only on compute nodes.
+
+## Cluster comparison
+
+All four managers use a private POSIX directory visible at the same absolute path on the
+submitter and workers. Run Orbit where both the mount and the scheduler identity work.
+Only the submitter submits jobs. An episode may need successive jobs.
+
+| Question | Slurm | PBS Professional | Spectrum LSF | Kubernetes |
+| --- | --- | --- | --- | --- |
+| What runs an episode? | One `sbatch` allocation, one `srun --exact` step per Sandbox | One `qsub` job | One `bsub` job | One Job with one Pod, or a bare Pod. Orbit and Worker run in separate containers |
+| Who chooses the pool? | Slurm picks among fitting partitions with common QoS and constraint | First fitting queue | First fitting queue | Scheduler picks a node satisfying one complete eligible label set |
+| What does the scheduler reserve? | Per node, the largest CPU, memory and GPU counts across stages plus management resources | Largest stage plus management, subject to select chunk rules | Largest stage plus management, subject to queue minima | Active Worker size plus Orbit. GPU goes only to Worker |
+| CPU isolation | Step cpuset | Delegated CPU quota or assigned CPUs | As on PBS | Container quota, no Orbit core pinning |
+| RAM isolation | Step cgroup | Per-Sandbox cgroup if delegated, else shared job limit | As on PBS | Dedicated Worker cgroup |
+| Management budget | 1 CPU and 2048 MiB for Orbit, 512 MiB for the worker | Same as Slurm | Same as Slurm | 1 CPU and 2048 MiB for Orbit. Worker helpers fit inside the Task limit |
+| Changes between stages | Reuse allocation, resize step | Reuse job, resize Sandbox where supported | As on PBS | Reuse matching Worker sequentially, transfer snapshot or output to a new Pod on CPU, RAM or GPU count change |
+| Nodes per Sandbox | Up to `max_nodes` | One | One | One |
+| Sandbox writable disk | ptq, per node | ptq | ptq | ptq with devices, bounded gVisor overlay without them. Pod disk request is separate |
+| Build disk request | Optional `--tmp` | No portable request | No portable request | Optional `ephemeral-storage` request on Worker |
+
+**What the memory limit covers.** An 8192 MiB Sandbox gets an 8192 MiB step, cgroup or
+Worker limit, including gVisor. The job totals are 10752 MiB for Slurm, PBS and LSF before
+queue rounding, and 10240 MiB for Kubernetes. Local Docker and Podman also charge gVisor
+inside the declared budget. A process's usable share can vary. A PBS or LSF job without
+delegation still has a job limit but records `memory_limited = false` for its Sandbox.
+The [memory guide](../README.md#memory) describes OOM evidence. gVisor reports a minimum
+of two guest CPUs even under a one-CPU quota.
+
+## Placement and waiting
+
+1. List only pools this identity can use, with effective per-node limits. By default
+   zero-GPU requests use CPU pools where configured, otherwise GPU pools. Set
+   `allow_cpu_jobs = true` **on a specific GPU partition** to include it in a mixed
+   cluster, or `false` to exclude it. Check site policy, charges and GPU-node contention.
+   Slurm and Kubernetes request no GPU for such a job. Kubernetes excludes pools with
+   positive `min_gpus`. PBS and LSF may charge a minimum or a whole node.
+2. Orbit checks capacity including management, node count, Task capabilities and GPU
+   requirements. On [Slurm](https://slurm.schedmd.com/sbatch.html#OPT_partition) the
+   first fitting partition determines QoS and constraint. Matching candidates enter
+   one submission, e.g. `--partition=cpu,cpu-large,h100`, with one job ID. Slurm chooses
+   by priority and availability. List order gives no preference within that group.
+3. Kubernetes keeps the OS and architecture selector. Multiple pools become
+   [required node affinity](https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/).
+   All labels within a pool apply. Pools are alternatives. Give each pool distinguishing
+   labels. An empty selector admits every platform-compatible node. GPU requests group
+   only pools with the same declared GPU model. This selects nodes within one submission
+   queue and does not add tolerations, grant access or bypass site admission.
+4. Queue waits are unlimited by default. An explicit positive `queue_timeout_sec`
+   bounds each builder's and the first episode job's queue wait. Continuation jobs
+   always wait. Remove an old `queue_timeout_sec = 900` to adopt the default.
+   Scheduler wall time and Task timeouts still apply once running.
+
+## Sizing image builds for a Run
+
+Use this procedure when setting up a Run for someone. A cold `orbit prepare`, `orbit run`
+or calibration starts one builder on the first cache miss. It uses one node, one rootless
+Podman store and, on Kubernetes, one Worker container. Independent Tasks can build
+concurrently. Solver preparation precedes its verifier. Each recipe has its own context,
+secret mounts, output files and cache lock. [Podman layers](https://docs.podman.io/en/latest/markdown/podman-build.1.html)
+are reused within the allocation. Simultaneous cold builds can both execute a common
+step. Only completed archives and metadata persist on the shared disk for later Runs.
+All hits require no builder. Episodes start after image preparation and preflight.
+
+1. Inspect a representative cold subset. Count distinct Dockerfiles, base images and
+   large downloads. Check pool CPU, memory, local disk, shared quota, wall time and
+   admission policy. On Slurm use `sinfo` and `scontrol show partition`. On Kubernetes
+   use the namespace quotas and approved pool limits, or ask for them when reads are
+   restricted. Start with the defaults of one build, up to 8 CPUs and 32768 MiB,
+   capped at the first eligible pool's limits. Pin `build_queue` only when needed.
+2. Run `orbit prepare PATH --config run.toml`. Sample peak memory and CPU with
+   `kubectl top pod POD --containers` if available, or Slurm `sacct -j ID --format=JobID,MaxRSS,Elapsed,TotalCPU`.
+   Include pulls, framework layers, compression and temporary copies. Allow disk for
+   **all** distinct expanded layers retained by the job plus concurrent scratch space,
+   and shared space for archives. Use a GPU only if the build itself needs one.
+3. Size the **total allocation**. For example, with 16 CPUs, 64 GiB RAM, 120 GiB
+   local disk, a 60 GiB layer store and measured peaks of 4 CPUs, 12 GiB RAM and
+   15 GiB scratch per build, start at three parallel builds. This leaves 4 CPUs
+   and 15 GiB scratch headroom. Set these keys inside the selected manager
+   table before its partitions, here for Kubernetes.
+
+   ```toml
+   [sandbox.kubernetes]
+   build_cpus = 16
+   build_memory_mb = 65536
+   build_storage_mb = 122880
+   build_concurrency = 3
+   ```
+
+   Explicit CPU and memory requests must fit. Omit disk unless the site supports
+   the request. Kubernetes requests ephemeral storage. Slurm's
+   [temporary disk](https://slurm.schedmd.com/sbatch.html#OPT_tmp) selects nodes
+   by advertised capacity. Neither enforces a per-image quota. PBS and LSF reject
+   this option. Task `storage_mb` applies to running Sandboxes.
+4. Compare elapsed time and peak use on a second cold subset. Increase concurrency
+   only if CPU, memory and disk have headroom and throughput improves. Reduce it
+   on OOM or disk pressure. The builder uses `walltime_minutes`. Budget each recipe's
+   `build_timeout_sec` plus 30 minutes for pulling, framing and saving. When the
+   next budget no longer fits, Orbit drains the builder and starts a fresh one.
+   Keep wall time comfortably above one such budget. Rerun after a failure to reuse
+   completed archives. Repeat the same command to verify cache hits. Episode
+   `--concurrency` is independent.
+
+## Slurm
 
 - **Dispatch** ([`cluster/episodes.py`](episodes.py)). For each attempt of an
   episode, a Run's, a calibration case's or a reverification's, Orbit writes a directory
@@ -24,7 +120,7 @@ four below; [PBS Professional and Spectrum LSF](#pbs-professional-and-spectrum-l
   the shared file system. `--concurrency` is how many episodes have a job at once;
   interrupting Orbit cancels them, and `orbit run --run-id` restarts the episodes the
   ledger does not record complete.
-- **The job.** Orbit's process on the job's first node runs the episode whole, its
+- **The Slurm job.** Orbit's process on the job's first node runs the episode whole, its
   protocol, Harness and a Gateway on `127.0.0.1`, and holds the job as the allocation of
   every Sandbox of the episode. The login node sizes the job for its episode
   (`ClusterProvider.episode_job`): as many alike nodes as the most its solver or a
@@ -33,10 +129,8 @@ four below; [PBS Professional and Spectrum LSF](#pbs-professional-and-spectrum-l
   step of its own (`srun --exact`), which Slurm holds to its CPUs, memory and GPUs on each
   node; one that asks for no GPU sees none of the job's. As the episode ends, the worker
   removes every node's store; snapshots written out stay.
-- **Images** are prepared on the cluster ([`cluster/images.py`](images.py)), once
-  per key of what goes into them, each in a job of its own on `build_queue`, by default the
-  first partition without GPUs, else the first, of 8 CPUs and 32 GiB at most, which runs the
-  engine's own Python for the compute nodes ([`cluster/engine.py`](engine.py)). A
+- **Images** use the [shared builder](#sizing-image-builds-for-a-run) and the
+  engine's Python for compute nodes ([engine.py](engine.py)). A
   named image is pinned by its registry's digest and pulled. The job copies each build's
   contexts to `node_local_dir` for Podman's overlay and frees them after that build. Allow
   space for the Task context or the framework and Python contexts together, whichever is
@@ -65,7 +159,7 @@ providers = ["slurm"]
 [sandbox.slurm]
 walltime_minutes = 180
 drain_minutes = 10
-queue_timeout_sec = 900
+# queue_timeout_sec = 86400           # optional, omit to wait indefinitely
 account = "project-a"                # sbatch --account; none by default
 shared_fs_dir = "/scratch/me/orbit"  # on the shared file system; ~/.cache/orbit/slurm
 node_local_dir = "/local/$USER"      # each node's own disk's; $SLURM_TMPDIR, else /tmp
@@ -87,21 +181,20 @@ max_nodes = 2
 constraint = "ib"                    # sbatch --constraint; none by default
 ```
 
-Each partition entry gives a homogeneous partition's effective per-node limits for its QoS,
-and how many of its nodes one job may span (`max_nodes`, one by default). An episode without
-GPUs runs in a job of the first entry without GPUs, where the cluster has one; one whose
-solver or verifier needs GPUs in a job of the first matching GPU entry, as whole cards,
-where a verifier without GPUs runs too and sees none. Every job goes to its partition's QoS
-and `constraint` and the configured `account`, where set. `shared_fs_dir` holds the images
+Each entry gives a homogeneous partition's effective per-node limits for its QoS
+and the maximum number of nodes per job (`max_nodes`, one by default). See
+[placement](#placement-and-waiting) for multi-partition requests. A GPU job requests
+whole cards. A CPU step inside it sees none. Jobs use their partition's QoS, constraint
+and the configured `account`, where set. `shared_fs_dir` holds the images
 prepared for the cluster, the engine, each job's files, snapshots written out and the shared
 directories of Sandboxes of several nodes, so it belongs on a shared file system with room,
 such as a scratch one, not a home with a small quota. `node_local_dir`, expanded on each
 node, is where on the node's own disk each job keeps its Podman store, its images and what
 its Sandboxes write. A profile's memory limit is the largest Sandbox that fits its partition
-beside the job's overhead, and its CPUs leave Orbit its own; a Sandbox's step gets the
-Task's memory, what `docker:gvisor` adds for the Sentry and 32 MiB. Within the job, a
-Sandbox that fits beside what runs starts, one that only waits for what runs beside it to
-end gets `ProviderCapacityError`, and one larger than the job is refused. `sandbox_id` is
+beside the job's overhead, and its CPUs leave Orbit its own. The step receives exactly
+the Task's memory. A Sandbox that fits beside what runs starts. One that must wait
+for a running Sandbox to end gets `ProviderCapacityError`. Orbit refuses a Sandbox
+larger than the job. `sandbox_id` is
 the job ID and the Sandbox's index in the job; the allocation records the compute node, or
 every node, and the runtime.
 
@@ -196,7 +289,7 @@ store, run by the Sandbox's step in Podman's namespace
 container engine's storage is a plain directory of the disk, and `/shared` and `/dev/shm`
 are outside it. A job refuses a `node_local_dir` without a block map (FIEMAP), as on tmpfs.
 
-### PBS Professional and Spectrum LSF
+## PBS Professional and Spectrum LSF
 
 Run Orbit on the submit host with `providers = ["pbs"]` or `["lsf"]` under `[sandbox]`. As
 on Slurm, each episode runs in a batch job of its own, which the submit host sizes for it,
@@ -296,13 +389,12 @@ memory the queue grants the job; on a node with swap, that cgroup also needs
 `memory.swap.max = 0` for gVisor to watch its limit. A job that allows neither way is
 refused, naming both reasons.
 
-### Kubernetes
+## Kubernetes
 
-Run Orbit with `providers = ["kubernetes"]` on a host whose `kubectl` reaches the cluster.
-As on PBS and LSF, each episode, and each image's preparation, runs in a job of one node: a
-Job of one Pod, which runs Orbit's worker image, `orbit-kubernetes-worker` at the engine's
-version unless `worker_image` names another, and the Sandboxes in rootless gVisor. The Pod
-runs as the account that submits its Job, whose UID and GID the image takes as it starts.
+Run Orbit where `kubectl` works and the private POSIX claim is mounted at the same
+absolute path as in the Pods. Keep the Tasks and Run directory there. For example,
+on a queue that accepts bare Pods and provides neither FUSE nor TUN, use the following
+Run TOML.
 
 ```toml
 [sandbox]
@@ -312,8 +404,15 @@ providers = ["kubernetes"]
 namespace = "orbit"
 shared_claim = "orbit-shared"
 shared_fs_dir = "/srv/orbit"
-runtime_class = "orbit-worker"
-# context = "research"     # kubectl --context; by default its current one
+kind = "Pod"                # omit for a Job with one Pod
+deviceless = true
+# context = "research"
+
+[[sandbox.kubernetes.partitions]]
+name = "cpu"
+max_cpus = 32
+max_memory_mb = 131072
+node_selector = { "node-pool" = "cpu" }
 
 [[sandbox.kubernetes.partitions]]
 name = "h100"
@@ -324,92 +423,77 @@ max_gpus = 8
 node_selector = { "node-pool" = "h100" }
 ```
 
-- **Pools.** Each partition is a node pool, picked by its `node_selector`, with what one Pod
-  may hold of one node. The Pod requests, and is limited to, its episode's CPUs, memory and
-  whole GPUs (`nvidia.com/gpu`). Under the kubelet's static CPU manager policy
-  (`cpuManagerPolicy: static`) the Pod has CPUs of its own, and the worker pins each Sandbox
-  to its share of them; otherwise the Pod sees every CPU of the node, and each Sandbox is
-  held to its share by its CPU quota, whose CPUs its programs count (2 at least, gVisor's
-  minimum).
-- **Disk.** The Pod requests `ephemeral-storage` for its images and every Sandbox's
-  `storage_mb` and sets no limit: past one the kubelet evicts the Pod, while a Sandbox past
-  its `storage_mb` gets ENOSPC from its own disk and goes on. An evicted Pod's episode fails
-  with the kubelet's reason, such as `EVICTED: The node was low on resource:
-  ephemeral-storage`. The Podman store is an `emptyDir` at `node_local_dir` (`/scratch`) on
-  the node's disk, which needs a block map, as ext4, XFS and Btrfs have: a kubelet
-  directory on tmpfs, like an `emptyDir` of `medium: Memory`, fails the worker's FIEMAP
-  check.
-- **Shared volume.** `shared_claim` is a PersistentVolumeClaim of a POSIX file system that
-  every Pod mounts at `shared_fs_dir`, where the submitting host sees it too; the Run's
-  directory and its Tasks belong on it. A Pod sees no registry credentials, so a Task image
-  from a private registry is not supported.
-- **Access.** The account that runs Orbit needs `create`, `get`, `list` and `delete` on Jobs,
-  `list` on Pods and `get` on the claim. A Pod gets no service account token. A Sandbox of
-  an `open` Task reaches what its Pod reaches, the cluster's Services and Pods included.
-- **Wall time.** The Pod's `activeDeadlineSeconds` is `walltime_minutes` and
-  `drain_minutes`, as it runs from before the worker image is pulled. A Job whose node is
-  lost ends its episode once the Job controller fails it.
+**Why two containers?** A rootless process often cannot subdivide a Pod's cgroups.
+Sharing a single limit lets a busy Sandbox starve Orbit or cause the kernel to kill
+the process saving its result. Kubernetes gives each container its own CPU and memory
+limits. This also keeps the GPU and the extra permissions for Podman on the Worker.
 
-The worker needs nested user namespaces for rootless Podman, a writable cgroup v2 tree in
-which it holds each Sandbox to its share of the Pod, `/dev/net/tun` and `/dev/fuse`. Orbit
-runs the Pod with seccomp and AppArmor unconfined, and the nodes must allow unprivileged
-user namespaces (on Ubuntu, `kernel.apparmor_restrict_unprivileged_userns=0`). The rest is a
-RuntimeClass: a containerd 2.1 or later runtime handler with a writable cgroup and a base
-spec that adds the two devices, without the default spec's limit of 1024 open files, which
-a Sandbox's gVisor exhausts. On each node:
+- **Orbit** runs the episode, Harness and Gateway with 1 CPU, 2048 MiB, no GPU and
+  RuntimeDefault seccomp. **Worker** runs rootless Podman and runsc. Its requests and
+  limits equal the active Sandbox's CPUs, memory and whole GPUs. For a 2 CPU, 8192 MiB
+  solver the Pod needs 3 CPUs and 10240 MiB in total. The Worker checks cgroup v2
+  `cpu.max`, `memory.max` and swap. Its limit includes runsc and helpers. Orbit never
+  chooses host cores. The kernel schedules within the allowed set, and gVisor still
+  shows at least two guest CPUs. Image preparation uses a single Worker.
+- Both containers run with the submitter's UID and GID. They share the private claim
+  and a local Unix socket for commands and stdio. Keep the claim private to **one
+  trusted account**. Both containers can see staged files. Neither the control socket
+  nor the claim is mounted into the guest. No Pod needs an API token or `kubectl exec`.
+- A Worker serves one Sandbox at a time. Equal CPU, memory and GPU counts reuse the
+  local image store with fresh writable state. Different counts require a new Pod.
+  Separate verifiers receive the declared artifacts. Snapshot verifiers boot from
+  the exported disk. A round preserves the solver snapshot and returns feedback to
+  the next solver. A final shared verifier stays in its live solver.
+- The submitter needs create, get and delete on the submitted kind. Job mode also
+  lists Jobs and Pods. Preflight checks these verbs. Mounting the claim proves
+  access to files without reading the PVC object. Use the default worker image or
+  specify `worker_image` by digest. Include Python 3, catatonit, Podman, uidmap and
+  the networking tools in any replacement. GPU pools also need allocated NVIDIA
+  devices, compatible drivers and CDI entries for those devices in the Worker.
+- The Pod deadline includes startup and cleanup. Set `walltime_minutes` plus
+  `drain_minutes` within the queue limit. A verifier needs one uninterrupted window.
+  After a submitter crash rerun `orbit run` with the same Task, settings, runs directory
+  and `--run-id`, with resume enabled. Orbit reconnects to a pending job by name and
+  reads its published outcome. Explicit cancellation clears the pending marker.
+  A lost Pod without a committed outcome follows the Run's retry policy.
+- The Worker uses disk-backed `emptyDir` for the Podman store, on a local filesystem
+  supporting FIEMAP. Orbit requests `ephemeral-storage` for scheduling. A kubelet
+  storage limit can evict the entire Pod. Sandbox storage is enforced separately
+  so a write past the budget gets ENOSPC and the task can delete files and continue.
 
-```sh
-ctr oci spec | jq '
-  del(.process.rlimits)
-  | .linux.devices += [
-    {path: "/dev/fuse", type: "c", major: 10, minor: 229, fileMode: 438},
-    {path: "/dev/net/tun", type: "c", major: 10, minor: 200, fileMode: 438}]
-  | .linux.resources.devices += [
-    {allow: true, type: "c", major: 10, minor: 229, access: "rwm"},
-    {allow: true, type: "c", major: 10, minor: 200, access: "rwm"}]' \
-  | sudo tee /etc/containerd/orbit-worker.json >/dev/null
-sudo tee -a /etc/containerd/config.toml >/dev/null <<'EOF'
-[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.orbit-worker]
-  runtime_type = "io.containerd.runc.v2"
-  base_runtime_spec = "/etc/containerd/orbit-worker.json"
-  cgroup_writable = true
-  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.orbit-worker.options]
-    SystemdCgroup = true
-EOF
-sudo systemctl restart containerd
-```
+### Workers without device mounts
 
-and once for the cluster:
+With `deviceless = true`, the Worker needs user and network namespaces, veth,
+`ip`, `nsenter`, `unshare`, `passt` and permission to run with Unconfined seccomp.
+AppArmor follows the site default. A site denying these operations cannot use this
+path. Orbit never requests a privileged container or changes node policy.
+The local link allows public IPv4 and DNS when open. Use an approved resolver
+that does not expose internal Service names. Network controls stay in the Worker.
 
-```sh
-kubectl apply -f - <<'EOF'
-apiVersion: node.k8s.io/v1
-kind: RuntimeClass
-metadata: {name: orbit-worker}
-handler: orbit-worker
-EOF
-```
+runsc limits each writable overlay independently. Orbit therefore keeps image
+`VOLUME` paths and artifact directories in one root overlay, including on restore.
+A separate verifier gets copied artifacts. Independently layered volume snapshots
+and nested container storage require the device-backed path.
 
-GPU nodes also need the NVIDIA device plugin and Container Toolkit, which put a Pod's GPUs,
-their driver libraries and `nvidia-smi` in its worker container; a driver Orbit's gVisor
-supports (`runsc nvproxy list-supported-drivers`); and the node's CDI specification
-(`nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`) in the worker container, as Podman
-gives each Sandbox its GPUs by UUID: add a read-only bind of `/etc/cdi` to the base spec's
-`mounts`.
+### Workers with device mounts (default)
 
-Check a cluster from the submitting host with the Run TOML its episodes use:
+Use an existing `runtime_class` supplying `/dev/fuse` and `/dev/net/tun` where available.
+This path uses ptq for a single budget across independent layers and supports volume
+views. It needs unprivileged user namespaces and permits Unconfined seccomp and
+AppArmor on the Worker. Both paths use the same container limits and control protocol.
+
+Check the cluster from the submitter with the Run TOML its episodes use.
 
 ```sh
 ORBIT_TEST_KUBERNETES_CONFIG=/path/to/run.toml \
   uv run pytest -m needs_kubernetes tests/integration/test_kubernetes_episodes.py
 ```
 
-The conformance suite, `tests/conformance/test_provider_cluster.py`, runs in a Pod like a
-Job's, as its one process, with `ORBIT_KUBERNETES_JOB`, `ORBIT_KUBERNETES_QUEUE` and
-`ORBIT_TEST_KUBERNETES_CONFIG` set and the checkout mounted at its path; its base image is
-prepared from the submitting host first, as a Pod submits no Job.
+For individual checks in `tests/conformance/test_provider_cluster.py`, run pytest
+in the Orbit container of a matching allocation. Set `ORBIT_TEST_KUBERNETES_CONFIG`
+to the mounted Run TOML. Prepare the base image from the submitter first.
 
-### Slurm compute nodes
+## Slurm compute nodes
 
 Every compute node needs, for the account that runs Orbit: Python 3.9 or newer;
 `newuidmap` and `newgidmap` (setuid root or with file capabilities), with a range of
