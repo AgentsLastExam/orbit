@@ -94,8 +94,6 @@ SNAPSHOT_REPOSITORY = "localhost/orbit-snapshot"
 #: A snapshot whose image stacks more is flattened to one.
 MAX_LAYERS = 200
 LOADED_REPOSITORY = "localhost/orbit-image"
-#: Below the cache: the images prepared for the cluster, each by its key.
-IMAGES = "images"
 #: Each allocation's Podman store on its node, below its configured directory.
 STORE_PREFIX = "orbit-slurm-"
 #: In each store, the ID of the job it belongs to.
@@ -1746,22 +1744,60 @@ def build_proxy() -> list[str]:
 
 
 def prepare() -> None:
-    """Pull a Task's image, or build it from its context, add the framework layer the recipe
-    describes, and save the result below the cache under the recipe's key; record what was
-    prepared in ``prepared``, or in ``error`` which step failed and why."""
-    recipe = json.loads(Path("recipe.json").read_text())
-    directory, command, node_local_dir = store(recipe)
-    archive = Path.cwd().parent / IMAGES / f"{recipe['key']}.tar.gz"
-    job = delegated.job if delegated is not None else os.environ["SLURM_JOB_ID"]
-    part = archive.with_name(f"{archive.name}.{job}.part")
+    """Serve this Run's recipes with one warm, node-local Podman store."""
+    spec = json.loads(Path("builder.json").read_text())
+    directory, command, node_local_dir = store(spec)
+    active: dict[Path, tuple[subprocess.Popen, float]] = {}
     try:
         if delegated is not None:
             delegated.runtime_available(podman_program(), sandbox=False)
         hold_namespace(command, node_local_dir)
+        while not read("stop"):
+            for path, (process, deadline) in list(active.items()):
+                status = process.poll()
+                if status is None:
+                    if time.monotonic() > deadline:
+                        write(path / "error", "image preparation timed out")
+                        raise RuntimeError("image preparation timed out")
+                    continue
+                if status and not read(path / "error"):
+                    write(path / "error", f"image worker exited with status {status}")
+                del active[path]
+            for ready in Path.cwd().glob("*.ready"):
+                if len(active) >= spec["concurrency"]:
+                    break
+                path = ready.with_suffix("")
+                recipe = json.loads((path / "recipe.json").read_text())
+                ready.unlink()
+                # Every build has relative paths (including its secrets and iidfiles).
+                # Isolate its working directory and process group, retaining the store.
+                with (path / "build.log").open("wb") as log:
+                    process = subprocess.Popen(
+                        [sys.executable, "-I", str(Path(__file__).resolve()), "build", directory],
+                        cwd=path,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                active[path] = (process, time.monotonic() + recipe["budget_sec"])
+            time.sleep(0.25)
+    finally:
+        for process, _ in active.values():
+            if process.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        clean(command, directory)
+
+
+def build(directory: str) -> None:
+    """Build one recipe, then publish its archive before reporting success."""
+    recipe = json.loads(Path("recipe.json").read_text())
+    command = podman(directory)
+    try:
         prepared = framed(command, recipe, directory=directory)
         try:
-            archive.parent.mkdir(mode=0o700, exist_ok=True)
-            with part.open("wb") as file:
+            with Path("image.tar.gz").open("wb") as file:
                 saver = subprocess.Popen(
                     [*command, "save", str(prepared["image"])], stdout=subprocess.PIPE
                 )
@@ -1770,7 +1806,6 @@ def prepare() -> None:
                 saver.stdout.close()
                 if saver.wait() or gzip.returncode:
                     raise RuntimeError(f"could not save the prepared image {prepared['image']}")
-            part.replace(archive)
         except BaseException:
             write("failed", "save")
             raise
@@ -1782,9 +1817,6 @@ def prepare() -> None:
         if isinstance(exc, SystemExit):
             write("error", f"{json.loads(read('failed'))}: the job was ended")
         raise
-    finally:
-        part.unlink(missing_ok=True)
-        clean(command, directory)
 
 
 @contextlib.contextmanager
@@ -1859,7 +1891,7 @@ def framed(
             with build_context("context", directory) as context, build_secrets(recipe) as flags:
                 step = "build"
                 subprocess.run(
-                    [*command, "build", *proxy, *flags, "-q", "--iidfile", "built",
+                    [*command, "build", *proxy, *flags, "--layers", "-q", "--iidfile", "built",
                      "--file", f"{context}/Dockerfile", context],
                     check=True,
                     stdout=subprocess.DEVNULL,
@@ -1883,7 +1915,7 @@ def framed(
             build_context(framework["python"], directory) as python,
         ):
             subprocess.run(
-                [*command, "build", *proxy, "-q", "--iidfile", "framed",
+                [*command, "build", *proxy, "--layers", "-q", "--iidfile", "framed",
                  "--build-context", "python=" + python,
                  "--file", "Framework.Dockerfile", context],
                 check=True,
@@ -2690,9 +2722,12 @@ def main() -> None:
                 write("error", f"{this_node()}: {exc}")
             raise
         return
-    if mode == "prepare":
+    if mode in ("prepare", "build"):
         try:
-            prepare()
+            if mode == "prepare":
+                prepare()
+            else:
+                build(args[0])
         except Exception as exc:
             write("error", str(exc))
             raise

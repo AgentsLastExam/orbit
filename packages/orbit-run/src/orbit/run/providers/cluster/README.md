@@ -5,6 +5,33 @@
 Orbit runs on the submitter, usually a login node or development Pod. It prepares images,
 submits episodes and collects results. Sandboxes run only on compute nodes.
 
+## Cluster comparison
+
+All four managers use a private POSIX directory visible at the same absolute path on the
+submitter and workers. Run Orbit where both the mount and the scheduler identity work.
+Only the submitter submits jobs. An episode may need successive jobs.
+
+| Question | Slurm | PBS Professional | Spectrum LSF | Kubernetes |
+| --- | --- | --- | --- | --- |
+| What runs an episode? | One `sbatch` allocation, one `srun --exact` step per Sandbox | One `qsub` job | One `bsub` job | One Job with one Pod, or a bare Pod. Orbit and Worker run in separate containers |
+| Who chooses the pool? | Slurm picks among fitting partitions with common QoS and constraint | First fitting queue | First fitting queue | Scheduler picks a node satisfying one complete eligible label set |
+| What does the scheduler reserve? | Per node, the largest CPU, memory and GPU counts across stages plus management resources | Largest stage plus management, subject to select chunk rules | Largest stage plus management, subject to queue minima | Active Worker size plus Orbit. GPU goes only to Worker |
+| CPU isolation | Step cpuset | Delegated CPU quota or assigned CPUs | As on PBS | Container quota, no Orbit core pinning |
+| RAM isolation | Step cgroup | Per-Sandbox cgroup if delegated, else shared job limit | As on PBS | Dedicated Worker cgroup |
+| Management budget | 1 CPU and 2048 MiB for Orbit, 512 MiB for the worker | Same as Slurm | Same as Slurm | 1 CPU and 2048 MiB for Orbit. Worker helpers fit inside the Task limit |
+| Changes between stages | Reuse allocation, resize step | Reuse job, resize Sandbox where supported | As on PBS | Reuse matching Worker sequentially, transfer snapshot or output to a new Pod on CPU, RAM or GPU count change |
+| Nodes per Sandbox | Up to `max_nodes` | One | One | One |
+| Sandbox writable disk | ptq, per node | ptq | ptq | ptq with devices, bounded gVisor overlay without them. Pod disk request is separate |
+| Build disk request | Optional `--tmp` | No portable request | No portable request | Optional `ephemeral-storage` request on Worker |
+
+**What the memory limit covers.** An 8192 MiB Sandbox gets an 8192 MiB step, cgroup or
+Worker limit, including gVisor. The job totals are 10752 MiB for Slurm, PBS and LSF before
+queue rounding, and 10240 MiB for Kubernetes. Local Docker and Podman also charge gVisor
+inside the declared budget. A process's usable share can vary. A PBS or LSF job without
+delegation still has a job limit but records `memory_limited = false` for its Sandbox.
+The [memory guide](../README.md#memory) describes OOM evidence. gVisor reports a minimum
+of two guest CPUs even under a one-CPU quota.
+
 ## Placement and waiting
 
 1. List only pools this identity can use, with effective per-node limits. By default
@@ -29,6 +56,58 @@ submits episodes and collects results. Sandboxes run only on compute nodes.
    always wait. Remove an old `queue_timeout_sec = 900` to adopt the default.
    Scheduler wall time and Task timeouts still apply once running.
 
+## Sizing image builds for a Run
+
+Use this procedure when setting up a Run for someone. A cold `orbit prepare`, `orbit run`
+or calibration starts one builder on the first cache miss. It uses one node, one rootless
+Podman store and, on Kubernetes, one Worker container. Independent Tasks can build
+concurrently. Solver preparation precedes its verifier. Each recipe has its own context,
+secret mounts, output files and cache lock. [Podman layers](https://docs.podman.io/en/latest/markdown/podman-build.1.html)
+are reused within the allocation. Simultaneous cold builds can both execute a common
+step. Only completed archives and metadata persist on the shared disk for later Runs.
+All hits require no builder. Episodes start after image preparation and preflight.
+
+1. Inspect a representative cold subset. Count distinct Dockerfiles, base images and
+   large downloads. Check pool CPU, memory, local disk, shared quota, wall time and
+   admission policy. On Slurm use `sinfo` and `scontrol show partition`. On Kubernetes
+   use the namespace quotas and approved pool limits, or ask for them when reads are
+   restricted. Start with the defaults of one build, up to 8 CPUs and 32768 MiB,
+   capped at the first eligible pool's limits. Pin `build_queue` only when needed.
+2. Run `orbit prepare PATH --config run.toml`. Sample peak memory and CPU with
+   `kubectl top pod POD --containers` if available, or Slurm `sacct -j ID --format=JobID,MaxRSS,Elapsed,TotalCPU`.
+   Include pulls, framework layers, compression and temporary copies. Allow disk for
+   **all** distinct expanded layers retained by the job plus concurrent scratch space,
+   and shared space for archives. Use a GPU only if the build itself needs one.
+3. Size the **total allocation**. For example, with 16 CPUs, 64 GiB RAM, 120 GiB
+   local disk, a 60 GiB layer store and measured peaks of 4 CPUs, 12 GiB RAM and
+   15 GiB scratch per build, start at three parallel builds. This leaves 4 CPUs
+   and 15 GiB scratch headroom. Set these keys inside the selected manager
+   table before its partitions, here for Kubernetes.
+
+   ```toml
+   [sandbox.kubernetes]
+   build_cpus = 16
+   build_memory_mb = 65536
+   build_storage_mb = 122880
+   build_concurrency = 3
+   ```
+
+   Explicit CPU and memory requests must fit. Omit disk unless the site supports
+   the request. Kubernetes requests ephemeral storage. Slurm's
+   [temporary disk](https://slurm.schedmd.com/sbatch.html#OPT_tmp) selects nodes
+   by advertised capacity. Neither enforces a per-image quota. PBS and LSF reject
+   this option. Task `storage_mb` applies to running Sandboxes.
+4. Compare elapsed time and peak use on a second cold subset. Increase concurrency
+   only if CPU, memory and disk have headroom and throughput improves. Reduce it
+   on OOM or disk pressure. The builder uses `walltime_minutes`. Budget each recipe's
+   `build_timeout_sec` plus 30 minutes for pulling, framing and saving. When the
+   next budget no longer fits, Orbit drains the builder and starts a fresh one.
+   Keep wall time comfortably above one such budget. Rerun after a failure to reuse
+   completed archives. Repeat the same command to verify cache hits. Episode
+   `--concurrency` is independent.
+
+## Slurm
+
 - **Dispatch** ([`cluster/episodes.py`](episodes.py)). For each attempt of an
   episode, a Run's, a calibration case's or a reverification's, Orbit writes a directory
   below the cache, readable by the account alone, with the episode and the Run's `.env`,
@@ -50,10 +129,8 @@ submits episodes and collects results. Sandboxes run only on compute nodes.
   step of its own (`srun --exact`), which Slurm holds to its CPUs, memory and GPUs on each
   node; one that asks for no GPU sees none of the job's. As the episode ends, the worker
   removes every node's store; snapshots written out stay.
-- **Images** are prepared on the cluster ([`cluster/images.py`](images.py)), once
-  per key of what goes into them, each in a job of its own on `build_queue`, by default the
-  first partition without GPUs, else the first, of 8 CPUs and 32 GiB at most, which runs the
-  engine's own Python for the compute nodes ([`cluster/engine.py`](engine.py)). A
+- **Images** use the [shared builder](#sizing-image-builds-for-a-run) and the
+  engine's Python for compute nodes ([engine.py](engine.py)). A
   named image is pinned by its registry's digest and pulled. The job copies each build's
   contexts to `node_local_dir` for Podman's overlay and frees them after that build. Allow
   space for the Task context or the framework and Python contexts together, whichever is
@@ -212,7 +289,7 @@ store, run by the Sandbox's step in Podman's namespace
 container engine's storage is a plain directory of the disk, and `/shared` and `/dev/shm`
 are outside it. A job refuses a `node_local_dir` without a block map (FIEMAP), as on tmpfs.
 
-### PBS Professional and Spectrum LSF
+## PBS Professional and Spectrum LSF
 
 Run Orbit on the submit host with `providers = ["pbs"]` or `["lsf"]` under `[sandbox]`. As
 on Slurm, each episode runs in a batch job of its own, which the submit host sizes for it,
@@ -312,7 +389,7 @@ memory the queue grants the job; on a node with swap, that cgroup also needs
 `memory.swap.max = 0` for gVisor to watch its limit. A job that allows neither way is
 refused, naming both reasons.
 
-### Kubernetes
+## Kubernetes
 
 Run Orbit where `kubectl` works and the private POSIX claim is mounted at the same
 absolute path as in the Pods. Keep the Tasks and Run directory there. For example,
@@ -384,7 +461,7 @@ limits. This also keeps the GPU and the extra permissions for Podman on the Work
   storage limit can evict the entire Pod. Sandbox storage is enforced separately
   so a write past the budget gets ENOSPC and the task can delete files and continue.
 
-#### Workers without device mounts
+### Workers without device mounts
 
 With `deviceless = true`, the Worker needs user and network namespaces, veth,
 `ip`, `nsenter`, `unshare`, `passt` and permission to run with Unconfined seccomp.
@@ -398,7 +475,7 @@ runsc limits each writable overlay independently. Orbit therefore keeps image
 A separate verifier gets copied artifacts. Independently layered volume snapshots
 and nested container storage require the device-backed path.
 
-#### Workers with device mounts (default)
+### Workers with device mounts (default)
 
 Use an existing `runtime_class` supplying `/dev/fuse` and `/dev/net/tun` where available.
 This path uses ptq for a single budget across independent layers and supports volume
@@ -416,7 +493,7 @@ For individual checks in `tests/conformance/test_provider_cluster.py`, run pytes
 in the Orbit container of a matching allocation. Set `ORBIT_TEST_KUBERNETES_CONFIG`
 to the mounted Run TOML. Prepare the base image from the submitter first.
 
-### Slurm compute nodes
+## Slurm compute nodes
 
 Every compute node needs, for the account that runs Orbit: Python 3.9 or newer;
 `newuidmap` and `newgidmap` (setuid root or with file capabilities), with a range of

@@ -59,12 +59,29 @@ Orbit closes the job's allocation. Orbit keeps the Host's credentials out of the
 of every process it starts on the cluster. Both `sbatch` and `srun` hand the environment
 they are given to the job's processes.
 
+## Scheduler and resource boundaries
+
+A fixed first partition can leave a job queued beside idle nodes. Keep one submission,
+one allocation and one cancellation. Group only compatible Slurm flags or Kubernetes
+pool selectors. On mixed sites require explicit permission to borrow GPU nodes for CPU
+jobs. A queue wait spends no agent time. Leave it unlimited unless configured.
+
+Keep the Task limit identical in the Sandbox step, delegated cgroup and Worker. Runtime
+overhead counts inside it. Reserve management resources separately. The PBS and LSF
+fallback reports the shared limit in the RunLock. See the [comparison](README.md#cluster-comparison).
+
 ## Images are prepared on the cluster
 
 **Problem.** A cluster's login nodes may have no Docker, no Podman and no subordinate ID
 range for the account, so no container runs there.
 
-**Decision.** Images are prepared in jobs on the cluster, with Podman, whose Buildah takes
+**Decision.** Reuse one builder per preparation pass until its wall time runs short.
+A single node-local Podman store keeps intermediate layers. Separate processes own
+the working directories, contexts and build secrets. Only the submitter publishes
+the archive under the cache lock, so a cancelled worker cannot replace a newer image.
+Keep the concurrency bound independent of episode count. See [sizing](README.md#sizing-image-builds-for-a-run).
+
+Podman's Buildah takes
 what the framework layer uses but not what only BuildKit reads, such as a heredoc in `RUN`;
 none of about 50 Tasks' Dockerfiles used one. A tag is pinned by digest before the image's
 key is taken, since the cache keeps an image by its key and a moved tag is another image.

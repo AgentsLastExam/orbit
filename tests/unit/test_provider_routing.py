@@ -1126,7 +1126,7 @@ async def test_the_documented_pbs_site_uses_the_native_target_for_solver_and_sna
     from orbit.core.capability import Arch
     from orbit.run.image_recipes import key
     from orbit.run.providers import _sandboxes
-    from orbit.run.providers.cluster.images import build_partition
+    from orbit.run.providers.cluster.images import build_partitions
     from orbit.run.providers.cluster.managers import create_job
 
     # Exercise the exact configuration in the cluster guide.
@@ -1138,7 +1138,7 @@ async def test_the_documented_pbs_site_uses_the_native_target_for_solver_and_sna
     registry = ProviderRegistry(site)
     pbs = registry.get("pbs")
     options = site.sandbox.pbs
-    assert build_partition(options).name == "gpu-share" and options.build_gpus == 1
+    assert build_partitions(options)[0].name == "gpu-share" and options.build_gpus == 1
     profiles = await pbs.profiles()
     assert {profile.arch for profile in profiles} == {Arch.ARM64}
     assert {profile.max_nodes for profile in profiles} == {1}

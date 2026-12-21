@@ -1121,7 +1121,7 @@ def test_both_builds_use_node_local_contexts_and_only_safe_proxies(
     tmp_path, monkeypatch, proxy, flag
 ):
     clear_proxies(monkeypatch)
-    job, store = tmp_path / "job", tmp_path / "store"
+    job, store = tmp_path / "job" / "recipe", tmp_path / "store"
     task, layer, python = job / "context", tmp_path / "layer", tmp_path / "python"
     for directory in (store, task, layer, python):
         directory.mkdir(parents=True)
@@ -1134,7 +1134,7 @@ def test_both_builds_use_node_local_contexts_and_only_safe_proxies(
     (job / "recipe.json").write_text(json.dumps({"key": "k", "framework": framework}))
     monkeypatch.setenv("SLURM_JOB_ID", "5")
     monkeypatch.setenv("https_proxy", proxy)
-    monkeypatch.setattr(worker, "store", lambda recipe: (str(store), ["podman"], tmp_path))
+    monkeypatch.setattr(worker, "podman", lambda directory: ["podman"])
     monkeypatch.setattr(worker, "hold_namespace", lambda *_: None)
     monkeypatch.setattr(worker, "clean", lambda *_: None)
     monkeypatch.setattr(worker, "output", lambda *_: "")
@@ -1164,7 +1164,7 @@ def test_both_builds_use_node_local_contexts_and_only_safe_proxies(
     monkeypatch.setattr(worker.subprocess, "run", run)
     monkeypatch.setattr(worker.subprocess, "Popen", save)
     with pytest.raises(RuntimeError, match="saved"):
-        worker.prepare()
+        worker.build(str(store))
     assert [argv[2] for argv in builds] == [flag, flag]
     assert not list(store.iterdir())
 
@@ -1290,7 +1290,7 @@ async def test_an_image_is_prepared_on_the_cluster_once_per_key(tmp_path, monkey
     _, reused = await images.prepare(config, recipe)
     assert not reused and prepared == [PREPARED, PREPARED]
     # Images are prepared where no GPU is held.
-    assert images.build_partition(config).name == "cpu"
+    assert images.build_partitions(config)[0].name == "cpu"
 
 
 def test_the_job_takes_a_sandbox_only_while_it_lasts_long_enough():
@@ -2274,18 +2274,19 @@ async def test_cancelling_a_queued_build_removes_the_secret_before_stopping_the_
         return Path("/engine/python")
 
     async def submit(job, **resources):
-        spec = (job.directory / "recipe.json").read_text()
-        assert json.loads(spec)["build_secrets"] == ["hf_token"]
-        assert "private-token" not in spec + str(resources)
-        assert not (job.directory / "context/build-secrets").exists()
-        assert (job.directory / "build-secrets/hf_token").read_text() == "private-token"
+        assert "private-token" not in str(resources)
 
     async def state(job):
-        assert (job.directory / "build-secrets/hf_token").exists()
+        path = next(job.directory.glob("*.ready")).with_suffix("")
+        spec = (path / "recipe.json").read_text()
+        assert json.loads(spec)["build_secrets"] == ["hf_token"]
+        assert "private-token" not in spec
+        assert not (path / "context/build-secrets").exists()
+        assert (path / "build-secrets/hf_token").read_text() == "private-token"
         raise asyncio.CancelledError
 
     async def stop(job, *, cancel):
-        assert cancel and not (job.directory / "build-secrets").exists()
+        assert cancel and not list(job.directory.glob("*/build-secrets"))
 
     monkeypatch.setattr(images, "engine", engine)
     monkeypatch.setattr(images, "_framework", lambda config, user: (tmp_path, tmp_path))
@@ -2307,7 +2308,14 @@ async def test_an_image_is_prepared_by_the_engines_python_on_the_cluster(tmp_pat
 
     async def submit(job, **resources):
         submitted.append(resources)
-        (job.directory / "prepared").write_text(json.dumps({"image": OTHER}))
+
+    async def state(job):
+        path = next(job.directory.glob("*.ready")).with_suffix("")
+        (path / "image.tar.gz").write_bytes(b"image")
+        (path / "prepared").write_text(json.dumps({"image": OTHER}))
+        return "RUNNING"
+
+    monkeypatch.setattr(slurm_module.SlurmJob, "state", state)
 
     async def stop(job, **_):
         stopped.append(job.name)
@@ -2342,9 +2350,15 @@ async def test_only_the_tasks_own_build_failing_is_the_tasks(tmp_path, monkeypat
         return Path("/cache/engine/abc/python/bin/python3")
 
     async def submit(job, **resources):
-        # As the worker's own `write` leaves them.
-        (job.directory / "failed").write_text(json.dumps(step))
-        (job.directory / "error").write_text(json.dumps("it failed"))
+        pass
+
+    async def state(job):
+        path = next(job.directory.glob("*.ready")).with_suffix("")
+        (path / "failed").write_text(json.dumps(step))
+        (path / "error").write_text(json.dumps("it failed"))
+        return "RUNNING"
+
+    monkeypatch.setattr(slurm_module.SlurmJob, "state", state)
 
     async def stop(job, **_):
         pass
@@ -2688,11 +2702,14 @@ async def test_one_slurm_submission_includes_only_compatible_partitions(tmp_path
             gpu,
             large.model_copy(update={"allow_cpu_jobs": True}),
         ),
+        build_cpus=3,
+        build_memory_mb=10752,
     )
     assert config.queue_timeout_sec is None
     size = ClusterProvider(config).episode_job(needs(Resources(cpus=2, memory_mb=8192)))
     assert size and size.memory_mb == 8192 + 512 + 2048
     job = managers.create_job(config, size.partition, size.alternatives)
+    assert images.build_partitions(config) == job.partitions
     calls = []
 
     async def submit(*args):
@@ -2700,11 +2717,16 @@ async def test_one_slurm_submission_includes_only_compatible_partitions(tmp_path
         return "100"
 
     monkeypatch.setattr(slurm_module, "slurm", submit)
-    await job.submit(cpus=3, memory_mb=10752, gpus=0, minutes=5, argv=["true"])
+    await job.submit(cpus=3, memory_mb=10752, gpus=0, minutes=5, storage_mb=1024, argv=["true"])
     (args,) = calls
     assert job.id == "100" and args.count("sbatch") == 1
-    assert "--partition=cpu,cpu-large,large" in args
+    assert "--partition=cpu,cpu-large,large" in args and "--tmp=1024M" in args
     assert not any(arg.startswith("--gres") for arg in args)
+    config.build_queue = "cpu-large"
+    assert [p.name for p in images.build_partitions(config)] == ["cpu-large"]
+    config.build_cpus = 65
+    with pytest.raises(ProviderStartError, match="build resources"):
+        images.build_partitions(config)
 
 
 @pytest.mark.parametrize("kind", ["Pod", "Job"])
@@ -2751,3 +2773,136 @@ def test_kubernetes_ors_whole_eligible_pool_selectors(kind, tmp_path):
         "memory": "8192Mi",
         "ephemeral-storage": "512Mi",
     }
+
+
+@pytest.mark.asyncio
+async def test_builder_queue_timeout_is_opt_in_and_stops_at_start(tmp_path, monkeypatch):
+    config = provider().config
+    builder = images.Builder(config)
+    job = managers.create_job(config, config.partitions[0])
+    job.directory = tmp_path
+    recipe = Recipe(key=PREPARED, source="solver-local")
+    builder.queued = asyncio.get_running_loop().time() - 100000
+    states = iter(("PENDING", "RUNNING"))
+
+    async def state():
+        return next(states)
+
+    async def observed(_):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(job, "state", state)
+    monkeypatch.setattr(asyncio, "sleep", observed)
+    with pytest.raises(asyncio.CancelledError):
+        await builder._prepared(job, tmp_path, recipe)
+    config.queue_timeout_sec = 900
+    with pytest.raises(ProviderStartError, match="queueing"):
+        await builder._prepared(job, tmp_path, recipe)
+    builder.checked = 0.0
+    with pytest.raises(asyncio.CancelledError):
+        await builder._prepared(job, tmp_path, recipe)
+
+
+@pytest.mark.asyncio
+async def test_one_builder_for_unique_sources_and_none_for_warm_cache(tmp_path, monkeypatch):
+    from tests.support import write_task
+
+    from orbit.run.cli.tasks import _prepare_images
+    from orbit.run.tasksets.manifest import load_tasks
+
+    for i, source in enumerate(["a", "a", "b", "c"]):
+        write_task(
+            tmp_path / "tasks" / str(i),
+            name=f"example/task{i}",
+            dockerfile=f"FROM scratch\nRUN echo {source}\n",
+        )
+    config = RunConfig.model_validate(
+        {
+            "sandbox": {
+                "providers": ["slurm"],
+                "slurm": {
+                    "partitions": [{"name": "cpu", "max_cpus": 32, "max_memory_mb": 65536}],
+                    "shared_fs_dir": str(tmp_path / "cache"),
+                    "build_concurrency": 2,
+                    "build_cpus": 12,
+                    "build_memory_mb": 40960,
+                    "build_storage_mb": 10000,
+                },
+            }
+        }
+    )
+    registry = ProviderRegistry(config)
+    submitted, stopped = [], []
+    active = 0
+    peak = 0
+    calls = []
+
+    async def engine(config):
+        return Path("/engine/python")
+
+    async def submit(job, **resources):
+        submitted.append(resources)
+        assert json.loads((job.directory / "builder.json").read_text())["concurrency"] == 2
+
+    async def prepared(self, job, directory, recipe):
+        nonlocal active, peak
+        calls.append(recipe.key)
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.02)
+        active -= 1
+        assert (directory / "context/Dockerfile").is_file()
+        (directory / "image.tar.gz").write_bytes(b"archive")
+        return {"image": recipe.key, "size": 64}
+
+    async def stop(job, *, cancel):
+        stopped.append(cancel)
+
+    monkeypatch.setattr(images, "engine", engine)
+    monkeypatch.setattr(images, "_framework", lambda config, user: (tmp_path, tmp_path))
+    monkeypatch.setattr(images.Builder, "_prepared", prepared)
+    monkeypatch.setattr(slurm_module.SlurmJob, "submit", submit)
+    monkeypatch.setattr(slurm_module.SlurmJob, "stop", stop)
+    try:
+        for _ in range(2):
+            tasks = load_tasks(tmp_path / "tasks")
+            results = await _prepare_images(tasks, registry)
+            assert [r.task for r in results if r.role == "solver"] == [
+                str(t.spec.name) for t in tasks
+            ]
+    finally:
+        await registry.close()
+    assert peak == 2 and len(calls) == len(set(calls)) == 3 and stopped == [False]
+    (request,) = submitted
+    assert (request["cpus"], request["memory_mb"], request["storage_mb"]) == (12, 40960, 10000)
+
+
+@pytest.mark.asyncio
+async def test_builder_drains_before_handing_work_to_a_fresh_job(tmp_path, monkeypatch):
+    config = provider().config.model_copy(update={"shared_fs_dir": str(tmp_path)})
+    recipe = Recipe(key=PREPARED, source="solver-local")
+    stopped = []
+
+    async def engine(config):
+        return Path("/engine/python")
+
+    async def submit(job, **request):
+        assert request["minutes"] == config.walltime_minutes
+
+    async def stop(job, *, cancel):
+        stopped.append((job, cancel))
+
+    monkeypatch.setattr(images, "engine", engine)
+    monkeypatch.setattr(slurm_module.SlurmJob, "submit", submit)
+    monkeypatch.setattr(slurm_module.SlurmJob, "stop", stop)
+    async with images.Builder(config) as builder:
+        async with builder._allocation(recipe) as first:
+            builder.started = asyncio.get_running_loop().time() - config.walltime_minutes * 60
+            later = builder._allocation(recipe)
+            pending = asyncio.create_task(later.__aenter__())
+            await asyncio.sleep(0)
+            assert not stopped and not pending.done()
+        assert await pending is not first
+        await later.__aexit__(None, None, None)
+        assert stopped == [(first, False)]
+    assert len(stopped) == 2

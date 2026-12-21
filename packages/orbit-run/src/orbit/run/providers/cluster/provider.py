@@ -36,8 +36,8 @@ import itertools
 import json
 import logging
 import re
-from collections.abc import Sequence
-from contextlib import AsyncExitStack, suppress
+from collections.abc import AsyncIterator, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -617,6 +617,7 @@ class ClusterProvider(Provider):
         self.name = config.workload_manager
         self.architecture = config.architecture
         self.current = current
+        self.builder: images.Builder | None = None
         #: The partition the job runs in.
         self.partition = (
             next((part for part in config.partitions if part.name == current.partition), None)
@@ -728,7 +729,9 @@ class ClusterProvider(Provider):
             else tuple(part for need in needs for part in self._partitions(need))
         )
         # Images are prepared in a job of the build partition's.
-        names = {part.name for part in partitions} | {images.build_partition(self.config).name}
+        names = {part.name for part in partitions} | {
+            p.name for p in images.build_partitions(self.config)
+        }
         await managers.preflight(
             self.config, [part for part in self.config.partitions if part.name in names]
         )
@@ -764,10 +767,20 @@ class ClusterProvider(Provider):
         _resolved(self.config, image)
         return image
 
+    @asynccontextmanager
+    async def build_images(self) -> AsyncIterator[None]:
+        """Reuse the builder until the CLI finishes preparing this set of Tasks."""
+        async with images.Builder(self.config) as builder:
+            self.builder = builder
+            try:
+                yield
+            finally:
+                self.builder = None
+
     async def prepare_recipe(self, recipe: Recipe) -> tuple[PreparedTaskImage, bool]:
         """Prepare an image on the cluster, once per key; return it and whether an earlier
         preparation had."""
-        return await images.prepare(self.config, recipe)
+        return await images.prepare(self.config, recipe, self.builder)
 
     async def create(self, request: SandboxRequest) -> ClusterSandbox:
         if self.current is None:

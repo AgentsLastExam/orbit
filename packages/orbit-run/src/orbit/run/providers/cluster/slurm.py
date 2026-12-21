@@ -103,6 +103,8 @@ class SlurmJob(Job):
             "--error=" + str(self.directory / "job.log").replace("%", "%%"),
             "--open-mode=append",
         ]
+        if storage_mb:
+            args.append(f"--tmp={storage_mb}M")
         if self.partition.qos:
             args.append("--qos=" + self.partition.qos)
         if self.config.account:

@@ -520,8 +520,13 @@ class ClusterProviderConfig(BaseModel):
     default. Continuations always wait as long as the queue takes."""
     architecture: Arch = Arch.X86_64
     """The compute nodes' architecture, which the engine and every image are prepared for."""
+    build_cpus: int | None = Field(default=None, ge=1)
+    build_memory_mb: int | None = Field(default=None, ge=1)
+    build_storage_mb: int | None = Field(default=None, ge=1)
+    build_concurrency: int = Field(default=1, ge=1)
+    """Simultaneous recipes sharing one allocation and its total build resources."""
     build_queue: str | None = None
-    """The partition images are prepared in: by default the first without GPUs."""
+    """Pin the builder to one partition. Otherwise use eligible pools."""
     build_gpus: int = Field(default=0, ge=0)
     """The GPUs an image's preparation asks for, where its partition charges them."""
     podman: str | None = None
@@ -543,6 +548,8 @@ class ClusterProviderConfig(BaseModel):
             raise ValueError("partition names must be unique within a cluster")
         if self.build_queue is not None and self.build_queue not in partitions:
             raise ValueError("build_queue must name a configured partition")
+        if self.build_storage_mb and self.workload_manager not in ("slurm", "kubernetes"):
+            raise ValueError("build_storage_mb requires Kubernetes or Slurm")
         if self.build_gpus and (
             not self.build_queue or self.build_gpus > partitions[self.build_queue].max_gpus
         ):
