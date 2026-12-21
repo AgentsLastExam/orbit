@@ -2,8 +2,8 @@
 
 This directory builds Orbit's gVisor runtime: `runsc` from [Orbit's fork of
 gVisor](#the-fork), and [ptq](#ptq), the server of a rootless Sandbox's disk. The fork's
-commits are Orbit's own and not sent upstream, apart from backports of upstream changes no
-release has yet; a stock `runsc` lacks them. They change gVisor so that:
+commits are Orbit's own and not sent upstream, apart from upstream changes backported to
+the pinned release; a stock `runsc` lacks them. They change gVisor so that:
 
 - Under rootless Docker, `--memory` and `--cpus` are enforced through the user's own systemd
   manager, and a container starts without the device filter an unprivileged user cannot
@@ -78,6 +78,21 @@ A change is a new commit on `orbit` below the last one, which stays last (`git r
 and a fix of one amends it; push `orbit` with `--force-with-lease` and tag it with the next
 `<n>`; the tag can then never move or be deleted. Then, in Orbit, point `build.sh` at
 that tag and its commit, and set `BUILD_ID` in `gvisor.py` to what `build.sh --id` prints.
+
+### NVIDIA drivers
+
+[drivers.txt](drivers.txt) records the exact versions returned by
+`runsc nvproxy list-supported-drivers`. Both native image builds compare the packaged
+binary with this list. Review additions and removals when updating the fork. Match
+`nvidia-smi --query-gpu=driver_version --format=csv,noheader` on the Worker before
+launching a batch. An exact match is necessary. Also test a CUDA allocation on each
+GPU pool.
+
+The current series backports [580.196.11](https://github.com/gvisor/gvisor/pull/18251)
+and [620.70.10](https://github.com/gvisor/gvisor/pull/17979). Each uses the same proxied
+ABI as its predecessor. When a site upgrades, check the newest upstream release for
+all missing registrations together. Take the upstream changes and their checksums
+only after checking ABI compatibility. Never infer compatibility from a version prefix.
 
 ### A new gVisor release
 

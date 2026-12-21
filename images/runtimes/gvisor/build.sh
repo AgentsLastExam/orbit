@@ -16,8 +16,8 @@ set -euo pipefail
 # This image's own version, which stays 0.1.0 while Orbit is in development: a changed
 # build is published under it again, and the build's id tells the builds apart.
 VERSION=0.1.0
-GVISOR_TAG=release-20261123.2-orbit.5
-GVISOR_COMMIT=bf13c33b82cfe68d129ea2ed65ce92baeeacf33f
+GVISOR_TAG=release-20261123.2-orbit.6
+GVISOR_COMMIT=2f780e7410118f8e78784364cda994e246b6cfe8
 
 here=$(cd "$(dirname "$0")" && pwd)
 # What goes into the build: the fork's commit, ptq's patch (not its header) and this
@@ -98,12 +98,15 @@ actual=$(tar -tjf "$out/gvisor.tar.bz2" | grep -v '/$' | LC_ALL=C sort)
     exit 1
 }
 mkdir -p "$out/check"
-tar -xjf "$out/gvisor.tar.bz2" -C "$out/check" runsc
+tar -xjf "$out/gvisor.tar.bz2" -C "$out/check" runsc gvisor-bin/gvisor_sentry
 reported=$("$out/check/runsc" --version | head -1)
 [[ $reported == "runsc version $stamp" ]] || {
     echo "ERROR: runsc reports '$reported', not $stamp" >&2
     exit 1
 }
+# Check the binary Orbit will actually query, on each release architecture.
+"$out/check/runsc" nvproxy list-supported-drivers >"$out/check/drivers.txt"
+diff -u "$here/drivers.txt" "$out/check/drivers.txt"
 rm -rf "$out/check"
 
 echo ">> building $image"
