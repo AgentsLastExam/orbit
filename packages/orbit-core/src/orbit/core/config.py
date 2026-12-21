@@ -433,6 +433,8 @@ class ClusterPartition(BaseModel):
     max_memory_mb: int = Field(ge=1)
     gpu_model: GpuModel | None = None
     max_gpus: int = Field(default=0, ge=0)
+    allow_cpu_jobs: bool | None = None
+    """Allow zero-GPU jobs here. By default use CPU pools if configured, else GPU pools."""
     max_nodes: int = Field(default=1, ge=1)
     """How many of its nodes one job, and one Sandbox, may span."""
 
@@ -513,10 +515,9 @@ class ClusterProviderConfig(BaseModel):
     drain_minutes: int = Field(default=10, ge=1)
     """What saving a solver and writing it out for the episode's next job takes at most,
     which each job keeps before its wall time ends."""
-    queue_timeout_sec: int = Field(default=900, ge=1)
-    """How long an episode's first job, or an image's preparation, waits in the queue; a
-    later job of the episode waits as long as the queue keeps it, as that spends none of the
-    agent's time."""
+    queue_timeout_sec: int | None = Field(default=None, ge=1)
+    """Maximum queue wait for a builder or the first job of an episode, unlimited by
+    default. Continuations always wait as long as the queue takes."""
     architecture: Arch = Arch.X86_64
     """The compute nodes' architecture, which the engine and every image are prepared for."""
     build_queue: str | None = None

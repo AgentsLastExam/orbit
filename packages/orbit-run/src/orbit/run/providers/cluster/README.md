@@ -2,15 +2,32 @@
 
 [All Providers](../README.md)
 
-On a cluster of Slurm, PBS Professional, Spectrum LSF or Kubernetes, one Provider,
-`ClusterProvider`, named by the workload manager, runs each episode in a batch job of its
-own; each workload manager's commands are its module's (`cluster/slurm.py`,
-`cluster/pbs.py`, `cluster/lsf.py`, `cluster/kubernetes.py`). Orbit runs on a login node,
-where the workload manager's commands work, and keeps its files in `shared_fs_dir`, a
-directory of the cluster's shared file system that every compute node sees at the same
-path; a Run drives that one cluster. The login node starts no Sandbox. Slurm stands for all
-four below; [PBS Professional and Spectrum LSF](#pbs-professional-and-spectrum-lsf) and
-[Kubernetes](#kubernetes) say what differs.
+Orbit runs on the submitter, usually a login node or development Pod. It prepares images,
+submits episodes and collects results. Sandboxes run only on compute nodes.
+
+## Placement and waiting
+
+1. List only pools this identity can use, with effective per-node limits. By default
+   zero-GPU requests use CPU pools where configured, otherwise GPU pools. Set
+   `allow_cpu_jobs = true` **on a specific GPU partition** to include it in a mixed
+   cluster, or `false` to exclude it. Check site policy, charges and GPU-node contention.
+   Slurm and Kubernetes request no GPU for such a job. Kubernetes excludes pools with
+   positive `min_gpus`. PBS and LSF may charge a minimum or a whole node.
+2. Orbit checks capacity including management, node count, Task capabilities and GPU
+   requirements. On [Slurm](https://slurm.schedmd.com/sbatch.html#OPT_partition) the
+   first fitting partition determines QoS and constraint. Matching candidates enter
+   one submission, e.g. `--partition=cpu,cpu-large,h100`, with one job ID. Slurm chooses
+   by priority and availability. List order gives no preference within that group.
+3. Kubernetes keeps the OS and architecture selector. Multiple pools become
+   [required node affinity](https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/).
+   All labels within a pool apply. Pools are alternatives. Give each pool distinguishing
+   labels. An empty selector admits every platform-compatible node. GPU requests group
+   only pools with the same declared GPU model. This selects nodes within one submission
+   queue and does not add tolerations, grant access or bypass site admission.
+4. Queue waits are unlimited by default. An explicit positive `queue_timeout_sec`
+   bounds each builder's and the first episode job's queue wait. Continuation jobs
+   always wait. Remove an old `queue_timeout_sec = 900` to adopt the default.
+   Scheduler wall time and Task timeouts still apply once running.
 
 - **Dispatch** ([`cluster/episodes.py`](episodes.py)). For each attempt of an
   episode, a Run's, a calibration case's or a reverification's, Orbit writes a directory
@@ -65,7 +82,7 @@ providers = ["slurm"]
 [sandbox.slurm]
 walltime_minutes = 180
 drain_minutes = 10
-queue_timeout_sec = 900
+# queue_timeout_sec = 86400           # optional, omit to wait indefinitely
 account = "project-a"                # sbatch --account; none by default
 shared_fs_dir = "/scratch/me/orbit"  # on the shared file system; ~/.cache/orbit/slurm
 node_local_dir = "/local/$USER"      # each node's own disk's; $SLURM_TMPDIR, else /tmp
@@ -87,12 +104,11 @@ max_nodes = 2
 constraint = "ib"                    # sbatch --constraint; none by default
 ```
 
-Each partition entry gives a homogeneous partition's effective per-node limits for its QoS,
-and how many of its nodes one job may span (`max_nodes`, one by default). An episode without
-GPUs runs in a job of the first entry without GPUs, where the cluster has one; one whose
-solver or verifier needs GPUs in a job of the first matching GPU entry, as whole cards,
-where a verifier without GPUs runs too and sees none. Every job goes to its partition's QoS
-and `constraint` and the configured `account`, where set. `shared_fs_dir` holds the images
+Each entry gives a homogeneous partition's effective per-node limits for its QoS
+and the maximum number of nodes per job (`max_nodes`, one by default). See
+[placement](#placement-and-waiting) for multi-partition requests. A GPU job requests
+whole cards. A CPU step inside it sees none. Jobs use their partition's QoS, constraint
+and the configured `account`, where set. `shared_fs_dir` holds the images
 prepared for the cluster, the engine, each job's files, snapshots written out and the shared
 directories of Sandboxes of several nodes, so it belongs on a shared file system with room,
 such as a scratch one, not a home with a small quota. `node_local_dir`, expanded on each

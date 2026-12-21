@@ -601,6 +601,7 @@ class EpisodeJob:
     storage_mb: int
     """What its images and its Sandboxes' disks may take of a node's own disk, where its
     workload manager schedules disk; else 0."""
+    alternatives: tuple[ClusterPartition, ...] = ()
 
 
 class ClusterProvider(Provider):
@@ -641,12 +642,10 @@ class ClusterProvider(Provider):
             profile for p in self.config.partitions for profile in _profiles(p, self.config)
         )
 
-    def _partition(
+    def _partitions(
         self, needs: SandboxNeeds, *, separate: Sequence[Resources] = (), placing: bool = True
-    ) -> ClusterPartition | None:
-        """The first queue whose job holds ``needs`` and the ``separate`` verifiers beside
-        the worker and Orbit's own process. ``placing`` the job, one without GPUs goes to a
-        queue without them; a verifier is no job's own, and runs in its solver's."""
+    ) -> tuple[ClusterPartition, ...]:
+        """All eligible queues that can share a single scheduler request."""
         dedicated = isinstance(self.config, KubernetesProviderConfig)
         if dedicated:
             cpus, memory_mb, gpus, nodes = _container_size(needs.resources)
@@ -654,11 +653,10 @@ class ClusterProvider(Provider):
         else:
             cpus, memory_mb, gpus, nodes = _capacity(needs, separate)
             memory_mb += JOB_OVERHEAD_MB
-        # Where the cluster has a partition without GPUs, a job without them goes to one.
-        cpu_only = not gpus and any(not part.max_gpus for part in self.config.partitions)
+        eligible = []
         for part in self.config.partitions:
             if (
-                (placing and cpu_only and part.max_gpus)
+                (placing and not gpus and not managers.allows_cpu(self.config, part))
                 or gpus > part.max_gpus
                 or cpus + ENGINE_CPUS > part.max_cpus
                 or memory_mb + ENGINE_OVERHEAD_MB > part.max_memory_mb
@@ -667,8 +665,8 @@ class ClusterProvider(Provider):
             ):
                 continue
             if any(not unmet(profile, needs) for profile in _profiles(part, self.config)):
-                return part
-        return None
+                eligible.append(part)
+        return managers.compatible(eligible, gpus)
 
     def episode_job(
         self,
@@ -676,15 +674,15 @@ class ClusterProvider(Provider):
         separate: Sequence[Resources] = (),
         prepared: Sequence[PreparedTaskImage] = (),
     ) -> EpisodeJob | None:
-        """The job an episode runs in: on the first queue that serves it, of as many nodes as
+        """The job an episode runs in: on compatible queues, of as many nodes as
         the most its solver or a verifier spans, each with room for the largest of them, one
         at a time, the solver, every verifier booted from its snapshots and each ``separate``
         verifier, beside the worker and Orbit's own process; None where no queue serves it.
         Where the workload manager schedules disk, it asks for room on each node's own for
         its ``prepared`` images, the solver's and its snapshot verifiers' ``storage_mb`` and
         the largest separate verifier's."""
-        part = self._partition(needs, separate=separate)
-        if part is None:
+        parts = self._partitions(needs, separate=separate)
+        if not parts:
             return None
         cpus, memory_mb, gpus, nodes = _capacity(needs, separate)
         storage_mb = 0
@@ -695,9 +693,10 @@ class ClusterProvider(Provider):
                 + sum(images.loaded_mb(self.config, each) for each in prepared)
             )
         if isinstance(self.config, KubernetesProviderConfig):
-            return EpisodeJob(part, *_container_size(needs.resources), storage_mb)
+            return EpisodeJob(parts[0], *_container_size(needs.resources), storage_mb, parts[1:])
         return EpisodeJob(
-            partition=part,
+            partition=parts[0],
+            alternatives=parts[1:],
             cpus=cpus + ENGINE_CPUS,
             memory_mb=memory_mb + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB,
             gpus=gpus,
@@ -709,7 +708,10 @@ class ClusterProvider(Provider):
         if self.current is not None:
             # The job was sized for its episode: each Sandbox is admitted by what it holds.
             return ()
-        if self._partition(needs, placing=role is SandboxRole.SOLVER) is None:
+        if not self._partitions(
+            needs,
+            placing=role is SandboxRole.SOLVER or isinstance(self.config, KubernetesProviderConfig),
+        ):
             return (
                 f"no configured {self.name} queue serves that episode's job"
                 + (" with the verifier booted from its snapshot" if needs.verifier else ""),
@@ -723,7 +725,7 @@ class ClusterProvider(Provider):
         partitions = (
             self.config.partitions
             if not needs
-            else tuple(part for need in needs if (part := self._partition(need)) is not None)
+            else tuple(part for need in needs for part in self._partitions(need))
         )
         # Images are prepared in a job of the build partition's.
         names = {part.name for part in partitions} | {images.build_partition(self.config).name}

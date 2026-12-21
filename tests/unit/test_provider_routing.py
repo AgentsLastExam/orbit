@@ -1161,8 +1161,8 @@ async def test_the_documented_pbs_site_uses_the_native_target_for_solver_and_sna
         assert all(need.arch is Arch.ARM64 for _, _, need, _ in planned)
         solver = planned[0][2]
         assert solver.verifier and solver.verifier.arch is Arch.ARM64
-        chosen = pbs._partition(solver)
-        assert chosen and chosen.name == queue
+        (chosen,) = pbs._partitions(solver)
+        assert chosen.name == queue
         assert create_job(options, chosen).workload_manager == "pbs"
 
     arguments = dict(

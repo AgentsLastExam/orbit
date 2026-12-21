@@ -174,9 +174,9 @@ async def _prepare(config: ClusterProviderConfig, recipe: Recipe) -> dict[str, o
             )
 
 
-async def _prepared(job: Job, queue_timeout: int, recipe: Recipe) -> dict[str, object]:
+async def _prepared(job: Job, queue_timeout: int | None, recipe: Recipe) -> dict[str, object]:
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + queue_timeout
+    deadline = math.inf if queue_timeout is None else loop.time() + queue_timeout
     started = False
     ended: float | None = None
     while True:

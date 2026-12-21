@@ -88,7 +88,7 @@ class SlurmJob(Job):
             f"--nodes={nodes}",
             "--ntasks-per-node=1",
             f"--job-name={self.name}",
-            f"--partition={self.partition.name}",
+            "--partition=" + ",".join(p.name for p in self.partitions),
             f"--cpus-per-task={cpus}",
             f"--mem={memory_mb}M",
             f"--time={minutes}",

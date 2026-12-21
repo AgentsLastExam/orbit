@@ -207,9 +207,15 @@ class Job:
         ``partitions``."""
         raise NotImplementedError
 
-    def __init__(self, config: ClusterProviderConfig, partition: ClusterPartition) -> None:
+    def __init__(
+        self,
+        config: ClusterProviderConfig,
+        partition: ClusterPartition,
+        alternatives: tuple[ClusterPartition, ...] = (),
+    ) -> None:
         self.config = config
         self.partition = partition
+        self.partitions = (partition, *alternatives)
         self.name = "orbit-" + uuid.uuid4().hex
         self.directory = cache(config) / self.name
         self.id = ""

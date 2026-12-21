@@ -154,7 +154,7 @@ class SlurmStandIn:
         self.lose: set[str] = set()
         cache = root / "cache"
 
-        def create_job(_config: object, _partition: object) -> _StandInJob:
+        def create_job(_config: object, _partition: object, _alternatives: object) -> _StandInJob:
             self.jobs.append(_StandInJob(self, cache / f"job-{len(self.jobs)}"))
             return self.jobs[-1]
 

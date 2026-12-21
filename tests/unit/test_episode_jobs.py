@@ -86,7 +86,7 @@ def dispatch(tmp_path, monkeypatch):
     FakeJob.made = []
     behaviours: list = []
 
-    def create_job(config, partition):
+    def create_job(config, partition, alternatives):
         return FakeJob(tmp_path / "cache", behaviours.pop(0))
 
     (tmp_path / "cache").mkdir()
@@ -99,6 +99,7 @@ def dispatch(tmp_path, monkeypatch):
         (),
         {
             "partition": None,
+            "alternatives": (),
             "cpus": 3,
             "memory_mb": 6656,
             "gpus": 0,

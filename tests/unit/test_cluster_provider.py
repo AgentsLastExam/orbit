@@ -2670,3 +2670,84 @@ def test_a_failed_reopening_reseals_the_live_pod_step(monkeypatch):
     with pytest.raises(RuntimeError, match="bridge failed"):
         worker.set_network(["podman"], "/store", "sandbox-1", linked=True, sealed=False)
     assert closed == [(["podman"], "/store", "sandbox-1")]
+
+
+@pytest.mark.asyncio
+async def test_one_slurm_submission_includes_only_compatible_partitions(tmp_path, monkeypatch):
+    import shlex
+
+    cpu, gpu, large = provider().config.partitions
+    config = SlurmProviderConfig(
+        shared_fs_dir=str(tmp_path),
+        partitions=(
+            cpu,
+            cpu.model_copy(update={"name": "cpu-large"}),
+            cpu.model_copy(update={"name": "other", "qos": "other"}),
+            cpu.model_copy(update={"name": "ib", "constraint": "ib"}),
+            cpu.model_copy(update={"name": "short", "max_memory_mb": 10751}),
+            gpu,
+            large.model_copy(update={"allow_cpu_jobs": True}),
+        ),
+    )
+    assert config.queue_timeout_sec is None
+    size = ClusterProvider(config).episode_job(needs(Resources(cpus=2, memory_mb=8192)))
+    assert size and size.memory_mb == 8192 + 512 + 2048
+    job = managers.create_job(config, size.partition, size.alternatives)
+    calls = []
+
+    async def submit(*args):
+        calls.append(shlex.split(args[-1]))
+        return "100"
+
+    monkeypatch.setattr(slurm_module, "slurm", submit)
+    await job.submit(cpus=3, memory_mb=10752, gpus=0, minutes=5, argv=["true"])
+    (args,) = calls
+    assert job.id == "100" and args.count("sbatch") == 1
+    assert "--partition=cpu,cpu-large,large" in args
+    assert not any(arg.startswith("--gres") for arg in args)
+
+
+@pytest.mark.parametrize("kind", ["Pod", "Job"])
+def test_kubernetes_ors_whole_eligible_pool_selectors(kind, tmp_path):
+    cpu = dict(
+        name="cpu", max_cpus=16, max_memory_mb=16384, node_selector={"pool": "cpu", "zone": "a"}
+    )
+    gpu = dict(
+        cpu,
+        name="gpu",
+        max_gpus=2,
+        gpu_model={"name": "H100"},
+        node_selector={"pool": "h100", "zone": "b"},
+        allow_cpu_jobs=True,
+    )
+    config = KubernetesProviderConfig(
+        kind=kind,
+        namespace="test",
+        shared_claim="shared",
+        shared_fs_dir=str(tmp_path),
+        partitions=[
+            cpu,
+            gpu,
+            dict(gpu, name="reserved", min_gpus=1),
+            dict(gpu, name="excluded", allow_cpu_jobs=False),
+        ],
+    )
+    size = ClusterProvider(config).episode_job(needs(Resources(cpus=2, memory_mb=8192)))
+    assert size and size.memory_mb == 8192
+    job = managers.create_job(config, size.partition, size.alternatives)
+    assert [p.name for p in job.partitions] == ["cpu", "gpu"]
+    manifest = json.loads(
+        job.script("true", cpus=2, memory_mb=8192, gpus=0, minutes=2, storage_mb=512)
+    )
+    spec = manifest["spec"] if kind == "Pod" else manifest["spec"]["template"]["spec"]
+    assert spec["nodeSelector"] == config.node_labels
+    terms = spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+    assert [
+        {e["key"]: e["values"][0] for e in term["matchExpressions"]}
+        for term in terms["nodeSelectorTerms"]
+    ] == [cpu["node_selector"], gpu["node_selector"]]
+    assert spec["containers"][0]["resources"]["requests"] == {
+        "cpu": "2",
+        "memory": "8192Mi",
+        "ephemeral-storage": "512Mi",
+    }

@@ -406,7 +406,7 @@ a preemption.
 **Decision.** The wall time is the Pod's `activeDeadlineSeconds`, `walltime_minutes` and
 `drain_minutes`, not the Job's: a Job's `startTime` is set as it is created, while its Pod
 still waits to be scheduled (measured), so its deadline would count the wait in the queue,
-up to `queue_timeout_sec` for an episode's first job and without bound for a later one. A
+unbounded by default and always unbounded for continuations. A
 Pod's runs from before its image is pulled, which the drain covers. A Pod on a lost node
 still shows itself running, so a Job's status reads the Job's conditions, which its
 controller sets failed, after a Pod that ended: on kind, a Job ended so 352 s after its

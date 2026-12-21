@@ -10,7 +10,12 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 
-from orbit.core.config import ClusterPartition, ClusterProviderConfig, KubernetesProviderConfig
+from orbit.core.config import (
+    ClusterPartition,
+    ClusterProviderConfig,
+    KubernetesProviderConfig,
+    KubernetesQueue,
+)
 from orbit.core.errors import ProviderStartError
 from orbit.run import orbit_image
 from orbit.run.providers.cluster.delegated import (
@@ -183,11 +188,31 @@ class KubernetesJob(DelegatedJob):
             "activeDeadlineSeconds": (minutes + self.config.drain_minutes) * 60,
             "automountServiceAccountToken": False,
             "enableServiceLinks": False,
-            "nodeSelector": self.config.node_labels | self.partition.node_selector,
+            "nodeSelector": self.config.node_labels,
             "securityContext": {"runAsUser": os.getuid(), "runAsGroup": os.getgid()},
             "containers": containers,
             "volumes": volumes,
         }
+        selectors = [p.node_selector for p in self.partitions if isinstance(p, KubernetesQueue)]
+        if len(selectors) == 1:
+            pod["nodeSelector"] = selectors[0] | self.config.node_labels
+        elif all(selectors):
+            # Each term is a complete pool. An empty selector already accepts every
+            # platform-matching node, whereas an empty Kubernetes term matches none.
+            terms = [
+                {
+                    "matchExpressions": [
+                        {"key": key, "operator": "In", "values": [value]}
+                        for key, value in selector.items()
+                    ]
+                }
+                for selector in selectors
+            ]
+            pod["affinity"] = {
+                "nodeAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": terms}
+                }
+            }
         if self.config.runtime_class:
             pod["runtimeClassName"] = self.config.runtime_class
         metadata = {"name": self.name, "labels": labels}

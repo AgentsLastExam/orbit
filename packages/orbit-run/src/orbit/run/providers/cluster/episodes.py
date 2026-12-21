@@ -143,7 +143,7 @@ class Dispatcher:
         continuation: str | None,
         marker: Path | None,
     ) -> Job:
-        job = create_job(self.config, size.partition)
+        job = create_job(self.config, size.partition, size.alternatives)
         job.stage({}, name="stage.json")
         if continuation is not None:
             write_private(job.directory / CONTINUATION, continuation)
@@ -220,7 +220,7 @@ class Dispatcher:
                 if (item.cpus, item.memory_mb, item.gpus, item.nodes)
                 == (saved.cpus, saved.memory_mb, saved.gpus, saved.nodes)
             )
-            job = create_job(self.config, size.partition)
+            job = create_job(self.config, size.partition, size.alternatives)
             job.name, job.directory = name, directory
             if read(directory / "submitting"):
                 # An uncertain submission must never launch a second copy.
