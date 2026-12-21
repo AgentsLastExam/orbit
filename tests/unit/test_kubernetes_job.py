@@ -56,13 +56,11 @@ def test_the_worker_uses_only_the_requested_device_mode(tmp_path, kind, devicele
     assert settings.get("deviceless", False) is deviceless
 
 
-async def test_a_job_asks_for_its_disk_and_runs_orbit_as_its_pods_one_process(
-    tmp_path, monkeypatch
-):
+async def test_a_job_isolates_the_worker_from_orbit(tmp_path, monkeypatch):
     """One Pod, whose disk is asked for and never limited, without the Host's credentials or
     the API's, with the claim at the cache's path and its store in an emptyDir."""
     job = kubernetes_job(tmp_path, min_gpus=1)
-    job.stage({})
+    job.stage({}, name="episode.json")
     monkeypatch.setenv("ORBIT_TEST_API_KEY", "secret-value")
     calls = []
 
@@ -94,9 +92,20 @@ async def test_a_job_asks_for_its_disk_and_runs_orbit_as_its_pods_one_process(
         "pool": "h100",
     }
     assert pod["securityContext"]["runAsUser"] == os.getuid()
-    (worker,) = pod["containers"]
+    worker, engine = pod["containers"]
+    assert engine["name"] == "orbit"
+    assert (
+        engine["resources"]["limits"]
+        == engine["resources"]["requests"]
+        == {"cpu": "1", "memory": "2048Mi"}
+    )
+    assert engine["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+    assert worker["securityContext"]["seccompProfile"] == {"type": "Unconfined"}
+    assert worker["args"][-1] == "serve"
+    assert {v["name"] for v in engine["volumeMounts"]} == {"cache", "control"}
+    assert not pod.get("shareProcessNamespace")
     assert worker["image"] == orbit_image("orbit-kubernetes-worker")
-    assert worker["args"] == [
+    assert engine["args"][-3:] == [
         "sh",
         "-c",
         f"cd {shlex.quote(str(job.directory))} && test ! -s stop && "
@@ -113,10 +122,12 @@ async def test_a_job_asks_for_its_disk_and_runs_orbit_as_its_pods_one_process(
     assert worker["volumeMounts"] == [
         {"name": "cache", "mountPath": str(tmp_path / "shared")},
         {"name": "store", "mountPath": "/scratch"},
+        {"name": "control", "mountPath": "/run/orbit"},
     ]
     assert pod["volumes"] == [
         {"name": "cache", "persistentVolumeClaim": {"claimName": "orbit-shared"}},
         {"name": "store", "emptyDir": {}},
+        {"name": "control", "emptyDir": {}},
     ]
     held = json.loads((job.directory / "delegated.json").read_text())
     assert (held["cpus"], held["memory_mb"], held["gpus"]) == (4, 8192, 1)
@@ -210,16 +221,24 @@ async def test_a_lost_reply_is_recovered_by_name_and_an_ended_job_is_deleted(tmp
         if "create" in args:
             return 1, "", "Unable to connect to the server: net/http: TLS handshake timeout"
         if args[5:7] == ("get", "job"):
-            return 0, f"job.batch/{job.name}\n", ""
+            return (
+                0,
+                json.dumps(
+                    {
+                        "kind": "Job",
+                        "metadata": {"name": job.name, "labels": {"orbit.run/job": job.name}},
+                    }
+                ),
+                "",
+            )
         if args[5:7] == ("get", "jobs,pods"):
             ended = {"kind": "Job", "metadata": {}}
             return 0, json.dumps({"items": [ended, _pod("Succeeded")]}), ""
         return 0, "", ""
 
     monkeypatch.setattr(delegated, "run", run)
-    with pytest.raises(Exception, match="TLS handshake timeout"):
-        await job.submit(cpus=1, memory_mb=512, gpus=0, minutes=10, argv=["true"])
-    assert not job.id
+    await job.submit(cpus=1, memory_mb=512, gpus=0, minutes=10, argv=["true"])
+    assert job.id == job.name
     await job.stop()
     assert job.id == job.name
     assert calls[-1] == (
@@ -272,9 +291,8 @@ async def test_a_bare_pod_needs_no_jobs_api(tmp_path, monkeypatch, lost_reply):
     monkeypatch.setattr(delegated, "run", run)
     submit = job.submit(cpus=1, memory_mb=512, gpus=0, minutes=10, argv=["true"])
     if lost_reply:
-        with pytest.raises(ProviderStartError, match="TLS handshake timeout"):
-            await submit
-        assert not job.id
+        await submit
+        assert job.id == job.name
         pod["status"] = {"phase": "Succeeded"}
     else:
         await submit
@@ -302,3 +320,32 @@ async def test_lost_submission_does_not_adopt_an_unrelated_pod(tmp_path, monkeyp
     monkeypatch.setattr(delegated, "run", run)
     with pytest.raises(ProviderStartError, match=job.name):
         await job.find()
+
+
+@pytest.mark.parametrize("kind", ["Pod", "Job"])
+async def test_preflight_only_checks_actions_the_submitter_uses(tmp_path, monkeypatch, kind):
+    job = kubernetes_job(tmp_path, kind=kind)
+    actions = []
+
+    async def call(*args, **_kwargs):
+        assert args[5:7] == ("auth", "can-i")
+        actions.append(args[7:])
+        return 0, "yes", ""
+
+    monkeypatch.setattr(delegated, "run", call)
+    await job.preflight(job.config, job.config.partitions)
+    resource = "pods" if kind == "Pod" else "jobs.batch"
+    assert actions == [(action, resource) for action in ("create", "get", "delete")] + (
+        [("list", "jobs.batch"), ("list", "pods")] if kind == "Job" else []
+    )
+
+
+def test_a_worker_oom_ends_the_attempt_while_the_other_container_is_still_running():
+    shown = _pod(
+        "Running",
+        containerStatuses=[
+            {"name": "orbit", "state": {"running": {}}},
+            {"name": "worker", "state": {"terminated": {"reason": "OOMKilled", "exitCode": 137}}},
+        ],
+    )
+    assert status(None, [shown]).ended == "OUT_OF_MEMORY"

@@ -382,6 +382,13 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
     if engines and request.get("deviceless"):
         raise RuntimeError("nested container storage requires the ptq disk")
     stacks: dict[str, dict[str, object]] | None = request["stacks"]  # type: ignore[assignment]
+    if request.get("single_overlay"):
+        # runsc caps each overlay independently. Keep candidates and image VOLUMEs
+        # in the single root overlay. Separate verifiers receive copied artifacts.
+        if stacks:
+            raise RuntimeError("cannot import independent volume overlays on this Worker")
+        declared = {}
+        stacks = {}
     roots = {
         each: output(*command, "image", "mount", each) for each in dict.fromkeys([image, fill])
     }
@@ -2231,6 +2238,7 @@ def start(index: str) -> None:
         if missing:
             raise RuntimeError(f"deviceless networking needs {', '.join(missing)} on {this_node()}")
         node["disk"]["deviceless"] = True
+        node["disk"]["single_overlay"] = True
     own.mkdir(parents=True, exist_ok=True)
     if job_nodes()[rank] != this_node():
         # Every control step finds a node's part of the Sandbox by the node's place in the job.
@@ -2241,7 +2249,7 @@ def start(index: str) -> None:
     pinned = delegated is None or bool(os.environ["ORBIT_BATCH_CPUS"])
     if delegated is not None and delegated.sandboxes_in_job_cgroup:
         # No cgroup of its own: its CPUs are pinned, and the job's limit alone holds its memory.
-        if len(os.sched_getaffinity(0)) != spec["cpus"]:
+        if pinned and len(os.sched_getaffinity(0)) != spec["cpus"]:
             raise RuntimeError(
                 f"the Sandbox is not pinned to its {spec['cpus']} CPUs on {this_node()}"
             )
@@ -2284,6 +2292,8 @@ def start(index: str) -> None:
         limit=limit,
         size_mb=int(node["disk"]["disk_mb"]) if deviceless else None,
     )
+    if deviceless:
+        flags.append("--image-volume=ignore")
     if delegated is not None:
         # Keep conmon and the runtime in this exact delegated job step.
         flags.append("--cgroups=no-conmon")

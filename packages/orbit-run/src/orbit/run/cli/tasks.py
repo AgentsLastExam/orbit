@@ -248,11 +248,16 @@ async def _run_one(
                 else result.verdict.status
             )
 
+        interrupted: dict[str, list[str]] = defaultdict(list)
         completed: dict[str, list[Path]] = defaultdict(list)
         if settings.resume:
             for row in ledger.episodes(run_id):
                 if row.succeeded:
                     completed[row.identity].append(run_dir / row.episode_path)
+                elif row.status == "interrupted" and services.dispatcher is not None:
+                    marker = services.dispatcher.pending(run_dir, row.episode_id)
+                    if marker is not None and marker.is_file():
+                        interrupted[row.identity].append(row.episode_id)
         pending = []
         for task in tasks:
             agent_resources = task_agent_resources(task, settings, resolved.source)
@@ -298,6 +303,10 @@ async def _run_one(
                 if done == settings.episodes:
                     break
             for _ in range(settings.episodes - done):
+                if interrupted[identity]:
+                    episode_id = interrupted[identity].pop()
+                    pending.append(one(task, episode_id, inputs, agent_resources))
+                    continue
                 episode_id = f"{task_component(task.spec.name)}-{uuid.uuid4().hex[:8]}"
                 ledger.queue_episode(
                     episode_id=episode_id,

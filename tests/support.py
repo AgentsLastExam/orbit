@@ -306,7 +306,7 @@ def provider_in_job(config: ClusterProviderConfig | None = None) -> ClusterProvi
     """The cluster's Provider in the batch job these tests run in, on its first node, as
     Orbit runs each episode in one: an ``sbatch``, ``qsub`` or ``bsub`` job's script, or
     ``srun --overlap --pty`` in an ``salloc``, of a queue ``config`` names, by default
-    ``$ORBIT_TEST_SLURM_CONFIG``'s; or a Kubernetes worker Pod's one process, which names its
+    ``$ORBIT_TEST_SLURM_CONFIG``'s; or the Orbit container in a Kubernetes Pod, which names its
     Job and pool as a Job's Pod does, of ``$ORBIT_TEST_KUBERNETES_CONFIG``'s cluster. It
     holds the job's CPUs and memory of this node, read from Slurm's variables, or elsewhere
     from the job's CPU affinity and cgroup, and ``$ORBIT_TEST_BATCH_GPUS`` there. Close it
@@ -328,6 +328,11 @@ def provider_in_job(config: ClusterProviderConfig | None = None) -> ClusterProvi
         cpus = int(os.environ["SLURM_CPUS_ON_NODE"])
         memory_mb = int(os.environ["SLURM_MEM_PER_NODE"])
         gpus = int(os.environ.get("SLURM_GPUS_ON_NODE") or 0)
+    elif job == "ORBIT_KUBERNETES_JOB":
+        # Conformance runs in the Orbit container. Read the Worker's grant.
+        directory = Path(config.shared_fs_dir) / os.environ[job]
+        grant = json.loads((directory / "delegated.json").read_text())
+        cpus, memory_mb, gpus = grant["cpus"], grant["memory_mb"], grant["gpus"]
     else:
         from orbit.run.providers.cluster.delegated import own_cgroup
 

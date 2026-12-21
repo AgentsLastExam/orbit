@@ -656,3 +656,45 @@ async def test_a_verifier_no_job_lasts_ends_the_episode(
     assert result.verdict.status is not Status.COMPLETED
     assert result.verdict.failure is not None
     assert "outlasts" in result.verdict.failure.message
+
+
+@pytest.mark.asyncio
+async def test_a_collected_round_runs_only_the_verifier_then_returns_to_the_solver(
+    tmp_path: Path, verifiers: Verifiers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store: dict[str, dict[str, bytes]] = {}
+    task = _snapshot_task(tmp_path, rounds=1)
+    first = JobProvider("first", store, held=500.0, boots=None)
+    middle = JobProvider("middle", store, held=500.0, boots=None)
+    last = JobProvider("last", store, held=500.0, boots=None)
+
+    async def export(sandbox: MemorySandbox, handle: str) -> None:
+        store[handle] = dict(first.snapshots[handle])
+
+    monkeypatch.setattr(MemorySandbox, "export_snapshot", export)
+    monkeypatch.setattr(
+        MemorySandbox,
+        "requires_handoff",
+        lambda self, resources: self.sandbox_id.startswith("first-"),
+    )
+    record = await _job(tmp_path, task, first, JobHarness(30.0, 5.0))
+    assert isinstance(record, EpisodeContinuation)
+    assert record.turn.verifier_ready and record.turn.began == "validating"
+    record = await _job(
+        tmp_path,
+        task,
+        middle,
+        JobHarness(30.0, 5.0),
+        EpisodeContinuation.model_validate_json(record.model_dump_json()),
+    )
+    assert isinstance(record, EpisodeContinuation)
+    assert len(middle.sandboxes) == 1 and middle.sandboxes[0].request.role == SandboxRole.VERIFIER
+    assert record.turn.began == "round" and len(record.validation_rounds) == 1
+    assert record.agent_time.used == 30.0
+    harness = JobHarness(30.0, 5.0)
+    result = await _job(tmp_path, task, last, harness, record)
+    assert isinstance(result, EpisodeResult)
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert [item.index for item in result.record.validation_rounds] == [1]
+    assert len(harness.prompts) == 1 and harness.prompts[0].startswith("Validation round 1 of 1:")
+    assert not store

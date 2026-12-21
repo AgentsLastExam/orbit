@@ -81,6 +81,8 @@ from orbit.run.image_recipes import Recipe
 from orbit.run.providers import memory, relay, storage
 from orbit.run.providers.cluster import images, managers, worker
 from orbit.run.providers.cluster.job import (
+    ENGINE_CPUS,
+    ENGINE_OVERHEAD_MB,
     SHARED,
     SNAPSHOTS,
     Allocation,
@@ -100,11 +102,6 @@ from orbit.run.transport import GuestClient
 
 #: The worker, Podman's namespace and the control commands of every Sandbox in the job.
 JOB_OVERHEAD_MB = 512
-#: Orbit's own process in the job, on its first node: the episode's protocol, its Harness's
-#: driver and its Gateway.
-ENGINE_OVERHEAD_MB = 2048
-#: The CPUs Orbit's own process keeps of the job, which no Sandbox takes.
-ENGINE_CPUS = 1
 #: What a Sandbox's own step holds beside its container: the step's process and conmon.
 STEP_OVERHEAD_MB = 32
 #: How long a Sandbox's step may take to start once the job's worker runs.
@@ -149,7 +146,9 @@ def _profiles(
             gpus=partition.gpu_model is not None,
             gpu_models=(partition.gpu_model,) if partition.gpu_model else (),
             max_cpus=max(1, partition.max_cpus - ENGINE_CPUS),
-            max_memory_mb=_largest_memory_mb(partition),
+            max_memory_mb=max(1, partition.max_memory_mb - ENGINE_OVERHEAD_MB)
+            if isinstance(config, KubernetesProviderConfig)
+            else _largest_memory_mb(partition),
             max_nodes=partition.max_nodes,
             container_features=features,
             volumes=True,
@@ -169,6 +168,10 @@ def _engines(resources: Resources) -> tuple[str, ...]:
     if ContainerFeature.NESTED_CONTAINERS in resources.container_features:
         return gvisor.ENGINE_STORAGE
     return ()
+
+
+def _container_size(resources: Resources) -> tuple[int, int, int, int]:
+    return resources.cpus, resources.memory_mb, resources.gpus, resources.nodes
 
 
 def _size(resources: Resources) -> tuple[int, int, int]:
@@ -290,6 +293,10 @@ class _Chain:
         """A new Sandbox's index in the job, if it fits beside what runs on each of the
         nodes it spans."""
         size, count = _size(resources), resources.nodes
+        if isinstance(self.job.config, KubernetesProviderConfig):
+            if not self.fits(resources):
+                return None
+            size = _container_size(resources)[:3]
         capacity = (self.cpus, self.memory_mb, self.gpus)
         if self.closed or count > len(self.nodes):
             return None
@@ -310,6 +317,8 @@ class _Chain:
         """Whether a Sandbox of ``resources`` fits the job with nothing beside it."""
         size = _size(resources)
         capacity = (self.cpus, self.memory_mb, self.gpus)
+        if isinstance(self.job.config, KubernetesProviderConfig):
+            return _container_size(resources) == (*capacity, len(self.nodes))
         return resources.nodes <= len(self.nodes) and all(
             s <= c for s, c in zip(size, capacity, strict=True)
         )
@@ -521,6 +530,16 @@ class ClusterSandbox(TunneledSandbox):
         self._relay = relays[0]
         await self.join(relays)
 
+    def requires_handoff(self, resources: Resources) -> bool:
+        return isinstance(self.provider.config, KubernetesProviderConfig) and not self.chain.fits(
+            resources
+        )
+
+    async def export_snapshot(self, handle: str) -> None:
+        snapshot = self.provider.snapshots[handle]
+        if not snapshot.archives:
+            await self.provider.write_out(self.chain, snapshot)
+
     async def snapshot(
         self, *, roles: tuple[Literal["solver", "verifier"], ...], reason: str
     ) -> RetainedSandbox:
@@ -645,7 +664,13 @@ class ClusterProvider(Provider):
         """The first queue whose job holds ``needs`` and the ``separate`` verifiers beside
         the worker and Orbit's own process. ``placing`` the job, one without GPUs goes to a
         queue without them; a verifier is no job's own, and runs in its solver's."""
-        cpus, memory_mb, gpus, nodes = _capacity(needs, separate)
+        dedicated = isinstance(self.config, KubernetesProviderConfig)
+        if dedicated:
+            cpus, memory_mb, gpus, nodes = _container_size(needs.resources)
+            needs = needs.model_copy(update={"verifier": None})
+        else:
+            cpus, memory_mb, gpus, nodes = _capacity(needs, separate)
+            memory_mb += JOB_OVERHEAD_MB
         # Where the cluster has a partition without GPUs, a job without them goes to one.
         cpu_only = not gpus and any(not part.max_gpus for part in self.config.partitions)
         for part in self.config.partitions:
@@ -653,7 +678,8 @@ class ClusterProvider(Provider):
                 (placing and cpu_only and part.max_gpus)
                 or gpus > part.max_gpus
                 or cpus + ENGINE_CPUS > part.max_cpus
-                or memory_mb + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB > part.max_memory_mb
+                or memory_mb + ENGINE_OVERHEAD_MB > part.max_memory_mb
+                or (dedicated and gpus < part.min_gpus)
                 or nodes > part.max_nodes
             ):
                 continue
@@ -685,6 +711,8 @@ class ClusterProvider(Provider):
                 + max((each.storage_mb for each in separate), default=0)
                 + sum(images.loaded_mb(self.config, each) for each in prepared)
             )
+        if isinstance(self.config, KubernetesProviderConfig):
+            return EpisodeJob(part, *_container_size(needs.resources), storage_mb)
         return EpisodeJob(
             partition=part,
             cpus=cpus + ENGINE_CPUS,
@@ -1048,12 +1076,15 @@ class ClusterProvider(Provider):
                     extra={"orbit_data": {"job": job.id, "error": str(error)}},
                 )
             raise
+        dedicated = isinstance(self.config, KubernetesProviderConfig)
         return _Chain(
             job=job,
             ready=ready,
             seeds=tuple("sha256:" + str(seed["image"]) for seed in each),
-            cpus=current.cpus - ENGINE_CPUS,
-            memory_mb=current.memory_mb - JOB_OVERHEAD_MB - ENGINE_OVERHEAD_MB,
+            cpus=current.cpus if dedicated else current.cpus - ENGINE_CPUS,
+            memory_mb=current.memory_mb
+            if dedicated
+            else current.memory_mb - JOB_OVERHEAD_MB - ENGINE_OVERHEAD_MB,
             gpus=current.gpus,
             deadline=current.deadline,
         )
@@ -1135,7 +1166,9 @@ class ClusterProvider(Provider):
             runtime_args=args,
             gpus=resources.gpus,
             cpus=resources.cpus,
-            memory_mb=step_memory_mb(resources.memory_mb),
+            memory_mb=resources.memory_mb
+            if isinstance(self.config, KubernetesProviderConfig)
+            else step_memory_mb(resources.memory_mb),
             shm_mb=memory.shm_mb(resources.memory_mb),
             env=env,
             sealed=sealed,

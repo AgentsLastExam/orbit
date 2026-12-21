@@ -37,7 +37,8 @@ A Provider is the interface the episode uses. The **unit of placement** differs.
 |---|---|---|
 | `podman:gvisor` | This account starts a local Sandbox with rootless Podman and gVisor. | The calling process runs the episode here. |
 | `fleet` | Orbit's control plane leases each Sandbox on a registered Node. The Node runs a Docker, Podman, QEMU or Orchard leaf. | The caller runs the episode and reaches remote Sandboxes over the Fleet. |
-| `slurm`, `pbs`, `lsf` or `kubernetes` | The site's scheduler allocates a job for an episode attempt. `ClusterProvider` starts Sandboxes inside that allocation. | The job runs the episode and Gateway. A planned move can continue in a new job. |
+| `slurm`, `pbs`, `lsf` | The site's scheduler allocates a job for an episode attempt. `ClusterProvider` starts Sandboxes inside that allocation. | The job runs the episode and Gateway. A planned move can continue in a new job. |
+| [`kubernetes`](cluster/README.md#kubernetes) | A Job or direct Pod gives the Worker its own container. Sequential Sandboxes with matching resources reuse it. | Orbit and the Gateway run in a second container. A resource change moves the episode to a new Pod. |
 
 Local Podman and cluster jobs share [worker operations](cluster/worker.py) and
 [image recipes](../image_recipes.py). The allocation, storage lifetime and memory
@@ -377,7 +378,8 @@ authoring](../../../../../../docs/specs/task-authoring.md#resources-and-network)
 | Provider | The disk |
 |---|---|
 | `docker:runc`, `docker:gvisor` on a rootful daemon | a sparse ext4 image of its own, laid over its writable layer, its volumes on it and filled from the image ([Docker writable storage](docker/README.md#docker-writable-storage)) |
-| [`podman:gvisor`](podman/README.md#podman) or [`kubernetes`](cluster/README.md#workers-without-device-mounts) with `deviceless` | gVisor limits each overlay backed by a directory in the store |
+| [`podman:gvisor`](podman/README.md#podman) with `deviceless` | gVisor limits each overlay backed by a directory in the store |
+| [`kubernetes`](cluster/README.md#workers-without-device-mounts) with `deviceless` | one gVisor overlay shares the disk budget across the root and image volume paths |
 | `docker:gvisor` on a rootless daemon, `podman:gvisor` by default, `slurm`, `pbs`, `lsf`, `kubernetes` by default | a directory that ptq, Orbit's quota FUSE server, serves as a disk of its own, on which gVisor's overlays of its root and its volumes keep their files ([Docker writable storage](docker/README.md#docker-writable-storage), [Slurm writable storage](cluster/README.md#slurm-writable-storage)) |
 | `docker:runc` on a rootless daemon | none, so the leaf refuses every Sandbox ([Docker writable storage](docker/README.md#docker-writable-storage)) |
 | `qemu`, `gce` | the VM's disk, made to hold what its image's root holds, the Sandbox's room and the reserve, and never smaller than the image's disk; the guest extends its root over it when the root is short of that room. A VM image's build has 64 GiB free (`BUILD_VM_STORAGE_MB`) whatever the Task's `storage_mb` |

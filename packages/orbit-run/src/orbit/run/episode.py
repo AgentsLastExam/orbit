@@ -359,7 +359,7 @@ class _Lease:
         self.live.remove(entry)
         return entry.provider.id, entry.saved
 
-    def take_over(self, provider: str, snapshot: RetainedSandbox) -> None:
+    def take_over(self, provider: str, snapshot: RetainedSandbox, *, final: bool = False) -> None:
         """Own ``snapshot``, which the Provider ``provider`` names holds for this episode from
         an earlier process, as a snapshot this lease saved for a move: a Sandbox leased from
         it comes from that Provider, and it goes as such a snapshot does."""
@@ -368,10 +368,10 @@ class _Lease:
                 None,
                 self.providers.get(provider),
                 snapshot.roles,
-                "destroy",
+                "snapshot" if final and self.retention.solver == "snapshot" else "destroy",
                 sanitation="succeeded",
                 saved=snapshot,
-                carried=True,
+                carried=not final,
             )
         )
 
@@ -876,6 +876,13 @@ class _Artifacts(ArtifactSink):
         ``directory``, whose copy goes once it is cleaned up."""
         return _Artifacts(directory, enabled=True, retained=False)
 
+    def resume(self) -> None:
+        manifest = self.root / "snapshot.json"
+        if manifest.is_file():
+            data = json.loads(manifest.read_text())
+            self.entries = data["entries"]
+            self.truncated = data.get("truncated", [])
+
     async def restore(self, sandbox: Sandbox) -> None:
         if self.truncated:
             # A verifier scoring part of the output gives a wrong score, not a low one.
@@ -940,6 +947,8 @@ class _Artifacts(ArtifactSink):
     def _write_manifest(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         payload = {"schema_version": 1, "entries": self.entries, "retained": True}
+        if self.truncated:
+            payload["truncated"] = self.truncated
         target = self.root / "snapshot.json"
         temporary = target.with_suffix(".tmp")
         temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
@@ -1215,7 +1224,14 @@ async def run_episode(
     )
     if continuation is not None:
         # The snapshot is this episode's from the start, whatever ends it.
-        lease.take_over(continuation.provider, continuation.snapshot)
+        if continuation.snapshot is not None:
+            lease.take_over(
+                continuation.provider,
+                continuation.snapshot,
+                final=continuation.turn.verifier_ready and continuation.turn.began == "verifying",
+            )
+        if continuation.turn.verifier_ready and continuation.turn.began == "verifying":
+            sink.resume()
         lease.outcomes = list(continuation.sandbox_outcomes)
     started_at = continuation.started_at if continuation is not None else datetime.now(UTC)
     started = time.monotonic()
@@ -1320,7 +1336,8 @@ async def run_episode(
                 )
         finally:
             ctx.sandbox_outcomes = tuple(lease.outcomes)
-            sink.cleanup()
+            if handed is None or not handed.turn.verifier_ready:
+                sink.cleanup()
 
     if handed is not None:
         # No result: the episode goes on, and its next process writes it.

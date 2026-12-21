@@ -24,7 +24,7 @@ four below; [PBS Professional and Spectrum LSF](#pbs-professional-and-spectrum-l
   the shared file system. `--concurrency` is how many episodes have a job at once;
   interrupting Orbit cancels them, and `orbit run --run-id` restarts the episodes the
   ledger does not record complete.
-- **The job.** Orbit's process on the job's first node runs the episode whole, its
+- **The Slurm job.** Orbit's process on the job's first node runs the episode whole, its
   protocol, Harness and a Gateway on `127.0.0.1`, and holds the job as the allocation of
   every Sandbox of the episode. The login node sizes the job for its episode
   (`ClusterProvider.episode_job`): as many alike nodes as the most its solver or a
@@ -298,12 +298,10 @@ refused, naming both reasons.
 
 ### Kubernetes
 
-Run Orbit with `providers = ["kubernetes"]` on a host whose `kubectl` reaches the cluster.
-Each episode and each image preparation runs on one node. By default Orbit submits a
-Job with one worker Pod. Set `kind = "Pod"` to submit that Pod directly on sites that
-do not accept Jobs. Both use `orbit-kubernetes-worker` at the engine's
-version unless `worker_image` names another, and the Sandboxes in rootless gVisor. The Pod
-runs with the submitting account's UID and GID.
+Run Orbit where `kubectl` works and the private POSIX claim is mounted at the same
+absolute path as in the Pods. Keep the Tasks and Run directory there. For example,
+on a queue that accepts bare Pods and provides neither FUSE nor TUN, use the following
+Run TOML.
 
 ```toml
 [sandbox]
@@ -313,8 +311,15 @@ providers = ["kubernetes"]
 namespace = "orbit"
 shared_claim = "orbit-shared"
 shared_fs_dir = "/srv/orbit"
-runtime_class = "orbit-worker"
-# context = "research"     # kubectl --context; by default its current one
+kind = "Pod"                # omit for a Job with one Pod
+deviceless = true
+# context = "research"
+
+[[sandbox.kubernetes.partitions]]
+name = "cpu"
+max_cpus = 32
+max_memory_mb = 131072
+node_selector = { "node-pool" = "cpu" }
 
 [[sandbox.kubernetes.partitions]]
 name = "h100"
@@ -325,111 +330,75 @@ max_gpus = 8
 node_selector = { "node-pool" = "h100" }
 ```
 
-- **Pools.** Each partition is a node pool, picked by its `node_selector`, with what one Pod
-  may hold of one node. The Pod requests, and is limited to, its episode's CPUs, memory and
-  whole GPUs (`nvidia.com/gpu`). Under the kubelet's static CPU manager policy
-  (`cpuManagerPolicy: static`) the Pod has CPUs of its own, and the worker pins each Sandbox
-  to its share of them; otherwise the Pod sees every CPU of the node, and each Sandbox is
-  held to its share by its CPU quota, whose CPUs its programs count (2 at least, gVisor's
-  minimum).
-- **Disk.** The Pod requests `ephemeral-storage` for its images and every Sandbox's
-  `storage_mb` and sets no limit: past one the kubelet evicts the Pod, while a Sandbox past
-  its `storage_mb` gets ENOSPC from its own disk and goes on. An evicted Pod's episode fails
-  with the kubelet's reason, such as `EVICTED: The node was low on resource:
-  ephemeral-storage`. The Podman store is an `emptyDir` at `node_local_dir` (`/scratch`) on
-  the node's disk, which needs a block map, as ext4, XFS and Btrfs have: a kubelet
-  directory on tmpfs, like an `emptyDir` of `medium: Memory`, fails the worker's FIEMAP
-  check.
-- **Shared volume.** `shared_claim` is a PersistentVolumeClaim of a POSIX file system that
-  every Pod mounts at `shared_fs_dir`, where the submitting host sees it too; the Run's
-  directory and its Tasks belong on it. A Pod sees no registry credentials, so a Task image
-  from a private registry is not supported.
-- **Access.** The account that runs Orbit needs `create`, `get`, `list` and `delete` on Jobs,
-  `list` on Pods and `get` on the claim. For direct Pods it needs only `create`, `get` and
-  `delete` on Pods and `get` on the claim. A Pod gets no service account token. A Sandbox of
-  an `open` Task normally reaches what its Pod reaches. The deviceless network below
-  allows only public IPv4 destinations and DNS through the configured resolver.
-- **Wall time.** The Pod's `activeDeadlineSeconds` is `walltime_minutes` and
-  `drain_minutes`, as it runs from before the worker image is pulled. A Job whose node is
-  lost ends its episode once the Job controller fails it. Direct Pods have no Job
-  controller or automatic Job expiry. Orbit deletes the Pod when the run ends.
+**Why two containers?** A rootless process often cannot subdivide a Pod's cgroups.
+Sharing a single limit lets a busy Sandbox starve Orbit or cause the kernel to kill
+the process saving its result. Kubernetes gives each container its own CPU and memory
+limits. This also keeps the GPU and the extra permissions for Podman on the Worker.
+
+- **Orbit** runs the episode, Harness and Gateway with 1 CPU, 2048 MiB, no GPU and
+  RuntimeDefault seccomp. **Worker** runs rootless Podman and runsc. Its requests and
+  limits equal the active Sandbox's CPUs, memory and whole GPUs. For a 2 CPU, 8192 MiB
+  solver the Pod needs 3 CPUs and 10240 MiB in total. The Worker checks cgroup v2
+  `cpu.max`, `memory.max` and swap. Its limit includes runsc and helpers. Orbit never
+  chooses host cores. The kernel schedules within the allowed set, and gVisor still
+  shows at least two guest CPUs. Image preparation uses a single Worker.
+- Both containers run with the submitter's UID and GID. They share the private claim
+  and a local Unix socket for commands and stdio. Keep the claim private to **one
+  trusted account**. Both containers can see staged files. Neither the control socket
+  nor the claim is mounted into the guest. No Pod needs an API token or `kubectl exec`.
+- A Worker serves one Sandbox at a time. Equal CPU, memory and GPU counts reuse the
+  local image store with fresh writable state. Different counts require a new Pod.
+  Separate verifiers receive the declared artifacts. Snapshot verifiers boot from
+  the exported disk. A round preserves the solver snapshot and returns feedback to
+  the next solver. A final shared verifier stays in its live solver.
+- The submitter needs create, get and delete on the submitted kind. Job mode also
+  lists Jobs and Pods. Preflight checks these verbs. Mounting the claim proves
+  access to files without reading the PVC object. Use the default worker image or
+  specify `worker_image` by digest. Include Python 3, catatonit, Podman, uidmap and
+  the networking tools in any replacement. GPU pools also need allocated NVIDIA
+  devices, compatible drivers and CDI entries for those devices in the Worker.
+- The Pod deadline includes startup and cleanup. Set `walltime_minutes` plus
+  `drain_minutes` within the queue limit. A verifier needs one uninterrupted window.
+  After a submitter crash rerun `orbit run` with the same Task, settings, runs directory
+  and `--run-id`, with resume enabled. Orbit reconnects to a pending job by name and
+  reads its published outcome. Explicit cancellation clears the pending marker.
+  A lost Pod without a committed outcome follows the Run's retry policy.
+- The Worker uses disk-backed `emptyDir` for the Podman store, on a local filesystem
+  supporting FIEMAP. Orbit requests `ephemeral-storage` for scheduling. A kubelet
+  storage limit can evict the entire Pod. Sandbox storage is enforced separately
+  so a write past the budget gets ENOSPC and the task can delete files and continue.
 
 #### Workers without device mounts
 
-For either kind, omit `runtime_class` and set `deviceless = true` in
-`[sandbox.kubernetes]` where Pods have neither `/dev/fuse` nor `/dev/net/tun`. This uses
-the same worker, shared claim, image preparation and snapshot flow. The worker still
-needs unprivileged user and network namespaces, veth pairs, unconfined seccomp and
-AppArmor, and a local store with FIEMAP. Custom worker images must supply `ip`,
-`unshare`, `nsenter` and `passt`. gVisor limits each writable overlay individually.
-Nested container storage needs ptq and is unavailable in this mode.
+With `deviceless = true`, the Worker needs user and network namespaces, veth,
+`ip`, `nsenter`, `unshare`, `passt` and permission to run with Unconfined seccomp.
+AppArmor follows the site default. A site denying these operations cannot use this
+path. Orbit never requests a privileged container or changes node policy.
+The local link allows public IPv4 and DNS when open. Use an approved resolver
+that does not expose internal Service names. Network controls stay in the Worker.
 
-With a read-only cgroup v2 mount the worker verifies the Pod's effective memory limit
-and requires zero swap on hosts with swap. The Sandboxes share that limit with Orbit
-and report `memory_limited = false`. If the kubelet provides only a CPU quota, Orbit
-checks it against the request and pins disjoint CPU sets within the Pod. Other Pods
-may use the same CPUs.
+runsc limits each writable overlay independently. Orbit therefore keeps image
+`VOLUME` paths and artifact directories in one root overlay, including on restore.
+A separate verifier gets copied artifacts. Independently layered volume snapshots
+and nested container storage require the device-backed path.
 
 #### Workers with device mounts (default)
 
-The worker needs nested user namespaces for rootless Podman, a writable cgroup v2 tree in
-which it holds each Sandbox to its share of the Pod, `/dev/net/tun` and `/dev/fuse`. Orbit
-runs the Pod with seccomp and AppArmor unconfined, and the nodes must allow unprivileged
-user namespaces (on Ubuntu, `kernel.apparmor_restrict_unprivileged_userns=0`). The rest is a
-RuntimeClass: a containerd 2.1 or later runtime handler with a writable cgroup and a base
-spec that adds the two devices, without the default spec's limit of 1024 open files, which
-a Sandbox's gVisor exhausts. On each node:
+Use an existing `runtime_class` supplying `/dev/fuse` and `/dev/net/tun` where available.
+This path uses ptq for a single budget across independent layers and supports volume
+views. It needs unprivileged user namespaces and permits Unconfined seccomp and
+AppArmor on the Worker. Both paths use the same container limits and control protocol.
 
-```sh
-ctr oci spec | jq '
-  del(.process.rlimits)
-  | .linux.devices += [
-    {path: "/dev/fuse", type: "c", major: 10, minor: 229, fileMode: 438},
-    {path: "/dev/net/tun", type: "c", major: 10, minor: 200, fileMode: 438}]
-  | .linux.resources.devices += [
-    {allow: true, type: "c", major: 10, minor: 229, access: "rwm"},
-    {allow: true, type: "c", major: 10, minor: 200, access: "rwm"}]' \
-  | sudo tee /etc/containerd/orbit-worker.json >/dev/null
-sudo tee -a /etc/containerd/config.toml >/dev/null <<'EOF'
-[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.orbit-worker]
-  runtime_type = "io.containerd.runc.v2"
-  base_runtime_spec = "/etc/containerd/orbit-worker.json"
-  cgroup_writable = true
-  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.orbit-worker.options]
-    SystemdCgroup = true
-EOF
-sudo systemctl restart containerd
-```
-
-and once for the cluster:
-
-```sh
-kubectl apply -f - <<'EOF'
-apiVersion: node.k8s.io/v1
-kind: RuntimeClass
-metadata: {name: orbit-worker}
-handler: orbit-worker
-EOF
-```
-
-GPU nodes also need the NVIDIA device plugin and Container Toolkit, which put a Pod's GPUs,
-their driver libraries and `nvidia-smi` in its worker container; a driver Orbit's gVisor
-supports (`runsc nvproxy list-supported-drivers`); and the node's CDI specification
-(`nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`) in the worker container, as Podman
-gives each Sandbox its GPUs by UUID: add a read-only bind of `/etc/cdi` to the base spec's
-`mounts`.
-
-Check a cluster from the submitting host with the Run TOML its episodes use:
+Check the cluster from the submitter with the Run TOML its episodes use.
 
 ```sh
 ORBIT_TEST_KUBERNETES_CONFIG=/path/to/run.toml \
   uv run pytest -m needs_kubernetes tests/integration/test_kubernetes_episodes.py
 ```
 
-The conformance suite, `tests/conformance/test_provider_cluster.py`, runs in a Pod like a
-Job's, as its one process, with `ORBIT_KUBERNETES_JOB`, `ORBIT_KUBERNETES_QUEUE` and
-`ORBIT_TEST_KUBERNETES_CONFIG` set and the checkout mounted at its path; its base image is
-prepared from the submitting host first, as a Pod submits no Job.
+For individual checks in `tests/conformance/test_provider_cluster.py`, run pytest
+in the Orbit container of a matching allocation. Set `ORBIT_TEST_KUBERNETES_CONFIG`
+to the mounted Run TOML. Prepare the base image from the submitter first.
 
 ### Slurm compute nodes
 

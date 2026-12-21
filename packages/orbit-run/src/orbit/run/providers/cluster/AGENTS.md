@@ -13,12 +13,11 @@ made on Slurm clusters' compute nodes with rootless Podman 4.9.3 on Linux 6.8, i
 by the one a Run's configuration selects (`slurm`, `pbs`, `lsf`, `kubernetes`): everything
 but a job's commands and how a Sandbox is held to its share of the job is the same on each.
 A workload manager's module (`slurm.py`, `pbs.py`, `lsf.py`, `kubernetes.py`) submits,
-watches, finds and cancels a job; Slurm holds each Sandbox in a step of the job, while PBS,
-LSF and Kubernetes, which start no steps, delegate the job's cgroup, which `delegated.py`
-and the worker's `delegated_worker.py` split. A configuration
-names the same common settings whatever its workload manager and adds only its own, such as
-Slurm's `qos` and PBS's `chunk_resources`, so the Provider asks no question of which one it
-serves. Orbit runs `runsc` under rootless Podman, as Ubuntu 24.04's AppArmor forbids an
+watches, finds and cancels a job. Slurm holds each Sandbox in a job step. On PBS and
+LSF, `delegated.py` and `delegated_worker.py` split the job's cgroup where permitted.
+Kubernetes gives the Worker a container of its own. A configuration names common
+settings and adds those of its workload manager, such as Slurm's `qos` and PBS's
+`chunk_resources`. Orbit runs `runsc` under rootless Podman, as Ubuntu 24.04's AppArmor forbids an
 unconfined program a user namespace of its own, and Podman makes one.
 
 ## Orbit ships Podman to the nodes
@@ -50,11 +49,11 @@ node runs the one Podman Orbit is tested with. A site that must run its own name
 **Decision.** A Run is driven from a login node of the one cluster it uses; joining clusters
 or other machines is not this Provider's. Each episode runs in a batch job of its own: the
 login node's Orbit submits it and waits for its result, and Orbit's process in the job, on
-its first node, runs the episode whole, its protocol, Harness, Gateway and Sandboxes. No
+its first node, runs the protocol, Harness and Gateway until completion or handoff. No
 control channel from the login node into the job is needed, nor its latency over the shared
 file system.
 
-The job's worker is a child process of Orbit's, never Orbit's own code: it changes its
+Outside Kubernetes the job's worker is a child process of Orbit's. It changes its
 environment and its signal handling, blocks as it waits, and alone holds the stores until
 Orbit closes the job's allocation. Orbit keeps the Host's credentials out of the environment
 of every process it starts on the cluster. Both `sbatch` and `srun` hand the environment
@@ -391,12 +390,12 @@ cgroup or one above it must equal its grant; where the node has swap, runsc requ
 
 ## Kubernetes Jobs hold one Pod
 
-**Decision.** A Job holds one Pod on one node, as a PBS or LSF job holds one node: a Sandbox
-of several nodes needs InfiniBand, which a Pod network does not carry. The Pod's container
-runs Orbit as its one process, and the worker splits the container's cgroup, the root of its
-cgroup namespace, as it splits a PBS job's; the Pod shares its process namespace, so that
-the pause container, its first process, reaps what Podman's monitors leave. A Pod gets no
-service account token, so the Provider in the Job, like Slurm's, submits no Job.
+**Decision.** Each episode Pod runs Orbit and its Worker in separate regular
+containers. A read-only cgroup mount still gives the Worker an exact CPU quota
+and memory limit, and the controller stays outside that limit. Pass commands and
+stdio over a Pod-local Unix socket. Only the submitter talks to Kubernetes. Reuse
+the Worker for sequential matching Sandboxes. Export the state needed by a
+different allocation before publishing the continuation.
 
 **Decision.** The Pod requests `ephemeral-storage` for its images and its Sandboxes'
 `storage_mb` and limits neither it nor its `emptyDir`: past either limit the kubelet evicts
@@ -417,8 +416,8 @@ node stopped, the default 300 s of the node's taint included.
 runs as the submitting account's UID and GID, and the image's entrypoint gives that account
 an entry and subordinate IDs, as rootless Podman needs, before it runs Orbit.
 
-**Background.** On kind (Kubernetes 1.37, containerd 2.3, runc 1.4, Linux 6.12), with the
-README's RuntimeClass, a containerd handler with `cgroup_writable` and a base spec that adds
+**Background.** On kind (Kubernetes 1.37, containerd 2.3, runc 1.4, Linux 6.12), with an
+earlier single-container RuntimeClass, a containerd handler with `cgroup_writable` and a base spec that adds
 `/dev/fuse` and `/dev/net/tun`, and no privileged Pod, the conformance suite passed in a
 worker Pod, as did a snapshot-verified episode and a Sandbox whose disk filled.
 
@@ -434,7 +433,6 @@ collects finished Pods because there is no Job controller to expire them.
 
 **Decision.** Both submission kinds use the same allocation. With `deviceless` the
 worker reuses Podman's overlay and link, seals the link on a failed open and cleans up
-the bridge even if the step dies. Without a writable cgroup subtree the worker still
-checks the job's memory and swap limits. When affinity covers more CPUs than requested,
-require an exact Pod quota and pin disjoint step sets within the allowed CPUs. Offset
-the selection by Pod name so independent Pods do not all start on the first CPU.
+the bridge even if the step dies. The Worker checks its own CPU, memory and swap limits
+without pinning. On Kubernetes use one size-limited root overlay for every writable
+image path so a second volume cannot multiply the storage allowance.

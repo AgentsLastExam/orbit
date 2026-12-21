@@ -16,7 +16,6 @@ import subprocess
 import sys
 import time
 import uuid
-import zlib
 from pathlib import Path
 
 
@@ -227,6 +226,35 @@ class SharedAllocation(Allocation):
         self.steps.pop(index)
 
 
+class ContainerAllocation(SharedAllocation):
+    """Exactly one Sandbox at a time in a Kubernetes container of its own."""
+
+    def open(self) -> None:
+        self.pinned = False
+        quota, period = (self.group / "cpu.max").read_text().split()
+        if quota == "max" or int(period) <= 0 or int(quota) != len(self.cpus) * int(period):
+            raise RuntimeError(f"{self.group}: cpu.max does not grant {len(self.cpus)} CPUs")
+
+    def kills(self) -> int:
+        return int(
+            dict(line.split() for line in (self.group / "memory.events").read_text().splitlines())[
+                "oom_kill"
+            ]
+        )
+
+    def launch(self, index: str, request: dict, script: str, log):
+        if self.steps or (request["cpus"], request["gpus"]) != (len(self.cpus), len(self.gpus)):
+            raise RuntimeError("Sandbox needs a dedicated Worker with matching CPUs and GPUs")
+        job_memory_cgroup(self.group, request["memory_mb"])
+        self.before = self.kills()
+        return super().launch(index, request, script, log)
+
+    def end(self, index: str, counters: Path) -> None:
+        super().end(index, counters)
+        if counters.parent.is_dir():
+            counters.write_text(f"oom_kill {self.kills() - self.before}\n")
+
+
 def process_cgroup(pid: int | str = "self") -> Path:
     for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
         if line.startswith("0::"):
@@ -287,7 +315,12 @@ class Delegated:
 
     def open(self, visible: list[dict]) -> None:
         gpus = [gpu["id"] for gpu in allocated(visible, self.gpu_count)]
-        if self.sandboxes_in_job_cgroup:
+        if self.workload_manager == "kubernetes":
+            own = process_cgroup()
+            if job_memory_cgroup(own, self.memory_mb) != own:
+                raise RuntimeError("the Worker needs its own memory limit")
+            allocation = ContainerAllocation(own, gpus)
+        elif self.sandboxes_in_job_cgroup:
             allocation = SharedAllocation(job_memory_cgroup(process_cgroup(), self.memory_mb), gpus)
         else:
             allocation = Allocation(Path(self.cgroup), gpus)
@@ -298,16 +331,6 @@ class Delegated:
                 )
             # With delegated cgroups a quota suffices even without a private cpuset.
             allocation.pinned = len(allocation.cpus) == self.cpu_count
-            if self.deviceless and self.sandboxes_in_job_cgroup and not allocation.pinned:
-                # A stock kubelet assigns quota instead of a private cpuset. Verify the
-                # grant before pinning disjoint steps within this Pod's allowed CPUs.
-                own = process_cgroup()
-                quota, period = (own / "cpu.max").read_text().split()
-                if quota == "max" or int(period) <= 0 or int(quota) != self.cpu_count * int(period):
-                    raise RuntimeError(f"{own}: cpu.max does not grant {self.cpu_count} CPUs")
-                start = zlib.crc32(self.job.encode()) % len(allocation.cpus)
-                allocation.cpus = allocation.cpus[start:] + allocation.cpus[:start]
-                allocation.pinned = True
             allocation.cpus = allocation.cpus[: self.cpu_count]
         allocation.open()
         self.allocation = allocation
@@ -346,6 +369,9 @@ class Delegated:
 
     def join(self) -> Path:
         limit = Path(os.environ["ORBIT_BATCH_STEP_CGROUP"])
+        if self.workload_manager == "kubernetes":
+            self.verify_process(os.getpid(), limit)
+            return limit
         if self.sandboxes_in_job_cgroup:
             os.sched_setaffinity(0, {int(cpu) for cpu in os.environ["ORBIT_BATCH_CPUS"].split(",")})
             return limit
