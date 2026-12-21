@@ -272,7 +272,8 @@ dispatcher when the next Sandbox requires a different allocation. Verification
 then begins directly from that submission. This prevents a smaller verifier from
 receiving the solver's larger budget or having to boot that solver first.
 A validation round also preserves the solver snapshot for the following turn.
-Every handoff belongs to the same episode, trajectory and budget.
+Every handoff belongs to the same episode, trajectory and budget. If the agent
+stopped early, final verification adds the score to its original failure status.
 
 ### Moves
 

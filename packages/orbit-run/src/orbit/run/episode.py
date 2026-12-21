@@ -1292,24 +1292,19 @@ async def run_episode(
     redact = Redactor(ctx.secrets)
     verdict: Verdict | None = None
     handed: HandedOff | None = None
+    stopped = continuation.stopped if continuation is not None else None
     try:
         verdict = await protocol.run(task, ctx)
+        if stopped is not None:
+            verdict = stopped.model_copy(update={"rewards": verdict.rewards})
     except HandedOff as handing_off:
         handed = handing_off
+        if ctx.agent_stop is not None:
+            # Preserve the reason and limit before releasing the solver. The next
+            # process can score its submission without reconstructing the exception.
+            stopped = _protocol_failure(task, ctx, ctx.agent_stop, redact, skipped=skipped)
     except Exception as exc:  # every failure becomes a typed result, not a traceback
-        verdict = _protocol_failure(task, ctx, exc, redact, skipped=skipped)
-        assert verdict.failure is not None
-        recording.execution.append(
-            ExecutionFailure(
-                episode_id=episode_id,
-                phase=verdict.failure.phase,
-                component="episode",
-                level="error",
-                error_type=verdict.failure.error_class,
-                message=verdict.failure.message,
-            ),
-            durable=True,
-        )
+        verdict = stopped or _protocol_failure(task, ctx, exc, redact, skipped=skipped)
     finally:
         sessions.close()
         try:
@@ -1341,8 +1336,20 @@ async def run_episode(
 
     if handed is not None:
         # No result: the episode goes on, and its next process writes it.
-        return _continuation(ctx, handed, started_at=started_at, session=session)
+        return _continuation(ctx, handed, started_at=started_at, session=session, stopped=stopped)
     assert verdict is not None
+    if verdict.failure is not None:
+        recording.execution.append(
+            ExecutionFailure(
+                episode_id=episode_id,
+                phase=verdict.failure.phase,
+                component="episode",
+                level="error",
+                error_type=verdict.failure.error_class,
+                message=verdict.failure.message,
+            ),
+            durable=True,
+        )
     return await _finalize_result(
         task,
         ctx,
@@ -1538,6 +1545,7 @@ def _continuation(
     *,
     started_at: datetime,
     session: GatewaySession | None,
+    stopped: Verdict | None,
 ) -> EpisodeContinuation:
     """What the episode's next process continues it from, once this one handed it off."""
     tokens = (
@@ -1561,6 +1569,8 @@ def _continuation(
         agent_started=ctx.agent_started,
         agent_version=ctx.agent_version,
         agent_run=ctx.agent_run,
+        stopped=stopped,
+        limit_termination=ctx.limit_termination,
         failure_phase=ctx.failure_phase,
         started_image=ctx.started_image,
         resolved_image=ctx.resolved_image,
@@ -1600,6 +1610,7 @@ def _continue(ctx: EpisodeContext, continuation: EpisodeContinuation) -> None:
     ctx.agent_version = continuation.agent_version
     ctx.agent_run = continuation.agent_run
     ctx.failure_phase = continuation.failure_phase
+    ctx.limit_termination = continuation.limit_termination
     ctx.started_image = continuation.started_image
     ctx.resolved_image = continuation.resolved_image
     ctx.resource_allocation = continuation.resource_allocation

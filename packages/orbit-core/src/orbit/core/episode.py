@@ -33,7 +33,7 @@ from orbit.core.sandbox import (
 from orbit.core.task import ResolvedVariables, Stage, TaskSourceContext
 from orbit.core.taskspec import NetworkPolicy, TaskSpec
 from orbit.core.trajectory import AtifTrajectory
-from orbit.core.verdict import Rewards
+from orbit.core.verdict import Rewards, Verdict
 
 __all__ = [
     "AgentTime",
@@ -309,6 +309,9 @@ class EpisodeContinuation(BaseModel):
     agent_run: AgentRun | None = None
     """The latest run that returned, which ``result.json``'s continuation names."""
     failure_phase: Phase | None = None
+    stopped: Verdict | None = None
+    """A redacted agent failure awaiting its final score on another Worker."""
+    limit_termination: LimitTermination | None = None
     started_image: PreparedTaskImage | None = None
     resolved_image: ResolvedImage | None = None
     resource_allocation: ResourceAllocation | None = None

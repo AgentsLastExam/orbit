@@ -823,8 +823,6 @@ class EpisodeProtocol:
                 raise
             self._record_progress(ctx, budget, "verifying", solver)
             if self._changes_worker(ctx, solver, validation=False):
-                if ctx.agent_stop is not None:
-                    raise ctx.agent_stop
                 snapshot = None
                 provider = solver.sandbox.allocation.provider
                 if handle is not None:
@@ -1601,6 +1599,7 @@ class EpisodeProtocol:
                 self.validation_rounds - index,
                 feedback,
                 continued.agent_time.total - continued.agent_time.used,
+                reward_decimals=ctx.spec.reward_decimals,
             )
             turn = TurnCursor(
                 began="round", round=index, prompt=prompt, continuation=ctx.agent_run.continuation
@@ -1743,8 +1742,8 @@ class EpisodeProtocol:
         """Move the solver first where its Sandbox would not last a verifier's ``limit``, so
         that the verifier, booted from it or run in it, does; where its Provider boots it only
         in the episode's next process, the episode goes on there, at the verification
-        ``cursor`` names. A verifier of a stopped agent, which a later process would not
-        know stopped, verifies where it is, or fails to."""
+        ``cursor`` names. A stopped agent only hands off its collected submission
+        when the verifier needs a different Worker."""
         if self._changes_worker(ctx, solver, validation=cursor.began == "validating"):
             return
         if _lasts(solver.sandbox, limit) or ctx.agent_stop is not None:
