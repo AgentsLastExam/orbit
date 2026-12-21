@@ -17,7 +17,10 @@ pytestmark = pytest.mark.unit
 #: How the first prompt's terms below the instruction end, where the agent's time is limited,
 #: and last the Task's own resources, which the Sandbox got.
 _TIME = "your work is scored as it is at that moment.\n"
-_MACHINE = f"Your machine: 1 CPU and 1 GiB of memory. {LIMITS}\n"
+_MACHINE = (
+    "Your machine: 1 CPU, 1 GiB of memory, and 16 GiB of writable disk space "
+    f"at startup. {LIMITS}\n"
+)
 
 
 def _files(root: Path) -> set[str]:

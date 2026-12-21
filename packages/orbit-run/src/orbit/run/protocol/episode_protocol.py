@@ -683,6 +683,7 @@ class EpisodeProtocol:
         check_validation: bool = False,
         instruction_prefix: str = "",
         instruction_suffix: str = "",
+        append_run_info: bool = True,
         skip_verification: bool = False,
     ) -> None:
         self.harness = harness
@@ -700,6 +701,7 @@ class EpisodeProtocol:
         """The Run's text above the Task's instruction in the first prompt alone."""
         self.instruction_suffix = instruction_suffix
         """The Run's text below it, above what the framework states there."""
+        self.append_run_info = append_run_info
         self.skip_verification = skip_verification
         """End once the agent's evidence is captured, with no verifier and no rewards."""
 
@@ -1725,22 +1727,20 @@ class EpisodeProtocol:
         )
 
     def _instruction(self, ctx: EpisodeContext) -> str:
-        """The first prompt: the instruction as the Run gives it, or the message a
-        continuation was given in its place, and below it the terms of the agent's work, its
-        rounds and its time, and the machine the solver was given, as provisioning recorded
-        it."""
+        """The first prompt, optionally followed by the terms and the solver's allocation."""
         spec = ctx.spec
-        terms = _terms(
+        message = self.resume.source.message if self.resume is not None else None
+        given = self._given(spec.instruction) if message is None else message
+        if not self.append_run_info:
+            return given
+        info = _terms(
             self.validation_rounds,
             self.timeouts.agent_time(spec),
             scored=not self.skip_verification,
         )
-        below = [terms] if terms else []
         if ctx.resource_allocation is not None:
-            below.append(_machine(ctx.resource_allocation))
-        message = self.resume.source.message if self.resume is not None else None
-        given = self._given(spec.instruction) if message is None else message
-        return given + "\n\n---\n\n" + "".join(below) if below else given
+            info += _machine(ctx.resource_allocation)
+        return given + "\n\n---\n\n" + info
 
     def _given(self, instruction: str) -> str:
         """The Task's instruction, verbatim, between the Run's prefix and suffix, each a blank
@@ -3680,9 +3680,15 @@ def _listed(items: Sequence[str], conjunction: str = "and", *, serial: bool = Fa
 
 def _machine(allocation: ResourceAllocation) -> str:
     """The paragraph that states the machine the agent has, each one of several nodes: the
-    allocation's CPUs and memory are each node's, its GPUs all nodes' together."""
+    allocation's CPUs, memory and storage are each node's, its GPUs all nodes' together."""
     count = max(len(allocation.nodes), 1)
-    resources = [_counted(allocation.cpus, "CPU"), f"{_gib(allocation.memory_mb)} of memory"]
+    disk = allocation.storage_mb
+    space = f"{disk} MiB" if disk % 1024 else _gib(disk)
+    resources = [
+        _counted(allocation.cpus, "CPU"),
+        f"{_gib(allocation.memory_mb)} of memory",
+        f"{space} of writable disk space at startup",
+    ]
     gpu = allocation.gpu
     if gpu is not None:
         each = gpu.requested_count // count
