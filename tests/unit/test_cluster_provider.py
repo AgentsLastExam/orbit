@@ -73,7 +73,6 @@ from orbit.run.providers.cluster.provider import (
     _profiles,
     _rooms,
     _Snapshot,
-    step_memory_mb,
 )
 from orbit.run.providers.docker import gvisor
 
@@ -193,10 +192,10 @@ def test_a_job_is_sized_for_every_verifier_it_may_hold_in_turn():
         ),
     )
     solver = needs(Resources(cpus=2, memory_mb=2048)).model_copy(update={"verifier": verifiers})
-    assert _capacity(solver) == (3, step_memory_mb(6144), 0, 1)
+    assert _capacity(solver) == (3, 6144, 0, 1)
     assert _capacity(solver, (Resources(cpus=1, memory_mb=1024, gpus=1, nodes=2),)) == (
         3,
-        step_memory_mb(6144),
+        6144,
         1,
         2,
     )
@@ -242,8 +241,8 @@ def test_the_largest_sandbox_a_profile_declares_fits_its_partition_beside_orbit(
         for profile in _profiles(part, provider().config):
             assert profile.max_memory_mb is not None
             held = JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB
-            assert step_memory_mb(profile.max_memory_mb) + held <= part.max_memory_mb
-            assert step_memory_mb(profile.max_memory_mb + 1) + held > part.max_memory_mb
+            assert profile.max_memory_mb + held <= part.max_memory_mb
+            assert profile.max_memory_mb + 1 + held > part.max_memory_mb
             assert profile.max_cpus == part.max_cpus - ENGINE_CPUS
 
 
@@ -253,7 +252,7 @@ def test_an_episodes_job_holds_its_largest_sandbox_the_worker_and_orbit():
     assert slurm.episode_job(solver) == EpisodeJob(
         partition=slurm.config.partitions[0],
         cpus=2 + ENGINE_CPUS,
-        memory_mb=step_memory_mb(2048) + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB,
+        memory_mb=2048 + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB,
         gpus=0,
         nodes=1,
         storage_mb=0,
@@ -267,7 +266,7 @@ def test_an_episodes_job_holds_its_largest_sandbox_the_worker_and_orbit():
     verified = slurm.episode_job(solver, separate)
     assert verified is not None and verified.partition.name == "small"
     assert (verified.cpus, verified.gpus) == (3 + ENGINE_CPUS, 1)
-    assert verified.memory_mb == step_memory_mb(4096) + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB
+    assert verified.memory_mb == 4096 + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB
     assert slurm.episode_job(needs(Resources(cpus=64))) is None
 
 
@@ -363,7 +362,7 @@ def chain(cpus=4, memory_mb=8192, gpus=2, nodes=1, *, held_by=None):
 
 
 def test_the_job_starts_sandboxes_while_they_fit_beside_what_runs():
-    held = chain(memory_mb=2 * step_memory_mb(2048))
+    held = chain(memory_mb=2 * 2048)
     first = held.reserve(Resources(cpus=2, memory_mb=2048, gpus=1))
     second = held.reserve(Resources(cpus=2, memory_mb=2048, gpus=1))
     assert (first, second) == ("1", "2")
@@ -432,7 +431,7 @@ def _snapshot_request(handle, **update):
 @pytest.mark.asyncio
 async def test_a_snapshot_boots_in_the_job_from_its_store_while_it_has_room(monkeypatch):
     slurm = in_job()
-    held = chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1, held_by=slurm)
+    held = chain(cpus=2, memory_mb=4096, gpus=1, held_by=slurm)
     handle, _ = _saved(slurm, held)
     booted, index, resolved, seed, stacks = await slurm._boot(
         _snapshot_request(handle), MIN_LEFT_SEC
@@ -463,7 +462,7 @@ async def test_a_separate_verifier_views_a_snapshots_candidates_and_keeps_their_
     snapshot's image, never of its VOLUMEs or engine's storage, which are its own image's; the
     layers it reads stay while it runs, however soon the snapshot goes, and go once it does."""
     slurm = in_job()
-    held = chain(cpus=4, memory_mb=2 * step_memory_mb(4096), gpus=2, held_by=slurm)
+    held = chain(cpus=4, memory_mb=2 * 4096, gpus=2, held_by=slurm)
     handle, _ = _saved(slurm, held, volumes=(VOLUMES,))
     started, ran = [], []
 
@@ -496,7 +495,7 @@ async def test_a_separate_verifier_views_a_snapshots_candidates_and_keeps_their_
 async def test_a_snapshot_the_job_would_not_last_is_written_out_and_handed_off(monkeypatch):
     """The only hand-off: the job's own snapshot, which the episode's next job boots from."""
     slurm = in_job()
-    held = chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1, held_by=slurm)
+    held = chain(cpus=2, memory_mb=4096, gpus=1, held_by=slurm)
     held.deadline = datetime.now(UTC) + timedelta(seconds=600)
     handle, snapshot = _saved(slurm, held)
     written = []
@@ -523,7 +522,7 @@ async def test_a_snapshot_the_job_would_not_last_is_written_out_and_handed_off(m
 @pytest.mark.asyncio
 async def test_a_fresh_sandbox_the_job_would_not_last_is_refused(monkeypatch):
     slurm = in_job()
-    held = chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1, held_by=slurm)
+    held = chain(cpus=2, memory_mb=4096, gpus=1, held_by=slurm)
     held.deadline = datetime.now(UTC) + timedelta(seconds=60)
     monkeypatch.setattr(images, "recorded", lambda config, image: {"user": "user"})
     request = _snapshot_request(None)
@@ -586,7 +585,7 @@ async def test_every_sandbox_of_the_episode_shares_the_one_job_its_first_opened(
 
     async def open_(seeds):
         opened.append(list(seeds))
-        return chain(cpus=4, memory_mb=2 * step_memory_mb(4096), gpus=2)
+        return chain(cpus=4, memory_mb=2 * 4096, gpus=2)
 
     async def control(job, *args, nodes, timeout=60):
         ran.append((args, tuple(nodes)))
@@ -643,7 +642,7 @@ async def test_a_new_job_boots_from_a_snapshot_an_earlier_one_wrote_out(tmp_path
 
     async def open_(seeds):
         opened.append(list(seeds))
-        return chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1)
+        return chain(cpus=2, memory_mb=4096, gpus=1)
 
     monkeypatch.setattr(slurm, "_open", open_)
     booted, _, resolved, loaded, stacks = await slurm._boot(_snapshot_request(handle), MIN_LEFT_SEC)
@@ -660,7 +659,7 @@ async def test_a_new_job_boots_from_a_snapshot_an_earlier_one_wrote_out(tmp_path
 
     # Into a job a Sandbox of the prepared image opened.
     other = in_job()
-    held = chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1, held_by=other)
+    held = chain(cpus=2, memory_mb=4096, gpus=1, held_by=other)
     ran = []
 
     async def control(job, *args, nodes, timeout=60):
@@ -1535,7 +1534,7 @@ async def test_a_sandbox_spans_as_many_nodes_as_its_partition_allows(resources, 
 
 
 def test_a_job_of_several_nodes_holds_each_sandbox_on_its_first_nodes():
-    held = chain(cpus=4, memory_mb=step_memory_mb(4096), gpus=2, nodes=2)
+    held = chain(cpus=4, memory_mb=4096, gpus=2, nodes=2)
     assert held.reserve(Resources(cpus=1, memory_mb=512, nodes=3)) is None
     group = held.reserve(Resources(cpus=4, memory_mb=4096, gpus=2, nodes=2))
     assert group == "1"
@@ -1579,7 +1578,7 @@ async def test_each_node_of_a_sandbox_boots_from_the_same_node_of_its_snapshot(
     that node, with that node's volumes."""
     monkeypatch.setenv("HOME", str(tmp_path))
     slurm = in_job(max_nodes=2)
-    held = chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1, nodes=2, held_by=slurm)
+    held = chain(cpus=2, memory_mb=4096, gpus=1, nodes=2, held_by=slurm)
     handle, snapshot = _group_snapshot(slurm, held)
     started = []
 

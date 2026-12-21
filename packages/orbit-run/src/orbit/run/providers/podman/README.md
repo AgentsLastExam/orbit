@@ -42,8 +42,8 @@ directly.
   IPv4 destinations. DNS uses the machine's resolver.
 - **CPUs and memory.** A Sandbox runs on as many of Orbit's CPUs as it asks for, those the
   fewest Sandboxes of the store run on, and gVisor counts those. Each Sandbox needs
-  `systemd-run --user --scope` and cgroup v2 with memory and swap controls. Its limit
-  includes [the same allowance for gVisor as Docker](../docker/README.md#docker-on-gvisor).
+  `systemd-run --user --scope` and cgroup v2 with memory and swap controls. The Task's limit
+  includes gVisor and its helpers, as on [Docker](../docker/README.md#docker-on-gvisor).
   Orbit checks the hard limit, zero swap and the Sentry's membership. Preflight rejects a
   user scope outside an enclosing memory limit. For a scheduler's allocation, use the
   [cluster Provider](../cluster/README.md).

@@ -56,7 +56,6 @@ __all__ = [
     "export_upper",
     "filters",
     "hold_tasks",
-    "memory_mb",
     "netstack",
     "overlaid",
     "pids_limit",
@@ -191,18 +190,6 @@ def podman_runtime(features: Sequence[ContainerFeature]) -> tuple[str, list[str]
     if ContainerFeature.MOUNT in features and "SYS_ADMIN" not in caps:
         args.append("--cap-add=SYS_ADMIN")
     return runtime, args
-
-
-def memory_mb(memory_mb: int) -> int:
-    """The container memory that leaves a gVisor sandbox's processes what its Task declared.
-
-    The Sentry, the gofer and the stubs are charged to the container, the Sentry keeps 16 MiB
-    of it free, and the memory watcher runs beside guestd. Beside the framework's
-    processes alone, one process got 24 to 72 MiB less than under runc with 60 MiB and 1 MiB
-    per GiB added, at 512 MiB, 2, 4 and 8 GiB alike, as the Sentry's own memory varied from
-    run to run: 108 MiB puts runc's share in the middle of that spread.
-    """
-    return memory_mb + 108 + memory_mb // 1024
 
 
 def pids_limit(tasks: int) -> int:

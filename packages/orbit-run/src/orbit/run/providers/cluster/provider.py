@@ -102,8 +102,6 @@ from orbit.run.transport import GuestClient
 
 #: The worker, Podman's namespace and the control commands of every Sandbox in the job.
 JOB_OVERHEAD_MB = 512
-#: What a Sandbox's own step holds beside its container: the step's process and conmon.
-STEP_OVERHEAD_MB = 32
 #: How long a Sandbox's step may take to start once the job's worker runs.
 START_TIMEOUT_SEC = 900
 #: How long copying a snapshot's shared directory for a Sandbox booted from it may take.
@@ -113,22 +111,6 @@ COPY_TIMEOUT_SEC = 4 * 3600
 MIN_LEFT_SEC = 300
 #: The account an image named by its reference alone is prepared for.
 USER = "user"
-
-
-def step_memory_mb(memory_mb: int) -> int:
-    """The memory of the step that holds a Sandbox of ``memory_mb``: gVisor's Sentry, gofer
-    and stubs are charged to it, as to a docker:gvisor container."""
-    return gvisor.memory_mb(memory_mb) + STEP_OVERHEAD_MB
-
-
-def _largest_memory_mb(partition: ClusterPartition) -> int:
-    """The largest Sandbox an episode's job on ``partition`` holds beside the worker and
-    Orbit's own process."""
-    room = partition.max_memory_mb - JOB_OVERHEAD_MB - ENGINE_OVERHEAD_MB
-    memory_mb = room - STEP_OVERHEAD_MB - 108
-    while memory_mb > 1 and step_memory_mb(memory_mb) > room:
-        memory_mb -= 1
-    return max(1, memory_mb)
 
 
 def _profiles(
@@ -146,9 +128,12 @@ def _profiles(
             gpus=partition.gpu_model is not None,
             gpu_models=(partition.gpu_model,) if partition.gpu_model else (),
             max_cpus=max(1, partition.max_cpus - ENGINE_CPUS),
-            max_memory_mb=max(1, partition.max_memory_mb - ENGINE_OVERHEAD_MB)
-            if isinstance(config, KubernetesProviderConfig)
-            else _largest_memory_mb(partition),
+            max_memory_mb=max(
+                1,
+                partition.max_memory_mb
+                - ENGINE_OVERHEAD_MB
+                - (0 if isinstance(config, KubernetesProviderConfig) else JOB_OVERHEAD_MB),
+            ),
             max_nodes=partition.max_nodes,
             container_features=features,
             volumes=True,
@@ -171,12 +156,12 @@ def _engines(resources: Resources) -> tuple[str, ...]:
 
 
 def _container_size(resources: Resources) -> tuple[int, int, int, int]:
-    return resources.cpus, resources.memory_mb, resources.gpus, resources.nodes
+    return (*_size(resources), resources.nodes)
 
 
 def _size(resources: Resources) -> tuple[int, int, int]:
     """CPUs, step memory and GPUs a Sandbox of ``resources`` holds on each of its nodes."""
-    return resources.cpus, step_memory_mb(resources.memory_mb), resources.gpus
+    return resources.cpus, resources.memory_mb, resources.gpus
 
 
 def _booted(needs: SandboxNeeds) -> list[Resources]:
@@ -293,10 +278,8 @@ class _Chain:
         """A new Sandbox's index in the job, if it fits beside what runs on each of the
         nodes it spans."""
         size, count = _size(resources), resources.nodes
-        if isinstance(self.job.config, KubernetesProviderConfig):
-            if not self.fits(resources):
-                return None
-            size = _container_size(resources)[:3]
+        if isinstance(self.job.config, KubernetesProviderConfig) and not self.fits(resources):
+            return None
         capacity = (self.cpus, self.memory_mb, self.gpus)
         if self.closed or count > len(self.nodes):
             return None
@@ -1166,9 +1149,7 @@ class ClusterProvider(Provider):
             runtime_args=args,
             gpus=resources.gpus,
             cpus=resources.cpus,
-            memory_mb=resources.memory_mb
-            if isinstance(self.config, KubernetesProviderConfig)
-            else step_memory_mb(resources.memory_mb),
+            memory_mb=resources.memory_mb,
             shm_mb=memory.shm_mb(resources.memory_mb),
             env=env,
             sealed=sealed,

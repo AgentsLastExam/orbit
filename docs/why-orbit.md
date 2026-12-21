@@ -227,8 +227,9 @@ questions. Report the limits and failure rates alongside the score.
 We checked a narrower question in Orbit. On one Linux machine, we added a read of
 `/proc/meminfo` to the Quickstart solution. The same Task requested two CPUs and
 8 GiB on both runs and earned 1 both times. Local Podman used to show the Host's
-503.86 GiB. With a private scope it showed 8.11 GiB, including
-[the gVisor allowance](../packages/orbit-run/src/orbit/run/providers/docker/README.md#docker-on-gvisor).
+503.86 GiB. With a private scope it showed 8.11 GiB in that experiment.
+Orbit now sets the [whole scope](../packages/orbit-run/src/orbit/run/providers/podman/README.md)
+to the requested 8 GiB, including gVisor.
 
 We also [applied memory pressure](../tests/conformance/test_provider_podman.py).
 A process trying to allocate 1.5 GiB in a 1 GiB Sandbox was killed. Both that

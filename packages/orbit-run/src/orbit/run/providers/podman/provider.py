@@ -766,7 +766,7 @@ class PodmanProvider(Provider):
             runtime=runtime_name,
         )
         record["cpus"] = self._place(record, resources.cpus)
-        memory_mb = gvisor.memory_mb(resources.memory_mb)
+        memory_mb = resources.memory_mb
         spec = dict(
             name=name,
             disk_id=identity,

@@ -188,6 +188,13 @@ async def _most_memory_mb(
         network=NetworkPolicy(mode=NetworkMode.BLOCK),
     )
     async with await provider.create(request) as sandbox:
+        code, limits, error = await _docker(
+            "inspect",
+            "--format",
+            "{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}",
+            sandbox.container,
+        )
+        assert code == 0 and list(map(int, limits.split())) == [memory_mb << 20] * 2, error
         if quiet:
             stopped = await sandbox.exec(["python3", "-c", _QUIET], timeout_sec=120)
             assert stopped.ok, stopped.stdout + stopped.stderr
@@ -240,11 +247,8 @@ async def test_a_sandbox_counts_the_cpus_it_was_given(runtime: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("memory_mb", [512, 2048, 4096, 8192])
-async def test_processes_in_a_gvisor_sandbox_get_the_declared_memory(memory_mb: int) -> None:
-    """The Sentry's own memory is added to the container's limit, not taken from the Task's:
-    with the desktop ended, one process holds what it holds under runc, give or take the
-    allocator's 8 MiB steps and the Sentry's own memory, which varies by up to 48 MiB from run
-    to run."""
+async def test_container_runtimes_enforce_the_same_budget(memory_mb: int) -> None:
+    """Runtime overhead counts against the same hard limit on both runtimes."""
     skip_without_gvisor()
     runc, recorded, host_kernel = await _most_memory_mb(
         docker_leaf(), quiet=True, memory_mb=memory_mb
@@ -254,14 +258,13 @@ async def test_processes_in_a_gvisor_sandbox_get_the_declared_memory(memory_mb: 
     )
     assert (recorded, gvisor_recorded) == ("runc", gvisor.RUNTIME)
     assert kernel != host_kernel, "the gVisor sandbox reports the Host's kernel"
-    assert abs(on_gvisor - runc) <= 32, f"runc held {runc} MiB, gVisor {on_gvisor} MiB"
+    assert 0 < on_gvisor < memory_mb and 0 < runc < memory_mb
 
 
 @pytest.mark.asyncio
 async def test_a_gvisor_sandbox_has_mount_and_raw_sockets_only_when_it_asked() -> None:
     """``mount`` is a capability and ``raw_sockets`` the raw sockets runtime, which a
-    Sandbox that did not ask lacks; the container's memory holds the Sentry's beside the
-    Task's."""
+    Sandbox that did not ask lacks; the container's memory includes the Sentry."""
     skip_without_gvisor()
     provider = DockerProvider(runtime="gvisor")
     wanted = {ContainerFeature.MOUNT, ContainerFeature.RAW_SOCKETS}
@@ -271,7 +274,7 @@ async def test_a_gvisor_sandbox_has_mount_and_raw_sockets_only_when_it_asked() -
         code, limit, stderr = await _docker(
             "inspect", "--format", "{{.HostConfig.Memory}}", sandbox.container
         )
-        assert code == 0 and int(limit) == gvisor.memory_mb(512) << 20, stderr
+        assert code == 0 and int(limit) == 512 << 20, stderr
     asked = await _plain_request(provider, "gvisor-asked", *sorted(wanted))
     async with await provider.create(asked) as sandbox:
         assert await missing_features(sandbox, wanted) == {}

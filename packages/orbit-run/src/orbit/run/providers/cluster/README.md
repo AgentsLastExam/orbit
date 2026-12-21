@@ -98,10 +98,10 @@ directories of Sandboxes of several nodes, so it belongs on a shared file system
 such as a scratch one, not a home with a small quota. `node_local_dir`, expanded on each
 node, is where on the node's own disk each job keeps its Podman store, its images and what
 its Sandboxes write. A profile's memory limit is the largest Sandbox that fits its partition
-beside the job's overhead, and its CPUs leave Orbit its own; a Sandbox's step gets the
-Task's memory, what `docker:gvisor` adds for the Sentry and 32 MiB. Within the job, a
-Sandbox that fits beside what runs starts, one that only waits for what runs beside it to
-end gets `ProviderCapacityError`, and one larger than the job is refused. `sandbox_id` is
+beside the job's overhead, and its CPUs leave Orbit its own. The step receives exactly
+the Task's memory. A Sandbox that fits beside what runs starts. One that must wait
+for a running Sandbox to end gets `ProviderCapacityError`. Orbit refuses a Sandbox
+larger than the job. `sandbox_id` is
 the job ID and the Sandbox's index in the job; the allocation records the compute node, or
 every node, and the runtime.
 
