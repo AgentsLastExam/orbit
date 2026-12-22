@@ -1647,13 +1647,68 @@ def check_block_map(path: Path) -> None:
         ) from error
 
 
+def local_disk(spec: dict[str, object]) -> Path:
+    named = os.path.expanduser(os.path.expandvars(str(spec.get("node_local_dir") or "")))
+    node_local_dir = Path(named or os.getenv("TMPDIR" if delegated else "SLURM_TMPDIR") or "/tmp")
+    node_local_dir.mkdir(parents=True, exist_ok=True)
+    return node_local_dir
+
+
+def unpack(bundle: Path, target: Path) -> None:
+    """Read the shared archive once. Verify the local copy before extracting any file."""
+    digest = hashlib.sha256()
+    with tempfile.TemporaryFile(dir=target) as local:
+        with (bundle / "runtime.tar.gz").open("rb") as source:
+            while chunk := source.read(1024 * 1024):
+                digest.update(chunk)
+                local.write(chunk)
+        if digest.hexdigest() != (bundle / "sha256").read_text().strip():
+            raise RuntimeError(f"corrupt cluster runtime at {bundle}")
+        local.seek(0)
+        subprocess.run(
+            ["tar", "--no-same-owner", "-xzpf", "-"], stdin=local, cwd=target, check=True
+        )
+
+
+def launch_engine(launcher: str, *args: str) -> None:
+    """Replace the scheduler's process in place. A parent wrapper would keep the
+    delegated job cgroup populated when the engine needs to split it."""
+    spec = Path("builder.json") if Path("builder.json").exists() else Path("stage.json")
+    disk = local_disk(json.loads(spec.read_text()))
+    signal.signal(signal.SIGTERM, terminated)
+    with tempfile.TemporaryDirectory(prefix="orbit-engine-", dir=disk.resolve()) as directory:
+        unpack(Path(launcher).parents[2], Path(directory))
+        python = str(Path(directory) / "python/bin/python3")
+        os.execv(python, [python, "-I", "worker.py", "run-engine", directory, *args])
+
+
+def run_engine(directory: str, *args: str) -> None:
+    """The extracted interpreter owns its private tree until the job exits."""
+    root = Path(directory)
+    if (
+        not root.name.startswith("orbit-engine-")
+        or Path(sys.executable) != root / "python/bin/python3"
+    ):
+        raise RuntimeError("unexpected cluster engine interpreter")
+    signal.signal(signal.SIGTERM, terminated)
+    try:
+        if args[:2] == ("-I", "-m"):
+            sys.argv = list(args[2:])
+            runpy.run_module(sys.argv[0], run_name="__main__", alter_sys=True)
+        elif args == ("-I", "worker.py", "prepare"):
+            sys.argv = list(args[1:])
+            main()
+        else:
+            raise ValueError("unexpected cluster engine command")
+    finally:
+        shutil.rmtree(directory)
+
+
 def store(spec: dict[str, object]) -> tuple[str, list[str], Path]:
     """This job's own Podman store on its node, below the directory its configuration names,
     else ``$SLURM_TMPDIR``, else ``/tmp``, and the command that uses it; the stores of this
     account's jobs that ended on the node are removed first."""
-    named = os.path.expanduser(os.path.expandvars(str(spec.get("node_local_dir") or "")))
-    node_local_dir = Path(named or os.getenv("TMPDIR" if delegated else "SLURM_TMPDIR") or "/tmp")
-    node_local_dir.mkdir(parents=True, exist_ok=True)
+    node_local_dir = local_disk(spec)
     check_block_map(node_local_dir)
     prefix = f"orbit-{delegated.workload_manager}-" if delegated is not None else STORE_PREFIX
     directory = tempfile.mkdtemp(prefix=prefix, dir=node_local_dir)
@@ -1864,6 +1919,18 @@ def build_secrets(recipe: dict[str, object]) -> Iterator[list[str]]:
             ) from None
 
 
+def framework_inputs(bundle: Path, store: Path) -> Path:
+    """Concurrent recipes share one read-only pair of lower directories per builder."""
+    target = store / bundle.name
+    with (store / (bundle.name + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not target.is_dir():
+            with tempfile.TemporaryDirectory(dir=store) as tmp:
+                unpack(bundle, Path(tmp))
+                Path(tmp).rename(target)
+    return target
+
+
 def framed(
     command: list[str], recipe: dict[str, object], *, directory: str | None = None
 ) -> dict[str, object]:
@@ -1912,17 +1979,18 @@ def framed(
         user = output(*command, "image", "inspect", "-f", "{{.Config.User}}", base)
         lines = [f"FROM {tag}", *framework["body"], *([f"USER {user}"] if user else [])]
         Path("Framework.Dockerfile").write_text("\n".join([*lines, *framework["tail"]]) + "\n")
-        with (
-            build_context(framework["context"], directory) as context,
-            build_context(framework["python"], directory) as python,
-        ):
-            subprocess.run(
-                [*command, "build", *proxy, "--layers", "-q", "--iidfile", "framed",
-                 "--build-context", "python=" + python,
-                 "--file", "Framework.Dockerfile", context],
-                check=True,
-                stdout=subprocess.DEVNULL,
-            )  # fmt: skip
+        if directory is None:
+            context, python = framework["context"], framework["python"]
+        else:
+            inputs = framework_inputs(Path(framework["bundle"]), Path(directory))
+            context, python = str(inputs / "context"), str(inputs / "python")
+        subprocess.run(
+            [*command, "build", *proxy, "--layers", "-q", "--iidfile", "framed",
+             "--build-context", "python=" + python,
+             "--file", "Framework.Dockerfile", context],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )  # fmt: skip
         image = "sha256:" + read("framed").removeprefix("sha256:")
     except BaseException:
         write("failed", step)
@@ -2700,6 +2768,12 @@ def main() -> None:
     path = os.environ.get("PATH", "").split(os.pathsep)
     os.environ["PATH"] = os.pathsep.join([*path, *(d for d in SYSTEM_PATH if d not in path)])
     mode, args = sys.argv[1], sys.argv[2:]
+    if mode == "engine":
+        launch_engine(*args)
+        return
+    if mode == "run-engine":
+        run_engine(*args)
+        return
     if mode == "step-command":
         sys.exit(step_command(args[0], args[1:]))
     if mode == "remove-step":

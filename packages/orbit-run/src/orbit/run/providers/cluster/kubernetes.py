@@ -161,6 +161,7 @@ class KubernetesJob(DelegatedJob):
             control = {"name": "control", "mountPath": "/run/orbit"}
             mounts.append(control)
             volumes.append({"name": "control", "emptyDir": {}})
+            volumes.append({"name": "engine", "emptyDir": {}})
             helper = str(self.directory / "kube_worker.py")
             worker["args"] = ["catatonit", "--", "python3", "-I", helper, "serve"]
             engine = {"cpu": str(ENGINE_CPUS), "memory": f"{ENGINE_OVERHEAD_MB}Mi"}
@@ -180,7 +181,11 @@ class KubernetesJob(DelegatedJob):
                         "capabilities": {"drop": ["ALL"]},
                     },
                     "resources": {"requests": engine, "limits": engine},
-                    "volumeMounts": [claim, control],
+                    "volumeMounts": [
+                        claim,
+                        control,
+                        {"name": "engine", "mountPath": self.config.node_local_dir},
+                    ],
                 }
             )
         pod = {
