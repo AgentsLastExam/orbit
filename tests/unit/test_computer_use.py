@@ -179,7 +179,7 @@ async def test_computer_protocol_round_trip(model):
         body = await request.json()
         requests.append(body)
         assert "anthropic-beta" not in request.headers
-        assert body["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+        assert "tool_choice" not in body
         if len(requests) == 1:
             block = {"type": "tool_use", "id": "click-1", "input": {"coordinate": [720, 450]}}
             if native:
@@ -230,7 +230,7 @@ async def test_computer_protocol_round_trip(model):
         result = requests[2]["messages"][-1]["content"][0]
         assert result["tool_use_id"] == "shot-2"
         assert result.get("toolset_name") == ("computer" if native else None)
-        assert result["content"][0]["source"]["media_type"] == "image/png"
+        assert result["content"][-1]["source"]["media_type"] == "image/png"
     finally:
         await runner.cleanup()
 
@@ -295,7 +295,7 @@ async def test_responses_drives_the_desktop_and_links_each_turn(monkeypatch, nat
             assert screenshot
             return Observation(step=0, instruction="Click", screenshot_png=PNG)
 
-        async def step(self, batch, *, message, response_id, screenshot):
+        async def step(self, batch, *, message, response_id, screenshot, model_input):
             assert screenshot
             actions.append((list(batch), message, response_id))
             return StepResult(
@@ -331,7 +331,7 @@ async def test_responses_drives_the_desktop_and_links_each_turn(monkeypatch, nat
             image = history[2]["output"]
         else:
             assert history[2]["type"] == "function_call_output"
-            image = history[3]["content"][1]
+            image = history[2]["output"][1]
         assert image["image_url"] != history[0]["content"][1]["image_url"]
         return {
             "id": "r2",
@@ -462,91 +462,321 @@ async def test_invalid_turn_or_partial_execution_stops_the_rollout(monkeypatch, 
         await harness.rollout(Env(), session)
 
 
-def desktop_chat(family):
-    return ComputerUseHarness(
-        "custom-vision", dialect="openai-chat-completions", settings={"family": family}
-    ).conversation()
+def function(name, call_id, **arguments):
+    return {
+        "type": "function",
+        "id": call_id,
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }
 
 
-def completion(text):
-    return {"id": "r1", "choices": [{"finish_reason": "stop", "message": {"content": text}}]}
+def completion(*calls, text="", tokens=100):
+    return {
+        "id": "response",
+        "usage": {"total_tokens": tokens},
+        "choices": [
+            {
+                "finish_reason": "tool_calls" if calls else "stop",
+                "message": {"role": "assistant", "content": text, "tool_calls": list(calls)},
+            }
+        ],
+    }
 
 
-@pytest.mark.parametrize(
-    ("family", "box"), [("ui-tars", "(500,500)"), ("ui-tars-1.5-v1", "(714,448)")]
-)
-def test_ui_tars_uses_the_selected_coordinate_system(family, box):
-    chat = desktop_chat(family)
-    for step in range(7):
-        request = chat.request(
-            Observation(step=step, instruction="Submit" if step == 0 else None, screenshot_png=PNG)
-        )
-        assert request["model"] == "custom-vision"
-        assert chat.path == "/v1/chat/completions"
-        messages = request["messages"]
-        assert "Submit" in messages[0]["content"][0]["text"]
-        assert messages[-1]["content"][-1]["image_url"]["url"].startswith("data:image/png;base64,")
-        assert len(messages) == min(9, step * 2 + 1)
-        click = f"Thought: submit\nAction: click(start_box='<|box_start|>{box}<|box_end|>')"
-        decision = chat.parse(completion(click))
-        assert decision.actions[0].coordinate == (500, 500)
-        assert decision.response_id == "r1"
-    final = chat.parse(completion("Action: finished(content='receipt')"))
-    assert final.text == "receipt" and not final.actions
-
-
-def test_ui_tars_types_and_submits():
-    chat = desktop_chat("ui-tars")
-    actions = chat.parse(completion(r"Action: type(content='Orbit\n')")).actions
-    assert actions == [
-        DesktopAction(type="type", text="Orbit"),
-        DesktopAction(type="key", keys=("Return",)),
-    ]
-    drag = chat.parse(completion("Action: drag(start_box='(0,0)',end_box='(1000,1000)')"))
-    assert drag.actions[0].to == (1000, 1000)
+def chat_policy(**settings):
+    return ComputerUseHarness("vision", dialect="openai-chat-completions", settings=settings)
 
 
 @pytest.mark.parametrize(
-    "action",
+    "settings",
     [
-        "click(start_box='(0,1001)')",
-        "click(start_box=compute())",
-        "tool.click()",
-        "type(content=f'{value}')",
-        "wait(); wait()",
-        "wait()\nAction: wait()",
-        "other()",
-        "wait(seconds='30')",
-        "wait(*args)",
-        "wait(**kwargs)",
+        {"image_overlap": 1},
+        {"image_window": 0},
+        {"image_window": 2, "image_overlap": 2},
+        {"image_window": True},
+        {"image_overlap": -1},
+        {"image_format": "jpeg"},
+        {"family": "ui-tars"},
+        {"extra_tools": ["unknown"]},
+        {"extra_tools": ["shell", "shell"]},
+        {"compact_threshold": 0},
     ],
 )
-def test_ui_tars_only_accepts_a_single_literal_action(action):
+def test_invalid_context_or_tools(settings):
+    with pytest.raises(ConfigError):
+        chat_policy(**settings)
+
+
+@pytest.mark.parametrize(
+    "window, overlap, sizes",
+    [
+        (None, 0, [1, 2, 3, 4, 5, 6, 7]),
+        (3, 0, [1, 2, 3, 1, 2, 3, 1]),
+        (3, 1, [1, 2, 3, 2, 3, 2, 3]),
+        (3, 2, [1, 2, 3, 3, 3, 3, 3]),
+    ],
+)
+def test_chat_image_window_preserves_calls_and_text(window, overlap, sizes):
+    chat = chat_policy(image_window=window, image_overlap=overlap).conversation()
+    for step, size in enumerate(sizes):
+        payload = chat.request(
+            Observation(step=step, screenshot_png=PNG, instruction="Submit" if not step else None)
+        )
+        messages = payload["messages"]
+        assert chat.frame_steps == tuple(range(step + 1 - size, step + 1))
+        assert json.dumps(messages).count("data:image/png;base64,") == size
+        assert messages[0]["content"][0]["text"].startswith("Submit")
+        assert len(messages) == 3 * step + 1
+        if step:
+            assert messages[-2]["tool_call_id"] == "a"
+            assert messages[-2]["content"] == [{"type": "text", "text": "accepted"}]
+            assert messages[-1]["tool_call_id"] == "b"
+            assert messages[-1]["content"][-1]["type"] == "image_url"
+        decision = chat.parse(
+            completion(function("click", "a", x=411, y=515), function("wait", "b", seconds=2))
+        )
+        assert decision.actions[0].coordinate == (411, 515)
+        assert decision.actions[1].duration_ms == 2000
+
+
+def test_lossless_webp_is_only_used_on_the_wire():
+    import base64
+    from io import BytesIO
+
+    from PIL import Image
+
+    source = Image.new("RGBA", (80, 80), (255, 12, 9, 0))
+    source.putpixel((0, 0), (1, 2, 3, 255))
+    buf = BytesIO()
+    source.save(buf, "PNG")
+    obs = Observation(step=0, screenshot_png=buf.getvalue())
+    chat = chat_policy(image_format="webp").conversation()
+    msg = chat.request(obs)["messages"][0]
+    url = msg["content"][1]["image_url"]["url"]
+    assert url.startswith("data:image/webp;base64,")
+    im = Image.open(BytesIO(base64.b64decode(url.split(",", 1)[1])))
+    assert im.convert("RGBA").tobytes() == source.tobytes()
+    assert obs.screenshot_png == buf.getvalue()
+
+
+def test_extra_tools_require_an_explicit_grant_and_unique_ids():
+    cmd = function("shell", "a", command="whoami")
     with pytest.raises(AgentError):
-        desktop_chat("ui-tars").parse(completion("Action: " + action))
+        chat_policy().conversation().parse(completion(cmd))
+    chat = chat_policy(extra_tools=["python", "shell"]).conversation()
+    spec = chat.request(Observation(step=0, screenshot_png=PNG))
+    assert [s["function"]["name"] for s in spec["tools"][-2:]] == ["python", "shell"]
+    with pytest.raises(AgentError, match="duplicate"):
+        chat.parse(completion(cmd, cmd))
+    decision = chat.parse(completion(cmd, function("python", "b", command="print(42)")))
+    assert [a.type for a in decision.actions] == ["shell", "python"]
 
 
-def qwen_turn(**args):
-    call = json.dumps({"name": "computer_use", "arguments": args})
-    return desktop_chat("qwen3-vl").parse(completion(f"<tool_call>{call}</tool_call>"))
+def test_claude_maps_expanded_calls_failures_and_skips_to_their_ids():
+    from orbit.core.env import ActionResult
+
+    chat = Messages("claude-sonnet-5", 1024)
+    chat.request(Observation(step=0, screenshot_png=PNG))
+    decision = chat.parse(
+        {
+            "content": [
+                member("key", text="Tab", repeat=2),
+                dict(member("type", text="abc"), id="2"),
+                dict(member("key", text="Return"), id="3"),
+            ]
+        }
+    )
+    assert [a.type for a in decision.actions] == ["key", "key", "type", "key"]
+    results = tuple(
+        ActionResult(ok=i < 2, text=text)
+        for i, text in enumerate(("ok", "ok", "rejected", "skipped"))
+    )
+    turn = chat.request(Observation(step=1, screenshot_png=PNG, results=results))["messages"][-1][
+        "content"
+    ]
+    assert [r["tool_use_id"] for r in turn] == ["tool-1", "2", "3"]
+    assert [r.get("is_error", False) for r in turn] == [False, True, True]
+    assert turn[1]["content"][0]["text"] == "rejected"
+    assert "Not executed" in turn[2]["content"][0]["text"]
+    assert [len(r["content"]) for r in turn] == [1, 1, 2]
+    assert turn[-1]["content"][-1]["type"] == "image"
 
 
-def test_qwen_grid_direction_and_answer():
-    assert qwen_turn(action="left_click", coordinate=[600, 100]).actions[0].coordinate == (600, 100)
-    scroll = qwen_turn(action="scroll", pixels=-300).actions[0]
-    assert (scroll.direction, scroll.amount) == ("down", 3)
-    assert qwen_turn(action="hscroll", pixels=300).actions[0].direction == "right"
-    assert qwen_turn(action="key", keys=["Control", "s"]).actions[0].keys == ("ctrl", "s")
-    final = qwen_turn(action="answer", text="receipt")
-    assert not final.actions and final.text == "receipt"
-    with pytest.raises(AgentError):
-        qwen_turn(action="left_click", coordinate=[-1, 10])
-    with pytest.raises(AgentError):
-        qwen_turn(action="other")
+def test_responses_native_compaction_preserves_opaque_items_in_order():
+    harness = ComputerUseHarness(
+        "gpt", dialect="openai-responses", settings={"compact_threshold": 80000}
+    )
+    assert harness.native_compaction() == [{"type": "compaction", "compact_threshold": 80000}]
+    chat = harness.conversation()
+    chat.request(Observation(step=0, screenshot_png=PNG))
+    output = [
+        {"type": "compaction", "encrypted_content": "opaque"},
+        {"type": "configuration_update"},
+        {"type": "computer_call", "call_id": "a", "actions": [{"type": "wait"}]},
+    ]
+    chat.parse({"output": output})
+    history = chat.request(Observation(step=1, screenshot_png=PNG))["input"]
+    assert history[:-1] == output
+    assert history[-1]["call_id"] == "a"
+    assert chat.frame_steps == (1,)
+    with pytest.raises(ConfigError):
+        ComputerUseHarness(dialect="openai-responses", settings={"image_window": 2})
 
 
-def test_chat_dialect_requires_a_family_and_other_dialects_reject_it():
-    with pytest.raises(ConfigError, match="family"):
-        ComputerUseHarness(dialect="openai-chat-completions")
-    with pytest.raises(ConfigError, match="family"):
-        ComputerUseHarness(settings={"family": "qwen3-vl"})
+@pytest.mark.parametrize("bad_summary", [True, False])
+async def test_orbit_compaction_keeps_task_and_current_frame_without_dispatching_summary(
+    monkeypatch, bad_summary
+):
+    requests = []
+    steps = []
+
+    class Env(TaskEnv):
+        async def reset(self, **kwargs):
+            return Observation(step=0, instruction="original goal", screenshot_png=PNG)
+
+        async def step(self, actions, **kwargs):
+            steps.append(kwargs)
+            return StepResult(
+                observation=Observation(step=1, screenshot_png=PNG + b"next"),
+                terminated=not actions,
+                info={"applied": len(actions)},
+            )
+
+    async def ask(http, session, path, payload):
+        assert path == "/v1/chat/completions" and payload["model"] == "vision"
+        requests.append(payload)
+        if len(requests) == 1:
+            return completion(function("click", "a", x=100, y=100))
+        if len(requests) == 2:
+            assert "tools" not in payload
+            assert payload["messages"][-2]["tool_call_id"] == "a"
+            if bad_summary:
+                return completion(function("wait", "b", seconds=1))
+            return dict(completion(text="clicked once"), id="summary")
+        assert "tools" in payload
+        assert len(payload["messages"]) == 1
+        prompt = payload["messages"][0]["content"][0]["text"]
+        assert "original goal" in prompt and "clicked once" in prompt
+        return completion(text="done")
+
+    monkeypatch.setattr("orbit.run.harnesses.computer_use.ask", ask)
+    session = HarnessSession(
+        episode_id="e", model="vision", gateway_url="http://gateway", token="t"
+    )
+    run = chat_policy(compact_threshold=100).rollout(Env(), session)
+    if bad_summary:
+        with pytest.raises(AgentError, match="text-only"):
+            await run
+        assert len(steps) == 1
+    else:
+        await run
+        assert len(steps) == 2
+        model_input = steps[-1]["model_input"]
+        assert model_input.frames == (1,)
+        assert model_input.compaction.frames == (0, 1)
+        assert model_input.compaction.response_id == "summary"
+
+
+def test_chat_grid_includes_boundary_and_rejects_outside_points():
+    chat = chat_policy().conversation()
+    action = chat.parse(completion(function("click", "a", x=1000, y=0))).actions[0]
+    assert action.coordinate == (1000, 0)
+    with pytest.raises(AgentError, match="grid"):
+        chat.parse(completion(function("click", "a", x=1001, y=0)))
+
+
+def test_responses_multiple_functions_share_one_final_frame():
+    chat = ComputerUseHarness(
+        dialect="openai-responses",
+        settings={"tools": "functions", "extra_tools": ["shell"], "image_window": 1},
+    ).conversation()
+    initial = chat.request(Observation(step=0, screenshot_png=PNG, instruction="Do it"))
+    assert initial.get("parallel_tool_calls", True)
+    output = [
+        {
+            "type": "function_call",
+            "name": "shell",
+            "call_id": "a",
+            "arguments": '{"command":"whoami"}',
+        },
+        {"type": "function_call", "name": "wait", "call_id": "b", "arguments": '{"seconds":2}'},
+    ]
+    decision = chat.parse({"output": output})
+    assert decision.actions[-1].duration_ms == 2000
+    history = chat.request(Observation(step=1, screenshot_png=PNG))["input"]
+    assert [r["call_id"] for r in history[-2:]] == ["a", "b"]
+    assert len(history[-2]["output"]) == 1
+    assert history[-1]["output"][-1]["type"] == "input_image"
+    assert json.dumps(history).count("data:image/png") == 1
+
+
+async def test_compaction_negotiates_only_a_schema_rejection_and_retains_toolset():
+
+    requests = []
+
+    async def endpoint(request):
+        payload = await request.json()
+        requests.append(payload)
+        if len(requests) == 1:
+            assert request.headers["anthropic-beta"] == "compact-2026-01-12"
+            assert payload["context_management"]["edits"][0]["trigger"]["value"] == 50000
+            return web.json_response(
+                {"error": {"message": "unsupported context_management"}}, status=400
+            )
+        assert "anthropic-beta" not in request.headers and "context_management" not in payload
+        if len(requests) == 2:
+            return web.json_response(
+                {
+                    "id": "r1",
+                    "content": [member("wait", duration=1)],
+                    "usage": {"input_tokens": 1000, "cache_read_input_tokens": 49000},
+                }
+            )
+        if len(requests) == 3:
+            assert payload["tools"] == requests[0]["tools"]
+            assert payload["tool_choice"] == {"type": "none"}
+            return web.json_response({"id": "s", "content": [{"type": "text", "text": "waited"}]})
+        assert "waited" in payload["messages"][0]["content"][0]["text"]
+        return web.json_response({"id": "r2", "content": [{"type": "text", "text": "done"}]})
+
+    class Env(TaskEnv):
+        async def reset(self, **kwargs):
+            return Observation(step=0, instruction="start", screenshot_png=PNG)
+
+        async def step(self, actions, **kwargs):
+            assert kwargs["model_input"].compaction_mode == "orbit"
+            return StepResult(
+                observation=Observation(step=1, screenshot_png=PNG),
+                terminated=not actions,
+                info={"applied": len(actions)},
+            )
+
+    app = web.Application()
+    app.router.add_post("/v1/messages", endpoint)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        session = HarnessSession(
+            episode_id="e",
+            model="claude",
+            gateway_url=f"http://127.0.0.1:{runner.addresses[0][1]}",
+            token="t",
+        )
+        await ComputerUseHarness("claude", settings={"compact_threshold": 50000}).rollout(
+            Env(), session
+        )
+    finally:
+        await runner.cleanup()
+    assert len(requests) == 4
+
+
+def test_responses_summary_disables_tool_calls():
+    from orbit.run.harnesses.computer_use import summary_request
+
+    assert (
+        summary_request({"input": [], "tools": [{"type": "computer"}]}, "openai-responses")[
+            "tool_choice"
+        ]
+        == "none"
+    )

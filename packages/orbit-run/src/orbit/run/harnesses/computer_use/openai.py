@@ -8,7 +8,17 @@ from orbit.core.env import Observation
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 
-from .common import PIXELS_PER_CLICK, Body, Decision, chord, frame, point, wait
+from .common import (
+    PIXELS_PER_CLICK,
+    Body,
+    Call,
+    Conversation,
+    Decision,
+    chord,
+    frame,
+    point,
+    wait,
+)
 
 
 def functions() -> list[Body]:
@@ -32,7 +42,7 @@ def functions() -> list[Body]:
             "Press keys together",
             {"keys": {"type": "array", "items": {"type": "string"}}},
         ),
-        "wait": ("Wait a second for the screen to change", {}),
+        "wait": ("Wait for a given number of seconds", {"seconds": {"type": "number"}}),
     }
     return [
         {
@@ -51,7 +61,7 @@ def functions() -> list[Body]:
     ]
 
 
-def action(raw: Body, size: tuple[int, int]) -> DesktopAction:
+def action(raw: Body, size: tuple[int, int] | None) -> DesktopAction:
     name = raw["type"]
     if name in ("click", "double_click", "right_click", "move"):
         return DesktopAction(
@@ -86,64 +96,74 @@ def action(raw: Body, size: tuple[int, int]) -> DesktopAction:
             amount=min(50, max(1, round(max(abs(dx), abs(dy)) / PIXELS_PER_CLICK))),
         )
     if name == "wait":
-        return wait(1)
+        return wait(raw.get("seconds", 1))
     if name == "screenshot":
         return DesktopAction(type="screenshot")
     raise AgentError("unsupported computer-use action")
 
 
-class Responses:
+def function_action(name: str, arguments: str, size: tuple[int, int] | None) -> DesktopAction:
+    args = json.loads(arguments)
+    schema = next((t["parameters"] for t in functions() if t["name"] == name), None)
+    if schema is None or not isinstance(args, dict) or set(args) != set(schema["properties"]):
+        raise AgentError("invalid desktop function arguments")
+    return action(dict(args, type=name), size)
+
+
+class Responses(Conversation):
     path = "/v1/responses"
-    automatic = True
 
     def __init__(self, model: str, max_tokens: int, *, native: bool):
-        self.model = model
-        self.max_tokens = max_tokens
+        super().__init__(model, max_tokens)
         self.native = native
         self.history: list[Body] = []
-        self.pending: str | None = None
-        self.size: tuple[int, int] | None = None
 
     def request(self, observation: Observation) -> Body:
-        png, self.size = frame(observation.screenshot_png)
-        url = "data:image/png;base64," + png
-        if self.pending and self.native:
-            self.history.append(
-                {
-                    "type": "computer_call_output",
-                    "call_id": self.pending,
-                    "output": {"type": "computer_screenshot", "image_url": url},
-                }
-            )
-        else:
-            if self.pending:
+        data, self.size = frame(observation.screenshot_png, self.mime)
+        url = f"data:{self.mime};base64," + data
+        image = {"type": "input_image", "image_url": url}
+        parts: list[Body] = []
+        if self.pending:
+            errors = []
+            for result in self.results(observation):
+                if result.call.name == "computer":
+                    self.history.append(
+                        {
+                            "type": "computer_call_output",
+                            "call_id": result.call.id,
+                            "output": {"type": "computer_screenshot", "image_url": url},
+                        }
+                    )
+                    if not result.ok:
+                        errors.append(result.text)
+                else:
+                    parts = [{"type": "input_text", "text": result.text}]
+                    self.history.append(
+                        {"type": "function_call_output", "call_id": result.call.id, "output": parts}
+                    )
+            if errors:
                 self.history.append(
-                    {
-                        "type": "function_call_output",
-                        "call_id": self.pending,
-                        "output": "See the new screenshot.",
-                    }
+                    {"role": "user", "content": "Action failure: " + " ".join(errors)}
                 )
+            if not any(c.name == "computer" for c in self.pending):
+                parts.append(image)
+        else:
             width, height = self.size
             prompt = (observation.instruction or "") + (
                 f"\nScreenshot {width}x{height}. Use absolute pixel coordinates. "
-                "Make one tool call at a time. Reply in text when finished."
+                "Calls run in order. One screenshot follows a batch. Finish in text."
             )
-            self.history.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": prompt},
-                        {"type": "input_image", "image_url": url},
-                    ],
-                }
-            )
+            parts = [{"type": "input_text", "text": prompt}, image]
+            self.history.append({"role": "user", "content": parts})
+        self.remember(observation.step, lambda: parts.remove(image))
+        tools = [{"type": "computer"}] if self.native else functions()
+        for spec in self.extras.values():
+            tools.append({"type": "function", "strict": True, **spec})
         return {
             "model": self.model,
             "store": False,
             "input": self.history,
-            "tools": [{"type": "computer"}] if self.native else functions(),
-            "parallel_tool_calls": False,
+            "tools": tools,
             "max_output_tokens": self.max_tokens,
         }
 
@@ -158,34 +178,38 @@ class Responses:
             for b in item["content"]
             if b["type"] == "output_text"
         )
-        calls = [item for item in output if item["type"] not in ("message", "reasoning")]
-        rid = reply.get("id")
-        if not calls:
-            return Decision([], text, rid)
-        expected = "computer_call" if self.native else "function_call"
-        if len(calls) != 1 or calls[0]["type"] != expected:
-            raise AgentError(f"expected one {expected}")
-        call = calls[0]
-        if call.get("pending_safety_checks"):
-            raise AgentError("computer-use requires human confirmation")
-        self.pending = call["call_id"]
-        if not isinstance(self.pending, str) or not self.pending:
-            raise AgentError("missing Responses call ID")
-        if self.native:
-            batch = call["actions"] if "actions" in call else [call["action"]]
-        else:
-            if call["name"] not in {tool["name"] for tool in functions()}:
-                raise AgentError("unknown desktop function")
-            args = json.loads(call["arguments"])
-            schema = next(
-                tool["parameters"] for tool in functions() if tool["name"] == call["name"]
-            )
-            if not isinstance(args, dict) or set(args) != set(schema["properties"]):
-                raise AgentError("invalid desktop function arguments")
-            batch = [dict(args, type=call["name"])]
-        if not isinstance(batch, list) or not batch or self.size is None:
-            raise AgentError("empty computer action batch")
-        self.history.extend(
-            item for item in output if item["type"] != "reasoning" or item.get("encrypted_content")
-        )
-        return Decision([action(raw, self.size) for raw in batch], text, rid)
+        calls = []
+        for item in output:
+            kind = item["type"]
+            if kind == "compaction":
+                self.history.clear()
+                self.frames.clear()
+            if kind != "reasoning" or item.get("encrypted_content"):
+                self.history.append(item)
+            if kind in ("message", "reasoning", "compaction", "configuration_update"):
+                continue
+            if item.get("pending_safety_checks"):
+                raise AgentError("computer-use requires human confirmation")
+            if self.size is None:
+                raise AgentError("missing screenshot")
+            if kind == "computer_call" and self.native:
+                if any(c.name == "computer" for c in calls):
+                    raise AgentError(
+                        "multiple native computer outputs require separate screenshots"
+                    )
+                batch = item["actions"] if "actions" in item else [item["action"]]
+                if not isinstance(batch, list) or not batch:
+                    raise AgentError("empty computer action batch")
+                calls.append(
+                    Call("computer", item["call_id"], [action(raw, self.size) for raw in batch])
+                )
+            elif kind == "function_call":
+                name = item["name"]
+                if name in self.extras or self.native:
+                    operation = self.extra(name, json.loads(item["arguments"]))
+                else:
+                    operation = function_action(name, item["arguments"], self.size)
+                calls.append(Call(name, item["call_id"], [operation]))
+            else:
+                raise AgentError("unexpected Responses output")
+        return self.decide(calls, text, reply.get("id"))

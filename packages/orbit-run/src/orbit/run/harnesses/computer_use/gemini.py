@@ -6,14 +6,23 @@ from orbit.core.env import Observation
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 
-from .common import GRID, PIXELS_PER_CLICK, Body, Decision, chord, frame, point, wait
+from .common import (
+    GRID,
+    PIXELS_PER_CLICK,
+    Body,
+    Call,
+    Conversation,
+    Decision,
+    chord,
+    frame,
+    point,
+    wait,
+)
 
 
 def actions(call: Body) -> list[DesktopAction]:
     verb = call["name"]
     args = call.get("args", {})
-    if call.get("safetyDecision") or args.get("safety_decision") or args.get("safetyDecision"):
-        raise AgentError("computer-use requires human confirmation")
 
     def xy(prefix: str = "") -> tuple[float, float]:
         return point(args[prefix + "x"], args[prefix + "y"], (GRID, GRID))
@@ -54,45 +63,57 @@ def actions(call: Body) -> list[DesktopAction]:
     raise AgentError("unsupported Gemini computer action")
 
 
-class Gemini:
-    automatic = True
-
+class Gemini(Conversation):
     def __init__(self, model: str, max_tokens: int):
+        super().__init__(model, max_tokens)
         self.path = f"/v1beta/models/{quote(model, safe='')}:generateContent"
-        self.max_tokens = max_tokens
         self.history: list[Body] = []
-        self.pending: list[Body] = []
 
     def request(self, observation: Observation) -> Body:
-        png, _ = frame(observation.screenshot_png)
-        image = {"inlineData": {"mimeType": "image/png", "data": png}}
+        data, self.size = frame(observation.screenshot_png, self.mime)
+        image = {"inlineData": {"mimeType": self.mime, "data": data}}
         parts: list[Body] = []
         if self.pending:
-            for call in self.pending:
-                result = {"name": call["name"], "response": {"output": "ok"}}
-                if call.get("id"):
-                    result["id"] = call["id"]
+            for outcome in self.results(observation):
+                result: Body = {
+                    "name": outcome.call.name,
+                    "response": {"output" if outcome.ok else "error": outcome.text},
+                }
+                if outcome.call.id:
+                    result["id"] = outcome.call.id
                 parts.append({"functionResponse": result})
-            parts[-1]["functionResponse"]["parts"] = [image]
+            last = parts[-1]["functionResponse"]
+            last["parts"] = [image]
+            self.remember(observation.step, lambda: last.pop("parts"))
         else:
             parts = [{"text": observation.instruction}, image]
+            self.remember(observation.step, lambda: parts.remove(image))
         self.history.append({"role": "user", "parts": parts})
+        tools: list[Body] = [
+            {
+                "computerUse": {
+                    "environment": "ENVIRONMENT_DESKTOP",
+                    "excludedPredefinedFunctions": ["key_down", "key_up", "mouse_down", "mouse_up"],
+                }
+            }
+        ]
+        if self.extras:
+            tools.append(
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": spec["name"],
+                            "description": spec["description"],
+                            "parametersJsonSchema": spec["parameters"],
+                        }
+                        for spec in self.extras.values()
+                    ]
+                }
+            )
         return {
             "contents": self.history,
             "generationConfig": {"maxOutputTokens": self.max_tokens},
-            "tools": [
-                {
-                    "computerUse": {
-                        "environment": "ENVIRONMENT_DESKTOP",
-                        "excludedPredefinedFunctions": [
-                            "key_down",
-                            "key_up",
-                            "mouse_down",
-                            "mouse_up",
-                        ],
-                    }
-                }
-            ],
+            "tools": tools,
         }
 
     def parse(self, reply: Body) -> Decision:
@@ -101,8 +122,20 @@ class Gemini:
             raise AgentError("incomplete Gemini turn")
         turn = candidate["content"]
         self.history.append(turn)
-        self.pending = [p["functionCall"] for p in turn["parts"] if "functionCall" in p]
+        calls = []
+        for part in turn["parts"]:
+            if "functionCall" not in part:
+                continue
+            call = part["functionCall"]
+            name = call["name"]
+            args = call.get("args", {})
+            if (
+                call.get("safetyDecision")
+                or args.get("safety_decision")
+                or args.get("safetyDecision")
+            ):
+                raise AgentError("computer-use requires human confirmation")
+            batch = [self.extra(name, args)] if name in self.extras else actions(call)
+            calls.append(Call(name, call.get("id"), batch))
         text = "".join(p["text"] for p in turn["parts"] if "text" in p and not p.get("thought"))
-        return Decision(
-            [a for call in self.pending for a in actions(call)], text, reply.get("responseId")
-        )
+        return self.decide(calls, text, reply.get("responseId"), optional_ids=True)

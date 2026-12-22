@@ -147,14 +147,39 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
     async def complete(request):
         requests.append(await request.json())
         turn = len(requests)
-        answer = "click(start_box='(500,500)')" if turn == 1 else "finished(content='done')"
+        message = {"role": "assistant", "content": "done"}
+        if turn == 2:
+            message["content"] = "Checked user and clicked"
+        if turn == 1:
+            message = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "check",
+                        "type": "function",
+                        "function": {
+                            "name": "shell",
+                            "arguments": json.dumps({"command": "whoami"}),
+                        },
+                    },
+                    {
+                        "id": "click",
+                        "type": "function",
+                        "function": {
+                            "name": "click",
+                            "arguments": json.dumps({"x": 500, "y": 500}),
+                        },
+                    },
+                ],
+            }
         return web.json_response(
             {
                 "id": f"turn-{turn}",
                 "choices": [
                     {
-                        "finish_reason": "stop",
-                        "message": {"role": "assistant", "content": "Action: " + answer},
+                        "finish_reason": "tool_calls" if turn == 1 else "stop",
+                        "message": message,
                     }
                 ],
                 "usage": {"prompt_tokens": 100, "completion_tokens": 10},
@@ -176,7 +201,9 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
         await gateway.start()
         try:
             harness = ComputerUseHarness(
-                "requested", dialect="openai-chat-completions", settings={"family": "ui-tars"}
+                "requested",
+                dialect="openai-chat-completions",
+                settings={"extra_tools": ["shell"], "compact_threshold": 110},
             )
             result = await run_episode(
                 load_tasks(gui_repo(write_repo, tmp_path / "repo"))[0],
@@ -193,14 +220,22 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
         await runner.cleanup()
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    assert [r["model"] for r in requests] == ["imposed", "imposed"]
+    assert [r["model"] for r in requests] == ["imposed"] * 3
+    assert "tools" not in requests[1]
+    assert "Checked user and clicked" in requests[2]["messages"][0]["content"][0]["text"]
     record = AtifTrajectory.model_validate_json((result.run_dir / "trajectory.json").read_text())
     initial, click, final = [step for step in record.steps if step.source == "agent"]
     assert initial.llm_call_count == 0
-    assert click.tool_calls[0].arguments["coordinate"] == [500, 500]
+    assert click.tool_calls[0].function_name == "orbit__shell"
+    assert "stdout: user" in requests[1]["messages"][-3]["content"][0]["text"]
+    assert click.tool_calls[1].arguments["coordinate"] == [500, 500]
     assert click.tool_calls[0].extra["orbit"]["accepted"]
     assert final.message == "done"
-    for request, step in zip(requests, [initial, click], strict=True):
+    assert final.llm_call_count == 2
+    decision = final.extra["orbit"]["model_input"]
+    assert decision["frames"] == [1]
+    assert decision["compaction"]["frames"] == [0, 1]
+    for request, step in zip([requests[0], requests[2]], [initial, click], strict=True):
         image = request["messages"][-1]["content"][-1]["image_url"]["url"]
         path = step.observation.results[-1].content[0].source.path
         assert base64.b64decode(image.split(",", 1)[1]) == (result.run_dir / path).read_bytes()
@@ -208,7 +243,7 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
     calls = [record["call_id"] for line in trace if (record := json.loads(line))["kind"] == "call"]
     assert [step.extra["orbit"]["transport_call_ids"] for step in [click, final]] == [
         [calls[0]],
-        [calls[1]],
+        [calls[1], calls[2]],
     ]
 
 

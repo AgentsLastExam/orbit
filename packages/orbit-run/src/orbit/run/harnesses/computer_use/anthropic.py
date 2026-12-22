@@ -9,7 +9,7 @@ from orbit.core.env import Observation
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 
-from .common import GRID, Body, Decision, chord, frame, point, wait
+from .common import GRID, Body, Call, Conversation, Decision, chord, frame, point, wait
 
 #: Members whose results or stateful inputs Orbit's stepwise environment cannot represent.
 _DISABLED_MEMBERS = (
@@ -33,8 +33,6 @@ _ACTIONS = {
     "left_click_drag": "drag",
     "right_click": "right_click",
     "double_click": "double_click",
-    # A real action now, not a no-op: the environment photographs the screen only when
-    # asked, so a model that wants to see must say so and this is how it says it.
     "screenshot": "screenshot",
     "scroll": "scroll",
     "wait": "wait",
@@ -51,7 +49,7 @@ def _computer_tool(model: str) -> dict[str, Any]:
         "name": "computer",
         "description": (
             "Control the visible desktop with exactly one action per call. Coordinates "
-            "use a 0-1000 grid. Use screenshot after an action when you need to see its result."
+            "use a 0-1000 grid. One screenshot follows the entire batch."
         ),
         "input_schema": {
             "type": "object",
@@ -164,44 +162,53 @@ def _toolset_actions(
     return [translate_action(raw)] * repeat
 
 
-class Messages:
+class Messages(Conversation):
     path = "/v1/messages"
-    automatic = False
 
     def __init__(self, model: str, max_tokens: int):
-        self.model = model
+        super().__init__(model, max_tokens)
         self.native = model.lower().startswith("claude")
-        self.max_tokens = max_tokens
         self.messages: list[Body] = []
-        self.pending: str | None = None
-        self.size: tuple[int, int] | None = None
 
     def request(self, observation: Observation) -> Body:
         content: list[Body] = []
         if observation.instruction:
             content.append({"type": "text", "text": observation.instruction})
+        for result in self.results(observation):
+            item: Body = {
+                "type": "tool_result",
+                "tool_use_id": result.call.id,
+                "content": [{"type": "text", "text": result.text}],
+            }
+            if self.native and result.call.name not in self.extras:
+                item["toolset_name"] = "computer"
+            if not result.ok:
+                item["is_error"] = True
+            content.append(item)
         if observation.screenshot_png:
-            data, self.size = frame(observation.screenshot_png)
-            content.append(
+            data, self.size = frame(observation.screenshot_png, self.mime)
+            parts = content[-1]["content"] if self.pending else content
+            image = {
+                "type": "image",
+                "source": {"type": "base64", "media_type": self.mime, "data": data},
+            }
+            parts.append(image)
+            self.remember(observation.step, lambda: parts.remove(image))
+        self.messages.append({"role": "user", "content": content})
+        tools = [_computer_tool(self.model)]
+        for spec in self.extras.values():
+            tools.append(
                 {
-                    "type": "image",
-                    "source": {"type": "base64", "media_type": "image/png", "data": data},
+                    "name": spec["name"],
+                    "description": spec["description"],
+                    "input_schema": spec["parameters"],
                 }
             )
-        elif self.pending:
-            content.append({"type": "text", "text": "Done. Take a screenshot to see the result."})
-        if self.pending:
-            result = {"type": "tool_result", "tool_use_id": self.pending, "content": content}
-            if self.native:
-                result["toolset_name"] = "computer"
-            content = [result]
-        self.messages.append({"role": "user", "content": content})
         return {
             "model": self.model,
             "max_tokens": self.max_tokens,
             "messages": self.messages,
-            "tools": [_computer_tool(self.model)],
-            "tool_choice": {"type": "auto", "disable_parallel_tool_use": True},
+            "tools": tools,
         }
 
     def parse(self, reply: Body) -> Decision:
@@ -210,21 +217,20 @@ class Messages:
             raise AgentError("computer-use model did not complete its response")
         self.messages.append({"role": "assistant", "content": content})
         text = "".join(b["text"] for b in content if b["type"] == "text")
-        calls = [b for b in content if b["type"] == "tool_use"]
-        if not calls:
-            return Decision([], text, reply.get("id"))
-        if len(calls) != 1:
-            raise AgentError("computer-use requires one tool call per turn")
-        block = calls[0]
-        self.pending = block.get("id")
-        if not isinstance(self.pending, str) or not self.pending:
-            raise AgentError("computer-use tool call has no id")
-        if self.native:
-            if block.get("toolset_name") != "computer":
-                raise AgentError("computer-use received an unexpected toolset")
-            actions = _toolset_actions(block["name"], block["input"], self.size)
-        elif block["name"] == "computer":
-            actions = [translate_action(block["input"])]
-        else:
-            raise AgentError("computer-use received an unexpected tool")
-        return Decision(actions, text, reply.get("id"))
+        calls = []
+        for block in content:
+            if block["type"] != "tool_use":
+                continue
+            name = block["name"]
+            if name in self.extras and not block.get("toolset_name"):
+                batch = [self.extra(name, block["input"])]
+            elif self.native:
+                if block.get("toolset_name") != "computer":
+                    raise AgentError("computer-use received an unexpected toolset")
+                batch = _toolset_actions(name, block["input"], self.size)
+            elif name == "computer":
+                batch = [translate_action(block["input"])]
+            else:
+                raise AgentError("computer-use received an unexpected tool")
+            calls.append(Call(name, block.get("id"), batch))
+        return self.decide(calls, text, reply.get("id"))

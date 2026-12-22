@@ -1,62 +1,77 @@
-"""Vision Chat Completions with model-specific text actions."""
+"""Structured, normalized desktop tools for vision models served over Chat Completions."""
 
-from collections import deque
-from typing import Literal
+import json
 
 from orbit.core.env import Observation
 from orbit.core.errors import AgentError
 
-from . import qwen, ui_tars
-from .common import Body, Decision, frame
-
-type Family = Literal["ui-tars", "ui-tars-1.5-v1", "qwen3-vl"]
+from .common import Body, Call, Conversation, Decision, frame
+from .openai import function_action, functions
 
 
-class Chat:
+class Chat(Conversation):
     path = "/v1/chat/completions"
-    automatic = True
 
-    def __init__(self, model: str, max_tokens: int, family: Family):
-        self.model = model
-        self.max_tokens = max_tokens
-        self.family = family
-        self.size: tuple[int, int] | None = None
-        self.instruction = ""
-        # Keep the task and five frames, each with the corresponding answer.
-        self.history: deque[Body] = deque(maxlen=10)
+    def __init__(self, model: str, max_tokens: int):
+        super().__init__(model, max_tokens)
+        self.history: list[Body] = []
 
     def request(self, observation: Observation) -> Body:
-        data, (width, height) = frame(observation.screenshot_png)
-        if observation.instruction:
-            self.instruction = observation.instruction
-        if self.family == "qwen3-vl":
-            prompt = qwen.PROMPT
-        elif self.family == "ui-tars-1.5-v1":
-            self.size = ui_tars.resized(width, height)
-            prompt = ui_tars.PROMPT + f"Use pixels on a {self.size[0]}x{self.size[1]} screen."
+        data, self.size = frame(observation.screenshot_png, self.mime)
+        image = {"type": "image_url", "image_url": {"url": f"data:{self.mime};base64,{data}"}}
+        parts: list[Body]
+        if self.pending:
+            for result in self.results(observation):
+                parts = [{"type": "text", "text": result.text}]
+                self.history.append(
+                    {"role": "tool", "tool_call_id": result.call.id, "content": parts}
+                )
+            parts = self.history[-1]["content"]
         else:
-            prompt = ui_tars.PROMPT + "Use a normalized 0-1000 grid."
-        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}}
-        if len(self.history) == self.history.maxlen:
-            self.history.popleft()
-            self.history.popleft()
-        self.history.append({"role": "user", "content": [image]})
-        messages = list(self.history)
-        messages[0] = {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": prompt + "\nTask: " + self.instruction},
-                *messages[0]["content"],
+            prompt = (observation.instruction or "") + (
+                "\nUse the desktop tools with coordinates normalized to 0-1000 on both axes. "
+                "Calls run in order. One screenshot follows the entire batch. "
+                "Use wait if needed. Reply in text when finished."
+            )
+            parts = [{"type": "text", "text": prompt}]
+            self.history.append({"role": "user", "content": parts})
+        parts.append(image)
+        self.remember(observation.step, lambda: parts.remove(image))
+        specs = functions()
+        specs.extend(self.extras.values())
+        return {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "messages": self.history,
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {k: s[k] for k in ("name", "description", "parameters")},
+                }
+                for s in specs
             ],
         }
-        return {"model": self.model, "max_tokens": self.max_tokens, "messages": messages}
 
     def parse(self, reply: Body) -> Decision:
         choice = reply["choices"][0]
-        if choice["finish_reason"] != "stop" or choice["message"].get("tool_calls"):
-            raise AgentError("expected one complete desktop text response")
-        text = choice["message"]["content"]
-        self.history.append({"role": "assistant", "content": text})
-        if self.family == "qwen3-vl":
-            return qwen.parse(text, reply.get("id"))
-        return ui_tars.parse(text, reply.get("id"), self.size)
+        if choice.get("finish_reason") not in ("stop", "tool_calls"):
+            raise AgentError("incomplete Chat Completions turn")
+        message = choice["message"]
+        text = message.get("content") or ""
+        self.history.append({**message, "role": "assistant"})
+        calls = []
+        for block in message.get("tool_calls") or []:
+            if block.get("type") != "function":
+                raise AgentError("expected a function call")
+            func = block["function"]
+            name = func["name"]
+            args = func["arguments"]
+            operation = (
+                self.extra(name, json.loads(args))
+                if name in self.extras
+                else function_action(name, args, None)
+            )
+            calls.append(Call(name, block["id"], [operation]))
+        if choice.get("finish_reason") == "tool_calls" and not calls:
+            raise AgentError("missing tool calls")
+        return self.decide(calls, text, reply.get("id"))
