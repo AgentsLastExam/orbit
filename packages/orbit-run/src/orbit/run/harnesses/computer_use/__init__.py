@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+from collections import deque
 from typing import Literal
 
 import aiohttp
@@ -30,7 +32,8 @@ class Settings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     max_tokens: int = Field(default=2048, gt=0, strict=True)
-    tools: ActionSpace | None = None
+    native_actions: bool = Field(default=True, strict=True)
+    compact_keep_turns: int = Field(default=1, ge=1, strict=True)
     extra_tools: tuple[str | ToolDefinition, ...] = ()
     image_format: Literal["png", "webp"] = "png"
     image_window: int | None = Field(default=None, gt=0, strict=True)
@@ -151,6 +154,31 @@ def used_tokens(reply: Body) -> int:
     )
 
 
+def action_space(model: str, dialect: str) -> ActionSpace:
+    """Use the model family's documented desktop protocol on a compatible endpoint."""
+    name = model.lower().rsplit("/", 1)[-1]
+    if dialect == "openai-chat-completions" and name == "qwen-cua":
+        return "qwen-cua"
+    if dialect == "anthropic" and name.startswith(
+        ("claude-sonnet-5", "claude-opus-5", "claude-opus-4-8", "claude-fable-5", "claude-mythos-5")
+    ):
+        return "native"
+    if dialect == "openai-responses" and re.match(r"gpt-5\.[456](-|$)", name):
+        return "native"
+    if dialect == "gemini" and name in {
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-helium",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3-flash-preview",
+    }:
+        return "native"
+    return "functions"
+
+
 class ComputerUseHarness(PolicyHarness):
     name = "computer-use"
     supported_os = (OperatingSystem.LINUX, OperatingSystem.WINDOWS, OperatingSystem.MACOS)
@@ -170,14 +198,7 @@ class ComputerUseHarness(PolicyHarness):
             raise ConfigError("invalid computer-use settings: " + str(exc)) from exc
         if dialect not in ("anthropic", "gemini", "openai-responses", "openai-chat-completions"):
             raise ConfigError("unsupported computer-use Gateway dialect")
-        default_native = dialect in ("openai-responses", "gemini") or (
-            dialect == "anthropic" and model.lower().startswith("claude")
-        )
-        self.space: ActionSpace = self.settings.tools or (
-            "native" if default_native else "functions"
-        )
-        if dialect == "openai-chat-completions" and self.space == "native":
-            raise ConfigError("Chat Completions requires a function action space")
+        self.space = action_space(model, dialect) if self.settings.native_actions else "functions"
         reserved = {f["name"] for f in functions()} | {
             "computer",
             "computer_use",
@@ -214,7 +235,7 @@ class ComputerUseHarness(PolicyHarness):
             raise ConfigError("native computer_call_output requires its screenshot")
 
     def version(self) -> str:
-        return "4"
+        return "5"
 
     def integrity(self) -> str:
         return f"builtin:{self.name}:{self.version()}"
@@ -231,6 +252,7 @@ class ComputerUseHarness(PolicyHarness):
         else:
             chat = Responses(self.model, limit, native=self.space == "native")
         chat.space = self.space
+        chat.turns = deque(maxlen=self.settings.compact_keep_turns)
         chat.extras = self.extra_tools
         chat.mime = f"image/{self.settings.image_format}"
         chat.window = self.settings.image_window
@@ -264,7 +286,6 @@ class ComputerUseHarness(PolicyHarness):
         threshold = self.settings.compact_threshold
         native = self.native_compaction()
         tokens = 0
-        last_turn = 0
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as http:
             while True:
                 payload = await asyncio.to_thread(chat.request, observation)
@@ -281,10 +302,11 @@ class ComputerUseHarness(PolicyHarness):
                         handoff = Handoff(
                             response_id=answer.response_id,
                             prompt_version=_SUMMARY_VERSION,
+                            kept_turns=len(chat.turns),
                             summary=answer.text,
                             frames=chat.frame_steps,
                         )
-                        chat.compact(last_turn, handoff.summary)
+                        chat.compact(handoff.summary)
                     if native:
                         payload["context_management"] = native
                     try:
@@ -295,16 +317,20 @@ class ComputerUseHarness(PolicyHarness):
                         native = None
                         del payload["context_management"]
                         reply = await ask(http, session, chat.path, payload)
+                    frames = chat.frame_steps
+                    if threshold and not native:
+                        chat.turns.append((len(chat.history), observation.step + 1))
+                    decision = chat.parse(reply)
                     evidence = ModelInput(
-                        frames=chat.frame_steps,
+                        frames=frames,
+                        native_compacted=chat.native_compacted,
+                        native_summary=chat.native_summary,
                         action_space=chat.space,
                         image_format=self.settings.image_format,
                         compaction=handoff,
                         compaction_mode=("native" if native else "orbit") if threshold else None,
                     )
                     tokens = used_tokens(reply)
-                    last_turn = len(chat.history)
-                    decision = chat.parse(reply)
                 except (
                     ValueError,
                     TypeError,

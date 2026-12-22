@@ -83,11 +83,11 @@ class Responses(Conversation):
             if b["type"] == "output_text"
         )
         calls = []
+        self.native_compacted = False
         for item in output:
             kind = item["type"]
             if kind == "compaction":
-                self.history.clear()
-                self.frames.clear()
+                self.native_boundary()
             if kind != "reasoning" or item.get("encrypted_content"):
                 self.history.append(item)
             if kind in ("message", "reasoning", "compaction", "configuration_update"):

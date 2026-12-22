@@ -41,6 +41,9 @@ from orbit.run.gateway import (
     openai_chat_completions,
     openai_responses,
 )
+from orbit.run.gateway import (
+    request_digest as _request_digest,
+)
 from orbit.run.gateway.session import (
     CallUsage,
     GatewayReservation,
@@ -1346,16 +1349,6 @@ async def _read_body(request: web.Request, ceiling: int) -> bytearray | _Oversiz
         else:
             digest.update(chunk)
     return kept if digest is None else _Oversized(size, digest.hexdigest())
-
-
-def _request_digest(payload: dict[str, Any], path: str | None = None) -> str:
-    """Digest of the authoritative request: its body, plus its path when that varies.
-
-    A Gemini path names the method, so the same body sent to ``generateContent`` and to
-    ``streamGenerateContent`` is two requests, and neither may be replayed as the other.
-    """
-    body = json.dumps(payload, sort_keys=True).encode()
-    return GatewaySession.digest(body if path is None else path.encode() + b"\n" + body)
 
 
 def _response_id(event: dict[str, Any]) -> str | None:

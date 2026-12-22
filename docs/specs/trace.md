@@ -36,11 +36,14 @@ Orbit's extensions live under `extra.orbit`:
 - `caller`: on a call a tool's program made, the call that ran the program;
 - `normalized_action` records an environment action or a desktop action parsed from MCP.
   A policy records whether the action succeeded and explains rejected or skipped actions.
-- `model_input` identifies the policy's action space and the frames sent for a decision
-  by observation index (zero at reset) and wire format. When Orbit summarizes history,
-  it records the prompt version, summary and input frame indices to make the context
-  change inspectable. It links both model calls to the decision. The original
-  observations remain available even when later requests omit them.
+- `model_input` records the policy action space, wire image format and ordered
+  observation indices sent for the decision (zero at reset). A step's new screenshot
+  can only enter a later decision. `compaction_mode` identifies the selected policy.
+  An Orbit `compaction` records the prompt version, summary, response ID, summary
+  input frames and number of complete turns kept. Both calls link to the step.
+  Only the decision supplies training metrics. `native_compacted` records a provider
+  boundary in the response, with `native_summary` when the provider returns text.
+  The original observations remain available after eviction.
 - `automatic`: a screenshot supplied by a policy's protocol. An initial frame has
   `llm_call_count: 0` and consumes no action step. Later frames share the decision
   that requested them, including its public text and provider response ID where available;
@@ -186,7 +189,9 @@ token_data = "none"            # or "exact"
 - `native_logs = "minimal"` deletes the mirrored Harness logs after a complete conversion,
   whatever parse issues it reports, so a run whose native logs matter asks for `debug`. A
   failed or interrupted conversion keeps them.
-- `transport_payloads = "debug"` may keep provider payloads under `logs/gateway/`.
+- `transport_payloads = "debug"` retains redacted request and response payloads
+  under `logs/gateway/`. The [desktop decision exporter](../../packages/orbit-run/src/orbit/run/harnesses/computer_use/README.md#export-decision-inputs)
+  requires intact payloads because normalized actions alone lose native call structure.
 - `token_data = "exact"` accepts only a non-streaming response's `orbit_token_data` object of
   observed token data, which moves into the linked ATIF step; malformed evidence fails
   conversion and stays under `logs/gateway/tokens/`.

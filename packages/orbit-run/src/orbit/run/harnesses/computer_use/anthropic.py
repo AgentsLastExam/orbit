@@ -183,6 +183,18 @@ class Messages(Conversation):
         content = reply["content"]
         if reply.get("stop_reason") in {"max_tokens", "refusal"}:
             raise AgentError("computer-use model did not complete its response")
+        self.native_compacted = False
+        self.native_summary = None
+        for index in reversed(range(len(content))):
+            block = content[index]
+            if block["type"] == "compaction" and (
+                block.get("content") or block.get("encrypted_content")
+            ):
+                # All desktop tools are synchronous. The next request can start here.
+                self.native_boundary()
+                self.native_summary = block.get("content")
+                content = content[index:]
+                break
         self.history.append({"role": "assistant", "content": content})
         text = "".join(b["text"] for b in content if b["type"] == "text")
         calls = []

@@ -16,11 +16,13 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 
-from orbit.core.errors import AgentError
+from orbit.core.config import LoggingPolicy
+from orbit.core.errors import AgentError, IncompleteTrainingDataError
 from orbit.core.trace import DesktopAction
 from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import Status
 from orbit.run.episode import run_episode
+from orbit.run.exporters import computer_use_samples
 from orbit.run.gateway.server import Gateway
 from orbit.run.harnesses.builtin import ScriptedPolicyHarness
 from orbit.run.harnesses.computer_use import ComputerUseHarness
@@ -183,6 +185,7 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
         return web.json_response(
             {
                 "id": f"turn-{turn}",
+                "orbit_token_data": {"prompt_token_ids": [turn], "completion_token_ids": [11]},
                 "choices": [
                     {
                         "finish_reason": "tool_calls" if turn == 1 else "stop",
@@ -223,6 +226,7 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
                 gateway_url=gateway.base_url,
                 gateway=gateway,
                 model="imposed",
+                logging_policy=LoggingPolicy(transport_payloads="debug", token_data="exact"),
             )
         finally:
             await gateway.stop()
@@ -263,6 +267,22 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
         [calls[0]],
         [calls[1], calls[2]],
     ]
+    assert final.metrics.prompt_token_ids == [3]
+    samples = list(computer_use_samples(result.run_dir))
+    assert [sample.request for sample in samples] == [requests[0], requests[2]]
+    assert [sample.call_id for sample in samples] == [calls[0], calls[2]]
+    assert [sample.model for sample in samples] == ["imposed", "imposed"]
+    assert samples[-1].target == {"role": "assistant", "content": "done"}
+    assert samples[-1].model_input.compaction.kept_turns == 1
+
+    base = result.run_dir / "logs" / "gateway"
+    path = base / f"{calls[-1]}.request.json"
+    path.write_text(json.dumps(requests[1]))
+    with pytest.raises(IncompleteTrainingDataError, match="altered"):
+        list(computer_use_samples(result.run_dir))
+    path.unlink()
+    with pytest.raises(IncompleteTrainingDataError, match="transport_payloads"):
+        list(computer_use_samples(result.run_dir))
 
 
 @pytest.mark.asyncio

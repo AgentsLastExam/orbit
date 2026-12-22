@@ -17,28 +17,28 @@ Choose a provider that serves the model and a dialect the endpoint accepts.
 
 ## Desktop actions
 
-Choose an action space with `agent.settings.tools`. The Gateway dialect determines
-how to send calls and results. All four dialects accept `functions` and `qwen-cua`
-when the endpoint supports structured function calls and image results.
+By default `agent.settings.native_actions=true` uses the model's documented desktop
+actions when Orbit supports them on the selected endpoint. Other models use Orbit's
+general functions. Set `native_actions=false` to request the general functions even on
+a model with native support. Explicit rejection of a desktop tool by the endpoint
+fails the Run. Extra tools are independent of this setting.
 
-| Gateway dialect | Default | Coordinates with `functions` |
+| Gateway dialect | Built-in model adaptation | General function coordinates |
 |---|---|---|
-| `anthropic` | Claude computer toolset for Claude, functions otherwise | Screenshot pixels |
-| `openai-responses` | Native computer | Screenshot pixels |
-| `gemini` | Desktop computerUse through generateContent | 0–1000 grid |
-| `openai-chat-completions` | Functions | 0–1000 grid |
+| `anthropic` | Claude computer toolset | Screenshot pixels |
+| `openai-responses` | GPT computer tool | Screenshot pixels |
+| `gemini` | Gemini desktop computerUse through generateContent | 0–1000 grid |
+| `openai-chat-completions` | Qwen-CUA computer_use for the specialist checkpoint | 0–1000 grid |
 
-- `native` uses the provider's computer tools. Chat Completions has no native option.
-- `functions` declares separate functions for clicks, pointer movement, drag, scroll,
-  typing, key chords and waits.
-- `qwen-cua` declares one `computer_use` function based on
-  [Qwen-CUA](https://github.com/xlang-ai/Qwen-CUA/tree/main/demo/src/qwen_cua).
-  Its 0–999 grid includes both edge pixels. Positive scroll values move up or right.
-  This subset supports clicks, movement, drag from the cursor, key chords, typing,
-  scroll, wait, screenshot and a standalone terminate. It excludes held inputs,
-  explicit drag and move durations and requests for human intervention.
-  Select it explicitly. The serving endpoint handles any model-specific chat template
-  and returns structured calls.
+The general functions cover clicks, pointer movement, drag, scroll, typing, key chords
+and waits. Qwen4 uses these by default. Only `qwen-cua` or a namespaced model ID
+ending in `/Qwen-CUA` selects the
+[Qwen-CUA](https://github.com/xlang-ai/Qwen-CUA/tree/main/demo/src/qwen_cua)
+function. The serving endpoint must return structured calls. Its 0–999 grid includes
+both edge pixels. Positive scroll values move up or right. Orbit supports clicks,
+movement, drag from the cursor, chords, typing, scroll, wait, screenshot and a
+standalone terminate. Held inputs, explicit movement durations and requests for human
+intervention are unsupported.
 
 The model receives the initial screen and one screenshot after each batch. Calls run
 in order and each gets a result. The first failed action stops dispatch and later
@@ -88,12 +88,39 @@ WebP at the original resolution. ATIF always references the original PNG blobs.
   the session to Orbit compaction. Other dialects use Orbit directly.
 - `compaction=orbit` forces the same model through the Gateway to summarize the
   complete batch when the preceding response's reported token count reaches the
-  threshold. The next decision gets the original instruction, the summary and the
-  last complete turn including calls, results and its screenshot. A summary with
-  tool calls or an incomplete response stops the rollout. Summaries consume time
-  and Gateway budget without advancing the desktop.
+  threshold. The next decision gets the original instruction, the summary and up to
+  `compact_keep_turns` most recent complete batches (positive, default 1). Each
+  batch retains its calls and results, including any screenshot still in the image
+  window. Evicted frames stay evicted. This option applies only to Orbit summaries.
+  A summary with tool calls or an incomplete response stops the rollout. Summaries
+  consume time and Gateway budget without advancing the desktop.
   Token thresholds require usage reporting and cannot guarantee a request fits
   an endpoint's byte limit.
+
+## Export decision inputs
+
+For later training, add `--set logging.transport_payloads=debug` before running.
+Keep the episode directory including `logs/gateway/`, `trace.transport.jsonl`,
+`trajectory.json` and `blobs/`. Payloads may contain sensitive content and repeat
+images across requests. The default digest-only log cannot recover full requests.
+
+```python
+from pathlib import Path
+from orbit.run.exporters import computer_use_samples
+
+for sample in computer_use_samples(Path(episode_dir)):
+    print(sample.step_id, sample.model_input.frames)
+    # Use sample.request as input and sample.target as the assistant label.
+```
+
+The iterator checks both payload digests, response and step links, and the ordered
+screenshots against the original PNGs. It raises `IncompleteTrainingDataError` for
+missing or mismatched evidence. The target contains assistant text and calls in the
+API's format. A summary call supplies context only. Keep metadata separate from the
+prompt. In particular, `native_compacted` marks a decision where the provider changed
+context internally and `native_summary` can contain information returned in that
+response. The request captures the API boundary. For exact token evidence see
+[Trace](../../../../../../../docs/specs/trace.md#retention).
 
 The adapters draw on [CUA-Lite](https://github.com/cua-lite/cua-lite/tree/2af69268c0573f4c12aac391cc03125e6d5c7974/lite/agents/models).
 Orbit uses a 0–1000 grid internally. Drags follow their endpoints and scrolling

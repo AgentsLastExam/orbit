@@ -27,6 +27,10 @@ class Conversation:
         self.pending: list[Call] = []
         self.history: list[Body] = []
         self._original_prompt: str | None = None
+        # History indices of the retained assistant turns and their result observations.
+        self.turns: deque[tuple[int, int]] = deque(maxlen=1)
+        self.native_compacted = False
+        self.native_summary: str | None = None
         self.extras: dict[str, Tool] = {}
         self.space: ActionSpace = "functions"
         self.mime = "image/png"
@@ -45,8 +49,9 @@ class Conversation:
             for _ in range(self.window - self.overlap):
                 self.frames.popleft()[1]()
 
-    def compact(self, start: int, summary: str) -> None:
-        """Keep the last complete provider turn, including IDs, signatures and exact results."""
+    def compact(self, summary: str) -> None:
+        """Keep complete turns. A previously evicted screenshot never returns."""
+        start, first_step = self.turns[0]
         first = self.history[0]
         key = "parts" if "parts" in first else "content"
         if self._original_prompt is None:
@@ -61,8 +66,18 @@ class Conversation:
         )
         header = {**first, key: [{**first[key][0], "text": text}]}
         self.history[:start] = [header]
-        while len(self.frames) > 1:
+        self.turns = deque(
+            ((index - start + 1, step) for index, step in self.turns), maxlen=self.turns.maxlen
+        )
+        while self.frames and self.frames[0][0] < first_step:
             self.frames.popleft()
+
+    def native_boundary(self) -> None:
+        """Drop only the prefix replaced by the provider's compaction item."""
+        self.native_compacted = True
+        self.history.clear()
+        self.frames.clear()
+        self.turns.clear()
 
     @property
     def native(self) -> bool:

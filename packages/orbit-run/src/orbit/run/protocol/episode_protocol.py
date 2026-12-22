@@ -3169,8 +3169,12 @@ class EpisodeProtocol:
                 orbit["transport_call_ids"] = call_ids
                 extra["orbit"] = orbit
                 updates: dict[str, object] = {"extra": extra}
-                if len(call_ids) == 1:
-                    exact = _exact_token_metrics(ctx.run_dir, call_ids[0])
+                # Only the decision sampled the action. A linked handoff summarizes history.
+                handoff = (orbit.get("model_input") or {}).get("compaction")
+                summary_id = calls.get(handoff.get("response_id")) if handoff else None
+                decisions = [call_id for call_id in call_ids if call_id != summary_id]
+                if len(decisions) == 1:
+                    exact = _exact_token_metrics(ctx.run_dir, decisions[0])
                     if exact is not None:
                         updates["metrics"] = _merge_metrics(step.metrics, exact)
                 step = step.model_copy(update=updates)

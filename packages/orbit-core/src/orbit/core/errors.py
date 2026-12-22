@@ -205,7 +205,7 @@ class TrajectoryReferenceError(TrajectoryConversionError):
 
 
 class IncompleteTrainingDataError(OrbitError):
-    """Exact token-level evidence required for a training export is absent."""
+    """Observed evidence required for a training export is absent or inconsistent."""
 
 
 class TornJsonlError(OrbitError):

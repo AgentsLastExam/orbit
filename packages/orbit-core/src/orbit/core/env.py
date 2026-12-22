@@ -69,6 +69,7 @@ class Handoff(BaseModel):
     model_config = _FROZEN
     response_id: str | None
     prompt_version: str
+    kept_turns: int = Field(ge=1)
     summary: str
     frames: tuple[int, ...]
 
@@ -82,6 +83,10 @@ class ModelInput(BaseModel):
     action_space: str
     compaction: Handoff | None = None
     compaction_mode: Literal["native", "orbit"] | None = None
+    native_compacted: bool = False
+    """Whether a provider compaction replaced earlier history during this decision."""
+    native_summary: str | None = None
+    """The provider's summary text when available. Opaque state stays with the response."""
 
 
 class Observation(BaseModel):

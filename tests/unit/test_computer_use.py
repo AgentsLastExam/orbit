@@ -302,7 +302,7 @@ async def test_responses_drives_the_desktop_and_links_each_turn(monkeypatch, nat
 
     async def reply(http, session, path, payload):
         assert path == "/v1/responses"
-        assert payload["model"] == "test"
+        assert payload["model"] == "gpt-5.4"
         assert payload["max_output_tokens"] == 123
         assert payload["tools"][0]["type"] == ("computer" if native else "function")
         history = payload["input"]
@@ -336,10 +336,10 @@ async def test_responses_drives_the_desktop_and_links_each_turn(monkeypatch, nat
 
     monkeypatch.setattr("orbit.run.harnesses.computer_use.ask", reply)
     harness = ComputerUseHarness(
-        "test",
+        "gpt-5.4",
         dialect="openai-responses",
         settings={
-            "tools": "native" if native else "functions",
+            "native_actions": native,
             "max_tokens": 123,
         },
     )
@@ -352,8 +352,8 @@ async def test_responses_drives_the_desktop_and_links_each_turn(monkeypatch, nat
 
 
 def test_gemini_preserves_signatures_and_groups_results():
-    chat = ComputerUseHarness("model", dialect="gemini").conversation()
-    assert chat.path == "/v1beta/models/model:generateContent"
+    chat = ComputerUseHarness("gemini-3.5-flash", dialect="gemini").conversation()
+    assert chat.path == "/v1beta/models/gemini-3.5-flash:generateContent"
     request = chat.request(Observation(step=0, instruction="Type", screenshot_png=PNG))
     assert request["tools"][0]["computerUse"]["environment"] == "ENVIRONMENT_DESKTOP"
     turn = {
@@ -403,7 +403,7 @@ def test_gemini_preserves_signatures_and_groups_results():
     ],
 )
 def test_responses_refuses_unrepresentable_actions(call):
-    chat = ComputerUseHarness(dialect="openai-responses").conversation()
+    chat = ComputerUseHarness("gpt-5.4", dialect="openai-responses").conversation()
     chat.request(Observation(step=0, screenshot_png=PNG))
     with pytest.raises(AgentError):
         chat.parse({"output": [dict(call, type="computer_call", call_id="a")]})
@@ -452,7 +452,7 @@ async def test_invalid_turn_or_partial_execution_stops_the_rollout(monkeypatch, 
         }
 
     monkeypatch.setattr("orbit.run.harnesses.computer_use.ask", reply)
-    harness = ComputerUseHarness(dialect="openai-responses")
+    harness = ComputerUseHarness("gpt-5.4", dialect="openai-responses")
     session = HarnessSession(episode_id="e", model="test", gateway_url="http://gateway", token="t")
     with pytest.raises(AgentError, match="malformed" if malformed else "dispatch"):
         await harness.rollout(Env(), session)
@@ -496,6 +496,10 @@ def chat_policy(**settings):
         {"extra_tools": ["unknown"]},
         {"extra_tools": ["shell", "shell"]},
         {"compact_threshold": 0},
+        {"compact_keep_turns": 0},
+        {"compact_keep_turns": True},
+        {"native_actions": "true"},
+        {"tools": "qwen-cua"},
     ],
 )
 def test_invalid_context_or_tools(settings):
@@ -602,7 +606,7 @@ def test_claude_maps_expanded_calls_failures_and_skips_to_their_ids():
 
 def test_responses_native_compaction_preserves_opaque_items_in_order():
     harness = ComputerUseHarness(
-        "gpt", dialect="openai-responses", settings={"compact_threshold": 80000}
+        "gpt-5.4", dialect="openai-responses", settings={"compact_threshold": 80000}
     )
     assert harness.native_compaction() == [{"type": "compaction", "compact_threshold": 80000}]
     chat = harness.conversation()
@@ -618,7 +622,7 @@ def test_responses_native_compaction_preserves_opaque_items_in_order():
     assert history[-1]["call_id"] == "a"
     assert chat.frame_steps == (1,)
     with pytest.raises(ConfigError):
-        ComputerUseHarness(dialect="openai-responses", settings={"image_window": 2})
+        ComputerUseHarness("gpt-5.4", dialect="openai-responses", settings={"image_window": 2})
 
 
 @pytest.mark.parametrize("bad_summary", [True, False])
@@ -690,7 +694,7 @@ def test_chat_grid_includes_boundary_and_rejects_outside_points():
 def test_responses_multiple_functions_share_one_final_frame():
     chat = ComputerUseHarness(
         dialect="openai-responses",
-        settings={"tools": "functions", "extra_tools": ["shell"], "image_window": 1},
+        settings={"native_actions": False, "extra_tools": ["shell"], "image_window": 1},
     ).conversation()
     initial = chat.request(Observation(step=0, screenshot_png=PNG, instruction="Do it"))
     assert initial.get("parallel_tool_calls", True)
@@ -765,7 +769,7 @@ async def test_compaction_negotiates_only_a_schema_rejection_and_retains_toolset
             gateway_url=f"http://127.0.0.1:{runner.addresses[0][1]}",
             token="t",
         )
-        await ComputerUseHarness("claude", settings={"compact_threshold": 50000}).rollout(
+        await ComputerUseHarness("claude-sonnet-5", settings={"compact_threshold": 50000}).rollout(
             Env(), session
         )
     finally:
@@ -795,14 +799,13 @@ _LOOKUP = {
 @pytest.mark.parametrize(
     "dialect", ["anthropic", "gemini", "openai-responses", "openai-chat-completions"]
 )
-@pytest.mark.parametrize("space", ["functions", "qwen-cua"])
-def test_action_space_is_independent_of_the_api_and_extra_tools(dialect, space):
+def test_general_actions_and_extra_tools_on_each_api(dialect):
     from orbit.core.taskspec import OperatingSystem
 
     harness = ComputerUseHarness(
         "claude" if dialect == "anthropic" else "vision",
         dialect=dialect,
-        settings={"tools": space, "extra_tools": [_LOOKUP]},
+        settings={"native_actions": False, "extra_tools": [_LOOKUP]},
     )
     chat = harness.conversation()
     payload = chat.request(Observation(step=0, screenshot_png=PNG))
@@ -813,13 +816,10 @@ def test_action_space_is_independent_of_the_api_and_extra_tools(dialect, space):
     elif dialect == "openai-chat-completions":
         specs = [s["function"] for s in specs]
     names = [s["name"] for s in specs]
-    if space == "qwen-cua":
-        assert names == ["computer_use", "lookup"]
-    else:
-        assert "click" in names and "computer_use" not in names
-        pixel = dialect in ("anthropic", "openai-responses")
-        coords = {"x": 720, "y": 450} if pixel else {"x": 500, "y": 500}
-        assert chat.function("click", "a", coords).actions[0].coordinate == (500, 500)
+    assert "click" in names and "computer_use" not in names
+    pixel = dialect in ("anthropic", "openai-responses")
+    coords = {"x": 720, "y": 450} if pixel else {"x": 500, "y": 500}
+    assert chat.function("click", "a", coords).actions[0].coordinate == (500, 500)
     assert names[-1] == "lookup" and "argv" not in json.dumps(specs)
     args = {"id": "$(echo literal)", "limit": 3}
     call = chat.function("lookup", "b", args).actions[0]
@@ -861,7 +861,11 @@ def test_configured_tool_enforces_argument_shape(args):
 
 
 def test_qwen_cua_uses_its_own_grid_scroll_convention_and_termination():
-    chat = chat_policy(tools="qwen-cua", extra_tools=["write_file"]).conversation()
+    chat = ComputerUseHarness(
+        "xlangai/Qwen-CUA",
+        dialect="openai-chat-completions",
+        settings={"extra_tools": ["write_file"]},
+    ).conversation()
     chat.request(Observation(step=0, screenshot_png=PNG))
     batch = [
         {"action": "left_click", "coordinate": [999, 999]},
@@ -905,7 +909,7 @@ def test_qwen_cua_uses_its_own_grid_scroll_convention_and_termination():
     ],
 )
 def test_qwen_cua_refuses_unrepresentable_calls(args):
-    chat = chat_policy(tools="qwen-cua").conversation()
+    chat = ComputerUseHarness("qwen-cua", dialect="openai-chat-completions").conversation()
     chat.request(Observation(step=0, screenshot_png=PNG))
     with pytest.raises(AgentError):
         chat.parse(completion(function("computer_use", "a", **args)))
@@ -915,7 +919,7 @@ def test_gemini_compaction_preserves_only_the_last_signed_turn_and_original_goal
     from orbit.run.harnesses.computer_use import summary_request
 
     chat = ComputerUseHarness(
-        "gemini", dialect="gemini", settings={"tools": "functions", "image_window": 2}
+        "gemini", dialect="gemini", settings={"native_actions": False, "image_window": 2}
     ).conversation()
     chat.request(Observation(step=0, instruction="exact goal", screenshot_png=PNG))
     for step in (1, 2):
@@ -933,7 +937,8 @@ def test_gemini_compaction_preserves_only_the_last_signed_turn_and_original_goal
         payload = chat.request(Observation(step=step, screenshot_png=PNG))
         request = summary_request(payload, "gemini")
         assert "tools" not in request and "tools" in payload
-        chat.compact(start, f"notes-{step}")
+        chat.turns.append((start, step))
+        chat.compact(f"notes-{step}")
         header, assistant, result = payload["contents"]
         assert "exact goal" in header["parts"][0]["text"]
         assert f"notes-{step}" in header["parts"][0]["text"]
@@ -942,3 +947,68 @@ def test_gemini_compaction_preserves_only_the_last_signed_turn_and_original_goal
         assert result["parts"][0]["functionResponse"]["id"] == str(step)
         assert chat.frame_steps == (step,)
         assert json.dumps(payload).count("inlineData") == 1
+
+
+@pytest.mark.parametrize(
+    ("model", "dialect", "expected"),
+    [
+        ("Qwen/Qwen4-35B-A3B", "openai-chat-completions", "functions"),
+        ("xlangai/Qwen-CUA", "openai-chat-completions", "qwen-cua"),
+        ("qwen-cua-unknown", "openai-chat-completions", "functions"),
+        ("claude-sonnet-5", "anthropic", "native"),
+        ("gemini-3.5-flash", "gemini", "native"),
+        ("gpt-5.4", "openai-responses", "native"),
+        ("gpt-4o", "openai-responses", "functions"),
+        ("generic", "gemini", "functions"),
+        ("generic", "openai-responses", "functions"),
+        ("qwen4", "anthropic", "functions"),
+    ],
+)
+def test_native_actions_are_scoped_to_model_and_api(model, dialect, expected):
+    assert ComputerUseHarness(model, dialect=dialect).space == expected
+    for value in (True, False):
+        h = ComputerUseHarness(model, dialect=dialect, settings={"native_actions": value})
+        assert h.conversation().space == (expected if value else "functions")
+
+
+@pytest.mark.parametrize(("keep", "window"), [(1, None), (2, 1), (2, 2), (3, None)])
+def test_keep_complete_batches_without_resurrecting_evicted_images(keep, window):
+    chat = chat_policy(compact_keep_turns=keep, image_window=window).conversation()
+    chat.request(Observation(step=0, instruction="goal", screenshot_png=PNG))
+    for i in range(1, 7):
+        chat.turns.append((len(chat.history), i))
+        chat.parse(
+            completion(
+                function("click", f"click-{i}", x=1, y=2), function("wait", f"wait-{i}", seconds=1)
+            )
+        )
+        req = chat.request(Observation(step=i, screenshot_png=PNG))
+        before = chat.frame_steps
+        chat.compact(f"note-{i}")
+        assert chat.frame_steps == tuple(n for n in before if n > max(0, i - keep))
+        messages = req["messages"]
+        assert len(messages) == 1 + 3 * min(i, keep)
+        assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == [
+            f"{name}-{n}" for n in range(max(1, i - keep + 1), i + 1) for name in ("click", "wait")
+        ]
+        assert json.dumps(messages).count("data:image/") == len(chat.frame_steps)
+        assert f"note-{i - 1}" not in json.dumps(messages)
+
+
+def test_claude_keeps_the_native_boundary_only_when_it_has_a_summary():
+    chat = ComputerUseHarness("claude-sonnet-5").conversation()
+    chat.request(Observation(step=0, instruction="task", screenshot_png=PNG))
+    for i, summary in enumerate((None, "Done once."), 1):
+        block = {"type": "compaction", "content": summary}
+        reply = {"content": [block, dict(member("wait", duration=1), id=str(i))]}
+        chat.parse(reply)
+        assert chat.native_compacted == bool(summary)
+        request = chat.request(Observation(step=i, screenshot_png=PNG))
+        if i == 1:
+            assert chat.frame_steps == (0, 1)
+        else:
+            assert request["messages"][0] == {"role": "assistant", "content": reply["content"]}
+            assert request["messages"][1]["content"][0]["tool_use_id"] == "2"
+            assert chat.frame_steps == (2,)
+    chat.parse({"content": [{"type": "text", "text": "done"}]})
+    assert not chat.native_compacted
