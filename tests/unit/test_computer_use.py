@@ -98,17 +98,12 @@ async def test_concurrent_rollouts_keep_their_own_conversation(
     assert sorted(seen) == [("a", "a", 1), ("b", "b", 1)]
 
 
-def test_computer_tool_uses_native_claude_and_generic_compatible_schemas() -> None:
-    native = _computer_tool("claude-opus-5-5")
+def test_computer_tool_uses_native_claude_schema() -> None:
+    native = _computer_tool()
     assert native["type"] == "computer_toolset_20260801"
     assert not {"name", "display_width_px", "display_height_px"} & native.keys()
     assert native["configs"]["zoom"] == {"enabled": False}
     assert native["configs"]["cursor_position"] == {"enabled": False}
-    generic = _computer_tool("qwen3.5-plus")
-    assert "type" not in generic
-    assert {"screenshot", "type", "key"} <= set(
-        generic["input_schema"]["properties"]["action"]["enum"]
-    )
 
 
 pytestmark = pytest.mark.unit
@@ -185,15 +180,14 @@ async def test_computer_protocol_round_trip(model):
             if native:
                 block.update(name="left_click", toolset_name="computer")
             else:
-                block["name"] = "computer"
-                block["input"]["action"] = "left_click"
+                block.update(name="click", input={"x": 720, "y": 450})
             return web.json_response({"content": [block]})
         if len(requests) == 2:
             block = {
                 "type": "tool_use",
                 "id": "shot-2",
-                "name": "computer",
-                "input": {"action": "screenshot"},
+                "name": "wait",
+                "input": {"seconds": 1},
             }
             if native:
                 block.update(name="screenshot", toolset_name="computer", input={})
@@ -220,8 +214,10 @@ async def test_computer_protocol_round_trip(model):
                 ).actions
 
             actions = await decide(Observation(step=0, instruction="Click", screenshot_png=PNG))
-            assert actions[0].coordinate == ((500, 500) if native else (720, 450))
-            assert (await decide(Observation(step=1)))[0].type == "screenshot"
+            assert actions[0].coordinate == (500, 500)
+            assert (await decide(Observation(step=1)))[0].type == (
+                "screenshot" if native else "wait"
+            )
             assert await decide(Observation(step=2, screenshot_png=PNG)) == []
         result = requests[1]["messages"][-1]["content"][0]
         assert result["tool_use_id"] == "click-1"
@@ -424,7 +420,7 @@ def test_gemini_cannot_accept_a_confirmation():
     "options",
     [
         {"dialect": "unknown"},
-        {"settings": {"tools": "functions"}},
+        {"settings": {"tools": "bad"}},
         {"settings": {"max_tokens": 0}},
         {"settings": {"unknown": True}},
     ],
@@ -563,13 +559,15 @@ def test_extra_tools_require_an_explicit_grant_and_unique_ids():
     cmd = function("shell", "a", command="whoami")
     with pytest.raises(AgentError):
         chat_policy().conversation().parse(completion(cmd))
-    chat = chat_policy(extra_tools=["python", "shell"]).conversation()
+    chat = chat_policy(extra_tools=["read_file", "shell"]).conversation()
     spec = chat.request(Observation(step=0, screenshot_png=PNG))
-    assert [s["function"]["name"] for s in spec["tools"][-2:]] == ["python", "shell"]
+    assert [s["function"]["name"] for s in spec["tools"][-2:]] == ["read_file", "shell"]
     with pytest.raises(AgentError, match="duplicate"):
         chat.parse(completion(cmd, cmd))
-    decision = chat.parse(completion(cmd, function("python", "b", command="print(42)")))
-    assert [a.type for a in decision.actions] == ["shell", "python"]
+    decision = chat.parse(
+        completion(cmd, function("read_file", "b", path="report.txt", start_line=1))
+    )
+    assert [a.name for a in decision.actions] == ["shell", "read_file"]
 
 
 def test_claude_maps_expanded_calls_failures_and_skips_to_their_ids():
@@ -648,13 +646,15 @@ async def test_orbit_compaction_keeps_task_and_current_frame_without_dispatching
         if len(requests) == 1:
             return completion(function("click", "a", x=100, y=100))
         if len(requests) == 2:
-            assert "tools" not in payload
+            assert payload["tool_choice"] == "none"
             assert payload["messages"][-2]["tool_call_id"] == "a"
             if bad_summary:
                 return completion(function("wait", "b", seconds=1))
             return dict(completion(text="clicked once"), id="summary")
         assert "tools" in payload
-        assert len(payload["messages"]) == 1
+        assert len(payload["messages"]) == 3
+        assert payload["messages"][-1]["tool_call_id"] == "a"
+        assert json.dumps(payload["messages"]).count("data:image/") == 1
         prompt = payload["messages"][0]["content"][0]["text"]
         assert "original goal" in prompt and "clicked once" in prompt
         return completion(text="done")
@@ -675,6 +675,8 @@ async def test_orbit_compaction_keeps_task_and_current_frame_without_dispatching
         assert model_input.frames == (1,)
         assert model_input.compaction.frames == (0, 1)
         assert model_input.compaction.response_id == "summary"
+        assert model_input.compaction.prompt_version == "desktop-v1"
+        assert model_input.action_space == "functions"
 
 
 def test_chat_grid_includes_boundary_and_rejects_outside_points():
@@ -780,3 +782,163 @@ def test_responses_summary_disables_tool_calls():
         ]
         == "none"
     )
+
+
+_LOOKUP = {
+    "name": "lookup",
+    "description": "Look up an order",
+    "parameters": {"id": "string", "limit": "integer"},
+    "argv": ["/opt/lookup", "--json"],
+}
+
+
+@pytest.mark.parametrize(
+    "dialect", ["anthropic", "gemini", "openai-responses", "openai-chat-completions"]
+)
+@pytest.mark.parametrize("space", ["functions", "qwen-cua"])
+def test_action_space_is_independent_of_the_api_and_extra_tools(dialect, space):
+    from orbit.core.taskspec import OperatingSystem
+
+    harness = ComputerUseHarness(
+        "claude" if dialect == "anthropic" else "vision",
+        dialect=dialect,
+        settings={"tools": space, "extra_tools": [_LOOKUP]},
+    )
+    chat = harness.conversation()
+    payload = chat.request(Observation(step=0, screenshot_png=PNG))
+    specs = payload["tools"]
+    if dialect == "gemini":
+        assert len(specs) == 1
+        specs = specs[0]["functionDeclarations"]
+    elif dialect == "openai-chat-completions":
+        specs = [s["function"] for s in specs]
+    names = [s["name"] for s in specs]
+    if space == "qwen-cua":
+        assert names == ["computer_use", "lookup"]
+    else:
+        assert "click" in names and "computer_use" not in names
+        pixel = dialect in ("anthropic", "openai-responses")
+        coords = {"x": 720, "y": 450} if pixel else {"x": 500, "y": 500}
+        assert chat.function("click", "a", coords).actions[0].coordinate == (500, 500)
+    assert names[-1] == "lookup" and "argv" not in json.dumps(specs)
+    args = {"id": "$(echo literal)", "limit": 3}
+    call = chat.function("lookup", "b", args).actions[0]
+    argv = harness.extra_tools["lookup"](call, OperatingSystem.LINUX)
+    assert argv[:-1] == _LOOKUP["argv"]
+    assert json.loads(argv[-1]) == args
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "python",
+        dict(_LOOKUP, name="click"),
+        dict(_LOOKUP, name="shell"),
+        dict(_LOOKUP, name="computer_use"),
+        dict(_LOOKUP, argv=[]),
+        dict(_LOOKUP, name="Bad name"),
+        dict(_LOOKUP, parameters={"value": "any"}),
+    ],
+)
+def test_invalid_or_ambiguous_tool_configuration_fails_before_launch(bad):
+    with pytest.raises(ConfigError):
+        chat_policy(extra_tools=[bad])
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"id": "a"},
+        {"id": 3, "limit": 2},
+        {"id": "a", "limit": True},
+        {"id": "a", "limit": 1, "argv": ["other"]},
+    ],
+)
+def test_configured_tool_enforces_argument_shape(args):
+    chat = chat_policy(extra_tools=[_LOOKUP]).conversation()
+    with pytest.raises(AgentError):
+        chat.parse(completion(function("lookup", "x", **args)))
+
+
+def test_qwen_cua_uses_its_own_grid_scroll_convention_and_termination():
+    chat = chat_policy(tools="qwen-cua", extra_tools=["write_file"]).conversation()
+    chat.request(Observation(step=0, screenshot_png=PNG))
+    batch = [
+        {"action": "left_click", "coordinate": [999, 999]},
+        {"action": "key", "keys": ["Control_L", "s"]},
+        {"action": "type", "text": "Hello"},
+        {"action": "scroll", "pixels": 300},
+        {"action": "hscroll", "pixels": -200},
+        {"action": "wait", "time": 1.5},
+        {"action": "left_click_drag", "coordinate": [0, 0]},
+    ]
+    calls = [function("computer_use", str(i), **v) for i, v in enumerate(batch)]
+    write = function("write_file", "file", path="/report", content="ok")
+    decision = chat.parse(completion(*calls, write))
+    click, key, typed, up, left, wait, drag, command = decision.actions
+    assert click.coordinate == pytest.approx((1439 * 1000 / 1440, 899 * 1000 / 900))
+    assert key.keys == ("ctrl", "s") and typed.text == "Hello"
+    assert (up.direction, up.amount, left.direction, left.amount) == ("up", 3, "left", 2)
+    assert wait.duration_ms == 1500
+    assert drag.coordinate is None and drag.to == (0, 0)
+    assert command.name == "write_file"
+    done = function("computer_use", "end", action="terminate", status="success")
+    with pytest.raises(AgentError, match="only call"):
+        chat.parse(completion(write, done))
+    finish = chat.parse(completion(done))
+    assert finish.actions == [] and finish.text == "success"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"action": "left_click", "coordinate": [1000, 1000]},
+        {"action": "mouse_move"},
+        {"action": "key_down", "keys": ["ctrl"]},
+        {"action": "call_user", "text": "authorize"},
+        {"action": "scroll"},
+        {"action": "wait", "time": 31},
+        {"action": "type", "text": "abc", "extra": True},
+        {"action": "key", "keys": ["x"] * 9},
+        {"action": "terminate", "status": "other"},
+        {},
+    ],
+)
+def test_qwen_cua_refuses_unrepresentable_calls(args):
+    chat = chat_policy(tools="qwen-cua").conversation()
+    chat.request(Observation(step=0, screenshot_png=PNG))
+    with pytest.raises(AgentError):
+        chat.parse(completion(function("computer_use", "a", **args)))
+
+
+def test_gemini_compaction_preserves_only_the_last_signed_turn_and_original_goal():
+    from orbit.run.harnesses.computer_use import summary_request
+
+    chat = ComputerUseHarness(
+        "gemini", dialect="gemini", settings={"tools": "functions", "image_window": 2}
+    ).conversation()
+    chat.request(Observation(step=0, instruction="exact goal", screenshot_png=PNG))
+    for step in (1, 2):
+        start = len(chat.history)
+        turn = {
+            "role": "model",
+            "parts": [
+                {
+                    "thoughtSignature": f"signature-{step}",
+                    "functionCall": {"id": str(step), "name": "wait", "args": {"seconds": 1}},
+                }
+            ],
+        }
+        chat.parse({"candidates": [{"content": turn}]})
+        payload = chat.request(Observation(step=step, screenshot_png=PNG))
+        request = summary_request(payload, "gemini")
+        assert "tools" not in request and "tools" in payload
+        chat.compact(start, f"notes-{step}")
+        header, assistant, result = payload["contents"]
+        assert "exact goal" in header["parts"][0]["text"]
+        assert f"notes-{step}" in header["parts"][0]["text"]
+        assert f"notes-{step - 1}" not in header["parts"][0]["text"]
+        assert assistant == turn
+        assert result["parts"][0]["functionResponse"]["id"] == str(step)
+        assert chat.frame_steps == (step,)
+        assert json.dumps(payload).count("inlineData") == 1

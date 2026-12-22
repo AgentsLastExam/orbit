@@ -2230,27 +2230,15 @@ class EpisodeProtocol:
         builder.add(source="user", message=instruction)
 
         async def execute(action: PolicyCommand) -> ExecResult:
-            if action.type not in harness.extra_tools:
+            if action.name not in harness.extra_tools:
                 raise AgentError("extra tool disabled")
             recorded = _RecordedSandbox(
                 ctx,
                 sandbox,
-                component=f"policy-{action.type}",
+                component=f"policy-{action.name}",
                 env={**ctx.variables.values.environment, **ctx.variables.agent},
             )
-            windows = ctx.spec.os is OperatingSystem.WINDOWS
-            if action.type == "python":
-                argv = ["python.exe" if windows else "python3", "-c", action.command]
-            elif windows:
-                argv = [
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    action.command,
-                ]
-            else:
-                argv = ["/bin/bash", "-c", action.command]
+            argv = harness.extra_tools[action.name](action, ctx.spec.os)
             result = await recorded.exec(
                 argv, identity=Identity.AGENT, cwd=ctx.session.workdir or ctx.home, timeout_sec=30
             )

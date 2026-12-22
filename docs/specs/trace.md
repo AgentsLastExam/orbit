@@ -36,9 +36,10 @@ Orbit's extensions live under `extra.orbit`:
 - `caller`: on a call a tool's program made, the call that ran the program;
 - `normalized_action` records an environment action or a desktop action parsed from MCP.
   A policy records whether the action succeeded and explains rejected or skipped actions.
-- `model_input` identifies the frames sent for a decision by observation index (zero at
-  reset) and wire format. When Orbit summarizes history, it records that summary and
-  its input frame indices, linking both model calls to the decision. The original
+- `model_input` identifies the policy's action space and the frames sent for a decision
+  by observation index (zero at reset) and wire format. When Orbit summarizes history,
+  it records the prompt version, summary and input frame indices to make the context
+  change inspectable. It links both model calls to the decision. The original
   observations remain available even when later requests omit them.
 - `automatic`: a screenshot supplied by a policy's protocol. An initial frame has
   `llm_call_count: 0` and consumes no action step. Later frames share the decision

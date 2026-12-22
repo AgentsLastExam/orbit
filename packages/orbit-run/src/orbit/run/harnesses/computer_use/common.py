@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import base64
 import struct
-from collections import deque
-from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any
 
 from PIL import Image
 
-from orbit.core.env import ActionResult, ExtraTool, Observation, PolicyAction, PolicyCommand
+from orbit.core.env import PolicyAction
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 
@@ -50,6 +48,7 @@ class Call:
     name: str
     id: str | None
     actions: list[PolicyAction]
+    terminal: str | None = None
 
 
 @dataclass(frozen=True)
@@ -57,76 +56,6 @@ class Result:
     call: Call
     ok: bool
     text: str
-
-
-def extra_schema(name: ExtraTool) -> Body:
-    description = "Run Bash or Windows PowerShell" if name == "shell" else "Execute Python 3 code"
-    return {
-        "name": name,
-        "description": description + " as the sandbox agent. Timeout 30 seconds.",
-        "parameters": {
-            "type": "object",
-            "properties": {"command": {"type": "string"}},
-            "required": ["command"],
-            "additionalProperties": False,
-        },
-    }
-
-
-class Conversation:
-    """Pair ordered calls with results, including calls that expand into several actions."""
-
-    def __init__(self, model: str, max_tokens: int):
-        self.model = model
-        self.max_tokens = max_tokens
-        self.pending: list[Call] = []
-        self.extras: dict[ExtraTool, Body] = {}
-        self.mime = "image/png"
-        self.window: int | None = None
-        self.overlap = 0
-        self.frames: deque[tuple[int, Callable[[], None]]] = deque()
-        self.size: tuple[int, int] | None = None
-
-    @property
-    def frame_steps(self) -> tuple[int, ...]:
-        return tuple(step for step, _ in self.frames)
-
-    def remember(self, step: int, remove: Callable[[], None]) -> None:
-        self.frames.append((step, remove))
-        if self.window and len(self.frames) > self.window:
-            for _ in range(self.window - self.overlap):
-                self.frames.popleft()[1]()
-
-    def extra(self, name: str, arguments: Body) -> PolicyCommand:
-        if name in self.extras and isinstance(arguments, dict) and set(arguments) == {"command"}:
-            return PolicyCommand(type=name, command=arguments["command"])
-        raise AgentError("unexpected or invalid extra tool")
-
-    def decide(
-        self, calls: list[Call], text: str, rid: str | None, *, optional_ids: bool = False
-    ) -> Decision:
-        ids = [c.id for c in calls if not optional_ids or c.id is not None]
-        if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
-            raise AgentError("missing or duplicate tool call id")
-        self.pending = calls
-        return Decision([a for c in calls for a in c.actions], text, rid)
-
-    def results(self, observation: Observation) -> Iterator[Result]:
-        results = iter(observation.results)
-        failed = False
-        for call in self.pending:
-            outcomes = [
-                next(results, ActionResult(ok=True, text="accepted"))
-                for a in call.actions
-                if a.type != "screenshot"
-            ]
-            if failed:
-                yield Result(
-                    call, False, "Not executed: an earlier computer action in this turn failed."
-                )
-                continue
-            failed = any(not r.ok for r in outcomes)
-            yield Result(call, not failed, "\n".join(r.text for r in outcomes) or "captured")
 
 
 def frame(png: bytes | None, mime: str = "image/png") -> tuple[str, tuple[int, int]]:

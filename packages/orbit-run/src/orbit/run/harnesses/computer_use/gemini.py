@@ -11,13 +11,13 @@ from .common import (
     PIXELS_PER_CLICK,
     Body,
     Call,
-    Conversation,
     Decision,
     chord,
     frame,
     point,
     wait,
 )
+from .conversation import Conversation
 
 
 def actions(call: Body) -> list[DesktopAction]:
@@ -66,8 +66,8 @@ def actions(call: Body) -> list[DesktopAction]:
 class Gemini(Conversation):
     def __init__(self, model: str, max_tokens: int):
         super().__init__(model, max_tokens)
+        self.space = "native"
         self.path = f"/v1beta/models/{quote(model, safe='')}:generateContent"
-        self.history: list[Body] = []
 
     def request(self, observation: Observation) -> Body:
         data, self.size = frame(observation.screenshot_png, self.mime)
@@ -86,7 +86,7 @@ class Gemini(Conversation):
             last["parts"] = [image]
             self.remember(observation.step, lambda: last.pop("parts"))
         else:
-            parts = [{"text": observation.instruction}, image]
+            parts = [{"text": self.instruction(observation)}, image]
             self.remember(observation.step, lambda: parts.remove(image))
         self.history.append({"role": "user", "parts": parts})
         tools: list[Body] = [
@@ -97,7 +97,9 @@ class Gemini(Conversation):
                 }
             }
         ]
-        if self.extras:
+        if not self.native:
+            tools = []
+        if specs := self.schemas():
             tools.append(
                 {
                     "functionDeclarations": [
@@ -106,7 +108,7 @@ class Gemini(Conversation):
                             "description": spec["description"],
                             "parametersJsonSchema": spec["parameters"],
                         }
-                        for spec in self.extras.values()
+                        for spec in specs
                     ]
                 }
             )
@@ -135,7 +137,9 @@ class Gemini(Conversation):
                 or args.get("safetyDecision")
             ):
                 raise AgentError("computer-use requires human confirmation")
-            batch = [self.extra(name, args)] if name in self.extras else actions(call)
-            calls.append(Call(name, call.get("id"), batch))
+            if self.native and name not in self.extras:
+                calls.append(Call(name, call.get("id"), actions(call)))
+            else:
+                calls.append(self.function(name, call.get("id"), args))
         text = "".join(p["text"] for p in turn["parts"] if "text" in p and not p.get("thought"))
         return self.decide(calls, text, reply.get("responseId"), optional_ids=True)

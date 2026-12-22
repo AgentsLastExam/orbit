@@ -19,15 +19,17 @@ comparable.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from orbit.core.blob import BlobSink
-from orbit.core.env import ExtraTool, Observation, StepResult, TaskEnv
+from orbit.core.env import Observation, PolicyCommand, StepResult, TaskEnv
 from orbit.core.errors import AgentUnsupportedError
 from orbit.core.sandbox import Sandbox
 from orbit.core.taskspec import McpServer, OperatingSystem
@@ -355,7 +357,9 @@ class PolicyHarness(Harness):
     """
 
     family = HarnessFamily.POLICY
-    extra_tools: tuple[ExtraTool, ...] = ()
+    extra_tools: Mapping[str, Callable[[PolicyCommand, OperatingSystem], list[str]]] = (
+        MappingProxyType({})
+    )
 
     @abstractmethod
     async def rollout(self, env: TaskEnv, session: HarnessSession) -> str | None:

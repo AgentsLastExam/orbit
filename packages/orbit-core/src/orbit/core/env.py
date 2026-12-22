@@ -27,13 +27,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from orbit.core.trace import DesktopAction
 
 __all__ = [
     "ActionResult",
-    "ExtraTool",
     "Handoff",
     "ModelInput",
     "Observation",
@@ -46,15 +45,13 @@ __all__ = [
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
 
 
-type ExtraTool = Literal["shell", "python"]
-
-
 class PolicyCommand(BaseModel):
     """An opt-in command executed as the agent in the same desktop sandbox."""
 
     model_config = _FROZEN
-    type: ExtraTool
-    command: str = Field(min_length=1, max_length=32768)
+    type: Literal["tool"] = "tool"
+    name: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    arguments: dict[str, JsonValue]
 
 
 type PolicyAction = DesktopAction | PolicyCommand
@@ -71,6 +68,7 @@ class ActionResult(BaseModel):
 class Handoff(BaseModel):
     model_config = _FROZEN
     response_id: str | None
+    prompt_version: str
     summary: str
     frames: tuple[int, ...]
 
@@ -81,6 +79,7 @@ class ModelInput(BaseModel):
     model_config = _FROZEN
     frames: tuple[int, ...]
     image_format: Literal["png", "webp"]
+    action_space: str
     compaction: Handoff | None = None
     compaction_mode: Literal["native", "orbit"] | None = None
 

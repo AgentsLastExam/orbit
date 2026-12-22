@@ -15,12 +15,30 @@ orbit run "$TASK" --agent computer-use --model "$MODEL" \
 Choose a provider that serves the model and a dialect the endpoint accepts.
 `agent.settings.max_tokens` caps each response at 2048 tokens by default.
 
-| Gateway dialect | Desktop tools | Coordinates |
+## Desktop actions
+
+Choose an action space with `agent.settings.tools`. The Gateway dialect determines
+how to send calls and results. All four dialects accept `functions` and `qwen-cua`
+when the endpoint supports structured function calls and image results.
+
+| Gateway dialect | Default | Coordinates with `functions` |
 |---|---|---|
-| `anthropic` (default) | Claude computer toolset, or a generic `computer` function for other models | Pixels for Claude, 0–1000 grid otherwise |
-| `openai-responses` | Native `computer` by default, or `agent.settings.tools=functions` for endpoints that only accept functions | Pixels |
-| `gemini` | Native `generateContent` with desktop `computerUse` | 0–1000 grid |
-| `openai-chat-completions` | Structured `tool_calls` and images in tool results | 0–1000 grid |
+| `anthropic` | Claude computer toolset for Claude, functions otherwise | Screenshot pixels |
+| `openai-responses` | Native computer | Screenshot pixels |
+| `gemini` | Desktop computerUse through generateContent | 0–1000 grid |
+| `openai-chat-completions` | Functions | 0–1000 grid |
+
+- `native` uses the provider's computer tools. Chat Completions has no native option.
+- `functions` declares separate functions for clicks, pointer movement, drag, scroll,
+  typing, key chords and waits.
+- `qwen-cua` declares one `computer_use` function based on
+  [Qwen-CUA](https://github.com/xlang-ai/Qwen-CUA/tree/main/demo/src/qwen_cua).
+  Its 0–999 grid includes both edge pixels. Positive scroll values move up or right.
+  This subset supports clicks, movement, drag from the cursor, key chords, typing,
+  scroll, wait, screenshot and a standalone terminate. It excludes held inputs,
+  explicit drag and move durations and requests for human intervention.
+  Select it explicitly. The serving endpoint handles any model-specific chat template
+  and returns structured calls.
 
 The model receives the initial screen and one screenshot after each batch. Calls run
 in order and each gets a result. The first failed action stops dispatch and later
@@ -30,12 +48,28 @@ An unsupported action or request for human confirmation ends it with an agent er
 
 ## Extra tools
 
-Desktop input is the default. For a GUI and code experiment, add
-`--set 'agent.settings.extra_tools=["python","shell"]'` or select either tool alone.
-Each call runs a fresh process in the same Sandbox as the agent account, with the
-Task's network policy. The image must provide Python 3 or the selected shell (Bash
-on Linux and macOS, Windows PowerShell on Windows). Commands have a 30-second
-timeout and return the exit status and up to 8192 characters per output stream.
+Desktop input is the default. For GUI and code experiments, grant any subset with
+`--set 'agent.settings.extra_tools=["shell","read_file","write_file","edit_file","glob","grep"]'`.
+The shell is Bash on Linux and macOS or PowerShell on Windows. File operations use
+the guest Python runtime. Editing requires one exact match. A shell grant also
+allows programs installed in the Sandbox.
+
+To expose a command installed in the Sandbox, add a definition to the same list.
+The following example combines a built-in tool and an order lookup program.
+
+```toml
+[agent.settings]
+extra_tools = [
+  "read_file",
+  { name = "lookup", description = "Look up an order", parameters = { id = "string" }, argv = ["/opt/tools/lookup"] },
+]
+```
+
+Orbit appends one JSON argument such as `{"id":"007"}` to the fixed argument vector.
+All declared fields are required and accept `string`, `integer`, `number` or `boolean`.
+Each command runs in a fresh process as the Sandbox agent with the Task's network
+policy. It has 30 seconds and returns its exit status and up to 8192 characters per
+output stream. Keep secrets out of settings and tool arguments, which are recorded.
 
 ## Images and context
 
@@ -54,8 +88,10 @@ WebP at the original resolution. ATIF always references the original PNG blobs.
   the session to Orbit compaction. Other dialects use Orbit directly.
 - `compaction=orbit` forces the same model through the Gateway to summarize the
   complete batch when the preceding response's reported token count reaches the
-  threshold. The next decision gets the original task, summary and latest screen.
-  The summary consumes time and Gateway budget without advancing the desktop.
+  threshold. The next decision gets the original instruction, the summary and the
+  last complete turn including calls, results and its screenshot. A summary with
+  tool calls or an incomplete response stops the rollout. Summaries consume time
+  and Gateway budget without advancing the desktop.
   Token thresholds require usage reporting and cannot guarantee a request fits
   an endpoint's byte limit.
 

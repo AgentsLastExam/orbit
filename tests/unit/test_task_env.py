@@ -382,10 +382,10 @@ async def test_command_is_an_ordering_barrier_and_failure_skips_the_tail(tmp_pat
 
     async def execute(action):
         assert sandbox.dispatched == [CLICK]
-        assert action.command == "false"
+        assert action.arguments == {"command": "false"}
         return ExecResult(exit_code=1, stderr="test error")
 
-    batch = [*CLICK, PolicyCommand(type="shell", command="false"), *CLICK]
+    batch = [*CLICK, PolicyCommand(name="shell", arguments={"command": "false"}), *CLICK]
     env = make_env(tmp_path, sandbox)
     await env.reset()
     with pytest.raises(AgentError, match="disabled"):

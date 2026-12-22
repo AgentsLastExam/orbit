@@ -235,10 +235,12 @@ class SandboxEnv(TaskEnv):
             calls.append(
                 AtifToolCall(
                     tool_call_id=call_id,
-                    function_name=f"orbit__{action.type}"
+                    function_name=f"orbit__{action.name}"
                     if isinstance(action, PolicyCommand)
                     else f"orbit__desktop__{action.type}",
-                    arguments=action.model_dump(mode="json", exclude_none=True),
+                    arguments=action.arguments
+                    if isinstance(action, PolicyCommand)
+                    else action.model_dump(mode="json", exclude_none=True),
                     extra={
                         "orbit": {
                             "normalized_action": action.model_dump(mode="json", exclude_none=True),

@@ -144,6 +144,23 @@ async def test_interruption_preserves_the_witnessed_prefix(tmp_path, write_repo)
 async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_path, write_repo):
     requests = []
 
+    operations = [
+        ("shell", {"command": "whoami"}),
+        ("write_file", {"path": "policy.txt", "content": "before"}),
+        ("edit_file", {"path": "policy.txt", "old": "before", "new": "after"}),
+        ("read_file", {"path": "policy.txt", "start_line": 1}),
+        ("glob", {"path": ".", "pattern": "policy.*"}),
+        ("grep", {"path": "policy.txt", "pattern": "^after$"}),
+        ("echo_json", {"text": "$(echo literal)", "count": 2}),
+        ("click", {"x": 500, "y": 500}),
+    ]
+    custom = {
+        "name": "echo_json",
+        "description": "Echo a JSON value",
+        "parameters": {"text": "string", "count": "integer"},
+        "argv": ["/bin/echo"],
+    }
+
     async def complete(request):
         requests.append(await request.json())
         turn = len(requests)
@@ -156,21 +173,11 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
                 "content": "",
                 "tool_calls": [
                     {
-                        "id": "check",
+                        "id": name,
                         "type": "function",
-                        "function": {
-                            "name": "shell",
-                            "arguments": json.dumps({"command": "whoami"}),
-                        },
-                    },
-                    {
-                        "id": "click",
-                        "type": "function",
-                        "function": {
-                            "name": "click",
-                            "arguments": json.dumps({"x": 500, "y": 500}),
-                        },
-                    },
+                        "function": {"name": name, "arguments": json.dumps(args)},
+                    }
+                    for name, args in operations
                 ],
             }
         return web.json_response(
@@ -186,7 +193,7 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
             }
         )
 
-    app = web.Application()
+    app = web.Application(client_max_size=16 * 1024 * 1024)
     app.router.add_post("/v1/chat/completions", complete)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -203,7 +210,10 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
             harness = ComputerUseHarness(
                 "requested",
                 dialect="openai-chat-completions",
-                settings={"extra_tools": ["shell"], "compact_threshold": 110},
+                settings={
+                    "extra_tools": [*[name for name, _ in operations[:-2]], custom],
+                    "compact_threshold": 110,
+                },
             )
             result = await run_episode(
                 load_tasks(gui_repo(write_repo, tmp_path / "repo"))[0],
@@ -221,15 +231,23 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     assert [r["model"] for r in requests] == ["imposed"] * 3
-    assert "tools" not in requests[1]
+    assert requests[1]["tool_choice"] == "none"
     assert "Checked user and clicked" in requests[2]["messages"][0]["content"][0]["text"]
     record = AtifTrajectory.model_validate_json((result.run_dir / "trajectory.json").read_text())
     initial, click, final = [step for step in record.steps if step.source == "agent"]
     assert initial.llm_call_count == 0
     assert click.tool_calls[0].function_name == "orbit__shell"
-    assert "stdout: user" in requests[1]["messages"][-3]["content"][0]["text"]
-    assert click.tool_calls[1].arguments["coordinate"] == [500, 500]
-    assert click.tool_calls[0].extra["orbit"]["accepted"]
+    before = requests[1]["messages"][2:-1]
+    assert requests[2]["messages"][2:] == before
+    assert [r["tool_call_id"] for r in before] == [name for name, _ in operations]
+    outputs = [r["content"][0]["text"] for r in before]
+    assert "stdout: user" in outputs[0]
+    assert "1: after" in outputs[3]
+    assert "policy.txt" in outputs[4]
+    assert "policy.txt:1:after" in outputs[5]
+    assert json.loads(outputs[6].split("stdout: ", 1)[1]) == operations[6][1]
+    assert click.tool_calls[-2].arguments["coordinate"] == [500, 500]
+    assert all(c.extra["orbit"]["accepted"] for c in click.tool_calls)
     assert final.message == "done"
     assert final.llm_call_count == 2
     decision = final.extra["orbit"]["model_input"]

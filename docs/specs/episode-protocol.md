@@ -88,8 +88,10 @@ verifier's `instruction.md` never carry the prefix or suffix.
 A Policy Harness can request a screenshot with that instruction or after an action batch.
 The environment records each ordered batch as one step. An empty batch ends the
 rollout. An unchanged screen can be intentional, so only an explicit stall limit treats
-it as a reason to stop. Extra command tools require an explicit grant and run in the
-same Sandbox with the agent identity and network policy. The first failure stops the
+it as a reason to stop. A Policy Harness declares the extra tools it grants and maps
+each named call and its validated arguments to a command. The protocol runs that
+command in the same Sandbox with the agent identity and network policy so tool use
+stays within the Task's execution boundary. The first failure stops the
 batch so dependent actions cannot run against an unexpected state. The trajectory
 retains the witnessed prefix on interruption.
 

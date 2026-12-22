@@ -9,7 +9,8 @@ from orbit.core.env import Observation
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 
-from .common import GRID, Body, Call, Conversation, Decision, chord, frame, point, wait
+from .common import GRID, Body, Call, Decision, chord, frame, point, wait
+from .conversation import Conversation
 
 #: Members whose results or stateful inputs Orbit's stepwise environment cannot represent.
 _DISABLED_MEMBERS = (
@@ -39,44 +40,10 @@ _ACTIONS = {
 }
 
 
-def _computer_tool(model: str) -> dict[str, Any]:
-    if model.lower().startswith("claude"):
-        return {
-            "type": "computer_toolset_20260801",
-            "configs": {name: {"enabled": False} for name in _DISABLED_MEMBERS},
-        }
+def _computer_tool() -> Body:
     return {
-        "name": "computer",
-        "description": (
-            "Control the visible desktop with exactly one action per call. Coordinates "
-            "use a 0-1000 grid. One screenshot follows the entire batch."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": list(_ACTIONS)},
-                "coordinate": {
-                    "type": "array",
-                    "items": {"type": "integer", "minimum": 0, "maximum": GRID},
-                    "minItems": 2,
-                    "maxItems": 2,
-                },
-                "to": {
-                    "type": "array",
-                    "items": {"type": "integer", "minimum": 0, "maximum": GRID},
-                    "minItems": 2,
-                    "maxItems": 2,
-                },
-                "text": {"type": "string"},
-                "keys": {"type": "array", "items": {"type": "string"}},
-                "scroll_direction": {
-                    "type": "string",
-                    "enum": ["up", "down", "left", "right"],
-                },
-                "scroll_amount": {"type": "integer", "minimum": 1},
-            },
-            "required": ["action"],
-        },
+        "type": "computer_toolset_20260801",
+        "configs": {name: {"enabled": False} for name in _DISABLED_MEMBERS},
     }
 
 
@@ -164,16 +131,18 @@ def _toolset_actions(
 
 class Messages(Conversation):
     path = "/v1/messages"
+    pixel_functions = True
 
     def __init__(self, model: str, max_tokens: int):
         super().__init__(model, max_tokens)
-        self.native = model.lower().startswith("claude")
-        self.messages: list[Body] = []
+        self.space = "native" if model.lower().startswith("claude") else "functions"
 
     def request(self, observation: Observation) -> Body:
         content: list[Body] = []
-        if observation.instruction:
-            content.append({"type": "text", "text": observation.instruction})
+        if observation.screenshot_png:
+            data, self.size = frame(observation.screenshot_png, self.mime)
+        if not self.pending:
+            content.append({"type": "text", "text": self.instruction(observation)})
         for result in self.results(observation):
             item: Body = {
                 "type": "tool_result",
@@ -186,7 +155,6 @@ class Messages(Conversation):
                 item["is_error"] = True
             content.append(item)
         if observation.screenshot_png:
-            data, self.size = frame(observation.screenshot_png, self.mime)
             parts = content[-1]["content"] if self.pending else content
             image = {
                 "type": "image",
@@ -194,9 +162,9 @@ class Messages(Conversation):
             }
             parts.append(image)
             self.remember(observation.step, lambda: parts.remove(image))
-        self.messages.append({"role": "user", "content": content})
-        tools = [_computer_tool(self.model)]
-        for spec in self.extras.values():
+        self.history.append({"role": "user", "content": content})
+        tools = [_computer_tool()] if self.native else []
+        for spec in self.schemas():
             tools.append(
                 {
                     "name": spec["name"],
@@ -207,7 +175,7 @@ class Messages(Conversation):
         return {
             "model": self.model,
             "max_tokens": self.max_tokens,
-            "messages": self.messages,
+            "messages": self.history,
             "tools": tools,
         }
 
@@ -215,22 +183,19 @@ class Messages(Conversation):
         content = reply["content"]
         if reply.get("stop_reason") in {"max_tokens", "refusal"}:
             raise AgentError("computer-use model did not complete its response")
-        self.messages.append({"role": "assistant", "content": content})
+        self.history.append({"role": "assistant", "content": content})
         text = "".join(b["text"] for b in content if b["type"] == "text")
         calls = []
         for block in content:
             if block["type"] != "tool_use":
                 continue
             name = block["name"]
-            if name in self.extras and not block.get("toolset_name"):
-                batch = [self.extra(name, block["input"])]
-            elif self.native:
-                if block.get("toolset_name") != "computer":
+            if block.get("toolset_name"):
+                if not self.native or block["toolset_name"] != "computer":
                     raise AgentError("computer-use received an unexpected toolset")
-                batch = _toolset_actions(name, block["input"], self.size)
-            elif name == "computer":
-                batch = [translate_action(block["input"])]
+                calls.append(
+                    Call(name, block.get("id"), _toolset_actions(name, block["input"], self.size))
+                )
             else:
-                raise AgentError("computer-use received an unexpected tool")
-            calls.append(Call(name, block.get("id"), batch))
+                calls.append(self.function(name, block.get("id"), block["input"]))
         return self.decide(calls, text, reply.get("id"))
