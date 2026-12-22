@@ -226,7 +226,7 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
                 gateway_url=gateway.base_url,
                 gateway=gateway,
                 model="imposed",
-                logging_policy=LoggingPolicy(transport_payloads="debug", token_data="exact"),
+                logging_policy=LoggingPolicy(token_data="exact"),
             )
         finally:
             await gateway.stop()
@@ -238,9 +238,11 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
     assert requests[1]["tool_choice"] == "none"
     assert "Checked user and clicked" in requests[2]["messages"][0]["content"][0]["text"]
     record = AtifTrajectory.model_validate_json((result.run_dir / "trajectory.json").read_text())
-    initial, click, final = [step for step in record.steps if step.source == "agent"]
+    prompt, initial, click, summary, copy, final = record.steps
+    assert prompt.message == requests[0]["messages"][0]["content"][0]["text"]
+    assert record.agent.tool_definitions == requests[0]["tools"]
     assert initial.llm_call_count == 0
-    assert click.tool_calls[0].function_name == "orbit__shell"
+    assert click.tool_calls[0].function_name == "shell"
     before = requests[1]["messages"][2:-1]
     assert requests[2]["messages"][2:] == before
     assert [r["tool_call_id"] for r in before] == [name for name, _ in operations]
@@ -250,38 +252,40 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
     assert "policy.txt" in outputs[4]
     assert "policy.txt:1:after" in outputs[5]
     assert json.loads(outputs[6].split("stdout: ", 1)[1]) == operations[6][1]
-    assert click.tool_calls[-2].arguments["coordinate"] == [500, 500]
+    assert click.tool_calls[-1].arguments == {"x": 500, "y": 500}
+    assert click.tool_calls[-1].extra["orbit"]["normalized_action"]["coordinate"] == [500, 500]
     assert all(c.extra["orbit"]["accepted"] for c in click.tool_calls)
     assert final.message == "done"
-    assert final.llm_call_count == 2
-    decision = final.extra["orbit"]["model_input"]
-    assert decision["frames"] == [1]
-    assert decision["compaction"]["frames"] == [0, 1]
+    assert summary.source == "system" and summary.llm_call_count == 1
+    assert summary.extra["context_management"] == {"type": "compaction", "boundary": "replace"}
+    assert (
+        summary.observation.results[0].content == requests[2]["messages"][0]["content"][0]["text"]
+    )
+    assert copy.is_copied_context and not copy.metrics and not copy.extra
+    assert copy.observation == click.observation
+    assert final.llm_call_count == 1 and "model_input" not in final.extra["orbit"]
     for request, step in zip([requests[0], requests[2]], [initial, click], strict=True):
         image = request["messages"][-1]["content"][-1]["image_url"]["url"]
-        path = step.observation.results[-1].content[0].source.path
+        path = step.observation.results[-1].content[-1].source.path
         assert base64.b64decode(image.split(",", 1)[1]) == (result.run_dir / path).read_bytes()
     trace = (result.run_dir / "trace.transport.jsonl").read_text().splitlines()
     calls = [record["call_id"] for line in trace if (record := json.loads(line))["kind"] == "call"]
-    assert [step.extra["orbit"]["transport_call_ids"] for step in [click, final]] == [
-        [calls[0]],
-        [calls[1], calls[2]],
+    assert [step.extra["orbit"]["transport_call_ids"] for step in [click, summary, final]] == [
+        [call] for call in calls
     ]
     assert final.metrics.prompt_token_ids == [3]
+    tokens = result.run_dir / "logs/gateway/tokens"
+    assert [p.stem for p in tokens.glob("*.json")] == [calls[1]]
+    assert json.loads((tokens / f"{calls[1]}.json").read_bytes())["prompt_token_ids"] == [2]
+    assert not list(result.run_dir.glob("logs/gateway/*.request.json"))
     samples = list(computer_use_samples(result.run_dir))
-    assert [sample.request for sample in samples] == [requests[0], requests[2]]
-    assert [sample.call_id for sample in samples] == [calls[0], calls[2]]
-    assert [sample.model for sample in samples] == ["imposed", "imposed"]
-    assert samples[-1].target == {"role": "assistant", "content": "done"}
-    assert samples[-1].model_input.compaction.kept_turns == 1
-
-    base = result.run_dir / "logs" / "gateway"
-    path = base / f"{calls[-1]}.request.json"
-    path.write_text(json.dumps(requests[1]))
-    with pytest.raises(IncompleteTrainingDataError, match="altered"):
-        list(computer_use_samples(result.run_dir))
-    path.unlink()
-    with pytest.raises(IncompleteTrainingDataError, match="transport_payloads"):
+    assert [s.target.step_id for s in samples] == [click.step_id, final.step_id]
+    assert samples[0].context == (prompt, initial)
+    assert samples[0].target.observation is None
+    assert samples[-1].context == (summary, copy)
+    assert samples[-1].target.message == "done"
+    (result.run_dir / path).unlink()
+    with pytest.raises(IncompleteTrainingDataError, match="missing screenshot"):
         list(computer_use_samples(result.run_dir))
 
 

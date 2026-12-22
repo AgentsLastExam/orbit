@@ -13,12 +13,13 @@ from itertools import count
 from orbit.core.blob import BlobSink
 from orbit.core.env import (
     ActionResult,
-    ModelInput,
     Observation,
     PolicyAction,
+    PolicyCall,
     PolicyCommand,
     StepResult,
     TaskEnv,
+    policy_results,
 )
 from orbit.core.errors import AgentError
 from orbit.core.sandbox import ExecResult
@@ -70,6 +71,9 @@ class SandboxEnv(TaskEnv):
         self._closed = False
         self._done = False
         self._batches = count(1)
+        # Observation numbers are local to the policy. Persist only ATIF step IDs.
+        self._turns: dict[int, AtifStep] = {}
+        self._screens: dict[int, int] = {}
         self._last = Observation(step=0)
 
     @property
@@ -81,15 +85,93 @@ class SandboxEnv(TaskEnv):
             raise RuntimeError("cannot reset a closed environment")
         self._done = False
         self.step_index = 0
+        self._turns.clear()
+        self._screens.clear()
         self._previous = None
         self._previous_actions = None
         self._stalled = 0
         png = None
         if screenshot:
             png = await self._sandbox.screenshot()  # type: ignore[attr-defined]
-            self._record([DesktopAction(type="screenshot")], [], png, automatic=True, llm_calls=0)
+            initial = self._record(
+                [DesktopAction(type="screenshot")], [], png, automatic=True, llm_calls=0
+            )
+            self._screens[0] = initial.step_id
         self._last = Observation(step=0, instruction=self._instruction, screenshot_png=png)
         return self._last
+
+    def record_prompt(self, text: str, tools: list[dict]) -> None:
+        self._trajectory.record_prompt(text, tools)
+
+    def prune_images(self, removed: Sequence[int]) -> None:
+        ids = [self._screens.pop(index) for index in removed]
+        self._trajectory.add(
+            source="system",
+            message="Removed older screenshots from context.",
+            llm_call_count=0,
+            extra={
+                "context_management": {"type": "pruning", "boundary": "truncate"},
+                "orbit": {"removed_image_steps": ids},
+            },
+        )
+
+    def compact(
+        self,
+        replacement: str | None,
+        *,
+        retained: Sequence[int] = (),
+        response_id: str | None = None,
+        prompt_version: str | None = None,
+    ) -> None:
+        # ATIF replace discards the *entire* prefix. Replay only retained turns,
+        # with no inference metrics, call links or previously evicted images.
+        native = prompt_version is None
+        details: dict = {"native": True} if native else {"prompt_version": prompt_version}
+        if response_id:
+            details["native_event_ids"] = [response_id]
+        if replacement is None:
+            details["opaque"] = True
+        self._trajectory.add(
+            source="system",
+            message="Provider compacted context within the preceding response."
+            if native
+            else "Compacted context.",
+            llm_call_count=0 if native else 1,
+            observation=AtifObservation(results=[AtifObservationResult(content=replacement)])
+            if replacement is not None
+            else None,
+            extra={
+                "context_management": {"type": "compaction", "boundary": "replace"},
+                "orbit": details,
+            },
+        )
+        self._turns = {n: self._turns[n] for n in retained}
+        self._screens = {n: sid for n, sid in self._screens.items() if n in self._turns}
+        for n, turn in self._turns.items():
+            assert turn.observation is not None
+            results = []
+            for result in turn.observation.results:
+                content = result.content
+                if n not in self._screens and isinstance(content, list):
+                    content = [part for part in content if part.type != "image"]
+                results.append(
+                    AtifObservationResult(source_call_id=result.source_call_id, content=content)
+                )
+            copy = self._trajectory.add(
+                source="agent",
+                message=turn.message,
+                is_copied_context=True,
+                llm_call_count=0,
+                tool_calls=[
+                    call.model_copy(update={"extra": {"orbit": {"accepted": False}}})
+                    if (call.extra or {}).get("orbit", {}).get("accepted") is False
+                    else call.model_copy(update={"extra": None})
+                    for call in turn.tool_calls or ()
+                ],
+                observation=AtifObservation(results=results),
+            )
+            if n in self._screens:
+                self._screens[n] = copy.step_id
 
     async def step(
         self,
@@ -97,7 +179,7 @@ class SandboxEnv(TaskEnv):
         *,
         message: str = "",
         response_id: str | None = None,
-        model_input: ModelInput | None = None,
+        calls: Sequence[PolicyCall] = (),
         screenshot: bool = False,
     ) -> StepResult:
         if self._closed or self._done:
@@ -107,17 +189,20 @@ class SandboxEnv(TaskEnv):
         details: dict = {}
         if response_id:
             details["native_event_ids"] = [response_id]
-        if model_input is not None:
-            details["model_input"] = model_input.model_dump(mode="json", exclude_none=True)
-            summary_id = model_input.compaction.response_id if model_input.compaction else None
-            if summary_id:
-                details.setdefault("native_event_ids", []).insert(0, summary_id)
+        if calls and [action for call in calls for action in call.actions] != list(actions):
+            raise AgentError("policy tool calls do not match the dispatched actions")
         extra = {"orbit": details} if details else None
-        llm_calls = 2 if model_input and model_input.compaction else None
         if not actions:
-            if message or extra:
+            if calls:
+                self._record_calls(calls, [], None, message, extra)
+            elif message or extra:
                 self._trajectory.add(
-                    source="agent", message=message, extra=extra, llm_call_count=llm_calls
+                    source="agent",
+                    message=message,
+                    extra=extra,
+                    llm_call_count=1
+                    if response_id or self._trajectory.agent.tool_definitions
+                    else None,
                 )
             self._done = True
             return StepResult(
@@ -180,15 +265,15 @@ class SandboxEnv(TaskEnv):
                         text="skipped after earlier failure" if skipped else "dispatch interrupted",
                     )
                 )
-            self._record(
-                actions,
-                results,
-                png,
-                message=message,
-                extra=extra,
-                automatic=automatic,
-                llm_calls=llm_calls,
-            )
+            if calls:
+                turn = self._record_calls(calls, results, png, message, extra)
+                self._turns[self.step_index + 1] = turn
+                if png is not None:
+                    self._screens[self.step_index + 1] = turn.step_id
+            else:
+                self._record(
+                    actions, results, png, message=message, extra=extra, automatic=automatic
+                )
 
         applied = sum(r.ok for r in results)
         self.step_index += 1
@@ -204,6 +289,65 @@ class SandboxEnv(TaskEnv):
         self._done = "reason" in info
         return StepResult(observation=observation, truncated=self._done, info=info)
 
+    def _record_calls(
+        self,
+        calls: Sequence[PolicyCall],
+        outcomes: Sequence[ActionResult],
+        png: bytes | None,
+        message: str,
+        extra: dict | None,
+    ) -> AtifStep:
+        """Retain one call per model output, even when it dispatched multiple inputs."""
+        tools = []
+        results = []
+        batch = next(self._batches)
+        screen = next((call for call in calls if call.receives_screen), calls[-1])
+        for i, result in enumerate(policy_results(calls, outcomes)):
+            call = result.call
+            ident = call.id or f"policy-{batch}-{i + 1}"
+            normalized = [a.model_dump(mode="json", exclude_none=True) for a in call.actions]
+            details: dict = {}
+            if len(normalized) == 1 and isinstance(call.actions[0], DesktopAction):
+                details["normalized_action"] = normalized[0]
+            elif len(normalized) > 1:
+                details["normalized_actions"] = normalized
+            if not call.terminal:
+                details["accepted"] = result.ok
+            tools.append(
+                AtifToolCall(
+                    tool_call_id=ident,
+                    function_name=call.name,
+                    arguments=call.arguments,
+                    extra={"orbit": details} if details else None,
+                )
+            )
+            if call.terminal:
+                continue
+            content: str | list[AtifContentPart] = result.text
+            if call is screen:
+                if png is not None:
+                    ref = self._blobs.put(png, media_type="image/png")
+                    content = [
+                        AtifContentPart(type="text", text=result.text),
+                        AtifContentPart(
+                            type="image",
+                            source=AtifImageSource(media_type="image/png", path=ref.path),
+                        ),
+                    ]
+                else:
+                    content += "\ncapture interrupted"
+                    if call.actions[-1].type == "screenshot":
+                        details["accepted"] = False
+            results.append(AtifObservationResult(source_call_id=ident, content=content))
+        return self._trajectory.add(
+            source="agent",
+            message=message,
+            extra=extra,
+            llm_call_count=1,
+            tool_calls=tools,
+            observation=AtifObservation(results=results) if results else None,
+        )
+
     def _record(
         self,
         actions: Sequence[PolicyAction],
@@ -214,7 +358,7 @@ class SandboxEnv(TaskEnv):
         llm_calls: int | None = None,
         message: str = "",
         extra: dict | None = None,
-    ) -> None:
+    ) -> AtifStep:
         index = 0
         calls: list[AtifToolCall] = []
         results: list[AtifObservationResult] = []
@@ -268,7 +412,7 @@ class SandboxEnv(TaskEnv):
                 content = "accepted" if accepted else rejection or "not dispatched"
             results.append(AtifObservationResult(source_call_id=call_id, content=content))
 
-        self._trajectory.add(
+        return self._trajectory.add(
             source="agent",
             message=message,
             extra=extra,

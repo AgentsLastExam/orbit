@@ -5,11 +5,12 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from typing import Literal
 
-from orbit.core.env import ActionResult, Observation
+from orbit.core.env import Observation, PolicyResult, policy_results
+from orbit.core.env import PolicyCall as Call
 from orbit.core.errors import AgentError
 
 from .actions import function_action, functions
-from .common import Body, Call, Decision, Result
+from .common import Body, Decision
 from .qwen_cua import QWEN_TOOL, qwen_call
 from .tools import Tool
 
@@ -36,6 +37,7 @@ class Conversation:
         self.mime = "image/png"
         self.window: int | None = None
         self.overlap = 0
+        self.evicted: list[int] = []
         self.frames: deque[tuple[int, Callable[[], None]]] = deque()
         self.size: tuple[int, int] | None = None
 
@@ -44,10 +46,18 @@ class Conversation:
         return tuple(step for step, _ in self.frames)
 
     def remember(self, step: int, remove: Callable[[], None]) -> None:
+        self.evicted.clear()
         self.frames.append((step, remove))
         if self.window and len(self.frames) > self.window:
             for _ in range(self.window - self.overlap):
-                self.frames.popleft()[1]()
+                old_step, drop = self.frames.popleft()
+                drop()
+                self.evicted.append(old_step)
+
+    @property
+    def prompt(self) -> str:
+        first = self.history[0]
+        return first["parts" if "parts" in first else "content"][0]["text"]
 
     def compact(self, summary: str) -> None:
         """Keep complete turns. A previously evicted screenshot never returns."""
@@ -112,14 +122,14 @@ class Conversation:
 
     def function(self, name: str, call_id: str | None, args: Body) -> Call:
         if name in self.extras:
-            return Call(name, call_id, [self.extras[name].parse(args)])
+            return Call(name, call_id, [self.extras[name].parse(args)], args)
         if self.space == "qwen-cua" and name == "computer_use":
             return qwen_call(call_id, args, self.size)
         if self.space == "functions":
             if self.pixel_functions and self.size is None:
                 raise AgentError("desktop functions require an observed screenshot")
             size = self.size if self.pixel_functions else None
-            return Call(name, call_id, [function_action(name, args, size)])
+            return Call(name, call_id, [function_action(name, args, size)], args)
         raise AgentError(f"unexpected function {name!r} for {self.space}")
 
     def decide(
@@ -128,26 +138,10 @@ class Conversation:
         ids = [c.id for c in calls if not optional_ids or c.id is not None]
         if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
             raise AgentError("missing or duplicate tool call id")
+        if len(calls) > 1 and any(c.terminal is not None for c in calls):
+            raise AgentError("a terminal action must be the only call")
         self.pending = calls
-        if any(c.terminal is not None for c in calls):
-            if len(calls) != 1:
-                raise AgentError("a terminal action must be the only call")
-            text = "\n".join(filter(None, [text, calls[0].terminal]))
-        return Decision([a for c in calls for a in c.actions], text, rid)
+        return Decision(calls, text, rid)
 
-    def results(self, observation: Observation) -> Iterator[Result]:
-        results = iter(observation.results)
-        failed = False
-        for call in self.pending:
-            outcomes = [
-                next(results, ActionResult(ok=True, text="accepted"))
-                for a in call.actions
-                if a.type != "screenshot"
-            ]
-            if failed:
-                yield Result(
-                    call, False, "Not executed: an earlier computer action in this turn failed."
-                )
-                continue
-            failed = any(not r.ok for r in outcomes)
-            yield Result(call, not failed, "\n".join(r.text for r in outcomes) or "captured")
+    def results(self, observation: Observation) -> Iterator[PolicyResult]:
+        return policy_results(self.pending, observation.results)

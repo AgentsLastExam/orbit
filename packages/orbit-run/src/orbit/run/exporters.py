@@ -2,30 +2,24 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import re
 from collections.abc import Callable, Iterator
 from datetime import datetime
-from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
 from pydantic import BaseModel, ConfigDict
 
-from orbit.core.env import ModelInput
 from orbit.core.errors import IncompleteTrainingDataError
 from orbit.core.result import ResultRecord
-from orbit.core.trace import TransportCall, read_jsonl
 from orbit.core.trajectory import (
     AtifContentPart,
     AtifStep,
     AtifTrajectory,
 )
 from orbit.core.verdict import FINAL_STATUSES, Status
-from orbit.run.gateway import request_digest
 
 __all__ = [
     "ComputerUseSample",
@@ -40,176 +34,100 @@ __all__ = [
 
 
 class ComputerUseSample(BaseModel):
-    """One verified API request and the assistant output sampled for it."""
+    """Public ATIF context and the next decision. Media remain episode-relative."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
-
-    step_id: int
-    call_id: str
-    model: str
-    model_input: ModelInput
-    request: dict[str, Any]
-    target: dict[str, Any] | list[dict[str, Any]]
+    context: tuple[AtifStep, ...]
+    target: AtifStep
 
 
-def _wire_images(value: Any) -> Iterator[tuple[str, bytes]]:
-    """Read only the four desktop adapters' inline image parts, in request order."""
-    if isinstance(value, list):
-        for item in value:
-            yield from _wire_images(item)
-    elif isinstance(value, dict):
-        if value.get("type") in ("image_url", "input_image", "computer_screenshot"):
-            url = value["image_url"]
-            header, data = (url["url"] if isinstance(url, dict) else url).split(",", 1)
-            yield (
-                header.removeprefix("data:").removesuffix(";base64"),
-                base64.b64decode(data, validate=True),
-            )
-        elif value.get("type") == "image":
-            source = value["source"]
-            yield source["media_type"], base64.b64decode(source["data"], validate=True)
-        elif "inlineData" in value:
-            source = value["inlineData"]
-            yield source["mimeType"], base64.b64decode(source["data"], validate=True)
-        else:
-            for key in ("content", "parts", "output", "functionResponse"):
-                if key in value:
-                    yield from _wire_images(value[key])
-
-
-def _pixels(data: bytes) -> tuple[tuple[int, int], bytes]:
-    with Image.open(BytesIO(data)) as image:
-        return image.size, hashlib.sha256(image.convert("RGBA").tobytes()).digest()
-
-
-def _decision_sample(
-    root: Path, step_id: int, call: TransportCall, context: ModelInput, images: list[str]
-) -> ComputerUseSample:
-    if not re.fullmatch(r"call_[0-9a-f]{32}", call.call_id):
-        raise IncompleteTrainingDataError("invalid Gateway call ID")
-    logs = root / "logs" / "gateway"
-    request = json.loads((logs / f"{call.call_id}.request.json").read_bytes())
-    response_bytes = (logs / f"{call.call_id}.response.json").read_bytes()
-    path = f"/v1beta/models/{call.model}:generateContent" if "contents" in request else None
-    if (
-        "sha256:" + request_digest(request, path) != call.request_digest
-        or "sha256:" + hashlib.sha256(response_bytes).hexdigest() != call.response_digest
-    ):
-        raise IncompleteTrainingDataError(f"step {step_id}: altered or redacted Gateway payload")
-    reply = json.loads(response_bytes)
-    if (reply.get("id") or reply.get("responseId")) != call.provider_response_id:
-        raise IncompleteTrainingDataError(f"step {step_id}: response ID mismatch")
-    if "contents" in request:
-        history = request["contents"]
-        turn = reply["candidates"][0]["content"]
-        target = {
-            "role": turn.get("role", "model"),
-            "parts": [
-                {k: v for k, v in part.items() if k in ("text", "functionCall")}
-                for part in turn["parts"]
-                if not part.get("thought") and ("text" in part or "functionCall" in part)
-            ],
-        }
-    elif "input" in request:
-        history = request["input"]
-        target = [
-            item
-            for item in reply["output"]
-            if item["type"] in ("message", "function_call", "computer_call")
-        ]
-    else:
-        history = request["messages"]
-        if "choices" in reply:
-            message = reply["choices"][0]["message"]
-            target = {k: v for k, v in message.items() if k in ("role", "content", "tool_calls")}
-        else:
-            target = {
-                "role": "assistant",
-                "content": [
-                    part for part in reply["content"] if part["type"] in ("tool_use", "text")
-                ],
-            }
-    if (
-        not context.frames
-        or context.frames[-1] != len(images) - 1
-        or tuple(sorted(set(context.frames))) != context.frames
-        or context.frames[0] < 0
-    ):
-        raise IncompleteTrainingDataError(f"step {step_id}: invalid observation indices")
-    for index, (mime, data) in zip(context.frames, _wire_images(history), strict=True):
-        png = (root / images[index]).read_bytes()
-        if (
-            images[index] != f"blobs/image/sha256-{hashlib.sha256(png).hexdigest()}.png"
-            or mime != f"image/{context.image_format}"
-            or (png != data if context.image_format == "png" else _pixels(png) != _pixels(data))
-        ):
-            raise IncompleteTrainingDataError(f"step {step_id}: screenshot {index} mismatch")
-    return ComputerUseSample(
-        step_id=step_id,
-        call_id=call.call_id,
-        model=call.model,
-        model_input=context,
-        request=request,
-        target=target,
+def _without_image(step: AtifStep) -> AtifStep:
+    if step.observation is None:
+        raise IncompleteTrainingDataError("missing observation at image eviction")
+    results = []
+    for result in step.observation.results:
+        if isinstance(result.content, list):
+            parts = [p for p in result.content if p.type != "image"]
+            result = result.model_copy(update={"content": parts})
+        results.append(result)
+    if results == step.observation.results:
+        raise IncompleteTrainingDataError("missing image at eviction")
+    return step.model_copy(
+        update={"observation": step.observation.model_copy(update={"results": results})}
     )
 
 
 def computer_use_samples(episode: Path) -> Iterator[ComputerUseSample]:
-    """Stream desktop decision samples using ATIF links and opt-in Gateway payloads.
+    """Project an ATIF trajectory into decision prefixes without reading transport logs.
 
-    Verify the observed window before adding the current step's output screenshot.
-    A summary can share a step with its decision but is never an action target.
+    The tools belong to trajectory.agent.tool_definitions. A native replacement
+    arrives inside the response, so only the *next* input can include it.
     """
     trajectory = AtifTrajectory.model_validate_json((episode / "trajectory.json").read_bytes())
-    trace = read_jsonl(episode / "trace.transport.jsonl")
-    if trajectory.agent.name != "computer-use" or trace.torn_suffix is not None:
-        raise IncompleteTrainingDataError("expected a computer-use episode with intact transport")
-    calls = {
-        r["call_id"]: TransportCall.model_validate(r)
-        for r in trace.records
-        if r.get("kind") == "call"
-        and r.get("purpose", "agent") == "agent"
-        and r.get("disposition") == "forwarded"
-        and r.get("episode_id") == trajectory.session_id
-    }
-    links = {
-        (r["step_id"], r["call_id"])
-        for r in trace.records
-        if r.get("kind") == "trajectory_link"
-        and r.get("trajectory_id") == trajectory.trajectory_id
-        and r.get("episode_id") == trajectory.session_id
-    }
-    images: list[str] = []
+    if trajectory.agent.name != "computer-use" or not trajectory.agent.tool_definitions:
+        raise IncompleteTrainingDataError(
+            "expected a computer-use trajectory with tool definitions"
+        )
+    context: dict[int, AtifStep] = {}
+    checked: set[str] = set()
+    opaque = False
     for step in trajectory.steps:
-        if step.source != "agent":
-            continue
-        orbit = (step.extra or {}).get("orbit", {})
-        if step.llm_call_count != 0:
-            try:
-                context = ModelInput.model_validate(orbit["model_input"])
-                summary = context.compaction.response_id if context.compaction else None
-                events = orbit["native_event_ids"]
-                (decision,) = (ident for ident in events if ident and ident != summary)
-                (call,) = (
-                    calls[cid]
-                    for cid in orbit["transport_call_ids"]
-                    if (step.step_id, cid) in links and calls[cid].provider_response_id == decision
-                )
-                yield _decision_sample(episode, step.step_id, call, context, images)
-            except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
-                raise IncompleteTrainingDataError(
-                    f"step {step.step_id}: missing or inconsistent decision evidence. "
-                    "Run with logging.transport_payloads=debug and keep the complete episode."
-                ) from exc
+        extra = step.extra or {}
+        orbit = extra.get("orbit", {})
+        change = extra.get("context_management")
+        if step.source == "system" and change:
+            if change == {"type": "pruning", "boundary": "truncate"}:
+                removed = orbit.get("removed_image_steps")
+                if not isinstance(removed, list) or not removed:
+                    raise IncompleteTrainingDataError("missing image eviction evidence")
+                for sid in removed:
+                    if type(sid) is not int or sid not in context:
+                        raise IncompleteTrainingDataError("unknown image eviction step")
+                    pruned = _without_image(context[sid])
+                    if pruned.llm_call_count == 0 and not pruned.is_copied_context:
+                        # The automatic reset contributed only the initial screenshot.
+                        del context[sid]
+                    else:
+                        context[sid] = pruned
+                continue
+            if change != {"type": "compaction", "boundary": "replace"}:
+                raise IncompleteTrainingDataError("unknown context transformation")
+            opaque = bool(orbit.get("opaque")) or not (
+                step.observation and any(result.content for result in step.observation.results)
+            )
+            context.clear()
+        if step.source == "agent" and step.llm_call_count != 0 and not step.is_copied_context:
+            if opaque:
+                raise IncompleteTrainingDataError("missing or opaque replacement context")
+            yield ComputerUseSample(
+                context=tuple(context.values()),
+                target=AtifStep(
+                    source="agent",
+                    step_id=step.step_id,
+                    message=step.message,
+                    tool_calls=[c.model_copy(update={"extra": None}) for c in step.tool_calls or ()]
+                    or None,
+                ),
+            )
         for result in step.observation.results if step.observation else ():
-            if isinstance(result.content, list):
-                for part in result.content:
-                    if part.type == "image" and part.source:
-                        if not re.fullmatch(
-                            r"blobs/image/sha256-[0-9a-f]{64}\.png", part.source.path
-                        ):
-                            raise IncompleteTrainingDataError("invalid desktop screenshot path")
-                        images.append(part.source.path)
+            for part in result.content if isinstance(result.content, list) else ():
+                if part.type != "image" or part.source is None:
+                    continue
+                path = part.source.path
+                if path in checked:
+                    continue
+                match = re.fullmatch(r"blobs/image/sha256-([0-9a-f]{64})\.png", path)
+                if match is None or part.source.media_type != "image/png":
+                    raise IncompleteTrainingDataError("invalid screenshot reference")
+                try:
+                    with (episode / path).open("rb") as stream:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                except OSError as exc:
+                    raise IncompleteTrainingDataError("missing screenshot") from exc
+                if digest != match[1]:
+                    raise IncompleteTrainingDataError("corrupt screenshot")
+                checked.add(path)
+        context[step.step_id] = step
 
 
 class PrimeRlSample(BaseModel):
@@ -354,7 +272,7 @@ def prime_rl_samples(
     context_has_media = False
     for step in trajectory.steps:
         context_has_media = context_has_media or _has_media(step)
-        if step.source != "agent" or step.metrics is None:
+        if step.source != "agent" or step.is_copied_context or step.metrics is None:
             continue
         metrics = step.metrics
         prompt = metrics.prompt_token_ids
@@ -450,7 +368,9 @@ def _append_step(
         {
             "parent": parent,
             "message": message,
-            "sampled": step.source == "agent" and step.llm_call_count != 0,
+            "sampled": step.source == "agent"
+            and step.llm_call_count != 0
+            and not step.is_copied_context,
             "timestamp": _timestamp(step.timestamp),
         }
     )

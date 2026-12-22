@@ -6,10 +6,11 @@ import json
 from typing import Any
 
 from orbit.core.env import Observation
+from orbit.core.env import PolicyCall as Call
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 
-from .common import GRID, Body, Call, Decision, chord, frame, point, wait
+from .common import GRID, Body, Decision, chord, frame, point, wait
 from .conversation import Conversation
 
 #: Members whose results or stateful inputs Orbit's stepwise environment cannot represent.
@@ -206,7 +207,12 @@ class Messages(Conversation):
                 if not self.native or block["toolset_name"] != "computer":
                     raise AgentError("computer-use received an unexpected toolset")
                 calls.append(
-                    Call(name, block.get("id"), _toolset_actions(name, block["input"], self.size))
+                    Call(
+                        name,
+                        block.get("id"),
+                        _toolset_actions(name, block["input"], self.size),
+                        block["input"],
+                    )
                 )
             else:
                 calls.append(self.function(name, block.get("id"), block["input"]))

@@ -311,6 +311,13 @@ class TrajectoryBuilder:
         self._steps.append(step)
         return step
 
+    def record_prompt(self, text: str, tools: list[dict[str, Any]]) -> None:
+        """Complete the first prompt once the policy knows the initial screen dimensions."""
+        if not self._steps or self._steps[0].source != "user":
+            raise ValueError("missing initial user step")
+        self._steps[0] = self._steps[0].model_copy(update={"message": text})
+        self.agent = self.agent.model_copy(update={"tool_definitions": tools})
+
     def append(self, step: AtifStep) -> AtifStep:
         normalized = step.model_copy(update={"step_id": len(self._steps) + 1})
         self._steps.append(normalized)

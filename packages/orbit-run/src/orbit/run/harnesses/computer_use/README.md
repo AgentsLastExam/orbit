@@ -17,22 +17,24 @@ Choose a provider that serves the model and a dialect the endpoint accepts.
 
 ## Desktop actions
 
-By default `agent.settings.native_actions=true` uses the model's documented desktop
-actions when Orbit supports them on the selected endpoint. Other models use Orbit's
-general functions. Set `native_actions=false` to request the general functions even on
+By default `agent.settings.native_cua=true` uses the model's documented desktop
+actions when Orbit supports them on the selected endpoint. Other models use **Orbit CUA
+Functions**. Set `native_cua=false` to request Orbit CUA Functions even on
 a model with native support. Explicit rejection of a desktop tool by the endpoint
 fails the Run. Extra tools are independent of this setting.
 
-| Gateway dialect | Built-in model adaptation | General function coordinates |
+| Gateway dialect | Built-in model adaptation | Orbit CUA Functions coordinates |
 |---|---|---|
 | `anthropic` | Claude computer toolset | Screenshot pixels |
 | `openai-responses` | GPT computer tool | Screenshot pixels |
 | `gemini` | Gemini desktop computerUse through generateContent | 0–1000 grid |
 | `openai-chat-completions` | Qwen-CUA computer_use for the specialist checkpoint | 0–1000 grid |
 
-The general functions cover clicks, pointer movement, drag, scroll, typing, key chords
-and waits. Qwen4 uses these by default. Only `qwen-cua` or a namespaced model ID
-ending in `/Qwen-CUA` selects the
+Orbit CUA Functions cover left, double, triple, middle and right clicks, movement,
+drag with a specified button, scroll, typing, key chords, waits and explicit screenshots.
+The desktop input contract lacks persistent button and key state, timed holds and a
+cursor query result. Qwen4 uses Orbit CUA Functions by default. Only model IDs with
+a final component of `Qwen-CUA` or `Qwen-CUA-FP8` (case insensitive) select the
 [Qwen-CUA](https://github.com/xlang-ai/Qwen-CUA/tree/main/demo/src/qwen_cua)
 function. The serving endpoint must return structured calls. Its 0–999 grid includes
 both edge pixels. Positive scroll values move up or right. Orbit supports clicks,
@@ -97,30 +99,26 @@ WebP at the original resolution. ATIF always references the original PNG blobs.
   Token thresholds require usage reporting and cannot guarantee a request fits
   an endpoint's byte limit.
 
-## Export decision inputs
+## Decision context
 
-For later training, add `--set logging.transport_payloads=debug` before running.
-Keep the episode directory including `logs/gateway/`, `trace.transport.jsonl`,
-`trajectory.json` and `blobs/`. Payloads may contain sensitive content and repeat
-images across requests. The default digest-only log cannot recover full requests.
+Keep `trajectory.json` and its episode-relative `blobs/` together. Keep `lock.json`
+for settings and `trace.transport.jsonl` for Gateway accounting. The default logging
+policy suffices. Debug payloads can repeat sensitive text and Base64 images.
 
 ```python
 from pathlib import Path
 from orbit.run.exporters import computer_use_samples
 
 for sample in computer_use_samples(Path(episode_dir)):
-    print(sample.step_id, sample.model_input.frames)
-    # Use sample.request as input and sample.target as the assistant label.
+    print(sample.target.step_id, [step.step_id for step in sample.context])
 ```
 
-The iterator checks both payload digests, response and step links, and the ordered
-screenshots against the original PNGs. It raises `IncompleteTrainingDataError` for
-missing or mismatched evidence. The target contains assistant text and calls in the
-API's format. A summary call supplies context only. Keep metadata separate from the
-prompt. In particular, `native_compacted` marks a decision where the provider changed
-context internally and `native_summary` can contain information returned in that
-response. The request captures the API boundary. For exact token evidence see
-[Trace](../../../../../../../docs/specs/trace.md#retention).
+The iterator returns the prior ATIF steps in context and the next assistant text and
+tool calls, before their results. Tool schemas live in `agent.tool_definitions` once.
+Image parts retain their PNG paths. A missing or corrupt image or an opaque replacement
+needed for the next decision raises `IncompleteTrainingDataError`. The projection
+does not reproduce private provider state, wire encodings or tokenization. See
+[Trace](../../../../../../../docs/specs/trace.md#atif-trajectory) for boundary semantics.
 
 The adapters draw on [CUA-Lite](https://github.com/cua-lite/cua-lite/tree/2af69268c0573f4c12aac391cc03125e6d5c7974/lite/agents/models).
 Orbit uses a 0–1000 grid internally. Drags follow their endpoints and scrolling

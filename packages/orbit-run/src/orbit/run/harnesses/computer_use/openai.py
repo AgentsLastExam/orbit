@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 
 from orbit.core.env import Observation
+from orbit.core.env import PolicyCall as Call
 from orbit.core.errors import AgentError
 
 from .actions import action
-from .common import Body, Call, Decision, frame
+from .common import Body, Decision, frame
 from .conversation import Conversation
 
 
@@ -105,7 +106,13 @@ class Responses(Conversation):
                 if not isinstance(batch, list) or not batch:
                     raise AgentError("empty computer action batch")
                 calls.append(
-                    Call("computer", item["call_id"], [action(raw, self.size) for raw in batch])
+                    Call(
+                        "computer",
+                        item["call_id"],
+                        [action(raw, self.size) for raw in batch],
+                        {k: item[k] for k in ("action", "actions") if k in item},
+                        receives_screen=True,
+                    )
                 )
             elif kind == "function_call":
                 name = item["name"]

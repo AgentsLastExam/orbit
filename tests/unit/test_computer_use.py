@@ -291,7 +291,7 @@ async def test_responses_drives_the_desktop_and_links_each_turn(monkeypatch, nat
             assert screenshot
             return Observation(step=0, instruction="Click", screenshot_png=PNG)
 
-        async def step(self, batch, *, message, response_id, screenshot, model_input):
+        async def step(self, batch, *, message, response_id, screenshot, calls):
             assert screenshot
             actions.append((list(batch), message, response_id))
             return StepResult(
@@ -339,7 +339,7 @@ async def test_responses_drives_the_desktop_and_links_each_turn(monkeypatch, nat
         "gpt-5.4",
         dialect="openai-responses",
         settings={
-            "native_actions": native,
+            "native_cua": native,
             "max_tokens": 123,
         },
     )
@@ -498,7 +498,7 @@ def chat_policy(**settings):
         {"compact_threshold": 0},
         {"compact_keep_turns": 0},
         {"compact_keep_turns": True},
-        {"native_actions": "true"},
+        {"native_cua": "true"},
         {"tools": "qwen-cua"},
     ],
 )
@@ -631,8 +631,12 @@ async def test_orbit_compaction_keeps_task_and_current_frame_without_dispatching
 ):
     requests = []
     steps = []
+    replacements = []
 
     class Env(TaskEnv):
+        def compact(self, text, **kwargs):
+            replacements.append((text, kwargs))
+
         async def reset(self, **kwargs):
             return Observation(step=0, instruction="original goal", screenshot_png=PNG)
 
@@ -675,12 +679,17 @@ async def test_orbit_compaction_keeps_task_and_current_frame_without_dispatching
     else:
         await run
         assert len(steps) == 2
-        model_input = steps[-1]["model_input"]
-        assert model_input.frames == (1,)
-        assert model_input.compaction.frames == (0, 1)
-        assert model_input.compaction.response_id == "summary"
-        assert model_input.compaction.prompt_version == "desktop-v1"
-        assert model_input.action_space == "functions"
+        assert replacements == [
+            (
+                requests[-1]["messages"][0]["content"][0]["text"],
+                {
+                    "retained": [1],
+                    "response_id": "summary",
+                    "prompt_version": "desktop-v1",
+                },
+            )
+        ]
+        assert steps[0]["calls"][0].arguments == {"x": 100, "y": 100}
 
 
 def test_chat_grid_includes_boundary_and_rejects_outside_points():
@@ -694,7 +703,7 @@ def test_chat_grid_includes_boundary_and_rejects_outside_points():
 def test_responses_multiple_functions_share_one_final_frame():
     chat = ComputerUseHarness(
         dialect="openai-responses",
-        settings={"native_actions": False, "extra_tools": ["shell"], "image_window": 1},
+        settings={"native_cua": False, "extra_tools": ["shell"], "image_window": 1},
     ).conversation()
     initial = chat.request(Observation(step=0, screenshot_png=PNG, instruction="Do it"))
     assert initial.get("parallel_tool_calls", True)
@@ -750,7 +759,6 @@ async def test_compaction_negotiates_only_a_schema_rejection_and_retains_toolset
             return Observation(step=0, instruction="start", screenshot_png=PNG)
 
         async def step(self, actions, **kwargs):
-            assert kwargs["model_input"].compaction_mode == "orbit"
             return StepResult(
                 observation=Observation(step=1, screenshot_png=PNG),
                 terminated=not actions,
@@ -805,7 +813,7 @@ def test_general_actions_and_extra_tools_on_each_api(dialect):
     harness = ComputerUseHarness(
         "claude" if dialect == "anthropic" else "vision",
         dialect=dialect,
-        settings={"native_actions": False, "extra_tools": [_LOOKUP]},
+        settings={"native_cua": False, "extra_tools": [_LOOKUP]},
     )
     chat = harness.conversation()
     payload = chat.request(Observation(step=0, screenshot_png=PNG))
@@ -890,7 +898,8 @@ def test_qwen_cua_uses_its_own_grid_scroll_convention_and_termination():
     with pytest.raises(AgentError, match="only call"):
         chat.parse(completion(write, done))
     finish = chat.parse(completion(done))
-    assert finish.actions == [] and finish.text == "success"
+    assert finish.actions == [] and finish.text == ""
+    assert finish.calls[0].arguments == {"action": "terminate", "status": "success"}
 
 
 @pytest.mark.parametrize(
@@ -919,7 +928,7 @@ def test_gemini_compaction_preserves_only_the_last_signed_turn_and_original_goal
     from orbit.run.harnesses.computer_use import summary_request
 
     chat = ComputerUseHarness(
-        "gemini", dialect="gemini", settings={"native_actions": False, "image_window": 2}
+        "gemini", dialect="gemini", settings={"native_cua": False, "image_window": 2}
     ).conversation()
     chat.request(Observation(step=0, instruction="exact goal", screenshot_png=PNG))
     for step in (1, 2):
@@ -954,6 +963,7 @@ def test_gemini_compaction_preserves_only_the_last_signed_turn_and_original_goal
     [
         ("Qwen/Qwen4-35B-A3B", "openai-chat-completions", "functions"),
         ("xlangai/Qwen-CUA", "openai-chat-completions", "qwen-cua"),
+        ("ibrahimkettaneh/Qwen-CUA-FP8", "openai-chat-completions", "qwen-cua"),
         ("qwen-cua-unknown", "openai-chat-completions", "functions"),
         ("claude-sonnet-5", "anthropic", "native"),
         ("gemini-3.5-flash", "gemini", "native"),
@@ -964,10 +974,10 @@ def test_gemini_compaction_preserves_only_the_last_signed_turn_and_original_goal
         ("qwen4", "anthropic", "functions"),
     ],
 )
-def test_native_actions_are_scoped_to_model_and_api(model, dialect, expected):
+def test_native_cua_is_scoped_to_model_and_api(model, dialect, expected):
     assert ComputerUseHarness(model, dialect=dialect).space == expected
     for value in (True, False):
-        h = ComputerUseHarness(model, dialect=dialect, settings={"native_actions": value})
+        h = ComputerUseHarness(model, dialect=dialect, settings={"native_cua": value})
         assert h.conversation().space == (expected if value else "functions")
 
 
@@ -1012,3 +1022,178 @@ def test_claude_keeps_the_native_boundary_only_when_it_has_a_summary():
             assert chat.frame_steps == (2,)
     chat.parse({"content": [{"type": "text", "text": "done"}]})
     assert not chat.native_compacted
+
+
+def test_orbit_cua_functions_only_offer_dispatchable_actions():
+    chat = chat_policy().conversation()
+    assert {spec["name"] for spec in chat.schemas()} == {
+        "click",
+        "double_click",
+        "right_click",
+        "middle_click",
+        "triple_click",
+        "move",
+        "drag",
+        "scroll",
+        "type",
+        "keypress",
+        "wait",
+        "screenshot",
+    }
+    args = dict(start_x=1, start_y=2, end_x=20, end_y=30, button="right")
+    decision = chat.parse(
+        completion(
+            function("middle_click", "1", x=5, y=4),
+            function("triple_click", "2", x=30, y=7),
+            function("drag", "3", **args),
+            function("screenshot", "4"),
+        )
+    )
+    middle, triple, drag, capture = decision.actions
+    assert (middle.button, triple.clicks, drag.button, capture.type) == (
+        "middle",
+        3,
+        "right",
+        "screenshot",
+    )
+    with pytest.raises(AgentError, match="drag button"):
+        chat.parse(completion(function("drag", "5", **dict(args, button="unknown"))))
+
+
+@pytest.mark.parametrize("compact", [True, False])
+async def test_visible_context_can_be_read_with_only_atif_and_blobs(tmp_path, monkeypatch, compact):
+    import base64
+
+    from orbit.core.errors import IncompleteTrainingDataError
+    from orbit.core.trajectory import AtifAgent, TrajectoryBuilder
+    from orbit.run.envs import SandboxEnv
+    from orbit.run.exporters import computer_use_samples
+    from orbit.run.recording import BlobStore
+
+    class Sandbox:
+        n = 0
+
+        async def screenshot(self):
+            self.n += 1
+            # The last two captures are identical. Both positions are significant.
+            return PNG + bytes([min(self.n, 4)])
+
+        async def inject_input(self, actions):
+            return len(actions)
+
+    expected = []
+
+    async def endpoint(http, session, path, payload):
+        if payload.get("tool_choice") == "none":
+            return completion(text=f"note {len(expected)}")
+        images = [
+            base64.b64decode(part["image_url"]["url"].split(",")[1])
+            for m in payload["messages"]
+            if m["role"] != "assistant"
+            for part in m["content"]
+            if part["type"] == "image_url"
+        ]
+        expected.append(images)
+        if len(expected) == 5:
+            return completion(text="done")
+        return completion(function("click", str(len(expected)), x=10, y=20))
+
+    monkeypatch.setattr("orbit.run.harnesses.computer_use.ask", endpoint)
+    harness = chat_policy(
+        image_window=2,
+        image_overlap=1,
+        compact_keep_turns=3,
+        compact_threshold=100 if compact else None,
+    )
+    builder = TrajectoryBuilder(
+        agent=AtifAgent(name=harness.name, version=harness.version()), trajectory_id="root"
+    )
+    builder.add(source="user", message="goal")
+    env = SandboxEnv(Sandbox(), instruction="goal", trajectory=builder, blobs=BlobStore(tmp_path))
+    session = HarnessSession(episode_id="e", model="vision", gateway_url="http://gw", token="t")
+    await harness.rollout(env, session)
+    record = builder.build()
+    raw = record.model_dump_json(exclude_none=True)
+    assert "model_input" not in raw and "base64" not in raw
+    (tmp_path / "trajectory.json").write_text(raw)
+    samples = list(computer_use_samples(tmp_path))
+    assert len(samples) == len(expected) == 5
+    assert len(list((tmp_path / "blobs/image").iterdir())) == 4
+    for sample, images in zip(samples, expected, strict=True):
+        assert not sample.target.observation
+        assert not sample.target.extra
+        assert [
+            (tmp_path / part.source.path).read_bytes()
+            for step in sample.context
+            for result in (step.observation.results if step.observation else [])
+            for part in (result.content if isinstance(result.content, list) else [])
+            if part.type == "image"
+        ] == images
+    assert expected[-1][0] == expected[-1][1]
+    next((tmp_path / "blobs/image").iterdir()).write_bytes(b"changed")
+    with pytest.raises(IncompleteTrainingDataError, match="corrupt"):
+        list(computer_use_samples(tmp_path))
+
+
+@pytest.mark.parametrize("opaque", [True, False])
+async def test_native_boundary_follows_the_decision_and_preserves_call_groups(
+    tmp_path, monkeypatch, opaque
+):
+    from orbit.core.errors import IncompleteTrainingDataError
+    from orbit.core.trajectory import AtifAgent, TrajectoryBuilder
+    from orbit.run.envs import SandboxEnv
+    from orbit.run.exporters import computer_use_samples
+    from orbit.run.recording import BlobStore
+
+    class Sandbox:
+        async def screenshot(self):
+            return PNG
+
+        async def inject_input(self, actions):
+            assert [a.type for a in actions] == ["key", "key", "type"]
+            return 2
+
+    boundary = {"type": "compaction"}
+    boundary["encrypted_content" if opaque else "content"] = "replacement"
+    blocks = [boundary, member("key", text="Tab", repeat=2), dict(member("type", text="a"), id="b")]
+
+    async def endpoint(http, session, path, payload):
+        if len(payload["messages"]) == 1:
+            return {"content": blocks}
+        assert payload["messages"][0]["content"] == blocks
+        assert payload["messages"][-1]["content"][1]["is_error"]
+        return {"content": [{"type": "text", "text": "done"}]}
+
+    monkeypatch.setattr("orbit.run.harnesses.computer_use.ask", endpoint)
+    harness = ComputerUseHarness("claude-sonnet-5", settings={"compact_threshold": 50000})
+    builder = TrajectoryBuilder(
+        agent=AtifAgent(name=harness.name, version=harness.version()), trajectory_id="root"
+    )
+    builder.add(source="user", message="goal")
+    env = SandboxEnv(Sandbox(), instruction="goal", trajectory=builder, blobs=BlobStore(tmp_path))
+    session = HarnessSession(
+        episode_id="e", model=harness.model, gateway_url="http://gw", token="t"
+    )
+    await harness.rollout(env, session)
+    record = builder.build()
+    (tmp_path / "trajectory.json").write_text(record.model_dump_json(exclude_none=True))
+    prompt, first, decision, change, copy, final = record.steps
+    assert change.source == "system" and change.llm_call_count == 0
+    assert len(decision.tool_calls[0].extra["orbit"]["normalized_actions"]) == 2
+    assert copy.is_copied_context and not copy.metrics and not copy.extra
+    assert copy.tool_calls[1].extra["orbit"]["accepted"] is False
+    samples = computer_use_samples(tmp_path)
+    sample = next(samples)
+    assert sample.context == (prompt, first)
+    assert [c.tool_call_id for c in sample.target.tool_calls] == ["tool-1", "b"]
+    assert sample.target.tool_calls[0].arguments == {"text": "Tab", "repeat": 2}
+    assert all(c.extra is None for c in sample.target.tool_calls)
+    if opaque:
+        assert change.observation is None
+        with pytest.raises(IncompleteTrainingDataError, match="opaque"):
+            next(samples)
+    else:
+        assert change.observation.results[0].content == "replacement"
+        (last,) = samples
+        assert last.context == (change, copy)
+        assert last.target.message == final.message

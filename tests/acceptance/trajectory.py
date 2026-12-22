@@ -46,6 +46,20 @@ SHIPPED = (
 WORKSPACE_ROOT = sibling_checkout("ale-tasks-base").parent
 
 
+def desktop_action_types(steps: list[dict[str, Any]]) -> set[str]:
+    """One native call can expand into several desktop inputs."""
+    kinds = set()
+    for step in steps:
+        if step.get("is_copied_context"):
+            continue
+        for call in step.get("tool_calls") or ():
+            evidence = call.get("extra", {}).get("orbit", {})
+            if action := evidence.get("normalized_action"):
+                kinds.add(action["type"])
+            kinds.update(action["type"] for action in evidence.get("normalized_actions", ()))
+    return kinds
+
+
 def task_path(variable: str, default: Path) -> Path:
     return Path(os.environ.get(variable, default)).expanduser().resolve()
 

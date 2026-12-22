@@ -3,6 +3,7 @@
 from urllib.parse import quote
 
 from orbit.core.env import Observation
+from orbit.core.env import PolicyCall as Call
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 
@@ -10,7 +11,6 @@ from .common import (
     GRID,
     PIXELS_PER_CLICK,
     Body,
-    Call,
     Decision,
     chord,
     frame,
@@ -138,7 +138,7 @@ class Gemini(Conversation):
             ):
                 raise AgentError("computer-use requires human confirmation")
             if self.native and name not in self.extras:
-                calls.append(Call(name, call.get("id"), actions(call)))
+                calls.append(Call(name, call.get("id"), actions(call), args))
             else:
                 calls.append(self.function(name, call.get("id"), args))
         text = "".join(p["text"] for p in turn["parts"] if "text" in p and not p.get("thought"))

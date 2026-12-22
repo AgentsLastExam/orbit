@@ -11,7 +11,7 @@ from typing import Literal
 import aiohttp
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from orbit.core.env import Handoff, ModelInput, TaskEnv
+from orbit.core.env import TaskEnv
 from orbit.core.errors import AgentError, ConfigError
 from orbit.core.harness import HarnessSession, PolicyHarness
 from orbit.core.taskspec import OperatingSystem
@@ -32,7 +32,7 @@ class Settings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     max_tokens: int = Field(default=2048, gt=0, strict=True)
-    native_actions: bool = Field(default=True, strict=True)
+    native_cua: bool = Field(default=True, strict=True)
     compact_keep_turns: int = Field(default=1, ge=1, strict=True)
     extra_tools: tuple[str | ToolDefinition, ...] = ()
     image_format: Literal["png", "webp"] = "png"
@@ -157,7 +157,7 @@ def used_tokens(reply: Body) -> int:
 def action_space(model: str, dialect: str) -> ActionSpace:
     """Use the model family's documented desktop protocol on a compatible endpoint."""
     name = model.lower().rsplit("/", 1)[-1]
-    if dialect == "openai-chat-completions" and name == "qwen-cua":
+    if dialect == "openai-chat-completions" and name in {"qwen-cua", "qwen-cua-fp8"}:
         return "qwen-cua"
     if dialect == "anthropic" and name.startswith(
         ("claude-sonnet-5", "claude-opus-5", "claude-opus-4-8", "claude-fable-5", "claude-mythos-5")
@@ -198,18 +198,15 @@ class ComputerUseHarness(PolicyHarness):
             raise ConfigError("invalid computer-use settings: " + str(exc)) from exc
         if dialect not in ("anthropic", "gemini", "openai-responses", "openai-chat-completions"):
             raise ConfigError("unsupported computer-use Gateway dialect")
-        self.space = action_space(model, dialect) if self.settings.native_actions else "functions"
+        self.space = action_space(model, dialect) if self.settings.native_cua else "functions"
         reserved = {f["name"] for f in functions()} | {
             "computer",
             "computer_use",
-            "screenshot",
             "take_screenshot",
             "key",
             "mouse_move",
             "left_click",
             "left_click_drag",
-            "middle_click",
-            "triple_click",
             "drag_and_drop",
             "press_key",
             "hotkey",
@@ -235,7 +232,7 @@ class ComputerUseHarness(PolicyHarness):
             raise ConfigError("native computer_call_output requires its screenshot")
 
     def version(self) -> str:
-        return "5"
+        return "6"
 
     def integrity(self) -> str:
         return f"builtin:{self.name}:{self.version()}"
@@ -289,7 +286,10 @@ class ComputerUseHarness(PolicyHarness):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as http:
             while True:
                 payload = await asyncio.to_thread(chat.request, observation)
-                handoff = None
+                if observation.step == 0:
+                    env.record_prompt(chat.prompt, payload["tools"])
+                elif chat.evicted:
+                    env.prune_images(tuple(chat.evicted))
                 try:
                     if threshold and not native and tokens >= threshold:
                         summary = await ask(
@@ -299,14 +299,13 @@ class ComputerUseHarness(PolicyHarness):
                         answer = summarizer.parse(summary)
                         if summarizer.pending or not answer.text.strip():
                             raise AgentError("expected a text-only compaction")
-                        handoff = Handoff(
+                        chat.compact(answer.text)
+                        env.compact(
+                            chat.prompt,
+                            retained=[step for _, step in chat.turns],
                             response_id=answer.response_id,
                             prompt_version=_SUMMARY_VERSION,
-                            kept_turns=len(chat.turns),
-                            summary=answer.text,
-                            frames=chat.frame_steps,
                         )
-                        chat.compact(handoff.summary)
                     if native:
                         payload["context_management"] = native
                     try:
@@ -317,19 +316,9 @@ class ComputerUseHarness(PolicyHarness):
                         native = None
                         del payload["context_management"]
                         reply = await ask(http, session, chat.path, payload)
-                    frames = chat.frame_steps
                     if threshold and not native:
                         chat.turns.append((len(chat.history), observation.step + 1))
                     decision = chat.parse(reply)
-                    evidence = ModelInput(
-                        frames=frames,
-                        native_compacted=chat.native_compacted,
-                        native_summary=chat.native_summary,
-                        action_space=chat.space,
-                        image_format=self.settings.image_format,
-                        compaction=handoff,
-                        compaction_mode=("native" if native else "orbit") if threshold else None,
-                    )
                     tokens = used_tokens(reply)
                 except (
                     ValueError,
@@ -346,8 +335,15 @@ class ComputerUseHarness(PolicyHarness):
                     message=decision.text,
                     response_id=decision.response_id,
                     screenshot=True,
-                    model_input=evidence,
+                    calls=decision.calls,
                 )
+                if chat.native_compacted:
+                    # The response that delivered the boundary used the old input. Its
+                    # post-boundary calls and results appear again in the next prefix.
+                    env.compact(
+                        chat.native_summary,
+                        retained=[result.observation.step] if decision.actions else (),
+                    )
                 if not result.observation.results and result.info.get("applied", 0) < sum(
                     a.type != "screenshot" for a in decision.actions
                 ):

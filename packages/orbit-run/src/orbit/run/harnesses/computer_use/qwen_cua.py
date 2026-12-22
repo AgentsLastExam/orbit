@@ -4,10 +4,11 @@ Use the typed API envelope of the serving endpoint. It owns the chat template
 and any XML decoding. Use the reference 0..999 grid and signed wheel pixels.
 """
 
+from orbit.core.env import PolicyCall as Call
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 
-from .common import PIXELS_PER_CLICK, Body, Call, chord, point, wait
+from .common import PIXELS_PER_CLICK, Body, chord, point, wait
 
 _FIELDS = {
     "type": {"text"},
@@ -65,7 +66,7 @@ def qwen_call(call_id: str | None, args: Body, size: tuple[int, int] | None) -> 
         status = args.get("status", "success")
         if status not in ("success", "failure"):
             raise AgentError("invalid termination status")
-        return Call("computer_use", call_id, [], terminal=status)
+        return Call("computer_use", call_id, [], args, terminal=status)
     if name == "key":
         keys = args.get("keys")
         if not isinstance(keys, list) or len(keys) > 8:
@@ -122,4 +123,4 @@ def qwen_call(call_id: str | None, args: Body, size: tuple[int, int] | None) -> 
                 button={"right_click": "right", "middle_click": "middle"}.get(name, "left"),
                 clicks={"double_click": 2, "triple_click": 3}.get(name, 1),
             )
-    return Call("computer_use", call_id, [action])
+    return Call("computer_use", call_id, [action], args)

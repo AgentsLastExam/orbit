@@ -1,4 +1,4 @@
-"""Orbit desktop functions and the shared subset of Responses actions."""
+"""Orbit CUA Functions and the shared subset of Responses actions."""
 
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
@@ -13,10 +13,16 @@ def functions() -> list[Body]:
         "click": ("Left click", xy),
         "double_click": ("Double click", xy),
         "right_click": ("Right click", xy),
+        "middle_click": ("Middle click", xy),
+        "triple_click": ("Triple left click", xy),
+        "screenshot": ("Observe the screen again. Must be last in the batch.", {}),
         "move": ("Move the pointer", xy),
         "drag": (
             "Drag from start to end",
-            {k: integer for k in ("start_x", "start_y", "end_x", "end_y")},
+            {
+                **{k: integer for k in ("start_x", "start_y", "end_x", "end_y")},
+                "button": {"type": "string", "enum": ["left", "middle", "right"]},
+            },
         ),
         "scroll": (
             "Scroll in pixels, positive down or right",
@@ -50,6 +56,13 @@ def action(raw: Body, size: tuple[int, int] | None) -> DesktopAction:
         return DesktopAction(
             type=name, coordinate=point(raw["x"], raw["y"], size), button=raw.get("button")
         )
+    if name in ("middle_click", "triple_click"):
+        return DesktopAction(
+            type="click",
+            coordinate=point(raw["x"], raw["y"], size),
+            button="middle" if name == "middle_click" else "left",
+            clicks=3 if name == "triple_click" else 1,
+        )
     if name == "drag":
         if "path" in raw:
             path = raw["path"]
@@ -61,7 +74,7 @@ def action(raw: Body, size: tuple[int, int] | None) -> DesktopAction:
         else:
             origin = point(raw["start_x"], raw["start_y"], size)
             target = point(raw.get("end_x", raw.get("x")), raw.get("end_y", raw.get("y")), size)
-        return DesktopAction(type="drag", coordinate=origin, to=target)
+        return DesktopAction(type="drag", coordinate=origin, to=target, button=raw.get("button"))
     if name == "type":
         return DesktopAction(type="type", text=raw["text"])
     if name == "keypress":
@@ -94,6 +107,8 @@ def function_action(name: str, args: Body, size: tuple[int, int] | None) -> Desk
         for key, spec in schema["properties"].items()
     ):
         raise AgentError("expected integer desktop function arguments")
+    if name == "drag" and args["button"] not in ("left", "middle", "right"):
+        raise AgentError("invalid drag button")
     if name == "type" and not isinstance(args["text"], str):
         raise AgentError("invalid text")
     return action(dict(args, type=name), size)

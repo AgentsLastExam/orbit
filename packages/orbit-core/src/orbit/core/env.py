@@ -24,7 +24,8 @@ exists and stays ``None`` until something genuinely produces per-step rewards.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -33,13 +34,14 @@ from orbit.core.trace import DesktopAction
 
 __all__ = [
     "ActionResult",
-    "Handoff",
-    "ModelInput",
     "Observation",
     "PolicyAction",
+    "PolicyCall",
     "PolicyCommand",
+    "PolicyResult",
     "StepResult",
     "TaskEnv",
+    "policy_results",
 ]
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
@@ -65,28 +67,44 @@ class ActionResult(BaseModel):
     text: str
 
 
-class Handoff(BaseModel):
-    model_config = _FROZEN
-    response_id: str | None
-    prompt_version: str
-    kept_turns: int = Field(ge=1)
-    summary: str
-    frames: tuple[int, ...]
+@dataclass(frozen=True)
+class PolicyCall:
+    """A model tool call and the ordered actions it expands to on the desktop."""
+
+    name: str
+    id: str | None
+    actions: list[PolicyAction]
+    arguments: dict[str, JsonValue]
+    terminal: str | None = None
+    receives_screen: bool = False
 
 
-class ModelInput(BaseModel):
-    """Which observations reached a policy decision, indexed from reset at zero."""
+@dataclass(frozen=True)
+class PolicyResult:
+    call: PolicyCall
+    ok: bool
+    text: str
 
-    model_config = _FROZEN
-    frames: tuple[int, ...]
-    image_format: Literal["png", "webp"]
-    action_space: str
-    compaction: Handoff | None = None
-    compaction_mode: Literal["native", "orbit"] | None = None
-    native_compacted: bool = False
-    """Whether a provider compaction replaced earlier history during this decision."""
-    native_summary: str | None = None
-    """The provider's summary text when available. Opaque state stays with the response."""
+
+def policy_results(
+    calls: Sequence[PolicyCall], outcomes: Sequence[ActionResult]
+) -> Iterator[PolicyResult]:
+    """Give the model and the trajectory the same result for each original call."""
+    results = iter(outcomes)
+    failed = False
+    for call in calls:
+        batch = [
+            next(results, ActionResult(ok=True, text="accepted"))
+            for action in call.actions
+            if action.type != "screenshot"
+        ]
+        if failed:
+            yield PolicyResult(
+                call, False, "Not executed: an earlier computer action in this turn failed."
+            )
+            continue
+        failed = any(not r.ok for r in batch)
+        yield PolicyResult(call, not failed, "\n".join(r.text for r in batch) or "captured")
 
 
 class Observation(BaseModel):
@@ -134,6 +152,28 @@ class TaskEnv(ABC):
     async def reset(self, *, screenshot: bool = False) -> Observation:
         """Begin with the instruction and, if requested, a frame outside the step budget."""
 
+    def record_prompt(self, text: str, tools: list[dict[str, Any]]) -> None:
+        """Record the rendered instruction and available tools once, before inference."""
+        return None
+
+    def prune_images(self, removed: Sequence[int]) -> None:
+        """Record which observations left the visual context, indexed from reset."""
+        return None
+
+    def compact(
+        self,
+        replacement: str | None,
+        *,
+        retained: Sequence[int] = (),
+        response_id: str | None = None,
+        prompt_version: str | None = None,
+    ) -> None:
+        """Record a context replacement and any complete turns copied after it.
+
+        A provider-internal boundary has no separate summary prompt or inference.
+        """
+        return None
+
     @abstractmethod
     async def step(
         self,
@@ -141,7 +181,7 @@ class TaskEnv(ABC):
         *,
         message: str = "",
         response_id: str | None = None,
-        model_input: ModelInput | None = None,
+        calls: Sequence[PolicyCall] = (),
         screenshot: bool = False,
     ) -> StepResult:
         """Dispatch a batch of actions and return what followed.

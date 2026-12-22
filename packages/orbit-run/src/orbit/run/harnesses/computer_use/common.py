@@ -10,7 +10,7 @@ from typing import Any
 
 from PIL import Image
 
-from orbit.core.env import PolicyAction
+from orbit.core.env import PolicyAction, PolicyCall
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 
@@ -21,16 +21,20 @@ type Body = dict[str, Any]
 
 @dataclass(frozen=True)
 class Decision:
-    actions: list[PolicyAction]
+    calls: list[PolicyCall]
     text: str
     response_id: str | None
+
+    @property
+    def actions(self) -> list[PolicyAction]:
+        return [action for call in self.calls for action in call.actions]
 
     def __post_init__(self) -> None:
         if not isinstance(self.text, str):
             raise AgentError("invalid computer-use text")
         if self.response_id is not None and not isinstance(self.response_id, str):
             raise AgentError("invalid computer-use response ID")
-        if not self.actions and not self.text.strip():
+        if not self.calls and not self.text.strip():
             raise AgentError("empty computer-use decision")
         for action in self.actions:
             if action.type == "type" and action.text is None:
@@ -41,21 +45,6 @@ class Decision:
                 raise AgentError("invalid scroll")
         if any(a.type == "screenshot" for a in self.actions[:-1]):
             raise AgentError("only the final screen of a batch is observable")
-
-
-@dataclass(frozen=True)
-class Call:
-    name: str
-    id: str | None
-    actions: list[PolicyAction]
-    terminal: str | None = None
-
-
-@dataclass(frozen=True)
-class Result:
-    call: Call
-    ok: bool
-    text: str
 
 
 def frame(png: bytes | None, mime: str = "image/png") -> tuple[str, tuple[int, int]]:
