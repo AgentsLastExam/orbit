@@ -13,9 +13,7 @@ action is recorded whatever is driving. The earlier design had the framework cal
 same place either way, while every agent that wanted to drive needed a queue-based
 inversion to be adapted.
 
-It also puts the guards where they cannot be sidestepped. A step past the ceiling, or one
-taken when the screen has not changed for several rounds, is refused *by the environment*
-— so an agent that never heard of our limits is still bound by them.
+The environment enforces the step ceiling and any explicitly configured stall limit.
 
 This is not gymnasium's five-tuple. Our reward comes from the verify stage, after the
 agent phase ends, so a per-step reward would be a field that is always zero; a shape that
@@ -27,24 +25,68 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from orbit.core.trace import DesktopAction
 
-__all__ = ["Observation", "StepResult", "TaskEnv"]
+__all__ = [
+    "ActionResult",
+    "ExtraTool",
+    "Handoff",
+    "ModelInput",
+    "Observation",
+    "PolicyAction",
+    "PolicyCommand",
+    "StepResult",
+    "TaskEnv",
+]
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
 
 
-class Observation(BaseModel):
-    """What the agent is shown before it acts.
+type ExtraTool = Literal["shell", "python"]
 
-    Screenshot and text only. Structured observations — an accessibility tree, a DOM —
-    are the obvious next want and go in ``extras`` until one of them has a second caller
-    to justify a field of its own.
-    """
+
+class PolicyCommand(BaseModel):
+    """An opt-in command executed as the agent in the same desktop sandbox."""
+
+    model_config = _FROZEN
+    type: ExtraTool
+    command: str = Field(min_length=1, max_length=32768)
+
+
+type PolicyAction = DesktopAction | PolicyCommand
+
+
+class ActionResult(BaseModel):
+    """One non-capture action's outcome, in dispatch order."""
+
+    model_config = _FROZEN
+    ok: bool
+    text: str
+
+
+class Handoff(BaseModel):
+    model_config = _FROZEN
+    response_id: str | None
+    summary: str
+    frames: tuple[int, ...]
+
+
+class ModelInput(BaseModel):
+    """Which observations reached a policy decision, indexed from reset at zero."""
+
+    model_config = _FROZEN
+    frames: tuple[int, ...]
+    image_format: Literal["png", "webp"]
+    compaction: Handoff | None = None
+    compaction_mode: Literal["native", "orbit"] | None = None
+
+
+class Observation(BaseModel):
+    """The observed screen and ordered results of the preceding non-capture actions."""
 
     model_config = _FROZEN
 
@@ -54,6 +96,7 @@ class Observation(BaseModel):
     instruction: str | None = Field(
         default=None, description="Present on the first observation only"
     )
+    results: tuple[ActionResult, ...] = ()
     extras: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -90,10 +133,11 @@ class TaskEnv(ABC):
     @abstractmethod
     async def step(
         self,
-        actions: Sequence[DesktopAction],
+        actions: Sequence[PolicyAction],
         *,
         message: str = "",
         response_id: str | None = None,
+        model_input: ModelInput | None = None,
         screenshot: bool = False,
     ) -> StepResult:
         """Dispatch a batch of actions and return what followed.

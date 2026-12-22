@@ -32,6 +32,7 @@ from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Literal, cast
 
 from orbit.core.config import RunTimeouts
+from orbit.core.env import PolicyCommand
 from orbit.core.episode import (
     AgentTime,
     ArtifactSink,
@@ -2227,8 +2228,40 @@ class EpisodeProtocol:
         )
         instruction = self._given(ctx.spec.instruction)
         builder.add(source="user", message=instruction)
+
+        async def execute(action: PolicyCommand) -> ExecResult:
+            if action.type not in harness.extra_tools:
+                raise AgentError("extra tool disabled")
+            recorded = _RecordedSandbox(
+                ctx,
+                sandbox,
+                component=f"policy-{action.type}",
+                env={**ctx.variables.values.environment, **ctx.variables.agent},
+            )
+            windows = ctx.spec.os is OperatingSystem.WINDOWS
+            if action.type == "python":
+                argv = ["python.exe" if windows else "python3", "-c", action.command]
+            elif windows:
+                argv = [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    action.command,
+                ]
+            else:
+                argv = ["/bin/bash", "-c", action.command]
+            result = await recorded.exec(
+                argv, identity=Identity.AGENT, cwd=ctx.session.workdir or ctx.home, timeout_sec=30
+            )
+            redact = Redactor(ctx.secrets)
+            return result.model_copy(
+                update={"stdout": redact(result.stdout), "stderr": redact(result.stderr)}
+            )
+
         async with SandboxEnv(
             sandbox,
+            execute=execute if harness.extra_tools else None,
             instruction=instruction,
             trajectory=builder,
             blobs=ctx.blobs,

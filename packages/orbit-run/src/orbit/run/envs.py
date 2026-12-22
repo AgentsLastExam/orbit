@@ -1,28 +1,27 @@
-"""The sandbox, presented as a stepwise environment.
+"""The stepwise environment witnesses sandbox input, commands and screenshots.
 
-This is the single place a step-driven agent touches a sandbox, which is what makes the
-framework's guarantees hold no matter what is driving. Every observation is captured
-here and written to the trace here; every action is recorded here before it is
-dispatched. An agent cannot report a step it did not take, or take one it did not
-report, because it never touches the sandbox directly.
-
-The two guards live here for the same reason. A step past the ceiling, or one that makes
-no difference several rounds running, is refused by the environment — so an agent that has
-never heard of our limits is bound by them anyway.
-
-Capture only on request. Mark frames a policy automatically supplies separately from
-screenshots the model chose to request.
+The environment records partial batches on interruption. Automatic captures and
+model-requested screenshots are distinguished in the trajectory.
 """
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from hashlib import sha256
 from itertools import count
 
 from orbit.core.blob import BlobSink
-from orbit.core.env import Observation, StepResult, TaskEnv
+from orbit.core.env import (
+    ActionResult,
+    ModelInput,
+    Observation,
+    PolicyAction,
+    PolicyCommand,
+    StepResult,
+    TaskEnv,
+)
+from orbit.core.errors import AgentError
+from orbit.core.sandbox import ExecResult
 from orbit.core.trace import DesktopAction
 from orbit.core.trajectory import (
     AtifContentPart,
@@ -38,8 +37,8 @@ __all__ = ["DEFAULT_MAX_STEPS", "DEFAULT_STALL_LIMIT", "SandboxEnv"]
 
 DEFAULT_MAX_STEPS = 100
 
-#: Rounds without a difference that count as no progress. Two could be a slow redraw.
-DEFAULT_STALL_LIMIT = 3
+#: Zero disables stall detection. A static screen can be a valid observation.
+DEFAULT_STALL_LIMIT = 0
 
 
 class SandboxEnv(TaskEnv):
@@ -54,8 +53,10 @@ class SandboxEnv(TaskEnv):
         blobs: BlobSink,
         max_steps: int = DEFAULT_MAX_STEPS,
         stall_limit: int = DEFAULT_STALL_LIMIT,
+        execute: Callable[[PolicyCommand], Awaitable[ExecResult]] | None = None,
     ) -> None:
         self._sandbox = sandbox
+        self._execute = execute
         self._instruction = instruction
         self._trajectory = trajectory
         self._blobs = blobs
@@ -86,26 +87,38 @@ class SandboxEnv(TaskEnv):
         png = None
         if screenshot:
             png = await self._sandbox.screenshot()  # type: ignore[attr-defined]
-            self._record([DesktopAction(type="screenshot")], 0, png, automatic=True, initial=True)
+            self._record([DesktopAction(type="screenshot")], [], png, automatic=True, llm_calls=0)
         self._last = Observation(step=0, instruction=self._instruction, screenshot_png=png)
         return self._last
 
     async def step(
         self,
-        actions: Sequence[DesktopAction],
+        actions: Sequence[PolicyAction],
         *,
         message: str = "",
         response_id: str | None = None,
+        model_input: ModelInput | None = None,
         screenshot: bool = False,
     ) -> StepResult:
         if self._closed or self._done:
             raise RuntimeError("cannot step a finished environment")
         # An empty batch is how an agent says it is finished. It is answering the
         # observation it was just given, so that is what the terminal result carries.
-        extra = {"orbit": {"native_event_ids": [response_id]}} if response_id else None
+        details: dict = {}
+        if response_id:
+            details["native_event_ids"] = [response_id]
+        if model_input is not None:
+            details["model_input"] = model_input.model_dump(mode="json", exclude_none=True)
+            summary_id = model_input.compaction.response_id if model_input.compaction else None
+            if summary_id:
+                details.setdefault("native_event_ids", []).insert(0, summary_id)
+        extra = {"orbit": details} if details else None
+        llm_calls = 2 if model_input and model_input.compaction else None
         if not actions:
             if message or extra:
-                self._trajectory.add(source="agent", message=message, extra=extra)
+                self._trajectory.add(
+                    source="agent", message=message, extra=extra, llm_call_count=llm_calls
+                )
             self._done = True
             return StepResult(
                 observation=self._last,
@@ -121,42 +134,84 @@ class SandboxEnv(TaskEnv):
         if automatic:
             actions = [*actions, DesktopAction(type="screenshot")]
 
-        applied = (
-            await self._sandbox.inject_input(dispatched)  # type: ignore[attr-defined]
-            if dispatched
-            else 0
-        )
+        if not self._execute and any(isinstance(a, PolicyCommand) for a in dispatched):
+            raise AgentError("commands are disabled for this policy")
+        results: list[ActionResult] = []
         png = None
         try:
-            # Input acknowledgement can precede the window's redraw. Give it a frame
-            # before returning an automatic observation to the next model call.
-            if screenshot and dispatched and dispatched[-1].type != "wait":
-                await asyncio.sleep(0.3)
+            # Flush adjacent desktop actions together. A command is an ordering barrier.
+            while len(results) < len(dispatched):
+                current = dispatched[len(results)]
+                if isinstance(current, PolicyCommand):
+                    assert self._execute is not None
+                    result = await self._execute(current)
+                    text = f"exit={result.exit_code}" + (" timed out" if result.timed_out else "")
+                    for label, data in (("stdout", result.stdout), ("stderr", result.stderr)):
+                        if data:
+                            text += f"\n{label}: {data[:8192]}"
+                    if result.truncated or max(len(result.stdout), len(result.stderr)) > 8192:
+                        text += "\n[truncated]"
+                    results.append(ActionResult(ok=result.ok, text=text))
+                    if not result.ok:
+                        break
+                else:
+                    group: list[DesktopAction] = []
+                    for item in dispatched[len(results) :]:
+                        if isinstance(item, PolicyCommand):
+                            break
+                        group.append(item)
+                    count_applied = await self._sandbox.inject_input(group)  # type: ignore[attr-defined]
+                    if not 0 <= count_applied <= len(group):
+                        raise AgentError("invalid guest input acknowledgment")
+                    results.extend(
+                        ActionResult(ok=True, text="accepted") for _ in range(count_applied)
+                    )
+                    if count_applied < len(group):
+                        results.append(ActionResult(ok=False, text="not dispatched by the guest"))
+                        break
             if len(dispatched) < len(actions):
                 png = await self._sandbox.screenshot()  # type: ignore[attr-defined]
         finally:
-            self._record(actions, applied, png, message=message, extra=extra, automatic=automatic)
+            while len(results) < len(dispatched):
+                skipped = bool(results and not results[-1].ok)
+                results.append(
+                    ActionResult(
+                        ok=False,
+                        text="skipped after earlier failure" if skipped else "dispatch interrupted",
+                    )
+                )
+            self._record(
+                actions,
+                results,
+                png,
+                message=message,
+                extra=extra,
+                automatic=automatic,
+                llm_calls=llm_calls,
+            )
 
+        applied = sum(r.ok for r in results)
         self.step_index += 1
-        observation = Observation(step=self.step_index, screenshot_png=png)
+        observation = Observation(step=self.step_index, screenshot_png=png, results=tuple(results))
         self._last = observation
-        self._note_progress(actions, observation)
+        if self.stall_limit:
+            self._note_progress(actions, observation)
         info: dict[str, int | str] = {"applied": applied}
         if self.step_index >= self.max_steps:
             info["reason"] = f"reached the {self.max_steps}-step ceiling"
-        elif self._stalled >= self.stall_limit:
+        elif self.stall_limit and self._stalled >= self.stall_limit:
             info["reason"] = f"no progress for {self.stall_limit} consecutive steps"
         self._done = "reason" in info
         return StepResult(observation=observation, truncated=self._done, info=info)
 
     def _record(
         self,
-        actions: Sequence[DesktopAction],
-        applied: int,
+        actions: Sequence[PolicyAction],
+        outcomes: list[ActionResult],
         png: bytes | None,
         *,
         automatic: bool,
-        initial: bool = False,
+        llm_calls: int | None = None,
         message: str = "",
         extra: dict | None = None,
     ) -> None:
@@ -174,13 +229,15 @@ class SandboxEnv(TaskEnv):
                 accepted = png is not None
                 rejection = None if accepted else "capture interrupted"
             else:
-                accepted = index < applied
-                rejection = None if accepted else "not dispatched by the guest"
+                accepted = outcomes[index].ok
+                rejection = None if accepted else outcomes[index].text
                 index += 1
             calls.append(
                 AtifToolCall(
                     tool_call_id=call_id,
-                    function_name=f"orbit__desktop__{action.type}",
+                    function_name=f"orbit__{action.type}"
+                    if isinstance(action, PolicyCommand)
+                    else f"orbit__desktop__{action.type}",
                     arguments=action.model_dump(mode="json", exclude_none=True),
                     extra={
                         "orbit": {
@@ -203,6 +260,8 @@ class SandboxEnv(TaskEnv):
                         source=AtifImageSource(media_type="image/png", path=screenshot_ref.path),
                     )
                 ]
+            elif isinstance(action, PolicyCommand):
+                content = outcomes[index - 1].text
             else:
                 content = "accepted" if accepted else rejection or "not dispatched"
             results.append(AtifObservationResult(source_call_id=call_id, content=content))
@@ -211,7 +270,7 @@ class SandboxEnv(TaskEnv):
             source="agent",
             message=message,
             extra=extra,
-            llm_call_count=0 if initial else None,
+            llm_call_count=llm_calls,
             tool_calls=calls,
             observation=AtifObservation(results=results),
         )
@@ -221,7 +280,7 @@ class SandboxEnv(TaskEnv):
 
     # --- internals ---
 
-    def _note_progress(self, actions: Sequence[DesktopAction], observation: Observation) -> None:
+    def _note_progress(self, actions: Sequence[PolicyAction], observation: Observation) -> None:
         """Decide whether this step changed anything, without assuming a screenshot.
 
         The screen is the better signal and wins whenever there is one: an agent may

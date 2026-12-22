@@ -86,9 +86,12 @@ message alone, verbatim, in place of all three. Later prompts, the oracle and th
 verifier's `instruction.md` never carry the prefix or suffix.
 
 A Policy Harness can request a screenshot with that instruction or after an action batch.
-The environment records each batch as one step and an empty batch ends the rollout.
-The trajectory retains completed decisions on interruption, so a verifier can inspect the
-same prefix that produced the submitted desktop.
+The environment records each ordered batch as one step. An empty batch ends the
+rollout. An unchanged screen can be intentional, so only an explicit stall limit treats
+it as a reason to stop. Extra command tools require an explicit grant and run in the
+same Sandbox with the agent identity and network policy. The first failure stops the
+batch so dependent actions cannot run against an unexpected state. The trajectory
+retains the witnessed prefix on interruption.
 
 Below that text, the first prompt of an autonomous Harness states the terms of the work:
 that ending its turn submits it, what each [validation round](#validation-rounds) gives it,

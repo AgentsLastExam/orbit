@@ -27,7 +27,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from orbit.core.blob import BlobSink
-from orbit.core.env import Observation, StepResult, TaskEnv
+from orbit.core.env import ExtraTool, Observation, StepResult, TaskEnv
 from orbit.core.errors import AgentUnsupportedError
 from orbit.core.sandbox import Sandbox
 from orbit.core.taskspec import McpServer, OperatingSystem
@@ -355,6 +355,7 @@ class PolicyHarness(Harness):
     """
 
     family = HarnessFamily.POLICY
+    extra_tools: tuple[ExtraTool, ...] = ()
 
     @abstractmethod
     async def rollout(self, env: TaskEnv, session: HarnessSession) -> str | None:

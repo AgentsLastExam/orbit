@@ -259,14 +259,14 @@ class TestWitnessing:
         async def redraw(delay):
             delays.append(delay)
 
-        monkeypatch.setattr("orbit.run.envs.asyncio.sleep", redraw)
+        monkeypatch.setattr("asyncio.sleep", redraw)
         env = make_env(tmp_path, FakeSandbox(), max_steps=2)
         assert (await env.reset(screenshot=True)).screenshot_png == b"frame-1"
         result = await env.step(CLICK, screenshot=True, response_id="r1", message="Submit")
         assert result.observation.screenshot_png == b"frame-2"
         assert result.observation.step == 1 and not result.done
         assert (await env.step([], message="Submitted", response_id="r2")).terminated
-        assert len(delays) == 1 and delays[0] > 0
+        assert delays == []
         initial, decision, final = env.trajectory_steps
         assert initial.llm_call_count == 0
         assert decision.message == "Submit"
@@ -363,3 +363,45 @@ class TestStepwisePolicy:
 
         assert seen == [0, 1, 2]
         assert closing == "stopped at step 2"
+
+
+async def test_static_screens_do_not_end_a_default_episode(tmp_path):
+    env = make_env(tmp_path, FakeSandbox(frozen=True))
+    await env.reset(screenshot=True)
+    for _ in range(8):
+        result = await env.step([DesktopAction(type="wait", duration_ms=100)], screenshot=True)
+        assert not result.done
+
+
+async def test_command_is_an_ordering_barrier_and_failure_skips_the_tail(tmp_path):
+    from orbit.core.env import PolicyCommand
+    from orbit.core.errors import AgentError
+    from orbit.core.sandbox import ExecResult
+
+    sandbox = FakeSandbox()
+
+    async def execute(action):
+        assert sandbox.dispatched == [CLICK]
+        assert action.command == "false"
+        return ExecResult(exit_code=1, stderr="test error")
+
+    batch = [*CLICK, PolicyCommand(type="shell", command="false"), *CLICK]
+    env = make_env(tmp_path, sandbox)
+    await env.reset()
+    with pytest.raises(AgentError, match="disabled"):
+        await env.step(batch)
+    assert not sandbox.dispatched
+    env = make_env(tmp_path, sandbox, execute=execute)
+    await env.reset()
+    result = await env.step(batch, screenshot=True)
+    assert sandbox.dispatched == [CLICK]
+    assert [r.ok for r in result.observation.results] == [True, False, False]
+    assert "test error" in result.observation.results[1].text
+    assert "skipped" in result.observation.results[2].text
+    assert result.observation.screenshot_png == b"frame-1"
+    assert [c.extra["orbit"]["accepted"] for c in env.trajectory_steps[-1].tool_calls] == [
+        True,
+        False,
+        False,
+        True,
+    ]
