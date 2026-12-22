@@ -33,6 +33,7 @@ import os
 import secrets
 import shutil
 import socket
+import sys
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
@@ -388,6 +389,8 @@ class PodmanProvider(Provider):
         return self._store
 
     async def profiles(self) -> tuple[CapabilityProfile, ...]:
+        if sys.platform != "linux":
+            return ()  # :meth:`unserved` says why
         models = await self._models()
         return tuple(
             CapabilityProfile(
@@ -408,6 +411,15 @@ class PodmanProvider(Provider):
             )
             for features in gvisor.podman_features(deviceless=self.config.deviceless)
         )
+
+    async def unserved(
+        self, needs: SandboxNeeds, *, user: str, role: SandboxRole
+    ) -> tuple[str, ...]:
+        if sys.platform != "linux":
+            # Refused here, before selection, so that a Run passes the Sandbox on, as on a Mac
+            # to Orchard, rather than reaching a preflight that checks Linux programs.
+            return ("runs only on Linux",)
+        return await super().unserved(needs, user=user, role=role)
 
     async def _host_gpus(self) -> dict[int, GpuDevice]:
         return await gpu_sharing.host_gpus()

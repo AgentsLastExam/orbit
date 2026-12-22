@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import os
 import platform
 import subprocess
 import sys
@@ -366,6 +367,29 @@ async def test_a_refusal_names_only_what_each_provider_lacks_for_that_sandbox(
         "runs arm64, not x86_64; network block is not one it applies (open); "
         "gives no container features perf (gives none)"
     )
+
+
+@pytest.mark.asyncio
+async def test_off_linux_podman_passes_its_sandboxes_to_the_next_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a Mac, whose Python lacks sched_getaffinity, the default providers give a macOS
+    Task to Orchard."""
+    mac = _task(
+        tmp_path / "mac",
+        {
+            "environment": {"os": "macos", "image": MACOS_IMAGE},
+            "agent": {"user": "admin", "sudo": True, "network_mode": "public"},
+        },
+        dockerfile=None,
+    )
+    container = _task(tmp_path / "plain")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    await ProviderRegistry(RunConfig()).select([mac])
+    assert mac.provider == "orchard"
+    with pytest.raises(ProviderCapabilityError, match="podman:gvisor: runs only on Linux"):
+        await ProviderRegistry(RunConfig()).select([container])
 
 
 @pytest.mark.asyncio

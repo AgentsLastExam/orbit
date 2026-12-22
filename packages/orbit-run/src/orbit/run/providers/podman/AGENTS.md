@@ -18,6 +18,19 @@ job's store and worker end with its episode, so nothing could stay running for a
 process. Nothing of Orbit's holds a Sandbox here, and a record in the store, rewritten as it
 changes, keeps what a container's labels, fixed at its creation, cannot.
 
+## Off Linux it serves no Sandbox
+
+**Problem.** Once `podman:gvisor` led the default `sandbox.providers`, every Run on a Mac
+under those defaults failed in Provider selection, macOS Tasks included: its profiles
+counted CPUs with `os.sched_getaffinity`, which macOS's Python lacks, before Orchard was
+asked.
+
+**Decision.** Rootless Podman and gVisor run only on Linux, so elsewhere it offers no
+profile, reads nothing of the machine and refuses every Sandbox as running only on Linux;
+selection passes the Sandbox on. A profile with a portable CPU count would instead select
+it for Linux container Tasks on a Mac, whose preflight would then fail on `newuidmap` with
+Linux install advice.
+
 ## Podman's configuration is Orbit's own
 
 **Problem.** On a cluster's compute node the site's `/etc/containers/storage.conf` put
