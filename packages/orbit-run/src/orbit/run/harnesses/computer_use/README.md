@@ -59,7 +59,7 @@ WebP at the original resolution. ATIF always references the original PNG blobs.
   Token thresholds require usage reporting and cannot guarantee a request fits
   an endpoint's byte limit.
 
-The adapters draw on [CUA-Lite](https://github.com/cua-lite/cua-lite/tree/2af69268c0573f4c12aac391cc03125e6d5c7974/src/lite/agents/models).
+The adapters draw on [CUA-Lite](https://github.com/cua-lite/cua-lite/tree/2af69268c0573f4c12aac391cc03125e6d5c7974/lite/agents/models).
 Orbit uses a 0–1000 grid internally. Drags follow their endpoints and scrolling
 uses the dominant axis with distance approximated in wheel clicks. The policy
 uses the regular step and time limits and final verification. It has no resumable
