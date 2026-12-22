@@ -398,6 +398,9 @@ class QemuSandbox(Sandbox):
     async def screenshot(self) -> bytes:
         return await self._client.screenshot()
 
+    async def cursor_position(self) -> tuple[float, float]:
+        return await self._client.cursor_position()
+
     async def inject_input(self, actions: Sequence[object]) -> int:
         payload = [
             action if isinstance(action, dict) else action.model_dump(mode="json")  # type: ignore[union-attr]

@@ -9,6 +9,9 @@ from .common import PIXELS_PER_CLICK, Body, chord, point, wait
 def functions() -> list[Body]:
     integer = {"type": "integer"}
     xy = {"x": integer, "y": integer}
+    keys = {"keys": {"type": "array", "items": {"type": "string"}}}
+    button = {"button": {"type": "string", "enum": ["left", "middle", "right"]}}
+    seconds = {"seconds": {"type": "number"}}
     specs = {
         "click": ("Left click", xy),
         "double_click": ("Double click", xy),
@@ -21,7 +24,7 @@ def functions() -> list[Body]:
             "Drag from start to end",
             {
                 **{k: integer for k in ("start_x", "start_y", "end_x", "end_y")},
-                "button": {"type": "string", "enum": ["left", "middle", "right"]},
+                **button,
             },
         ),
         "scroll": (
@@ -29,11 +32,14 @@ def functions() -> list[Body]:
             {**xy, "scroll_x": integer, "scroll_y": integer},
         ),
         "type": ("Type text", {"text": {"type": "string"}}),
-        "keypress": (
-            "Press keys together",
-            {"keys": {"type": "array", "items": {"type": "string"}}},
-        ),
-        "wait": ("Wait for a given number of seconds", {"seconds": {"type": "number"}}),
+        "keypress": ("Press keys together", keys),
+        "key_down": ("Keep keys pressed until key_up, including across turns", keys),
+        "key_up": ("Release previously held keys", keys),
+        "hold_key": ("Hold keys for up to 300 seconds, then release", {**keys, **seconds}),
+        "mouse_down": ("Press a button at the cursor until mouse_up. Use move to drag.", button),
+        "mouse_up": ("Release a held button at the cursor", button),
+        "cursor_position": ("Read the current pointer coordinates", {}),
+        "wait": ("Wait for a given number of seconds", seconds),
     }
     return [
         {
@@ -79,6 +85,16 @@ def action(raw: Body, size: tuple[int, int] | None) -> DesktopAction:
         return DesktopAction(type="type", text=raw["text"])
     if name == "keypress":
         return chord(raw["keys"])
+    if name in ("key_down", "key_up", "hold_key"):
+        return DesktopAction(
+            type=name,
+            keys=chord(raw["keys"]).keys,
+            duration_ms=wait(raw["seconds"]).duration_ms if name == "hold_key" else None,
+        )
+    if name in ("mouse_down", "mouse_up"):
+        return DesktopAction(type=name, button=raw["button"])
+    if name == "cursor_position":
+        return DesktopAction(type="cursor_position", cursor_size=size)
     if name == "scroll":
         dx, dy = raw.get("scroll_x", 0), raw.get("scroll_y", 0)
         if not (dx or dy):
@@ -107,8 +123,12 @@ def function_action(name: str, args: Body, size: tuple[int, int] | None) -> Desk
         for key, spec in schema["properties"].items()
     ):
         raise AgentError("expected integer desktop function arguments")
-    if name == "drag" and args["button"] not in ("left", "middle", "right"):
-        raise AgentError("invalid drag button")
+    if name in ("drag", "mouse_down", "mouse_up") and args["button"] not in (
+        "left",
+        "middle",
+        "right",
+    ):
+        raise AgentError(f"invalid {name} button")
     if name == "type" and not isinstance(args["text"], str):
         raise AgentError("invalid text")
     return action(dict(args, type=name), size)

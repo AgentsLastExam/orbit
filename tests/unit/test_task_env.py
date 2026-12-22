@@ -405,3 +405,23 @@ async def test_command_is_an_ordering_barrier_and_failure_skips_the_tail(tmp_pat
         False,
         True,
     ]
+
+
+async def test_cursor_query_uses_the_model_frame_and_is_recorded_before_the_next_move(tmp_path):
+    class Desktop(FakeSandbox):
+        async def cursor_position(self):
+            assert self.dispatched == [CLICK]
+            return 193 / 3840 * 1000, 729 / 2160 * 1000
+
+    desktop = Desktop()
+    async with make_env(tmp_path, desktop) as env:
+        await env.reset()
+        step = await env.step(
+            [*CLICK, DesktopAction(type="cursor_position", cursor_size=(3840, 2160)), *CLICK]
+        )
+        assert step.observation.results[1].text == "[193, 729]"
+        assert env.trajectory_steps[-1].observation.results[1].content == "[193, 729]"
+        assert desktop.dispatched == [CLICK, CLICK]
+        await env.step([DesktopAction(type="key_down", keys=("shift",))])
+        await env.reset()
+        assert desktop.dispatched[-1] == [{"type": "release_inputs"}]

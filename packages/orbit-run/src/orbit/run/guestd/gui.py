@@ -1,4 +1,4 @@
-"""Cross-platform desktop capture and input through Cua Driver."""
+"""Cua Driver desktop capture and actions, with guest-native held input."""
 
 from __future__ import annotations
 
@@ -431,7 +431,7 @@ def screen_size() -> tuple[int, int]:
         raise GuiUnavailable("cua-driver get_screen_size omitted width or height") from exc
 
 
-def _to_pixels(coordinate: list[int] | tuple[int, int]) -> tuple[int, int]:
+def _to_pixels(coordinate: list[int] | tuple[float, float]) -> tuple[int, int]:
     if sys.platform == "darwin":
         # macOS desktop input takes the display's native pixels, which the Driver converts
         # to points itself; get_screen_size and get_cursor_position return points, and
@@ -452,13 +452,14 @@ def _to_pixels(coordinate: list[int] | tuple[int, int]) -> tuple[int, int]:
     )
 
 
-def cursor_position() -> tuple[int, int]:
+def cursor_position() -> tuple[float, float]:
+    # Round only when reporting a result in the caller's coordinate system.
     payload = _call("get_cursor_position")
     width, height = screen_size()
     try:
         return (
-            round(float(payload["x"]) * COORDINATE_SPACE / width),
-            round(float(payload["y"]) * COORDINATE_SPACE / height),
+            float(payload["x"]) * COORDINATE_SPACE / width,
+            float(payload["y"]) * COORDINATE_SPACE / height,
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise GuiUnavailable("cua-driver did not report a cursor position") from exc
@@ -502,11 +503,102 @@ def _pointer(arguments: dict[str, Any]) -> dict[str, Any]:
     return arguments
 
 
-def dispatch_actions(actions: list[dict[str, Any]]) -> int:
+class InputSession:
+    """One guestd connection or stdio MCP server owns the inputs it holds."""
+
+    def __init__(self) -> None:
+        self.worker: subprocess.Popen[str] | None = None
+        self.dragging = False
+
+    def _start(self) -> subprocess.Popen[str]:
+        options: dict[str, Any] = {}
+        if sys.platform.startswith("linux") and os.geteuid() == 0:
+            account, env = session()
+            options = {"env": env, "preexec_fn": _demote(account)}
+        elif sys.platform == "darwin":
+            options = _as_daemon_owner(_socket())
+            if not os.environ.get("ORBIT_CUA_DRIVER_SOCKET") or (
+                os.geteuid() == 0 and "preexec_fn" not in options
+            ):
+                raise GuiUnavailable("held input requires a logged-in desktop account")
+        # Guestd's files are private. Read the program here, then open the
+        # desktop in the child under the same account as the Driver.
+        with open(os.path.join(os.path.dirname(__file__), "held_input.py")) as source:
+            program = source.read()
+        return subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", program],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            **options,
+        )
+
+    def send(self, action: dict[str, Any]) -> None:
+        if self.worker is None:
+            self.worker = self._start()
+        worker = self.worker
+        assert worker.stdin is not None and worker.stdout is not None
+        worker.stdin.write(json.dumps(action) + "\n")
+        worker.stdin.flush()
+        line = worker.stdout.readline(8192)
+        if not line:
+            raise GuiUnavailable("held input worker stopped unexpectedly")
+        reply = json.loads(line)
+        if "error" in reply:
+            raise ActionFailed(reply["error"])
+        self.dragging = any(kind == "mouse" for kind, _ in reply["held"])
+        if not reply["held"]:
+            self.close()
+
+    def close(self) -> None:
+        worker, self.worker = self.worker, None
+        self.dragging = False
+        if worker is not None:
+            with worker:
+                assert worker.stdin is not None
+                worker.stdin.close()
+                try:
+                    status = worker.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    raise
+            if status:
+                raise ActionFailed("held input worker could not release all inputs")
+
+    def dispatch_actions(self, actions: list[dict[str, Any]]) -> int:
+        try:
+            return _dispatch(actions, self)
+        except BaseException:
+            self.close()
+            raise
+
+
+def _dispatch(actions: list[dict[str, Any]], inputs: InputSession) -> int:
     applied = 0
     for action in actions:
         kind = action.get("type")
-        if kind in {"click", "double_click", "right_click"}:
+        if kind == "release_inputs":
+            inputs.close()
+        elif kind in {"mouse_down", "mouse_up", "key_down", "key_up", "hold_key"} or (
+            kind == "key" and inputs.worker
+        ):
+            inputs.send(action)
+        elif kind == "move" and inputs.dragging:
+            # CoreGraphics uses points even on Retina.
+            if sys.platform == "darwin":
+                x, y = action["coordinate"]
+                w, h = screen_size()
+                point = (
+                    min(w - 1, round(x * w / COORDINATE_SPACE)),
+                    min(h - 1, round(y * h / COORDINATE_SPACE)),
+                )
+            else:
+                point = _point(action)
+            inputs.send({"type": "move", "point": point})
+        elif kind in {"click", "double_click", "right_click", "drag"} and inputs.dragging:
+            raise ActionFailed("release the held mouse button before a click or drag")
+        elif kind in {"click", "double_click", "right_click"}:
             x, y = _point(action)
             _call(
                 "click",
@@ -516,7 +608,7 @@ def dispatch_actions(actions: list[dict[str, Any]]) -> int:
                         "y": y,
                         "button": "right"
                         if kind == "right_click"
-                        else action.get("button", "left"),
+                        else action.get("button") or "left",
                         "count": 2 if kind == "double_click" else int(action.get("clicks") or 1),
                     }
                 ),
@@ -535,7 +627,7 @@ def dispatch_actions(actions: list[dict[str, Any]]) -> int:
                         "from_y": start_y,
                         "to_x": end_x,
                         "to_y": end_y,
-                        "button": action.get("button", "left"),
+                        "button": action.get("button") or "left",
                     }
                 ),
             )
@@ -563,9 +655,7 @@ def dispatch_actions(actions: list[dict[str, Any]]) -> int:
         elif kind == "wait":
             duration = action.get("duration_ms")
             time.sleep((500 if duration is None else duration) / 1000)
-        elif kind in {"mouse_down", "mouse_up", "key_down", "key_up"}:
-            raise GuiUnavailable(f"cua-driver does not expose the stateful action {kind}")
         else:
-            continue
+            break
         applied += 1
     return applied

@@ -103,7 +103,7 @@ def test_computer_tool_uses_native_claude_schema() -> None:
     assert native["type"] == "computer_toolset_20260801"
     assert not {"name", "display_width_px", "display_height_px"} & native.keys()
     assert native["configs"]["zoom"] == {"enabled": False}
-    assert native["configs"]["cursor_position"] == {"enabled": False}
+    assert set(native["configs"]) == {"zoom"}
 
 
 pytestmark = pytest.mark.unit
@@ -1037,6 +1037,12 @@ def test_orbit_cua_functions_only_offer_dispatchable_actions():
         "scroll",
         "type",
         "keypress",
+        "key_down",
+        "key_up",
+        "hold_key",
+        "mouse_down",
+        "mouse_up",
+        "cursor_position",
         "wait",
         "screenshot",
     }
@@ -1197,3 +1203,62 @@ async def test_native_boundary_follows_the_decision_and_preserves_call_groups(
         (last,) = samples
         assert last.context == (change, copy)
         assert last.target.message == final.message
+
+
+def test_desktop_functions_hold_inputs_and_validate_requests():
+    chat = chat_policy().conversation()
+    calls = chat.parse(
+        completion(
+            function("key_down", "a", keys=["Control_L"]),
+            function("mouse_down", "b", button="right"),
+            function("move", "c", x=5, y=50),
+            function("mouse_up", "d", button="right"),
+            function("hold_key", "e", keys=["ctrl", "a"], seconds=0.25),
+            function("key_up", "f", keys=["ctrl"]),
+            function("cursor_position", "g"),
+        )
+    ).actions
+    assert [a.type for a in calls] == [
+        "key_down",
+        "mouse_down",
+        "move",
+        "mouse_up",
+        "hold_key",
+        "key_up",
+        "cursor_position",
+    ]
+    assert calls[0].keys == calls[5].keys == ("ctrl",)
+    assert calls[1].button == calls[3].button == "right"
+    assert calls[4].duration_ms == 250
+    assert calls[6].cursor_size is None
+    for name, args in [
+        ("mouse_down", {"button": "unknown"}),
+        ("key_up", {"keys": []}),
+        ("hold_key", {"keys": ["a"], "seconds": 301}),
+    ]:
+        with pytest.raises(AgentError):
+            chat.function(name, "a", args)
+
+
+def test_claude_and_gemini_preserve_native_input_semantics():
+    from orbit.run.harnesses.computer_use.gemini import actions
+
+    assert toolset_decision([member("cursor_position")])[0].cursor_size == (1440, 900)
+    held = toolset_decision([member("hold_key", text="ctrl+x", duration=0.5)])[0]
+    assert (held.type, held.keys, held.duration_ms) == ("hold_key", ("ctrl", "x"), 500)
+    assert toolset_decision([member("triple_click", coordinate=[30, 60])])[0].clicks == 3
+    assert toolset_decision([member("middle_click", coordinate=[30, 60])])[0].button == "middle"
+    for direction in ("down", "up"):
+        mouse = "mouse_" + direction
+        assert [a.type for a in toolset_decision([member("left_" + mouse)])] == [mouse]
+        move, press = actions({"name": mouse, "args": {"x": 450, "y": 510}})
+        assert (move.type, move.coordinate, press.type, press.button) == (
+            "move",
+            (450, 510),
+            mouse,
+            "left",
+        )
+        key = "key_" + direction
+        assert actions({"name": key, "args": {"key": "shift"}}) == [
+            DesktopAction(type=key, keys=("shift",))
+        ]

@@ -614,6 +614,9 @@ class OrchardSandbox(Sandbox):
                     "Screenshot temporary file cleanup failed for %s: %s", self.sandbox_id, exc
                 )
 
+    async def cursor_position(self) -> tuple[float, float]:
+        return await self._client.cursor_position()
+
     async def inject_input(self, actions: Sequence[object]) -> int:
         payload = [a if isinstance(a, dict) else a.model_dump(mode="json") for a in actions]  # type: ignore[union-attr]
         return await self._client.inject_input(payload)

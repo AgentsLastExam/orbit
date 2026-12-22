@@ -14,6 +14,7 @@ FILES = (
     "main.py",
     "protocol.py",
     "gui.py",
+    "held_input.py",
     "windows.py",
     "service.py",
     "tunnel.py",

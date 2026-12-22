@@ -69,6 +69,7 @@ class SandboxEnv(TaskEnv):
         self._previous_actions: str | None = None
         self._stalled = 0
         self._closed = False
+        self._held_input = False
         self._done = False
         self._batches = count(1)
         # Observation numbers are local to the policy. Persist only ATIF step IDs.
@@ -83,6 +84,7 @@ class SandboxEnv(TaskEnv):
     async def reset(self, *, screenshot: bool = False) -> Observation:
         if self._closed:
             raise RuntimeError("cannot reset a closed environment")
+        await self._release_inputs()
         self._done = False
         self.step_index = 0
         self._turns.clear()
@@ -227,7 +229,15 @@ class SandboxEnv(TaskEnv):
             # Flush adjacent desktop actions together. A command is an ordering barrier.
             while len(results) < len(dispatched):
                 current = dispatched[len(results)]
-                if isinstance(current, PolicyCommand):
+                if current.type == "cursor_position":
+                    assert isinstance(current, DesktopAction)
+                    x, y = await self._sandbox.cursor_position()  # type: ignore[attr-defined]
+                    if current.cursor_size:
+                        width, height = current.cursor_size
+                        x = min(width - 1, round(x * width / 1000))
+                        y = min(height - 1, round(y * height / 1000))
+                    results.append(ActionResult(ok=True, text=f"[{round(x)}, {round(y)}]"))
+                elif isinstance(current, PolicyCommand):
                     assert self._execute is not None
                     result = await self._execute(current)
                     text = f"exit={result.exit_code}" + (" timed out" if result.timed_out else "")
@@ -242,9 +252,11 @@ class SandboxEnv(TaskEnv):
                 else:
                     group: list[DesktopAction] = []
                     for item in dispatched[len(results) :]:
-                        if isinstance(item, PolicyCommand):
+                        if isinstance(item, PolicyCommand) or item.type == "cursor_position":
                             break
                         group.append(item)
+                    if any(a.type in {"key_down", "mouse_down"} for a in group):
+                        self._held_input = True
                     count_applied = await self._sandbox.inject_input(group)  # type: ignore[attr-defined]
                     if not 0 <= count_applied <= len(group):
                         raise AgentError("invalid guest input acknowledgment")
@@ -406,7 +418,7 @@ class SandboxEnv(TaskEnv):
                         source=AtifImageSource(media_type="image/png", path=screenshot_ref.path),
                     )
                 ]
-            elif isinstance(action, PolicyCommand):
+            elif isinstance(action, PolicyCommand) or action.type == "cursor_position":
                 content = outcomes[index - 1].text
             else:
                 content = "accepted" if accepted else rejection or "not dispatched"
@@ -421,8 +433,14 @@ class SandboxEnv(TaskEnv):
             observation=AtifObservation(results=results),
         )
 
+    async def _release_inputs(self) -> None:
+        if self._held_input:
+            await self._sandbox.inject_input([{"type": "release_inputs"}])  # type: ignore[attr-defined]
+            self._held_input = False
+
     async def close(self) -> None:
         self._closed = True
+        await self._release_inputs()
 
     # --- internals ---
 

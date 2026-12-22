@@ -64,6 +64,8 @@ class DesktopAction(BaseModel):
     ]
     coordinate: tuple[float, float] | None = None
     to: tuple[float, float] | None = None
+    # A cursor query may request its result in screenshot pixels instead of grid units.
+    cursor_size: tuple[int, int] | None = None
     text: str | None = None
     keys: tuple[str, ...] | None = None
     button: Literal["left", "right", "middle"] | None = None

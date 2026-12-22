@@ -1157,6 +1157,7 @@ class _Api:
                 web.post(f"{sandbox}/upload", self.upload_dir),
                 web.post(f"{sandbox}/egress", self.egress),
                 web.get(f"{sandbox}/screenshot", self.screenshot),
+                web.get(f"{sandbox}/cursor-position", self.cursor_position),
                 web.post(f"{sandbox}/input", self.inject_input),
                 web.post("/v1/runs/{run}/lease", self.lease),
                 web.get("/v1/runs/{run}/tunnel", self.tunnel),
@@ -1327,6 +1328,11 @@ class _Api:
     async def screenshot(self, request: web.Request) -> web.Response:
         sandbox = self.agent.ready(request.match_info["id"])
         return web.Response(body=await sandbox.screenshot(), content_type="image/png")
+
+    async def cursor_position(self, request: web.Request) -> web.Response:
+        sandbox = self.agent.ready(request.match_info["id"])
+        x, y = await sandbox.cursor_position()
+        return web.json_response({"x": x, "y": y})
 
     async def inject_input(self, request: web.Request) -> web.Response:
         sandbox = self.agent.ready(request.match_info["id"])

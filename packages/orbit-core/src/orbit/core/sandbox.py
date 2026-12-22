@@ -667,6 +667,10 @@ class Sandbox(ABC):
         """Capture the guest desktop. Only meaningful on GUI-capable sandboxes."""
         raise ProviderCapabilityError(f"{type(self).__name__} has no desktop to capture")
 
+    async def cursor_position(self) -> tuple[float, float]:
+        """Read the guest pointer on the desktop action grid (0 through 1000)."""
+        raise ProviderCapabilityError(f"{type(self).__name__} cannot read cursor position")
+
     async def inject_input(self, actions: Sequence[object]) -> int:
         """Dispatch desktop actions; returns how many were applied."""
         raise ProviderCapabilityError(f"{type(self).__name__} cannot inject input")

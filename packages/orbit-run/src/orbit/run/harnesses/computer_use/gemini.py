@@ -36,6 +36,13 @@ def actions(call: Body) -> list[DesktopAction]:
                 button={"right_click": "right", "middle_click": "middle"}.get(verb, "left"),
             )
         ]
+    if verb in ("mouse_down", "mouse_up"):
+        return [
+            DesktopAction(type="move", coordinate=xy()),
+            DesktopAction(type=verb, button="left"),
+        ]
+    if verb in ("key_down", "key_up"):
+        return [DesktopAction(type=verb, keys=chord([args["key"]]).keys)]
     if verb == "move":
         return [DesktopAction(type="move", coordinate=xy())]
     if verb == "drag_and_drop":
@@ -93,7 +100,6 @@ class Gemini(Conversation):
             {
                 "computerUse": {
                     "environment": "ENVIRONMENT_DESKTOP",
-                    "excludedPredefinedFunctions": ["key_down", "key_up", "mouse_down", "mouse_up"],
                 }
             }
         ]

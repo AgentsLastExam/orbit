@@ -1198,6 +1198,9 @@ class DockerSandbox(Sandbox):
     async def screenshot(self) -> bytes:
         return await self._client.screenshot()
 
+    async def cursor_position(self) -> tuple[float, float]:
+        return await self._client.cursor_position()
+
     async def inject_input(self, actions: Sequence[object]) -> int:
         # Accept either raw dicts or DesktopAction models, so callers need no adapter.
         payload = [

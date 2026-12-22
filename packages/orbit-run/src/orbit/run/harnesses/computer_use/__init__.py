@@ -210,14 +210,8 @@ class ComputerUseHarness(PolicyHarness):
             "drag_and_drop",
             "press_key",
             "hotkey",
-            "key_up",
-            "key_down",
-            "mouse_down",
-            "mouse_up",
             "left_mouse_down",
             "left_mouse_up",
-            "hold_key",
-            "cursor_position",
             "zoom",
             "terminate",
             "call_user",
@@ -232,7 +226,7 @@ class ComputerUseHarness(PolicyHarness):
             raise ConfigError("native computer_call_output requires its screenshot")
 
     def version(self) -> str:
-        return "6"
+        return "7"
 
     def integrity(self) -> str:
         return f"builtin:{self.name}:{self.version()}"

@@ -302,3 +302,75 @@ async def test_the_step_ceiling_ends_the_episode(
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     assert len(harness.observations) == 2
+
+
+@pytest.mark.asyncio
+async def test_held_input_survives_guest_calls_and_releases_on_close(tmp_path: Path) -> None:
+    """Query X11 independently, including across observation and command boundaries."""
+    from orbit.core.sandbox import Identity, SandboxRequest
+    from orbit.core.taskspec import NetworkPolicy, Resources
+    from orbit.core.trajectory import AtifAgent, TrajectoryBuilder
+    from orbit.run import guestd
+    from orbit.run.envs import SandboxEnv
+    from orbit.run.recording import BlobStore
+    from tests.support import CONTAINER_BASE, prepare_reference
+
+    provider = DockerProvider()
+    request = SandboxRequest(
+        episode_id="held-input",
+        user="user",
+        sudo=False,
+        prepared_image=await prepare_reference(provider, CONTAINER_BASE),
+        resources=Resources(cpus=2, memory_mb=4096),
+        network=NetworkPolicy(mode="block"),
+    )
+    async with await provider.create(request) as sandbox:
+
+        async def mask() -> int:
+            probe = """
+import ctypes as c
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+d = c.c_void_p(x.XOpenDisplay(None))
+assert d, "no X display"
+root = x.XDefaultRootWindow(d)
+args = [c.c_ulong() for _ in range(7)]
+assert x.XQueryPointer(d, root, *(c.byref(v) for v in args))
+print(args[-1].value & 0x105)  # Shift, Control, button 1
+"""
+            result = await sandbox.exec(
+                [guestd.PYTHON["linux"], "-I", "-c", probe], identity=Identity.AGENT
+            )
+            assert result.ok, result.stderr
+            return int(result.stdout)
+
+        builder = TrajectoryBuilder(agent=AtifAgent(name="test", version="1"), trajectory_id="held")
+        async with SandboxEnv(
+            sandbox, instruction="drag", trajectory=builder, blobs=BlobStore(tmp_path)
+        ) as env:
+            await env.reset(screenshot=True)
+            await env.step(
+                [
+                    DesktopAction(type="move", coordinate=(450, 450)),
+                    DesktopAction(type="key_down", keys=("shift",)),
+                    DesktopAction(type="mouse_down", button="left"),
+                ],
+                screenshot=True,
+            )
+            assert await mask() == 0x101
+            step = await env.step(
+                [
+                    DesktopAction(type="hold_key", keys=("shift", "ctrl"), duration_ms=50),
+                    DesktopAction(type="move", coordinate=(600, 600)),
+                    DesktopAction(type="cursor_position"),
+                    DesktopAction(type="move", coordinate=(500, 500)),
+                    DesktopAction(type="mouse_up", button="left"),
+                ]
+            )
+            assert step.observation.results[2].text == "[600, 600]"
+            assert await mask() == 1
+            await env.step([DesktopAction(type="key_up", keys=("shift",))])
+            assert await mask() == 0
+            await env.step([DesktopAction(type="key_down", keys=("ctrl",))])
+            assert await mask() == 4
+        assert await mask() == 0

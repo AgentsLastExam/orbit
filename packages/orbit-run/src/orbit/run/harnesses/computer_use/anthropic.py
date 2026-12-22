@@ -13,16 +13,8 @@ from orbit.core.trace import DesktopAction
 from .common import GRID, Body, Decision, chord, frame, point, wait
 from .conversation import Conversation
 
-#: Members whose results or stateful inputs Orbit's stepwise environment cannot represent.
-_DISABLED_MEMBERS = (
-    "zoom",
-    "middle_click",
-    "triple_click",
-    "left_mouse_down",
-    "left_mouse_up",
-    "cursor_position",
-    "hold_key",
-)
+#: Zoom requires a cropped image result.
+_DISABLED_MEMBERS = ("zoom",)
 
 #: Anthropic's computer-use action names mapped onto ours. Anything missing is refused
 #: rather than approximated: dispatching something near what the model asked for is how a
@@ -32,6 +24,12 @@ _ACTIONS = {
     "type": "type",
     "mouse_move": "move",
     "left_click": "click",
+    "left_mouse_down": "mouse_down",
+    "left_mouse_up": "mouse_up",
+    "cursor_position": "cursor_position",
+    "hold_key": "hold_key",
+    "middle_click": "click",
+    "triple_click": "click",
     "left_click_drag": "drag",
     "right_click": "right_click",
     "double_click": "double_click",
@@ -56,7 +54,7 @@ def translate_action(raw: dict[str, Any]) -> DesktopAction:
     kind = _ACTIONS[name]
 
     coordinate = raw.get("coordinate")
-    raw_keys = raw.get("keys", raw.get("text")) if kind == "key" else None
+    raw_keys = raw.get("keys", raw.get("text")) if kind in ("key", "hold_key") else None
     if isinstance(raw_keys, str):
         try:
             decoded_keys = json.loads(raw_keys)
@@ -72,6 +70,12 @@ def translate_action(raw: dict[str, Any]) -> DesktopAction:
         for part in value.replace("-", "+").replace(" ", "+").split("+")
         if part.strip()
     ]
+    if kind == "hold_key":
+        return DesktopAction(
+            type="hold_key",
+            keys=chord(key_parts).keys,
+            duration_ms=wait(raw["duration"]).duration_ms,
+        )
     if kind == "key":
         return chord(key_parts)
     if kind == "type" and not isinstance(raw.get("text"), str):
@@ -92,6 +96,8 @@ def translate_action(raw: dict[str, Any]) -> DesktopAction:
         coordinate=tuple(coordinate) if coordinate else None,  # type: ignore[arg-type]
         to=tuple(raw["to"]) if raw.get("to") else None,
         text=raw.get("text") if kind == "type" else None,
+        button="middle" if name == "middle_click" else None,
+        clicks=3 if name == "triple_click" else None,
         direction=raw.get("scroll_direction"),
         amount=raw.get("scroll_amount"),
         duration_ms=raw.get("duration_ms"),
@@ -104,7 +110,11 @@ def _toolset_actions(
     if name in _DISABLED_MEMBERS or name not in _ACTIONS:
         raise AgentError(f"unsupported computer-use member {name!r}")
     raw = dict(arguments, action=name)
-    if name not in {"type", "key"} and raw.get("text"):
+    if name == "cursor_position":
+        if screen_size is None:
+            raise AgentError("cursor position requires a screenshot first")
+        return [DesktopAction(type="cursor_position", cursor_size=screen_size)]
+    if name not in {"type", "key", "hold_key"} and raw.get("text"):
         raise AgentError("computer-use mouse modifiers are not supported")
     if name == "left_click_drag":
         raw["to"] = raw.get("coordinate")

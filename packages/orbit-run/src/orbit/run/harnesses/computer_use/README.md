@@ -2,7 +2,7 @@
 
 Run a vision model against a desktop Task on Linux, Windows or macOS. The policy runs
 on the Host and sends screenshots through the Run's Gateway with the episode token.
-The Sandbox receives desktop input through guestd and Cua Driver. The policy needs
+The Sandbox receives desktop input through guestd. The policy needs
 no model SDK, CLI or provider key inside the Sandbox.
 
 ```bash
@@ -32,8 +32,17 @@ fails the Run. Extra tools are independent of this setting.
 
 Orbit CUA Functions cover left, double, triple, middle and right clicks, movement,
 drag with a specified button, scroll, typing, key chords, waits and explicit screenshots.
-The desktop input contract lacks persistent button and key state, timed holds and a
-cursor query result. Qwen4 uses Orbit CUA Functions by default. Only model IDs with
+Use `key_down` and `key_up` to hold keys across calls or turns. `hold_key` takes a
+list of keys and a duration in seconds (0–300). It releases only newly pressed keys.
+Use `mouse_down`, one or more `move` calls and `mouse_up` for a path with a held
+button. A click or a separate drag requires releasing that button first.
+`cursor_position` returns the position at that point in the batch in the same units
+as the model's input coordinates. The environment releases outstanding holds on
+reset and close. A physical key must have a mapping on the guest keyboard.
+Claude's native tools support timed holds and left-button holds. Gemini's native
+mouse press and release also move to the requested coordinates.
+
+Qwen4 uses Orbit CUA Functions by default. Only model IDs with
 a final component of `Qwen-CUA` or `Qwen-CUA-FP8` (case insensitive) select the
 [Qwen-CUA](https://github.com/xlang-ai/Qwen-CUA/tree/main/demo/src/qwen_cua)
 function. The serving endpoint must return structured calls. Its 0–999 grid includes

@@ -574,13 +574,17 @@ class GuestClient:
         data, _ = await self.call("screen_size", timeout_sec=60)
         return int(data["width"]), int(data["height"])
 
+    async def cursor_position(self) -> tuple[float, float]:
+        data, _ = await self.call("cursor_position", timeout_sec=60)
+        return float(data["x"]), float(data["y"])
+
     async def inject_input(self, actions: Sequence[dict[str, Any]]) -> int:
         actions = list(actions)
         # Keep the transport allowance in addition to intentional guest-side waits.
         wait_ms = sum(
             500 if action.get("duration_ms") is None else action["duration_ms"]
             for action in actions
-            if action.get("type") == "wait"
+            if action.get("type") in {"wait", "hold_key"}
         )
         data, _ = await self.call("input", {"actions": actions}, timeout_sec=120 + wait_ms / 1000)
         return int(data.get("applied", 0))

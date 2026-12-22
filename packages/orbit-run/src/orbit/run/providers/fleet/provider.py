@@ -1197,8 +1197,16 @@ class FleetSandbox(Sandbox):
     async def screenshot(self) -> bytes:
         return await self._call("GET", "/screenshot")
 
+    async def cursor_position(self) -> tuple[float, float]:
+        body = json.loads(await self._call("GET", "/cursor-position"))
+        return float(body["x"]), float(body["y"])
+
     async def inject_input(self, actions: Sequence[object]) -> int:
-        body = await self._call("POST", "/input", json=list(actions))
+        payload = [
+            action if isinstance(action, dict) else action.model_dump(mode="json")  # type: ignore[union-attr]
+            for action in actions
+        ]
+        body = await self._call("POST", "/input", json=payload)
         return int(json.loads(body)["applied"])
 
     async def retain(
