@@ -29,7 +29,7 @@ _ALIASES = {
     "capslock": "caps_lock",
     " ": "space",
 }
-_BUTTONS = ("left", "middle", "right")
+_BUTTONS = ("left", "middle", "right", "back", "forward")
 # Logical names in X11, Windows virtual keys and macOS ANSI key codes.
 _SPECIAL = {
     "ctrl": ("Control_L", 0xA2, 59),
@@ -78,6 +78,8 @@ class X11:
 
     def send(self, kind: str, code: int, down: bool) -> None:
         emit = self.test.XTestFakeKeyEvent if kind == "key" else self.test.XTestFakeButtonEvent
+        if kind == "mouse" and code in (4, 5):
+            code += 4  # X11 buttons 4-7 are reserved for wheel events.
         if not emit(self.display, code, int(down), c.c_ulong(0)):
             raise RuntimeError("XTest rejected input")
         self.x.XSync(self.display, False)
@@ -130,8 +132,9 @@ class Windows:
             flags = int(extended) | (0 if down else 2)
             event = Input(1, Payload(key=Key(vk=code, flags=flags)))
         else:
-            flag = {1: 2, 2: 32, 3: 8}[code]
-            event = Input(0, Payload(mouse=Mouse(flags=flag if down else flag * 2)))
+            flag = {1: 2, 2: 32, 3: 8, 4: 128, 5: 128}[code]
+            mouse = Mouse(data=max(0, code - 3), flags=flag if down else flag * 2)
+            event = Input(0, Payload(mouse=mouse))
         if self.user.SendInput(1, c.byref(event), c.sizeof(event)) != 1:
             raise RuntimeError("Windows rejected SendInput")
 
@@ -176,7 +179,7 @@ class Mac:
                 raise RuntimeError("CoreGraphics could not query the pointer")
             pos = self.cg.CGEventGetLocation(current)
             self.cg.CFRelease(current)
-            event, button = {1: (1, 0), 2: (25, 2), 3: (3, 1)}[code]
+            event, button = {1: (1, 0), 2: (25, 2), 3: (3, 1), 4: (25, 3), 5: (25, 4)}[code]
             self.post(self.cg.CGEventCreateMouseEvent(None, event + int(not down), pos, button))
 
     def move(self, x: int, y: int, button: int) -> None:
@@ -188,6 +191,7 @@ class HeldInput:
     def __init__(self, device: Any) -> None:
         self.device = device
         self.held: list[tuple[str, int]] = []
+        self.temporary: list[tuple[str, int]] = []
 
     def key(self, name: str) -> tuple[str, int]:
         key = _ALIASES.get(name.lower(), name.lower())
@@ -214,13 +218,17 @@ class HeldInput:
 
     def apply(self, action: dict[str, Any]) -> None:
         kind = action["type"]
+        if kind == "release_modifiers":
+            self.release(self.temporary)
+            self.temporary = []
+            return
         if kind == "move":
             button = next(code for t, code in reversed(self.held) if t == "mouse")
             self.device.move(*action["point"], button)
             return
         if kind in ("mouse_down", "mouse_up"):
             items = [("mouse", _BUTTONS.index(action.get("button") or "left") + 1)]
-        elif kind in ("key_down", "key_up", "hold_key", "key"):
+        elif kind in ("key_down", "key_up", "hold_key", "key", "modifiers"):
             keys = action.get("keys")
             if not isinstance(keys, list) or not keys:
                 raise ValueError("expected a non-empty list of keys")
@@ -238,6 +246,8 @@ class HeldInput:
             if item not in self.held:
                 self.device.send(*item, True)
                 self.held.append(item)
+        if kind == "modifiers":
+            self.temporary = self.held[start:]
         if kind in ("hold_key", "key"):
             try:
                 if duration:

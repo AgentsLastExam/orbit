@@ -578,7 +578,21 @@ def _dispatch(actions: list[dict[str, Any]], inputs: InputSession) -> int:
     applied = 0
     for action in actions:
         kind = action.get("type")
-        if kind == "release_inputs":
+        if kind in {
+            "click",
+            "double_click",
+            "right_click",
+            "move",
+            "drag",
+            "scroll",
+        } and action.get("keys"):
+            # Scope the keys to this gesture, preserving holds from earlier turns.
+            inputs.send({"type": "modifiers", "keys": action["keys"]})
+            try:
+                _dispatch([dict(action, keys=None)], inputs)
+            finally:
+                inputs.send({"type": "release_modifiers"})
+        elif kind == "release_inputs":
             inputs.close()
         elif kind in {"mouse_down", "mouse_up", "key_down", "key_up", "hold_key"} or (
             kind == "key" and inputs.worker
@@ -598,6 +612,18 @@ def _dispatch(actions: list[dict[str, Any]], inputs: InputSession) -> int:
             inputs.send({"type": "move", "point": point})
         elif kind in {"click", "double_click", "right_click", "drag"} and inputs.dragging:
             raise ActionFailed("release the held mouse button before a click or drag")
+        elif kind == "click" and action.get("button") in {"back", "forward"}:
+            _dispatch([{"type": "move", "coordinate": action["coordinate"]}], inputs)
+            inputs.send({"type": "mouse_down", "button": action["button"]})
+            inputs.send({"type": "mouse_up", "button": action["button"]})
+        elif kind == "drag" and action.get("via"):
+            button = action.get("button") or "left"
+            _dispatch([{"type": "move", "coordinate": action["coordinate"]}], inputs)
+            inputs.send({"type": "mouse_down", "button": button})
+            _dispatch(
+                [{"type": "move", "coordinate": p} for p in [*action["via"], action["to"]]], inputs
+            )
+            inputs.send({"type": "mouse_up", "button": button})
         elif kind in {"click", "double_click", "right_click"}:
             x, y = _point(action)
             _call(

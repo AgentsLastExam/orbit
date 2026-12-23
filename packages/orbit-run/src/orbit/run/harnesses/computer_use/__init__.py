@@ -11,7 +11,7 @@ from typing import Literal
 import aiohttp
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from orbit.core.env import TaskEnv
+from orbit.core.env import TaskEnv, is_capture
 from orbit.core.errors import AgentError, ConfigError
 from orbit.core.harness import HarnessSession, PolicyHarness
 from orbit.core.taskspec import OperatingSystem
@@ -19,7 +19,7 @@ from orbit.run.recording import Redactor
 
 from .._diagnostics import error_text
 from .actions import functions
-from .anthropic import Messages
+from .anthropic import Messages, fit_screenshot
 from .chat import Chat
 from .common import Body
 from .conversation import ActionSpace
@@ -173,7 +173,6 @@ def action_space(model: str, dialect: str) -> ActionSpace:
         "gemini-3.8-flash",
         "gemini-3.5-flash",
         "gemini-3.5-flash-lite",
-        "gemini-3-flash-preview",
     }:
         return "native"
     return "functions"
@@ -198,7 +197,10 @@ class ComputerUseHarness(PolicyHarness):
             raise ConfigError("invalid computer-use settings: " + str(exc)) from exc
         if dialect not in ("anthropic", "gemini", "openai-responses", "openai-chat-completions"):
             raise ConfigError("unsupported computer-use Gateway dialect")
-        self.space = action_space(model, dialect) if self.settings.native_cua else "functions"
+        supported = action_space(model, dialect)
+        self.space = supported if self.settings.native_cua else "functions"
+        if dialect == "anthropic" and supported == "native":
+            self.screenshot_size = fit_screenshot
         reserved = {f["name"] for f in functions()} | {
             "computer",
             "computer_use",
@@ -212,8 +214,6 @@ class ComputerUseHarness(PolicyHarness):
             "hotkey",
             "left_mouse_down",
             "left_mouse_up",
-            "zoom",
-            "terminate",
             "call_user",
             "hscroll",
         }
@@ -226,7 +226,7 @@ class ComputerUseHarness(PolicyHarness):
             raise ConfigError("native computer_call_output requires its screenshot")
 
     def version(self) -> str:
-        return "7"
+        return "8"
 
     def integrity(self) -> str:
         return f"builtin:{self.name}:{self.version()}"
@@ -339,7 +339,7 @@ class ComputerUseHarness(PolicyHarness):
                         retained=[result.observation.step] if decision.actions else (),
                     )
                 if not result.observation.results and result.info.get("applied", 0) < sum(
-                    a.type != "screenshot" for a in decision.actions
+                    not is_capture(a) for a in decision.actions
                 ):
                     raise AgentError("desktop did not dispatch the entire action batch")
                 if result.done:

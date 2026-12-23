@@ -7,10 +7,34 @@ import json
 from orbit.core.env import Observation
 from orbit.core.env import PolicyCall as Call
 from orbit.core.errors import AgentError
+from orbit.core.trace import DesktopAction
 
-from .actions import action
-from .common import Body, Decision, frame
+from .actions import actions
+from .common import Body, Decision, chord
 from .conversation import Conversation
+
+
+def _computer_actions(raw: Body, size: tuple[int, int]) -> list[DesktopAction]:
+    kind = raw["type"]
+    if kind not in {
+        "click",
+        "double_click",
+        "move",
+        "drag",
+        "scroll",
+        "type",
+        "keypress",
+        "wait",
+        "screenshot",
+    }:
+        raise AgentError("unsupported Responses computer action")
+    if kind == "click" and raw.get("button") == "wheel":
+        raw = dict(raw, button="middle")
+    batch = actions(raw, size)
+    if kind in {"click", "double_click", "move", "drag", "scroll"} and raw.get("keys"):
+        keys = chord(raw["keys"]).keys
+        return [a.model_copy(update={"keys": keys}) for a in batch]
+    return batch
 
 
 class Responses(Conversation):
@@ -22,7 +46,7 @@ class Responses(Conversation):
         self.space = "native" if native else "functions"
 
     def request(self, observation: Observation) -> Body:
-        data, self.size = frame(observation.screenshot_png, self.mime)
+        data = self.encode_frame(observation)
         url = f"data:{self.mime};base64," + data
         image = {"type": "input_image", "image_url": url}
         parts: list[Body] = []
@@ -53,6 +77,7 @@ class Responses(Conversation):
         else:
             prompt = self.instruction(observation)
             if self.native:
+                assert self.size
                 width, height = self.size
                 prompt += (
                     f"\nScreenshot {width}x{height}. Use absolute pixel coordinates. "
@@ -109,7 +134,7 @@ class Responses(Conversation):
                     Call(
                         "computer",
                         item["call_id"],
-                        [action(raw, self.size) for raw in batch],
+                        [a for raw in batch for a in _computer_actions(raw, self.size)],
                         {k: item[k] for k in ("action", "actions") if k in item},
                         receives_screen=True,
                     )

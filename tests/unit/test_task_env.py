@@ -425,3 +425,34 @@ async def test_cursor_query_uses_the_model_frame_and_is_recorded_before_the_next
         await env.step([DesktopAction(type="key_down", keys=("shift",))])
         await env.reset()
         assert desktop.dispatched[-1] == [{"type": "release_inputs"}]
+
+
+@pytest.mark.parametrize("model_calls", [False, True])
+async def test_skipped_zoom_retains_the_full_screen_and_reports_failure(tmp_path, model_calls):
+    from orbit.core.env import PolicyCall
+
+    env = make_env(tmp_path, FakeSandbox(accept=0))
+    zoom = DesktopAction(type="zoom", coordinate=(0, 0), to=(250, 500))
+    calls = [PolicyCall("click", "a", CLICK, {}), PolicyCall("zoom", "b", [zoom], {})]
+    step = await env.step([*CLICK, zoom], calls=calls if model_calls else [])
+    assert step.observation.screenshot_png == b"frame-1"
+    assert len(step.observation.results) == 1 and not step.observation.results[0].ok
+    turn = env.trajectory_steps[-1]
+    assert turn.tool_calls[-1].extra["orbit"]["accepted"] is False
+    assert turn.observation.results[-1].content[-1].type == "image"
+
+
+async def test_interrupted_zoom_never_claims_it_was_captured(tmp_path):
+    from orbit.core.env import PolicyCall
+
+    class Unavailable(FakeSandbox):
+        async def screenshot(self):
+            raise TimeoutError
+
+    env = make_env(tmp_path, Unavailable())
+    zoom = DesktopAction(type="zoom", coordinate=(0, 0), to=(250, 500))
+    with pytest.raises(TimeoutError):
+        await env.step([zoom], calls=[PolicyCall("zoom", "a", [zoom], {})])
+    turn = env.trajectory_steps[-1]
+    assert turn.tool_calls[0].extra["orbit"]["accepted"] is False
+    assert turn.observation.results[0].content == "capture interrupted"

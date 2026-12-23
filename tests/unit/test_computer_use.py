@@ -102,8 +102,7 @@ def test_computer_tool_uses_native_claude_schema() -> None:
     native = _computer_tool()
     assert native["type"] == "computer_toolset_20260801"
     assert not {"name", "display_width_px", "display_height_px"} & native.keys()
-    assert native["configs"]["zoom"] == {"enabled": False}
-    assert set(native["configs"]) == {"zoom"}
+    assert "configs" not in native
 
 
 pytestmark = pytest.mark.unit
@@ -264,9 +263,10 @@ def test_native_drag_repeat_and_wait_keep_their_meaning():
     [
         [member("screenshot"), member("key", text="Tab")],
         [{**member("screenshot"), "toolset_name": "browser"}],
-        [member("zoom", region=[0, 0, 20, 20])],
+        [member("zoom", region=[0, 0, 1441, 20])],
+        [member("zoom", region=[0, 0, 20, 20]), dict(member("wait", duration=1), id="b")],
         [member("left_click", coordinate=[1440, 0])],
-        [member("left_click", coordinate=[10, 10], text="shift")],
+        [member("left_click", coordinate=[10, 10], text="unknown")],
         [member("key", text="Tab", repeat=0)],
         [member("wait", duration=301)],
     ],
@@ -967,6 +967,7 @@ def test_gemini_compaction_preserves_only_the_last_signed_turn_and_original_goal
         ("qwen-cua-unknown", "openai-chat-completions", "functions"),
         ("claude-sonnet-5", "anthropic", "native"),
         ("gemini-3.5-flash", "gemini", "native"),
+        ("gemini-3-flash-preview", "gemini", "functions"),
         ("gpt-5.4", "openai-responses", "native"),
         ("gpt-4o", "openai-responses", "functions"),
         ("generic", "gemini", "functions"),
@@ -1032,6 +1033,10 @@ def test_orbit_cua_functions_only_offer_dispatchable_actions():
         "right_click",
         "middle_click",
         "triple_click",
+        "back_click",
+        "forward_click",
+        "terminate",
+        "zoom",
         "move",
         "drag",
         "scroll",
@@ -1262,3 +1267,162 @@ def test_claude_and_gemini_preserve_native_input_semantics():
         assert actions({"name": key, "args": {"key": "shift"}}) == [
             DesktopAction(type=key, keys=("shift",))
         ]
+
+
+@pytest.mark.parametrize(
+    "region",
+    [None, [1, 2], [0, 0, 1, True], [0, 2, 1, 1], [-1, 0, 1, 1], [0, 0, 0, 1], [0, 0, 1001, 1]],
+)
+def test_invalid_zoom_is_rejected_before_dispatch(region):
+    with pytest.raises(AgentError):
+        chat_policy().conversation().function("zoom", "bad", {"region": region})
+
+
+@pytest.mark.parametrize("native", [True, False])
+async def test_zoom_crops_fresh_pixels_and_keeps_full_display_coordinates(tmp_path, native):
+    import base64
+    from io import BytesIO
+
+    from PIL import Image
+
+    from orbit.core.trajectory import AtifAgent, TrajectoryBuilder
+    from orbit.run.envs import SandboxEnv
+    from orbit.run.recording import BlobStore
+
+    class Sandbox:
+        count = 0
+
+        async def screenshot(self):
+            self.count += 1
+            image = Image.new("RGB", (640, 480))
+            image.paste((self.count, 120, 30), (320, 0, 640, 480))
+            buf = BytesIO()
+            image.save(buf, "PNG")
+            return buf.getvalue()
+
+    harness = ComputerUseHarness(settings={"native_cua": native, "image_window": 1})
+    chat = harness.conversation()
+    builder = TrajectoryBuilder(agent=AtifAgent(name="test", version="1"), trajectory_id="zoom")
+    env = SandboxEnv(
+        Sandbox(),
+        instruction="goal",
+        trajectory=builder,
+        blobs=BlobStore(tmp_path),
+        screenshot_size=harness.screenshot_size,
+    )
+    chat.request(await env.reset(screenshot=True))
+    for n in (1, 2):
+        call = member("zoom", region=[320, 0, 640, 480])
+        if not native:
+            del call["toolset_name"]
+        decision = chat.parse({"content": [dict(call, id=f"z{n}")]})
+        assert decision.actions == [
+            DesktopAction(type="zoom", coordinate=(500, 0), to=(1000, 1000))
+        ]
+        result = await env.step(decision.actions, calls=decision.calls, screenshot=True)
+        assert not result.observation.results
+        request = chat.request(result.observation)
+        assert chat.size == (640, 480) and chat.frame_steps == (n,)
+        tool = request["messages"][-1]["content"][0]
+        assert tool["tool_use_id"] == f"z{n}"
+        data = base64.b64decode(tool["content"][-1]["source"]["data"])
+        recorded = builder.steps[-1].observation.results[0].content[-1].source
+        assert data == (tmp_path / recorded.path).read_bytes()
+        with Image.open(BytesIO(data)) as image:
+            assert image.size == (320, 480)
+            assert image.getpixel((0, 0)) == (n + 1, 120, 30)
+    if native:
+        follow = chat.parse({"content": [member("left_click", coordinate=[480, 120])]})
+        assert follow.actions[0].coordinate == (750, 250)
+    else:
+        assert chat.function("click", "f", {"x": 480, "y": 120}).actions[0].coordinate == (750, 250)
+
+
+def test_zoom_is_available_on_every_general_function_dialect():
+    for dialect in ("openai-chat-completions", "gemini", "anthropic", "openai-responses"):
+        chat = ComputerUseHarness("model", dialect=dialect).conversation()
+        chat.request(Observation(step=0, screenshot_png=PNG))
+        region = [720, 450, 1440, 900] if chat.pixel_functions else [500, 500, 1000, 1000]
+        assert chat.function("zoom", "z", {"region": region}).actions == [
+            DesktopAction(type="zoom", coordinate=(500, 500), to=(1000, 1000))
+        ]
+
+
+def test_large_claude_screens_meet_both_image_limits():
+    from orbit.run.harnesses.computer_use.anthropic import fit_screenshot
+
+    assert fit_screenshot(1920, 1080) == (1920, 1080)
+    for w, h in [(3840, 2160), (2560, 1600), (1920, 2400), (7680, 1080)]:
+        x, y = fit_screenshot(w, h)
+        assert max(x, y) <= 2576
+        assert ((x + 27) // 28) * ((y + 27) // 28) <= 4784
+        assert x / y == pytest.approx(w / h, rel=0.005)
+
+
+def test_responses_preserves_the_drag_path_held_keys_wheel_buttons_and_both_scroll_axes():
+    chat = ComputerUseHarness("gpt-5.4", dialect="openai-responses").conversation()
+    chat.request(Observation(step=0, screenshot_png=PNG))
+    batch = [
+        {
+            "type": "drag",
+            "keys": ["Control"],
+            "path": [{"x": 0, "y": 0}, {"x": 720, "y": 450}, {"x": 144, "y": 90}],
+        },
+        {
+            "type": "scroll",
+            "x": 720,
+            "y": 450,
+            "scroll_x": -200,
+            "scroll_y": 300,
+            "keys": ["Shift"],
+        },
+        *[{"type": "click", "x": 72, "y": 45, "button": b} for b in ("wheel", "back", "forward")],
+    ]
+    decision = chat.parse({"output": [{"type": "computer_call", "call_id": "c", "actions": batch}]})
+    drag, x, y, *clicks = decision.actions
+    assert drag.via == ((500, 500),) and drag.keys == ("ctrl",)
+    assert drag.coordinate == (0, 0) and drag.to == (100, 100)
+    assert (x.direction, x.amount, y.direction, y.amount) == ("left", 2, "down", 3)
+    assert x.keys == y.keys == ("Shift",)
+    assert [a.button for a in clicks] == ["middle", "back", "forward"]
+    assert decision.calls[0].arguments["actions"] == batch
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "left_click",
+        "right_click",
+        "middle_click",
+        "triple_click",
+        "double_click",
+        "left_click_drag",
+        "scroll",
+    ],
+)
+def test_claude_scopes_modifiers_to_the_mouse_gesture(name):
+    args = {"coordinate": [14, 28], "text": "ctrl+shift"}
+    if name == "scroll":
+        args.update(scroll_direction="down", scroll_amount=2)
+    if name == "left_click_drag":
+        args["start_coordinate"] = [1, 2]
+    assert toolset_decision([member(name, **args)])[0].keys == ("ctrl", "shift")
+
+
+@pytest.mark.parametrize(
+    ("text", "keys"),
+    [("1", ("1",)), ("-", ("-",)), ("ctrl+-", ("ctrl", "-")), ("ctrl++", ("ctrl", "+"))],
+)
+def test_claude_preserves_literal_keys(text, keys):
+    assert toolset_decision([member("key", text=text)])[0].keys == keys
+
+
+def test_general_termination_reports_status_without_dispatch_or_verifier_override():
+    chat = chat_policy().conversation()
+    end = function("terminate", "last", status="failure")
+    decision = chat.parse(completion(end))
+    assert not decision.actions and decision.calls[0].terminal == "failure"
+    with pytest.raises(AgentError, match="only call"):
+        chat.parse(completion(function("click", "a", x=1, y=2), end))
+    with pytest.raises(AgentError, match="termination status"):
+        chat.function("terminate", "bad", {"status": "unknown"})

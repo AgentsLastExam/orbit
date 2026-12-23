@@ -30,8 +30,14 @@ fails the Run. Extra tools are independent of this setting.
 | `gemini` | Gemini desktop computerUse through generateContent | 0–1000 grid |
 | `openai-chat-completions` | Qwen-CUA computer_use for the specialist checkpoint | 0–1000 grid |
 
-Orbit CUA Functions cover left, double, triple, middle and right clicks, movement,
-drag with a specified button, scroll, typing, key chords, waits and explicit screenshots.
+Orbit CUA Functions expose the desktop actions of the supported adapters, including
+[Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool),
+[Responses](https://developers.openai.com/api/docs/guides/tools-computer-use/) and
+[Gemini desktop](https://docs.cloud.google.com/gemini/platform/models/tools/computer-use).
+They cover left, double, triple, middle, right, back and forward clicks, movement, drag,
+scroll, typing, key chords, waits and explicit observations. The desktop has no browser
+navigation API. A back or forward click sends a physical mouse button event.
+
 Use `key_down` and `key_up` to hold keys across calls or turns. `hold_key` takes a
 list of keys and a duration in seconds (0–300). It releases only newly pressed keys.
 Use `mouse_down`, one or more `move` calls and `mouse_up` for a path with a held
@@ -39,8 +45,20 @@ button. A click or a separate drag requires releasing that button first.
 `cursor_position` returns the position at that point in the batch in the same units
 as the model's input coordinates. The environment releases outstanding holds on
 reset and close. A physical key must have a mapping on the guest keyboard.
-Claude's native tools support timed holds and left-button holds. Gemini's native
-mouse press and release also move to the requested coordinates.
+For a modified click, send `key_down`, the click and `key_up` in one batch. Native
+Claude and Responses gestures with modifiers release only the keys they pressed.
+Responses drags keep the entire path. Gemini's desktop mouse press and release
+also move to the requested coordinates. A browser-only model such as Gemini 3 Flash
+Preview uses Orbit CUA Functions on the desktop.
+
+Use `zoom` with a four-integer `region` of left, top, right and bottom edges.
+The right and bottom edges are exclusive and may equal the frame width and height
+(or 1000 on the grid). For example, `[0, 0, 512, 384]` selects the upper left quarter
+of a 1024 by 768 screenshot in pixel units. The Host takes a fresh desktop capture,
+crops the region and scales it to fit the usual full-frame bounds, preserving aspect
+ratio. A zoom returns only this image. Later calls, including repeated zooms and cursor
+queries, still use the full desktop's coordinates. The Claude computer toolset limits
+both full frames and zooms to 2576 pixels per side and 4784 tiles of 28 by 28 pixels.
 
 Qwen4 uses Orbit CUA Functions by default. Only model IDs with
 a final component of `Qwen-CUA` or `Qwen-CUA-FP8` (case insensitive) select the
@@ -53,8 +71,11 @@ intervention are unsupported.
 
 The model receives the initial screen and one screenshot after each batch. Calls run
 in order and each gets a result. The first failed action stops dispatch and later
-calls get skipped results. An explicit screenshot can only end a batch. A model
-can request a wait if the screen is still loading. A text answer ends the rollout.
+calls get skipped results. A screenshot or zoom can only end a batch. A skipped zoom
+returns the full screen with the failure. A model can request a wait if the screen is
+still loading. A text answer ends the rollout. For tasks without an answer, the model
+can also call `terminate` alone with status `success` or `failure`. Only verification
+determines the reward.
 An unsupported action or request for human confirmation ends it with an agent error.
 
 ## Extra tools
@@ -85,7 +106,8 @@ output stream. Keep secrets out of settings and tool arguments, which are record
 ## Images and context
 
 By default the policy appends all frames as PNG. `image_format=webp` sends lossless
-WebP at the original resolution. ATIF always references the original PNG blobs.
+WebP at the observation resolution. ATIF references PNG blobs of the same pixels,
+including any crop or resize, before transport encoding.
 
 - `image_window` bounds the number of screenshots sent. On overflow keep
   `image_overlap` old frames (default zero) and add the new frame. With 10 and 2,
@@ -130,7 +152,8 @@ does not reproduce private provider state, wire encodings or tokenization. See
 [Trace](../../../../../../../docs/specs/trace.md#atif-trajectory) for boundary semantics.
 
 The adapters draw on [CUA-Lite](https://github.com/cua-lite/cua-lite/tree/2af69268c0573f4c12aac391cc03125e6d5c7974/lite/agents/models).
-Orbit uses a 0–1000 grid internally. Drags follow their endpoints and scrolling
-uses the dominant axis with distance approximated in wheel clicks. The policy
+Orbit uses a 0–1000 grid internally. It converts each nonzero scroll axis into
+wheel clicks, horizontal first, approximating 100 pixels per click and limiting
+each axis to 50 clicks. The policy
 uses the regular step and time limits and final verification. It has no resumable
 native session for `--continue-from` or validation rounds.

@@ -58,7 +58,10 @@ def test_real_claude_uses_cua_desktop_to_solve_screen_task(tmp_path) -> None:
     # Only the stream-json output reports what the session loaded.
     stream = jsonl(episode / "logs/claude-code" / STDOUT_PATH)
     init = next(event for event in stream if event.get("subtype") == "init")
-    assert {"name": "cua-desktop", "status": "connected"} in init["mcp_servers"]
+    assert any(
+        server["name"] == "cua-desktop" and server["status"] == "connected"
+        for server in init["mcp_servers"]
+    )
     assert artifact(episode, "/home/user/output/code.txt").read_text().strip()
     resource = next(item for item in lock["agent"]["resources"] if item["name"] == "cua-desktop")
     assert resource["kind"] == "mcp" and resource["source_layers"] == ["cli"]

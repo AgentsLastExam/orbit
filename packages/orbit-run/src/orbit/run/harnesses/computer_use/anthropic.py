@@ -10,11 +10,20 @@ from orbit.core.env import PolicyCall as Call
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 
-from .common import GRID, Body, Decision, chord, frame, point, wait
+from .actions import zoom
+from .common import GRID, Body, Decision, chord, point, wait
 from .conversation import Conversation
 
-#: Zoom requires a cropped image result.
-_DISABLED_MEMBERS = ("zoom",)
+
+def fit_screenshot(width: int, height: int) -> tuple[int, int]:
+    """The computer toolset enforces both a long edge and a budget of 28px tiles."""
+    scale = min(1.0, 2576 / max(width, height))
+    while True:
+        w, h = max(1, int(width * scale)), max(1, int(height * scale))
+        if ((w + 27) // 28) * ((h + 27) // 28) <= 4784:
+            return w, h
+        scale = min((w - 1) // 28 * 28 / width, (h - 1) // 28 * 28 / height)
+
 
 #: Anthropic's computer-use action names mapped onto ours. Anything missing is refused
 #: rather than approximated: dispatching something near what the model asked for is how a
@@ -40,10 +49,7 @@ _ACTIONS = {
 
 
 def _computer_tool() -> Body:
-    return {
-        "type": "computer_toolset_20260801",
-        "configs": {name: {"enabled": False} for name in _DISABLED_MEMBERS},
-    }
+    return {"type": "computer_toolset_20260801"}
 
 
 def translate_action(raw: dict[str, Any]) -> DesktopAction:
@@ -55,29 +61,28 @@ def translate_action(raw: dict[str, Any]) -> DesktopAction:
 
     coordinate = raw.get("coordinate")
     raw_keys = raw.get("keys", raw.get("text")) if kind in ("key", "hold_key") else None
-    if isinstance(raw_keys, str):
-        try:
-            decoded_keys = json.loads(raw_keys)
-        except json.JSONDecodeError:
-            decoded_keys = raw_keys
-    else:
-        decoded_keys = raw_keys
-    key_values = decoded_keys if isinstance(decoded_keys, list) else [decoded_keys]
-    key_parts = [
-        part
-        for value in key_values
-        if isinstance(value, str)
-        for part in value.replace("-", "+").replace(" ", "+").split("+")
-        if part.strip()
-    ]
-    if kind == "hold_key":
+    if kind in ("key", "hold_key"):
+        if isinstance(raw_keys, str) and raw_keys.startswith("["):
+            try:
+                decoded = json.loads(raw_keys)
+            except json.JSONDecodeError:
+                pass
+            else:
+                if isinstance(decoded, list):
+                    raw_keys = decoded
+        if isinstance(raw_keys, str):
+            if raw_keys in ("+", "-"):
+                raw_keys = [raw_keys]
+            elif raw_keys.endswith("++"):
+                raw_keys = [*raw_keys[:-2].split("+"), "+"]
+            else:
+                raw_keys = raw_keys.replace(" ", "+").split("+")
+        key = chord(raw_keys)
+        if kind == "key":
+            return key
         return DesktopAction(
-            type="hold_key",
-            keys=chord(key_parts).keys,
-            duration_ms=wait(raw["duration"]).duration_ms,
+            type="hold_key", keys=key.keys, duration_ms=wait(raw["duration"]).duration_ms
         )
-    if kind == "key":
-        return chord(key_parts)
     if kind == "type" and not isinstance(raw.get("text"), str):
         raise AgentError("computer-use requires text")
     if kind == "scroll" and raw.get("scroll_direction") not in ("left", "right", "up", "down"):
@@ -107,15 +112,24 @@ def translate_action(raw: dict[str, Any]) -> DesktopAction:
 def _toolset_actions(
     name: str, arguments: dict[str, Any], screen_size: tuple[int, int] | None
 ) -> list[DesktopAction]:
-    if name in _DISABLED_MEMBERS or name not in _ACTIONS:
+    if name == "zoom":
+        if screen_size is None:
+            raise AgentError("zoom requires a screenshot first")
+        return [zoom(arguments.get("region"), screen_size)]
+    if name not in _ACTIONS:
         raise AgentError(f"unsupported computer-use member {name!r}")
     raw = dict(arguments, action=name)
     if name == "cursor_position":
         if screen_size is None:
             raise AgentError("cursor position requires a screenshot first")
         return [DesktopAction(type="cursor_position", cursor_size=screen_size)]
+    modifiers = None
     if name not in {"type", "key", "hold_key"} and raw.get("text"):
-        raise AgentError("computer-use mouse modifiers are not supported")
+        if _ACTIONS[name] not in {"click", "right_click", "double_click", "drag", "scroll"}:
+            raise AgentError("unexpected mouse modifiers")
+        modifiers = tuple(raw["text"].lower().split("+"))
+        if not set(modifiers) <= {"ctrl", "alt", "shift", "super"}:
+            raise AgentError("invalid mouse modifiers")
     if name == "left_click_drag":
         raw["to"] = raw.get("coordinate")
         raw["coordinate"] = raw.get("start_coordinate")
@@ -137,7 +151,10 @@ def _toolset_actions(
         raise AgentError("computer-use key repeat must be between 1 and 100")
     if name == "wait":
         return [wait(raw["duration"])]
-    return [translate_action(raw)] * repeat
+    action = translate_action(raw)
+    if modifiers:
+        action = action.model_copy(update={"keys": modifiers})
+    return [action] * repeat
 
 
 class Messages(Conversation):
@@ -151,7 +168,7 @@ class Messages(Conversation):
     def request(self, observation: Observation) -> Body:
         content: list[Body] = []
         if observation.screenshot_png:
-            data, self.size = frame(observation.screenshot_png, self.mime)
+            data = self.encode_frame(observation)
         if not self.pending:
             content.append({"type": "text", "text": self.instruction(observation)})
         for result in self.results(observation):

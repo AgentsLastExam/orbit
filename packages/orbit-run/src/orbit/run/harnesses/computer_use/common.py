@@ -10,7 +10,7 @@ from typing import Any
 
 from PIL import Image
 
-from orbit.core.env import PolicyAction, PolicyCall
+from orbit.core.env import PolicyAction, PolicyCall, is_capture
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 
@@ -43,7 +43,7 @@ class Decision:
                 not action.direction or (action.amount is not None and action.amount < 1)
             ):
                 raise AgentError("invalid scroll")
-        if any(a.type == "screenshot" for a in self.actions[:-1]):
+        if any(is_capture(a) for a in self.actions[:-1]):
             raise AgentError("only the final screen of a batch is observable")
 
 

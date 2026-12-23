@@ -46,6 +46,7 @@ class DesktopAction(BaseModel):
 
     type: Literal[
         "screenshot",
+        "zoom",
         "click",
         "double_click",
         "right_click",
@@ -64,15 +65,28 @@ class DesktopAction(BaseModel):
     ]
     coordinate: tuple[float, float] | None = None
     to: tuple[float, float] | None = None
+    via: tuple[tuple[float, float], ...] | None = None
     # A cursor query may request its result in screenshot pixels instead of grid units.
     cursor_size: tuple[int, int] | None = None
     text: str | None = None
     keys: tuple[str, ...] | None = None
-    button: Literal["left", "right", "middle"] | None = None
+    button: Literal["left", "right", "middle", "back", "forward"] | None = None
     clicks: int | None = Field(default=None, ge=1, le=3)
     direction: Literal["up", "down", "left", "right"] | None = None
     amount: int | None = None
     duration_ms: int | None = Field(default=None, ge=0)
+
+    # --- validation ---
+
+    @model_validator(mode="after")
+    def _zoom_region(self) -> Self:
+        if self.type == "zoom" and not (
+            self.coordinate
+            and self.to
+            and all(0 <= a < b <= 1000 for a, b in zip(self.coordinate, self.to, strict=True))
+        ):
+            raise ValueError("zoom requires a nonempty rectangle inside the desktop")
+        return self
 
 
 class _Event(BaseModel):

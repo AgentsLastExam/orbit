@@ -155,6 +155,7 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
         ("grep", {"path": "policy.txt", "pattern": "^after$"}),
         ("echo_json", {"text": "$(echo literal)", "count": 2}),
         ("click", {"x": 500, "y": 500}),
+        ("zoom", {"region": [500, 0, 1000, 1000]}),
     ]
     custom = {
         "name": "echo_json",
@@ -214,7 +215,7 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
                 "requested",
                 dialect="openai-chat-completions",
                 settings={
-                    "extra_tools": [*[name for name, _ in operations[:-2]], custom],
+                    "extra_tools": [*[name for name, _ in operations[:-3]], custom],
                     "compact_threshold": 110,
                 },
             )
@@ -252,8 +253,10 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
     assert "policy.txt" in outputs[4]
     assert "policy.txt:1:after" in outputs[5]
     assert json.loads(outputs[6].split("stdout: ", 1)[1]) == operations[6][1]
-    assert click.tool_calls[-1].arguments == {"x": 500, "y": 500}
-    assert click.tool_calls[-1].extra["orbit"]["normalized_action"]["coordinate"] == [500, 500]
+    assert click.tool_calls[-2].arguments == {"x": 500, "y": 500}
+    assert click.tool_calls[-2].extra["orbit"]["normalized_action"]["coordinate"] == [500, 500]
+    assert click.tool_calls[-1].function_name == "zoom"
+    assert click.tool_calls[-1].extra["orbit"]["normalized_action"]["coordinate"] == [500, 0]
     assert all(c.extra["orbit"]["accepted"] for c in click.tool_calls)
     assert final.message == "done"
     assert summary.source == "system" and summary.llm_call_count == 1
@@ -268,6 +271,11 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
         image = request["messages"][-1]["content"][-1]["image_url"]["url"]
         path = step.observation.results[-1].content[-1].source.path
         assert base64.b64decode(image.split(",", 1)[1]) == (result.run_dir / path).read_bytes()
+    from PIL import Image
+
+    original = initial.observation.results[-1].content[-1].source.path
+    with Image.open(result.run_dir / original) as full, Image.open(result.run_dir / path) as crop:
+        assert crop.size == (full.width - round(full.width / 2), full.height)
     trace = (result.run_dir / "trace.transport.jsonl").read_text().splitlines()
     calls = [record["call_id"] for line in trace if (record := json.loads(line))["kind"] == "call"]
     assert [step.extra["orbit"]["transport_call_ids"] for step in [click, summary, final]] == [
@@ -368,6 +376,20 @@ print(args[-1].value & 0x105)  # Shift, Control, button 1
                 ]
             )
             assert step.observation.results[2].text == "[600, 600]"
+            assert await mask() == 1
+            path = await env.step(
+                [
+                    DesktopAction(
+                        type="drag",
+                        coordinate=(400, 400),
+                        via=((500, 500),),
+                        to=(600, 600),
+                        keys=("shift", "ctrl"),
+                    ),
+                    DesktopAction(type="cursor_position"),
+                ]
+            )
+            assert path.observation.results[-1].text == "[600, 600]"
             assert await mask() == 1
             await env.step([DesktopAction(type="key_up", keys=("shift",))])
             assert await mask() == 0

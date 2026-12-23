@@ -9,8 +9,8 @@ from orbit.core.env import Observation, PolicyResult, policy_results
 from orbit.core.env import PolicyCall as Call
 from orbit.core.errors import AgentError
 
-from .actions import function_action, functions
-from .common import Body, Decision
+from .actions import function_actions, functions
+from .common import Body, Decision, frame
 from .qwen_cua import QWEN_TOOL, qwen_call
 from .tools import Tool
 
@@ -44,6 +44,17 @@ class Conversation:
     @property
     def frame_steps(self) -> tuple[int, ...]:
         return tuple(step for step, _ in self.frames)
+
+    def encode_frame(self, observation: Observation) -> str:
+        data, size = frame(observation.screenshot_png, self.mime)
+        # Even after a zoom, coordinates refer to the last full desktop.
+        if (
+            not self.pending
+            or self.pending[-1].actions[-1].type != "zoom"
+            or any(not r.ok for r in observation.results)
+        ):
+            self.size = size
+        return data
 
     def remember(self, step: int, remove: Callable[[], None]) -> None:
         self.evicted.clear()
@@ -126,10 +137,18 @@ class Conversation:
         if self.space == "qwen-cua" and name == "computer_use":
             return qwen_call(call_id, args, self.size)
         if self.space == "functions":
+            if name == "terminate":
+                if (
+                    not isinstance(args, dict)
+                    or set(args) != {"status"}
+                    or args["status"] not in ("success", "failure")
+                ):
+                    raise AgentError("invalid termination status")
+                return Call(name, call_id, [], args, terminal=args["status"])
             if self.pixel_functions and self.size is None:
                 raise AgentError("desktop functions require an observed screenshot")
             size = self.size if self.pixel_functions else None
-            return Call(name, call_id, [function_action(name, args, size)], args)
+            return Call(name, call_id, function_actions(name, args, size), args)
         raise AgentError(f"unexpected function {name!r} for {self.space}")
 
     def decide(

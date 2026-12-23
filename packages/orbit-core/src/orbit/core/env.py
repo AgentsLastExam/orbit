@@ -41,6 +41,7 @@ __all__ = [
     "PolicyResult",
     "StepResult",
     "TaskEnv",
+    "is_capture",
     "policy_results",
 ]
 
@@ -57,6 +58,11 @@ class PolicyCommand(BaseModel):
 
 
 type PolicyAction = DesktopAction | PolicyCommand
+
+
+def is_capture(action: PolicyAction) -> bool:
+    """Captures are observations, never guest input."""
+    return action.type in {"screenshot", "zoom"}
 
 
 class ActionResult(BaseModel):
@@ -96,7 +102,7 @@ def policy_results(
         batch = [
             next(results, ActionResult(ok=True, text="accepted"))
             for action in call.actions
-            if action.type != "screenshot"
+            if not is_capture(action)
         ]
         if failed:
             yield PolicyResult(

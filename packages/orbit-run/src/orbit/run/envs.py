@@ -6,9 +6,13 @@ model-requested screenshots are distinguished in the trajectory.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from hashlib import sha256
+from io import BytesIO
 from itertools import count
+
+from PIL import Image
 
 from orbit.core.blob import BlobSink
 from orbit.core.env import (
@@ -19,6 +23,7 @@ from orbit.core.env import (
     PolicyCommand,
     StepResult,
     TaskEnv,
+    is_capture,
     policy_results,
 )
 from orbit.core.errors import AgentError
@@ -54,10 +59,12 @@ class SandboxEnv(TaskEnv):
         blobs: BlobSink,
         max_steps: int = DEFAULT_MAX_STEPS,
         stall_limit: int = DEFAULT_STALL_LIMIT,
+        screenshot_size: Callable[[int, int], tuple[int, int]] | None = None,
         execute: Callable[[PolicyCommand], Awaitable[ExecResult]] | None = None,
     ) -> None:
         self._sandbox = sandbox
         self._execute = execute
+        self._screenshot_size = screenshot_size
         self._instruction = instruction
         self._trajectory = trajectory
         self._blobs = blobs
@@ -94,13 +101,45 @@ class SandboxEnv(TaskEnv):
         self._stalled = 0
         png = None
         if screenshot:
-            png = await self._sandbox.screenshot()  # type: ignore[attr-defined]
+            png = await self._capture()
             initial = self._record(
                 [DesktopAction(type="screenshot")], [], png, automatic=True, llm_calls=0
             )
             self._screens[0] = initial.step_id
         self._last = Observation(step=0, instruction=self._instruction, screenshot_png=png)
         return self._last
+
+    async def _capture(self, zoom: DesktopAction | None = None) -> bytes:
+        png = await self._sandbox.screenshot()  # type: ignore[attr-defined]
+        if zoom is None and self._screenshot_size is None:
+            return png
+        return await asyncio.to_thread(self._render, png, zoom)
+
+    def _render(self, png: bytes, zoom: DesktopAction | None) -> bytes:
+        # Crop a fresh native capture before fitting it to the model's full-frame bounds.
+        with Image.open(BytesIO(png), formats=["PNG"]) as image:
+            w, h = image.size
+            bounds = self._screenshot_size(w, h) if self._screenshot_size else image.size
+            if zoom is not None:
+                assert zoom.coordinate and zoom.to
+                x, y = zoom.coordinate
+                right, bottom = zoom.to
+                left = min(w - 1, round(x * w / 1000))
+                top = min(h - 1, round(y * h / 1000))
+                box = (
+                    left,
+                    top,
+                    max(left + 1, round(right * w / 1000)),
+                    max(top + 1, round(bottom * h / 1000)),
+                )
+                image = image.crop(box)
+                scale = min(bounds[0] / image.width, bounds[1] / image.height)
+                bounds = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
+            elif bounds == image.size:
+                return png
+            out = BytesIO()
+            image.resize(bounds, Image.Resampling.LANCZOS).save(out, "PNG")
+            return out.getvalue()
 
     def record_prompt(self, text: str, tools: list[dict]) -> None:
         self._trajectory.record_prompt(text, tools)
@@ -213,10 +252,9 @@ class SandboxEnv(TaskEnv):
                 info={"reason": "the agent returned no actions"},
             )
 
-        # `screenshot` is served here rather than dispatched: it asks the environment for
-        # an observation, it does not do anything to the desktop. Sending it onward would
-        # reach a guest that has no such action and record it as rejected.
-        dispatched = [action for action in actions if action.type != "screenshot"]
+        if any(is_capture(action) for action in actions[:-1]):
+            raise AgentError("only the final screen of a batch is observable")
+        dispatched = [action for action in actions if not is_capture(action)]
         automatic = screenshot and len(dispatched) == len(actions)
         if automatic:
             actions = [*actions, DesktopAction(type="screenshot")]
@@ -267,7 +305,9 @@ class SandboxEnv(TaskEnv):
                         results.append(ActionResult(ok=False, text="not dispatched by the guest"))
                         break
             if len(dispatched) < len(actions):
-                png = await self._sandbox.screenshot()  # type: ignore[attr-defined]
+                last = actions[-1]
+                zoom = last if isinstance(last, DesktopAction) and last.type == "zoom" else None
+                png = await self._capture(zoom if all(r.ok for r in results) else None)
         finally:
             while len(results) < len(dispatched):
                 skipped = bool(results and not results[-1].ok)
@@ -323,8 +363,11 @@ class SandboxEnv(TaskEnv):
                 details["normalized_action"] = normalized[0]
             elif len(normalized) > 1:
                 details["normalized_actions"] = normalized
+            interrupted = call is screen and png is None and not call.terminal
             if not call.terminal:
-                details["accepted"] = result.ok
+                details["accepted"] = result.ok and not (
+                    interrupted and is_capture(call.actions[-1])
+                )
             tools.append(
                 AtifToolCall(
                     tool_call_id=ident,
@@ -347,9 +390,11 @@ class SandboxEnv(TaskEnv):
                         ),
                     ]
                 else:
-                    content += "\ncapture interrupted"
-                    if call.actions[-1].type == "screenshot":
-                        details["accepted"] = False
+                    content = (
+                        "capture interrupted"
+                        if content == "captured"
+                        else content + "\ncapture interrupted"
+                    )
             results.append(AtifObservationResult(source_call_id=ident, content=content))
         return self._trajectory.add(
             source="agent",
@@ -381,9 +426,10 @@ class SandboxEnv(TaskEnv):
         batch = next(self._batches)
         for action in actions:
             call_id = f"policy-{batch}-{len(calls) + 1}"
-            if action.type == "screenshot":
-                accepted = png is not None
-                rejection = None if accepted else "capture interrupted"
+            if is_capture(action):
+                skipped = action.type == "zoom" and any(not r.ok for r in outcomes)
+                accepted = png is not None and not skipped
+                rejection = "skipped after earlier failure" if skipped else "capture interrupted"
             else:
                 accepted = outcomes[index].ok
                 rejection = None if accepted else outcomes[index].text
@@ -411,7 +457,7 @@ class SandboxEnv(TaskEnv):
                     },
                 )
             )
-            if action.type == "screenshot" and screenshot_ref is not None:
+            if is_capture(action) and screenshot_ref is not None:
                 content: str | list[AtifContentPart] = [
                     AtifContentPart(
                         type="image",

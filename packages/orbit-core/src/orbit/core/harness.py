@@ -357,6 +357,8 @@ class PolicyHarness(Harness):
     """
 
     family = HarnessFamily.POLICY
+    # Fit a full desktop to the model's image limits before recording and delivery.
+    screenshot_size: Callable[[int, int], tuple[int, int]] | None = None
     extra_tools: Mapping[str, Callable[[PolicyCommand, OperatingSystem], list[str]]] = (
         MappingProxyType({})
     )

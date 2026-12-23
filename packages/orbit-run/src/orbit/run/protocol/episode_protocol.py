@@ -2356,6 +2356,7 @@ class EpisodeProtocol:
         async with SandboxEnv(
             sandbox,
             execute=execute if harness.extra_tools else None,
+            screenshot_size=harness.screenshot_size,
             instruction=instruction,
             trajectory=builder,
             blobs=ctx.blobs,

@@ -13,7 +13,6 @@ from .common import (
     Body,
     Decision,
     chord,
-    frame,
     point,
     wait,
 )
@@ -77,7 +76,7 @@ class Gemini(Conversation):
         self.path = f"/v1beta/models/{quote(model, safe='')}:generateContent"
 
     def request(self, observation: Observation) -> Body:
-        data, self.size = frame(observation.screenshot_png, self.mime)
+        data = self.encode_frame(observation)
         image = {"inlineData": {"mimeType": self.mime, "data": data}}
         parts: list[Body] = []
         if self.pending:

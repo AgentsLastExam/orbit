@@ -5,7 +5,7 @@ import json
 from orbit.core.env import Observation
 from orbit.core.errors import AgentError
 
-from .common import Body, Decision, frame
+from .common import Body, Decision
 from .conversation import Conversation
 
 
@@ -13,7 +13,7 @@ class Chat(Conversation):
     path = "/v1/chat/completions"
 
     def request(self, observation: Observation) -> Body:
-        data, self.size = frame(observation.screenshot_png, self.mime)
+        data = self.encode_frame(observation)
         image = {"type": "image_url", "image_url": {"url": f"data:{self.mime};base64,{data}"}}
         parts: list[Body]
         if self.pending:

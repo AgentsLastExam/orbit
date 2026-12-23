@@ -51,7 +51,9 @@ Orbit's extensions live under `extra.orbit`:
   records only its own part of the session.
 
 The policy records the rendered prompt and the available `agent.tool_definitions`
-once. Its settings belong in the RunLock. A change in context is a system step
+once. Its settings belong in the RunLock. A screenshot records the pixels supplied
+to the policy after cropping and resizing, so a reader can recover the visible
+image without a second copy of the desktop. A change in context is a system step
 using [Harbor's ATIF context convention](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md#vii-context-management-convention)
 in `extra.context_management`. A `pruning`/`truncate` step lists the affected
 observation step IDs in `extra.orbit.removed_image_steps`. Only their images leave
