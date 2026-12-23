@@ -70,9 +70,8 @@ def actions(call: Body) -> list[DesktopAction]:
 
 
 class Gemini(Conversation):
-    def __init__(self, model: str, max_tokens: int):
-        super().__init__(model, max_tokens)
-        self.space = "native"
+    def __init__(self, model: str, max_tokens: int, *, native: bool):
+        super().__init__(model, max_tokens, native=native)
         self.path = f"/v1beta/models/{quote(model, safe='')}:generateContent"
 
     def request(self, observation: Observation) -> Body:

@@ -41,10 +41,6 @@ class Responses(Conversation):
     path = "/v1/responses"
     pixel_functions = True
 
-    def __init__(self, model: str, max_tokens: int, *, native: bool):
-        super().__init__(model, max_tokens)
-        self.space = "native" if native else "functions"
-
     def request(self, observation: Observation) -> Body:
         data = self.encode_frame(observation)
         url = f"data:{self.mime};base64," + data
@@ -88,7 +84,7 @@ class Responses(Conversation):
         self.remember(observation.step, lambda: parts.remove(image))
         tools = [{"type": "computer"}] if self.native else []
         for spec in self.schemas():
-            tools.append({"type": "function", "strict": spec["name"] != "computer_use", **spec})
+            tools.append({"type": "function", "strict": True, **spec})
         return {
             "model": self.model,
             "store": False,

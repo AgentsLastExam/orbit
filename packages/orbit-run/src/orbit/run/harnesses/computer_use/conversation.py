@@ -3,7 +3,6 @@
 import json
 from collections import deque
 from collections.abc import Callable, Iterator
-from typing import Literal
 
 from orbit.core.env import Observation, PolicyResult, policy_results
 from orbit.core.env import PolicyCall as Call
@@ -11,10 +10,7 @@ from orbit.core.errors import AgentError
 
 from .actions import function_actions, functions
 from .common import Body, Decision, frame
-from .qwen_cua import QWEN_TOOL, qwen_call
 from .tools import Tool
-
-type ActionSpace = Literal["native", "functions", "qwen-cua"]
 
 
 class Conversation:
@@ -22,7 +18,7 @@ class Conversation:
 
     pixel_functions = False
 
-    def __init__(self, model: str, max_tokens: int):
+    def __init__(self, model: str, max_tokens: int, *, native: bool):
         self.model = model
         self.max_tokens = max_tokens
         self.pending: list[Call] = []
@@ -33,7 +29,7 @@ class Conversation:
         self.native_compacted = False
         self.native_summary: str | None = None
         self.extras: dict[str, Tool] = {}
-        self.space: ActionSpace = "functions"
+        self.native = native
         self.mime = "image/png"
         self.window: int | None = None
         self.overlap = 0
@@ -100,23 +96,18 @@ class Conversation:
         self.frames.clear()
         self.turns.clear()
 
-    @property
-    def native(self) -> bool:
-        return self.space == "native"
-
     def instruction(self, observation: Observation) -> str:
         task = observation.instruction or ""
         if self.native:
             return task
-        if self.space == "functions" and self.pixel_functions and self.size:
+        if self.pixel_functions and self.size:
             width, height = self.size
             coords = (
                 f"Use absolute screenshot pixels, x from 0 to {width - 1}, "
                 f"y from 0 to {height - 1}."
             )
         else:
-            grid = "0-999" if self.space == "qwen-cua" else "0-1000"
-            coords = f"Use coordinates normalized to {grid} on both axes."
+            coords = "Use coordinates normalized to 0-1000 on both axes."
         return task + (
             f"\n{coords} "
             "Calls run in order. One screenshot follows the entire batch. "
@@ -124,32 +115,26 @@ class Conversation:
         )
 
     def schemas(self) -> list[Body]:
-        tools = []
-        if self.space == "functions":
-            tools = functions()
-        elif self.space == "qwen-cua":
-            tools = [QWEN_TOOL]
+        tools = [] if self.native else functions()
         return [*tools, *(tool.schema() for tool in self.extras.values())]
 
     def function(self, name: str, call_id: str | None, args: Body) -> Call:
         if name in self.extras:
             return Call(name, call_id, [self.extras[name].parse(args)], args)
-        if self.space == "qwen-cua" and name == "computer_use":
-            return qwen_call(call_id, args, self.size)
-        if self.space == "functions":
-            if name == "terminate":
-                if (
-                    not isinstance(args, dict)
-                    or set(args) != {"status"}
-                    or args["status"] not in ("success", "failure")
-                ):
-                    raise AgentError("invalid termination status")
-                return Call(name, call_id, [], args, terminal=args["status"])
-            if self.pixel_functions and self.size is None:
-                raise AgentError("desktop functions require an observed screenshot")
-            size = self.size if self.pixel_functions else None
-            return Call(name, call_id, function_actions(name, args, size), args)
-        raise AgentError(f"unexpected function {name!r} for {self.space}")
+        if self.native:
+            raise AgentError(f"unexpected function {name!r} in native mode")
+        if name == "terminate":
+            if (
+                not isinstance(args, dict)
+                or set(args) != {"status"}
+                or args["status"] not in ("success", "failure")
+            ):
+                raise AgentError("invalid termination status")
+            return Call(name, call_id, [], args, terminal=args["status"])
+        if self.pixel_functions and self.size is None:
+            raise AgentError("desktop functions require an observed screenshot")
+        size = self.size if self.pixel_functions else None
+        return Call(name, call_id, function_actions(name, args, size), args)
 
     def decide(
         self, calls: list[Call], text: str, rid: str | None, *, optional_ids: bool = False

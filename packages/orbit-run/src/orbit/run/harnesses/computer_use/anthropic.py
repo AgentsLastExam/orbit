@@ -161,10 +161,6 @@ class Messages(Conversation):
     path = "/v1/messages"
     pixel_functions = True
 
-    def __init__(self, model: str, max_tokens: int):
-        super().__init__(model, max_tokens)
-        self.space = "native" if model.lower().startswith("claude") else "functions"
-
     def request(self, observation: Observation) -> Body:
         content: list[Body] = []
         if observation.screenshot_png:

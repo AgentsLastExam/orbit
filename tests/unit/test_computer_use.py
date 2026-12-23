@@ -23,7 +23,6 @@ from orbit.run.harnesses.computer_use import (
     ask,
 )
 from orbit.run.harnesses.computer_use.anthropic import (
-    Messages,
     _computer_tool,
     translate_action,
 )
@@ -201,7 +200,7 @@ async def test_computer_protocol_round_trip(model):
     await site.start()
     try:
         port = site._server.sockets[0].getsockname()[1]
-        chat = Messages(model, 2048)
+        chat = ComputerUseHarness(model).conversation()
         session = HarnessSession(
             episode_id="test", model=model, gateway_url=f"http://127.0.0.1:{port}", token="test"
         )
@@ -231,7 +230,7 @@ async def test_computer_protocol_round_trip(model):
 
 
 def toolset_decision(content, screenshot=PNG):
-    chat = Messages("claude-opus-5-5", 2048)
+    chat = ComputerUseHarness("claude-opus-5-5").conversation()
     chat.request(Observation(step=0, screenshot_png=screenshot))
     return chat.parse({"content": content}).actions
 
@@ -499,7 +498,6 @@ def chat_policy(**settings):
         {"compact_keep_turns": 0},
         {"compact_keep_turns": True},
         {"native_cua": "true"},
-        {"tools": "qwen-cua"},
     ],
 )
 def test_invalid_context_or_tools(settings):
@@ -577,7 +575,7 @@ def test_extra_tools_require_an_explicit_grant_and_unique_ids():
 def test_claude_maps_expanded_calls_failures_and_skips_to_their_ids():
     from orbit.core.env import ActionResult
 
-    chat = Messages("claude-sonnet-5", 1024)
+    chat = ComputerUseHarness("claude-sonnet-5").conversation()
     chat.request(Observation(step=0, screenshot_png=PNG))
     decision = chat.parse(
         {
@@ -842,7 +840,7 @@ def test_general_actions_and_extra_tools_on_each_api(dialect):
         "python",
         dict(_LOOKUP, name="click"),
         dict(_LOOKUP, name="shell"),
-        dict(_LOOKUP, name="computer_use"),
+        dict(_LOOKUP, name="computer"),
         dict(_LOOKUP, argv=[]),
         dict(_LOOKUP, name="Bad name"),
         dict(_LOOKUP, parameters={"value": "any"}),
@@ -868,60 +866,24 @@ def test_configured_tool_enforces_argument_shape(args):
         chat.parse(completion(function("lookup", "x", **args)))
 
 
-def test_qwen_cua_uses_its_own_grid_scroll_convention_and_termination():
+def test_qwen4_uses_orbit_functions_with_the_full_coordinate_grid():
     chat = ComputerUseHarness(
-        "xlangai/Qwen-CUA",
+        "Qwen/Qwen4-35B-A3B",
         dialect="openai-chat-completions",
         settings={"extra_tools": ["write_file"]},
     ).conversation()
-    chat.request(Observation(step=0, screenshot_png=PNG))
-    batch = [
-        {"action": "left_click", "coordinate": [999, 999]},
-        {"action": "key", "keys": ["Control_L", "s"]},
-        {"action": "type", "text": "Hello"},
-        {"action": "scroll", "pixels": 300},
-        {"action": "hscroll", "pixels": -200},
-        {"action": "wait", "time": 1.5},
-        {"action": "left_click_drag", "coordinate": [0, 0]},
-    ]
-    calls = [function("computer_use", str(i), **v) for i, v in enumerate(batch)]
-    write = function("write_file", "file", path="/report", content="ok")
-    decision = chat.parse(completion(*calls, write))
-    click, key, typed, up, left, wait, drag, command = decision.actions
-    assert click.coordinate == pytest.approx((1439 * 1000 / 1440, 899 * 1000 / 900))
-    assert key.keys == ("ctrl", "s") and typed.text == "Hello"
-    assert (up.direction, up.amount, left.direction, left.amount) == ("up", 3, "left", 2)
-    assert wait.duration_ms == 1500
-    assert drag.coordinate is None and drag.to == (0, 0)
+    request = chat.request(Observation(step=0, screenshot_png=PNG))
+    names = {tool["function"]["name"] for tool in request["tools"]}
+    assert {"click", "zoom", "scroll", "write_file"} <= names
+    assert "0-1000" in chat.prompt
+    click, command = chat.parse(
+        completion(
+            function("click", "a", x=1000, y=500),
+            function("write_file", "b", path="report.txt", content="ok"),
+        )
+    ).actions
+    assert click.coordinate == (1000, 500)
     assert command.name == "write_file"
-    done = function("computer_use", "end", action="terminate", status="success")
-    with pytest.raises(AgentError, match="only call"):
-        chat.parse(completion(write, done))
-    finish = chat.parse(completion(done))
-    assert finish.actions == [] and finish.text == ""
-    assert finish.calls[0].arguments == {"action": "terminate", "status": "success"}
-
-
-@pytest.mark.parametrize(
-    "args",
-    [
-        {"action": "left_click", "coordinate": [1000, 1000]},
-        {"action": "mouse_move"},
-        {"action": "key_down", "keys": ["ctrl"]},
-        {"action": "call_user", "text": "authorize"},
-        {"action": "scroll"},
-        {"action": "wait", "time": 31},
-        {"action": "type", "text": "abc", "extra": True},
-        {"action": "key", "keys": ["x"] * 9},
-        {"action": "terminate", "status": "other"},
-        {},
-    ],
-)
-def test_qwen_cua_refuses_unrepresentable_calls(args):
-    chat = ComputerUseHarness("qwen-cua", dialect="openai-chat-completions").conversation()
-    chat.request(Observation(step=0, screenshot_png=PNG))
-    with pytest.raises(AgentError):
-        chat.parse(completion(function("computer_use", "a", **args)))
 
 
 def test_gemini_compaction_preserves_only_the_last_signed_turn_and_original_goal():
@@ -961,25 +923,22 @@ def test_gemini_compaction_preserves_only_the_last_signed_turn_and_original_goal
 @pytest.mark.parametrize(
     ("model", "dialect", "expected"),
     [
-        ("Qwen/Qwen4-35B-A3B", "openai-chat-completions", "functions"),
-        ("xlangai/Qwen-CUA", "openai-chat-completions", "qwen-cua"),
-        ("ibrahimkettaneh/Qwen-CUA-FP8", "openai-chat-completions", "qwen-cua"),
-        ("qwen-cua-unknown", "openai-chat-completions", "functions"),
-        ("claude-sonnet-5", "anthropic", "native"),
-        ("gemini-3.5-flash", "gemini", "native"),
-        ("gemini-3-flash-preview", "gemini", "functions"),
-        ("gpt-5.4", "openai-responses", "native"),
-        ("gpt-4o", "openai-responses", "functions"),
-        ("generic", "gemini", "functions"),
-        ("generic", "openai-responses", "functions"),
-        ("qwen4", "anthropic", "functions"),
+        ("Qwen/Qwen4-35B-A3B", "openai-chat-completions", False),
+        ("claude-sonnet-5", "anthropic", True),
+        ("gemini-3.5-flash", "gemini", True),
+        ("gemini-3-flash-preview", "gemini", False),
+        ("gpt-5.4", "openai-responses", True),
+        ("gpt-4o", "openai-responses", False),
+        ("generic", "gemini", False),
+        ("generic", "openai-responses", False),
+        ("qwen4", "anthropic", False),
     ],
 )
 def test_native_cua_is_scoped_to_model_and_api(model, dialect, expected):
-    assert ComputerUseHarness(model, dialect=dialect).space == expected
+    assert ComputerUseHarness(model, dialect=dialect).conversation().native is expected
     for value in (True, False):
         h = ComputerUseHarness(model, dialect=dialect, settings={"native_cua": value})
-        assert h.conversation().space == (expected if value else "functions")
+        assert h.conversation().native is (expected and value)
 
 
 @pytest.mark.parametrize(("keep", "window"), [(1, None), (2, 1), (2, 2), (3, None)])

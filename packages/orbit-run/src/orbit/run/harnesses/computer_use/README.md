@@ -28,7 +28,7 @@ fails the Run. Extra tools are independent of this setting.
 | `anthropic` | Claude computer toolset | Screenshot pixels |
 | `openai-responses` | GPT computer tool | Screenshot pixels |
 | `gemini` | Gemini desktop computerUse through generateContent | 0–1000 grid |
-| `openai-chat-completions` | Qwen-CUA computer_use for the specialist checkpoint | 0–1000 grid |
+| `openai-chat-completions` | Orbit CUA Functions, including Qwen4 | 0–1000 grid |
 
 Orbit CUA Functions expose the desktop actions of the supported adapters, including
 [Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool),
@@ -59,15 +59,6 @@ crops the region and scales it to fit the usual full-frame bounds, preserving as
 ratio. A zoom returns only this image. Later calls, including repeated zooms and cursor
 queries, still use the full desktop's coordinates. The Claude computer toolset limits
 both full frames and zooms to 2576 pixels per side and 4784 tiles of 28 by 28 pixels.
-
-Qwen4 uses Orbit CUA Functions by default. Only model IDs with
-a final component of `Qwen-CUA` or `Qwen-CUA-FP8` (case insensitive) select the
-[Qwen-CUA](https://github.com/xlang-ai/Qwen-CUA/tree/main/demo/src/qwen_cua)
-function. The serving endpoint must return structured calls. Its 0–999 grid includes
-both edge pixels. Positive scroll values move up or right. Orbit supports clicks,
-movement, drag from the cursor, chords, typing, scroll, wait, screenshot and a
-standalone terminate. Held inputs, explicit movement durations and requests for human
-intervention are unsupported.
 
 The model receives the initial screen and one screenshot after each batch. Calls run
 in order and each gets a result. The first failed action stops dispatch and later

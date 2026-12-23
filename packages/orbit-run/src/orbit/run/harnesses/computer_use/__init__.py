@@ -22,10 +22,16 @@ from .actions import functions
 from .anthropic import Messages, fit_screenshot
 from .chat import Chat
 from .common import Body
-from .conversation import ActionSpace
 from .gemini import Gemini
 from .openai import Responses
 from .tools import ToolDefinition, resolve_tools
+
+_ADAPTERS = {
+    "openai-chat-completions": Chat,
+    "anthropic": Messages,
+    "gemini": Gemini,
+    "openai-responses": Responses,
+}
 
 
 class Settings(BaseModel):
@@ -154,18 +160,16 @@ def used_tokens(reply: Body) -> int:
     )
 
 
-def action_space(model: str, dialect: str) -> ActionSpace:
+def _supports_native_cua(model: str, dialect: str) -> bool:
     """Use the model family's documented desktop protocol on a compatible endpoint."""
     name = model.lower().rsplit("/", 1)[-1]
-    if dialect == "openai-chat-completions" and name in {"qwen-cua", "qwen-cua-fp8"}:
-        return "qwen-cua"
     if dialect == "anthropic" and name.startswith(
         ("claude-sonnet-5", "claude-opus-5", "claude-opus-4-8", "claude-fable-5", "claude-mythos-5")
     ):
-        return "native"
+        return True
     if dialect == "openai-responses" and re.match(r"gpt-5\.[456](-|$)", name):
-        return "native"
-    if dialect == "gemini" and name in {
+        return True
+    return dialect == "gemini" and name in {
         "gemini-4-carbon",
         "gemini-4-neon",
         "gemini-4-hydrogen",
@@ -173,9 +177,7 @@ def action_space(model: str, dialect: str) -> ActionSpace:
         "gemini-3.8-flash",
         "gemini-3.5-flash",
         "gemini-3.5-flash-lite",
-    }:
-        return "native"
-    return "functions"
+    }
 
 
 class ComputerUseHarness(PolicyHarness):
@@ -195,15 +197,14 @@ class ComputerUseHarness(PolicyHarness):
             self.settings = Settings.model_validate(settings or {})
         except ValidationError as exc:
             raise ConfigError("invalid computer-use settings: " + str(exc)) from exc
-        if dialect not in ("anthropic", "gemini", "openai-responses", "openai-chat-completions"):
+        if dialect not in _ADAPTERS:
             raise ConfigError("unsupported computer-use Gateway dialect")
-        supported = action_space(model, dialect)
-        self.space = supported if self.settings.native_cua else "functions"
-        if dialect == "anthropic" and supported == "native":
+        supported = _supports_native_cua(model, dialect)
+        self.native_cua = self.settings.native_cua and supported
+        if dialect == "anthropic" and supported:
             self.screenshot_size = fit_screenshot
         reserved = {f["name"] for f in functions()} | {
             "computer",
-            "computer_use",
             "take_screenshot",
             "key",
             "mouse_move",
@@ -214,35 +215,24 @@ class ComputerUseHarness(PolicyHarness):
             "hotkey",
             "left_mouse_down",
             "left_mouse_up",
-            "call_user",
-            "hscroll",
         }
         self.extra_tools = resolve_tools(self.settings.extra_tools, reserved)
         window = self.settings.image_window
         overlap = self.settings.image_overlap
         if overlap and (not window or overlap >= window):
             raise ConfigError("image_overlap requires image_window and must be smaller")
-        if window and dialect == "openai-responses" and self.space == "native":
+        if window and dialect == "openai-responses" and self.native_cua:
             raise ConfigError("native computer_call_output requires its screenshot")
 
     def version(self) -> str:
-        return "8"
+        return "9"
 
     def integrity(self) -> str:
         return f"builtin:{self.name}:{self.version()}"
 
     def conversation(self) -> Messages | Gemini | Responses | Chat:
-        limit = self.settings.max_tokens
-        chat: Messages | Gemini | Responses | Chat
-        if self.dialect == "openai-chat-completions":
-            chat = Chat(self.model, limit)
-        elif self.dialect == "anthropic":
-            chat = Messages(self.model, limit)
-        elif self.dialect == "gemini":
-            chat = Gemini(self.model, limit)
-        else:
-            chat = Responses(self.model, limit, native=self.space == "native")
-        chat.space = self.space
+        adapter = _ADAPTERS[self.dialect]
+        chat = adapter(self.model, self.settings.max_tokens, native=self.native_cua)
         chat.turns = deque(maxlen=self.settings.compact_keep_turns)
         chat.extras = self.extra_tools
         chat.mime = f"image/{self.settings.image_format}"
