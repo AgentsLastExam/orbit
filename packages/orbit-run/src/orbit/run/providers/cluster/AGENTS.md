@@ -84,6 +84,10 @@ to a single builder and share them across concurrent recipes.
 
 ## Images are prepared on the cluster
 
+A build queue may have no GPU of a model required at execution time. Route standalone
+preparation by image kind and platform, leaving allocation checks to the builder.
+Keep the full selection before preparing any image for an episode.
+
 **Problem.** A cluster's login nodes may have no Docker, no Podman and no subordinate ID
 range for the account, so no container runs there.
 

@@ -2985,3 +2985,74 @@ async def test_builder_drains_before_handing_work_to_a_fresh_job(tmp_path, monke
         await later.__aexit__(None, None, None)
         assert stopped == [(first, False)]
     assert len(stopped) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manager", ["slurm", "pbs", "lsf", "kubernetes"])
+async def test_cpu_builder_prepares_mixed_gpu_tasks_without_relaxing_runs(
+    tmp_path, monkeypatch, manager, capsys
+):
+    from tests.support import write_task
+
+    from orbit.run.cli.tasks import _prepare_images, _prepare_only
+    from orbit.run.tasksets.manifest import load_tasks
+
+    root = tmp_path / "tasks"
+    for model in ("H100", "B200"):
+        write_task(
+            root / model,
+            name=f"example/{model.lower()}",
+            config={
+                "environment": {"gpus": 8, "gpu_types": [model], "memory_mb": 524288},
+                "verifier": {"environment_mode": "separate"},
+            },
+        )
+        (root / model / "tests/Dockerfile").write_text("FROM scratch\n")
+    site = {
+        "partitions": [{"name": "cpu", "max_cpus": 4, "max_memory_mb": 8192}],
+        "shared_fs_dir": str(tmp_path / "cache"),
+    }
+    if manager == "kubernetes":
+        site.update(namespace="default", shared_claim="private")
+    config = RunConfig.model_validate({"sandbox": {"providers": [manager], manager: site}})
+    builds = []
+
+    async def build(self, recipe):
+        builds.append(recipe.source)
+        path = Path(self.config.shared_fs_dir) / images.archive(recipe.key)
+        path.write_bytes(b"archive")
+        return {"image": recipe.key, "size": 64}
+
+    monkeypatch.setattr(images.Builder, "build", build)
+    for _ in range(2):
+        assert await _prepare_only(str(root), config) == 0, capsys.readouterr().err
+    assert builds == ["solver-local", "verifier-local"]
+    registry = ProviderRegistry(config)
+    try:
+        with pytest.raises(ProviderCapabilityError, match="no Provider"):
+            await _prepare_images(load_tasks(root), registry)
+    finally:
+        await registry.close()
+
+
+@pytest.mark.asyncio
+async def test_cluster_prepare_rejects_a_vm_before_building_any_container(tmp_path, capsys):
+    from tests.support import write_task
+
+    from orbit.run.cli.tasks import _prepare_only
+
+    root = tmp_path / "tasks"
+    write_task(root / "a")
+    vm = write_task(
+        root / "b",
+        name="example/vm",
+        config={"environment": {"image": "ghcr.io/acme/vm-base:1"}},
+        dockerfile=None,
+    )
+    (vm / "environment").mkdir(exist_ok=True)
+    (vm / "environment/build.sh").write_text("echo vm\n")
+    site = provider().config.model_copy(update={"shared_fs_dir": str(tmp_path / "cache")})
+    config = RunConfig.model_validate({"sandbox": {"providers": ["slurm"], "slurm": site}})
+    assert await _prepare_only(str(root), config) != 0
+    assert "example/vm: slurm prepares Linux container images only" in capsys.readouterr().err
+    assert not (tmp_path / "cache").exists()

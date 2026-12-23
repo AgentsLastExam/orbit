@@ -837,7 +837,14 @@ async def _prepare_only(reference: str, settings: RunConfig) -> int:
             task.validations = task.spec.validation_rounds
         providers = ProviderRegistry(settings)
         try:
-            results = await _prepare_images(tasks, providers)
+            if cluster := settings.sandbox.cluster:
+                await resolve_image_kinds(tasks)
+                provider = providers.get(cluster.workload_manager)
+                assert isinstance(provider, ClusterProvider)
+                provider.select_images(tasks)
+                results = await _prepare_selected(tasks, providers)
+            else:
+                results = await _prepare_images(tasks, providers)
         finally:
             await providers.close()
     except OrbitError as error:
@@ -915,6 +922,13 @@ async def _prepare_images(
     )
     if continued is not None:
         continued.require_keeper(tasks[0])
+    return await _prepare_selected(tasks, providers)
+
+
+async def _prepare_selected(
+    tasks: list[ManifestTask], providers: ProviderRegistry
+) -> tuple[ImagePreparationResult, ...]:
+    """Prepare the selected images with one shared builder on a cluster."""
     selected = providers.get(tasks[0].provider) if tasks and tasks[0].provider else None
     concurrency = selected.config.build_concurrency if isinstance(selected, ClusterProvider) else 1
     slots = asyncio.Semaphore(concurrency)

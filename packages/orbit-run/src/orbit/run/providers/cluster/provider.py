@@ -73,6 +73,7 @@ from orbit.core.sandbox import (
     SandboxRole,
     SandboxState,
 )
+from orbit.core.task import Task
 from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem, Resources
 from orbit.run import guestd, image_recipes
 from orbit.run.guestd import nodes as ssh
@@ -642,6 +643,19 @@ class ClusterProvider(Provider):
         return tuple(
             profile for p in self.config.partitions for profile in _profiles(p, self.config)
         )
+
+    def select_images(self, tasks: Sequence[Task]) -> None:
+        """Standalone preparation targets this cluster's native container architecture.
+        Only a Run needs queues that can host the eventual Sandboxes.
+        """
+        for task in tasks:
+            if task.spec.os is not OperatingSystem.LINUX or any(
+                image.kind is not ImageKind.CONTAINER for image in task.spec.images
+            ):
+                raise ProviderCapabilityError(
+                    f"{task.spec.name}: {self.name} prepares Linux container images only"
+                )
+            task.provider = task.verifier_provider = self.name
 
     def _partitions(
         self, needs: SandboxNeeds, *, separate: Sequence[Resources] = (), placing: bool = True

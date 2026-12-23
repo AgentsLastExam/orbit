@@ -385,6 +385,10 @@ decided and before any image is prepared or Sandbox started; a Run with a Sandbo
 listed Provider serves is refused whole, naming each such Task and role and why each
 Provider does not serve it.
 
+Standalone image preparation on a cluster checks the image target and uses the
+builder's resources. Episode placement is checked when a Run selects its Sandboxes,
+so one cluster can prepare images for another with different runtime capacity.
+
 Each [validation round](episode-protocol.md#validation-rounds) saves the solver and boots
 the next turn's solver from the snapshot on the same leaf, so a solver plans its saves in a
 row: one for each round still to come, or calibration's validation check, and one at its
