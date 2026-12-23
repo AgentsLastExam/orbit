@@ -70,6 +70,18 @@ Keep the Task limit identical in the Sandbox step, delegated cgroup and Worker. 
 overhead counts inside it. Reserve management resources separately. The PBS and LSF
 fallback reports the shared limit in the RunLock. See the [comparison](README.md#cluster-comparison).
 
+## Stage the runtime on local disk
+
+**Problem.** Creating thousands of Python files on a shared claim took about 40 minutes
+on a cold prepare. The builder also copied the framework tree from the claim per image.
+
+**Decision.** Publish each compressed runtime and its checksum together by rename
+under the existing input lock. The staged worker verifies the archive on local disk.
+The job replaces itself with the unpacked Python so PBS and LSF can still move the
+sole engine process out of the parent cgroup. Preserve the executable path checked
+by submitters that reconstruct the Kubernetes command. Keep framework inputs local
+to a single builder and share them across concurrent recipes.
+
 ## Images are prepared on the cluster
 
 **Problem.** A cluster's login nodes may have no Docker, no Podman and no subordinate ID
@@ -90,8 +102,8 @@ key is taken, since the cache keeps an image by its key and a moved tag is anoth
 rejected a lower directory on Lustre, even with Podman's store on the node's disk.
 
 **Decision.** A preparation job copies each build's inputs to the node's disk, keeping
-symlinks intact. It releases the Task context before staging the framework and its named
-Python context. A failure to stage the inputs belongs to the cluster.
+symlinks intact. It releases each Task context before using the builder's framework and
+named Python contexts. A failure to stage the inputs belongs to the cluster.
 
 **Problem.** On a PBS node that reaches package mirrors only through a proxy, the
 framework build could not install packages. Podman takes its build default from the

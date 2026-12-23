@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import shutil
+import tempfile
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -29,7 +30,7 @@ from orbit.run.framework import (
 )
 from orbit.run.image_recipes import Recipe
 from orbit.run.images import acquire_lock
-from orbit.run.providers.cluster.engine import engine
+from orbit.run.providers.cluster.engine import engine, publish
 from orbit.run.providers.cluster.job import IMAGES, Job, cache, read, tail, write
 from orbit.run.providers.cluster.managers import allows_cpu, compatible, create_job, schedules_disk
 from orbit.run.secrets import stage_build_secrets
@@ -231,7 +232,7 @@ class Builder:
         body, tail_lines = container_framework(
             user=recipe.user, keep_alive=recipe.keep_alive, multinode=recipe.multinode, arch=arch
         )
-        context, python = await asyncio.to_thread(_framework, self.config, recipe.user)
+        bundle = await asyncio.to_thread(_framework, self.config, recipe.user)
         async with self._allocation(recipe) as job:
             directory = job.directory / uuid.uuid4().hex
             directory.mkdir(mode=0o700)
@@ -241,9 +242,7 @@ class Builder:
                 build_secrets=recipe.build_secrets,
                 budget_sec=recipe.timeout_sec + BUILD_MARGIN_MINUTES * 60,
                 architecture=arch.value,
-                framework=dict(
-                    context=str(context), python=str(python), body=body, tail=tail_lines
-                ),
+                framework=dict(bundle=str(bundle), body=body, tail=tail_lines),
             )
             write(directory / "recipe.json", json.dumps(spec).encode())
             if recipe.context is not None:
@@ -311,21 +310,18 @@ class Builder:
             await asyncio.sleep(2)
 
 
-def _framework(config: ClusterProviderConfig, user: str) -> tuple[Path, Path]:
-    """The framework layer's files and its Python, below the cache, staged once."""
+def _framework(config: ClusterProviderConfig, user: str) -> Path:
+    """Publish the two named build contexts together, apart from older expanded caches."""
     root = cache(config) / FRAMEWORK
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     arch = config.architecture
     identity = framework_identity(user=user, vm=False, arch=arch).removeprefix("sha256:")
-    staged = root / identity
+    staged = root / f"{identity}.bundle"
     with (root / f"{identity}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not staged.is_dir():
-            # Whole or not at all: staged apart, then renamed into place.
-            partial = root / f".{identity}.part"
-            shutil.rmtree(partial, ignore_errors=True)
-            source = stage_container_framework(partial / "context", arch)
-            # Copied, as the engine's own cache need not be on the shared file system.
-            shutil.copytree(source, partial / "python", symlinks=True)
-            partial.rename(staged)
-    return staged / "context", staged / "python"
+            with tempfile.TemporaryDirectory() as tmp:
+                context = Path(tmp) / "context"
+                source = stage_container_framework(context, arch)
+                publish(staged, {"context": context, "python": source})
+    return staged

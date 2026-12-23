@@ -1012,6 +1012,88 @@ def test_the_jobs_podman_can_find_an_sssd_accounts_numeric_ranges(
 
 
 @pytest.mark.asyncio
+async def test_concurrent_engine_preparation_publishes_once_and_retries_failure(
+    tmp_path, monkeypatch
+):
+    from orbit.run.providers.cluster import engine as engine_module
+
+    python = tmp_path / "source"
+    (python / "bin").mkdir(parents=True)
+    (python / "bin/python3").write_text("interpreter")
+    config = KubernetesProviderConfig(
+        namespace="orbit", shared_claim="claim", shared_fs_dir=str(tmp_path / "cache")
+    )
+    installs = []
+
+    async def install(site, arch):
+        assert not site.is_relative_to(tmp_path / "cache")
+        installs.append(site)
+        if len(installs) == 1:
+            raise RuntimeError("interrupted install")
+
+    monkeypatch.setattr(engine_module, "identity", lambda arch: "sha256:" + "a" * 64)
+    monkeypatch.setattr(engine_module, "linux_python", lambda arch: python)
+    monkeypatch.setattr(engine_module, "_install", install)
+    with pytest.raises(RuntimeError, match="interrupted install"):
+        await engine_module.engine(config)
+    assert not list((tmp_path / "cache/engine").glob("*/runtime.tar.gz"))
+    first, second = await asyncio.gather(engine_module.engine(config), engine_module.engine(config))
+    assert first == second and os.access(first, os.X_OK)
+    assert len(installs) == 2 and all(not site.parents[2].exists() for site in installs)
+    assert not (first.parents[1] / "lib").exists()
+    extracted = tmp_path / "out"
+    extracted.mkdir()
+    worker.unpack(first.parents[2], extracted)
+    assert (extracted / "python/bin/python3").read_text() == "interpreter"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux compute node entry point")
+def test_engine_runs_under_the_unpacked_interpreter_and_cleans_up_after_failure(tmp_path):
+    from orbit.run.providers.cluster import engine as engine_module
+
+    config = KubernetesProviderConfig(
+        namespace="orbit",
+        shared_claim="claim",
+        shared_fs_dir=str(tmp_path),
+        node_local_dir=str(tmp_path / "local disk"),
+    )
+    job = tmp_path / "job"
+    job_module.stage(config, job, {}, name="stage.json")
+    source = tmp_path / "source"
+    (source / "bin").mkdir(parents=True)
+    (source / "bin/python3").symlink_to(sys.executable)
+    bundle = tmp_path / "engine"
+    engine_module.publish(bundle, {"python": source}, launcher=True)
+    command = [str(bundle / "python/bin/python3"), "-I", "-m", "json.tool"]
+    for payload, expected in [(b"{}", 0), (b"invalid", 1)]:
+        result = subprocess.run(command, cwd=job, input=payload, capture_output=True)
+        assert result.returncode == expected, result.stderr
+        if not expected:
+            assert result.stdout.strip() == b"{}"
+        assert not list(Path(config.node_local_dir).iterdir())
+
+
+def test_builder_shares_one_verified_framework_even_with_parallel_builds(tmp_path):
+    inputs, bundle, store = (tmp_path / name for name in ("inputs", "keys.bundle", "store"))
+    inputs.mkdir()
+    store.mkdir()
+    (inputs / "setup").write_text("payload")
+    images.publish(bundle, {"context": inputs})
+    archive = bundle / "runtime.tar.gz"
+    original = archive.read_bytes()
+    archive.write_bytes(original[:-1])
+    with pytest.raises(RuntimeError, match="corrupt cluster runtime"):
+        worker.framework_inputs(bundle, store)
+    assert not (store / bundle.name).exists()
+    archive.write_bytes(original)
+    with ThreadPoolExecutor(4) as pool:
+        paths = list(pool.map(lambda _: worker.framework_inputs(bundle, store), range(4)))
+    assert paths == [store / bundle.name] * 4
+    archive.unlink()
+    assert (worker.framework_inputs(bundle, store) / "context/setup").read_text() == "payload"
+
+
+@pytest.mark.asyncio
 async def test_the_login_node_puts_orbits_podman_in_the_cache_with_the_engine(
     tmp_path, monkeypatch
 ):
@@ -1130,17 +1212,18 @@ def test_both_builds_use_node_local_contexts_and_only_safe_proxies(
     (layer / "setup.sh").touch(mode=0o755)
     (python / "python3").symlink_to("python3.12")
     monkeypatch.chdir(job)
-    framework = {"body": [], "tail": [], "python": str(python), "context": str(layer)}
-    (job / "recipe.json").write_text(json.dumps({"key": "k", "framework": framework}))
+    bundle = tmp_path / "inputs.bundle"
+    images.publish(bundle, {"context": layer, "python": python})
+    framework = {"body": [], "tail": [], "bundle": str(bundle)}
     monkeypatch.setenv("SLURM_JOB_ID", "5")
     monkeypatch.setenv("https_proxy", proxy)
-    monkeypatch.setattr(worker, "podman", lambda directory: ["podman"])
-    monkeypatch.setattr(worker, "hold_namespace", lambda *_: None)
-    monkeypatch.setattr(worker, "clean", lambda *_: None)
     monkeypatch.setattr(worker, "output", lambda *_: "")
     builds = []
+    real_run = subprocess.run
 
-    def run(argv, **_):
+    def run(argv, **kwargs):
+        if argv[0] == "tar":
+            return real_run(argv, **kwargs)
         if argv[1] == "build":
             context = Path(argv[-1])
             assert context.is_relative_to(store)
@@ -1158,15 +1241,11 @@ def test_both_builds_use_node_local_contexts_and_only_safe_proxies(
             Path(argv[argv.index("--iidfile") + 1]).write_text("sha256:" + "0" * 64)
         return subprocess.CompletedProcess(argv, 0)
 
-    def save(argv, **_):
-        raise RuntimeError("saved")
-
     monkeypatch.setattr(worker.subprocess, "run", run)
-    monkeypatch.setattr(worker.subprocess, "Popen", save)
-    with pytest.raises(RuntimeError, match="saved"):
-        worker.build(str(store))
+    worker.framed(["podman"], {"framework": framework}, directory=str(store))
     assert [argv[2] for argv in builds] == [flag, flag]
-    assert not list(store.iterdir())
+    assert not list(store.glob("context-*"))
+    assert Path(builds[1][-1]) == store / bundle.name / "context"
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -2289,7 +2368,7 @@ async def test_cancelling_a_queued_build_removes_the_secret_before_stopping_the_
         assert cancel and not list(job.directory.glob("*/build-secrets"))
 
     monkeypatch.setattr(images, "engine", engine)
-    monkeypatch.setattr(images, "_framework", lambda config, user: (tmp_path, tmp_path))
+    monkeypatch.setattr(images, "_framework", lambda config, user: tmp_path)
     monkeypatch.setattr(slurm_module.SlurmJob, "submit", submit)
     monkeypatch.setattr(slurm_module.SlurmJob, "state", state)
     monkeypatch.setattr(slurm_module.SlurmJob, "stop", stop)
@@ -2321,7 +2400,7 @@ async def test_an_image_is_prepared_by_the_engines_python_on_the_cluster(tmp_pat
         stopped.append(job.name)
 
     monkeypatch.setattr(images, "engine", engine)
-    monkeypatch.setattr(images, "_framework", lambda config, user: (tmp_path, tmp_path))
+    monkeypatch.setattr(images, "_framework", lambda config, user: tmp_path)
     monkeypatch.setattr(slurm_module.SlurmJob, "submit", submit)
     monkeypatch.setattr(slurm_module.SlurmJob, "stop", stop)
     recipe = Recipe(key=PREPARED, source="external-ref", reference="ghcr.io/a/b@sha256:" + "4" * 64)
@@ -2364,7 +2443,7 @@ async def test_only_the_tasks_own_build_failing_is_the_tasks(tmp_path, monkeypat
         pass
 
     monkeypatch.setattr(images, "engine", engine)
-    monkeypatch.setattr(images, "_framework", lambda config, user: (tmp_path, tmp_path))
+    monkeypatch.setattr(images, "_framework", lambda config, user: tmp_path)
     monkeypatch.setattr(slurm_module.SlurmJob, "submit", submit)
     monkeypatch.setattr(slurm_module.SlurmJob, "stop", stop)
     recipe = Recipe(key=PREPARED, source="solver-local", reference="")
@@ -2859,7 +2938,7 @@ async def test_one_builder_for_unique_sources_and_none_for_warm_cache(tmp_path, 
         stopped.append(cancel)
 
     monkeypatch.setattr(images, "engine", engine)
-    monkeypatch.setattr(images, "_framework", lambda config, user: (tmp_path, tmp_path))
+    monkeypatch.setattr(images, "_framework", lambda config, user: tmp_path)
     monkeypatch.setattr(images.Builder, "_prepared", prepared)
     monkeypatch.setattr(slurm_module.SlurmJob, "submit", submit)
     monkeypatch.setattr(slurm_module.SlurmJob, "stop", stop)

@@ -102,7 +102,7 @@ async def test_a_job_isolates_the_worker_from_orbit(tmp_path, monkeypatch):
     assert engine["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
     assert worker["securityContext"]["seccompProfile"] == {"type": "Unconfined"}
     assert worker["args"][-1] == "serve"
-    assert {v["name"] for v in engine["volumeMounts"]} == {"cache", "control"}
+    assert {v["name"] for v in engine["volumeMounts"]} == {"cache", "control", "engine"}
     assert not pod.get("shareProcessNamespace")
     assert worker["image"] == orbit_image("orbit-kubernetes-worker")
     assert engine["args"][-3:] == [
@@ -128,6 +128,7 @@ async def test_a_job_isolates_the_worker_from_orbit(tmp_path, monkeypatch):
         {"name": "cache", "persistentVolumeClaim": {"claimName": "orbit-shared"}},
         {"name": "store", "emptyDir": {}},
         {"name": "control", "emptyDir": {}},
+        {"name": "engine", "emptyDir": {}},
     ]
     held = json.loads((job.directory / "delegated.json").read_text())
     assert (held["cpus"], held["memory_mb"], held["gpus"]) == (4, 8192, 1)

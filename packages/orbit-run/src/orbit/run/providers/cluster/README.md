@@ -56,6 +56,22 @@ of two guest CPUs even under a one-CPU quota.
    always wait. Remove an old `queue_timeout_sec = 900` to adopt the default.
    Scheduler wall time and Task timeouts still apply once running.
 
+## Runtime files on shared storage
+
+On the first cache miss the submitter installs the engine in local temporary storage
+and publishes a compressed archive on the private shared filesystem. It packs the
+framework build inputs separately. Use local scratch for the submitter's `TMPDIR` and
+package caches on filesystems where creating small files is slow. Keep the same private
+`shared_fs_dir` for subsequent Runs. Task images and results keep their existing paths.
+
+Each job verifies and unpacks its engine on the first node under `node_local_dir`.
+That disk must allow execution. A Kubernetes episode gives the Orbit container its
+own emptyDir there, separate from the Worker's store. A builder also unpacks each
+framework once for all its builds. Budget local space for the extracted trees and
+one temporary compressed copy during extraction. The job removes the engine on
+exit and the framework leaves with the builder store. If a checksum fails, stop
+jobs using that bundle and remove only the affected cache directory before retrying.
+
 ## Sizing image builds for a Run
 
 Use this procedure when setting up a Run for someone. A cold `orbit prepare`, `orbit run`
@@ -131,11 +147,11 @@ All hits require no builder. Episodes start after image preparation and prefligh
   removes every node's store; snapshots written out stay.
 - **Images** use the [shared builder](#sizing-image-builds-for-a-run) and the
   engine's Python for compute nodes ([engine.py](engine.py)). A
-  named image is pinned by its registry's digest and pulled. The job copies each build's
-  contexts to `node_local_dir` for Podman's overlay and frees them after that build. Allow
-  space for the Task context or the framework and Python contexts together, whichever is
-  larger. Podman's Buildah refuses what only BuildKit reads, such as a heredoc in `RUN`. A
-  private registry's credentials are those `~/.docker/config.json` saves, so the compute
+  named image is pinned by its registry's digest and pulled. The job stages each Task context
+  on local disk for Podman's overlay and frees it before applying the shared framework
+  inputs. Allow room for the [runtime files](#runtime-files-on-shared-storage) as well
+  as concurrent Task contexts. Podman's Buildah refuses what only BuildKit reads, such
+  as a heredoc in `RUN`. A private registry's credentials are those `~/.docker/config.json` saves, so the compute
   nodes must share the account's home for one. A build's `RUN` steps get the node's proxy
   only while no proxy variable holds credentials. The first job of an engine pulls the
   gVisor build `docker:gvisor` runs from GHCR into the cache. Cluster and local Podman

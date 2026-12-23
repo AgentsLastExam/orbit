@@ -1,20 +1,21 @@
 """The engine a cluster's compute nodes run each episode with.
 
-The login node installs it below the cache once per identity: the framework's Python for the
+The login node publishes one archive per identity: the framework's Python for the
 nodes' architecture, with the engine's own packages and every locked dependency in its
 ``site-packages``, all from wheels, and Orbit's static build of Podman where a job runs it,
-so a compute node needs no network, compiler, Python or Podman of its own to run an episode,
+so compute nodes need no network, compiler, Python packages or Podman to run an episode,
 whatever architecture the login node has.
 """
 
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import json
 import os
 import shutil
+import tarfile
+import tempfile
 from importlib import metadata
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from orbit.core.config import ClusterProviderConfig
 from orbit.core.errors import ProviderStartError
 from orbit.core.ids import content_hash
 from orbit.run.framework import PYTHON_RELEASE, linux_python
+from orbit.run.images import acquire_lock
 from orbit.run.process import run
 from orbit.run.provenance import INSTALLED_COMMIT, framework_provenance
 from orbit.run.providers.cluster.job import cache, fetch_podman
@@ -66,27 +68,46 @@ def identity(arch: Arch) -> str:
     )
 
 
+def publish(destination: Path, trees: dict[str, Path], *, launcher: bool = False) -> None:
+    """Publish a complete bundle under its input lock. Only large sequential copies and
+    the final rename touch the shared disk. Keep symlinks inside the Python distribution."""
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".publish-") as tmp:
+        staged = Path(tmp)
+        with tempfile.TemporaryDirectory() as scratch:
+            payload = Path(scratch) / "runtime.tar.gz"
+            with tarfile.open(payload, "w:gz", compresslevel=1) as archive:
+                for name, tree in trees.items():
+                    archive.add(tree, arcname=name)
+            with payload.open("rb") as file:
+                digest = hashlib.file_digest(file, "sha256").hexdigest()
+            shutil.copyfile(payload, staged / payload.name)
+        (staged / "sha256").write_text(digest)
+        if launcher:
+            # The submitter and member launcher agree on this executable's path.
+            python = staged / "python/bin/python3"
+            python.parent.mkdir(parents=True)
+            python.write_text('#!/bin/sh\nexec python3 -I worker.py engine "$0" "$@"\n')
+            python.chmod(0o700)
+        staged.rename(destination)
+
+
 async def engine(config: ClusterProviderConfig) -> Path:
-    """The engine's Python for the cluster's compute nodes, installed below the cache once,
-    with Orbit's static build of Podman where a job runs it (``job.fetch_podman``)."""
+    """Install locally, then publish one engine for all jobs using this revision."""
     arch = config.architecture
     await asyncio.to_thread(fetch_podman, config)
     key = identity(arch).removeprefix("sha256:")[:16]
     root = cache(config) / ENGINE
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     installed = root / key
-    python = installed / "python" / "bin" / "python3"
     with (root / f"{key}.lock").open("a") as lock:
-        await asyncio.to_thread(fcntl.flock, lock, fcntl.LOCK_EX)
-        if not python.is_file():
-            partial = root / f".{key}.part"
-            await asyncio.to_thread(shutil.rmtree, partial, True)
-            await asyncio.to_thread(
-                shutil.copytree, linux_python(arch), partial / "python", symlinks=True
-            )
-            await _install(partial / "python" / _SITE, arch)
-            partial.rename(installed)
-    return python
+        await acquire_lock(lock)
+        if not installed.is_dir():
+            with tempfile.TemporaryDirectory() as tmp:
+                python = Path(tmp) / "python"
+                await asyncio.to_thread(shutil.copytree, linux_python(arch), python, symlinks=True)
+                await _install(python / _SITE, arch)
+                await asyncio.to_thread(publish, installed, {"python": python}, launcher=True)
+    return installed / "python/bin/python3"
 
 
 async def _install(site: Path, arch: Arch) -> None:
