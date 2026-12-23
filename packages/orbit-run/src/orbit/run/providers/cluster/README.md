@@ -74,6 +74,13 @@ jobs using that bundle and remove only the affected cache directory before retry
 
 ## Sizing image builds for a Run
 
+A CPU queue can prepare a collection for several GPU models. Use `orbit prepare PATH`
+with the build site's configuration. It targets Linux containers for the configured
+architecture. Only the build itself can require a GPU here (`build_gpus`). At the
+execution site, `run` and `calibrate` check each stage against real queue limits
+even on cache hits. Check CUDA libraries and compiled extensions on each target GPU
+before starting a large Run.
+
 Use this procedure when setting up a Run for someone. A cold `orbit prepare`, `orbit run`
 or calibration starts one builder on the first cache miss. It uses one node, one rootless
 Podman store and, on Kubernetes, one Worker container. Independent Tasks can build
