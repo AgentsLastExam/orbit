@@ -86,7 +86,7 @@ def dispatch(tmp_path, monkeypatch):
     FakeJob.made = []
     behaviours: list = []
 
-    def create_job(config, partition):
+    def create_job(config, partition, alternatives):
         return FakeJob(tmp_path / "cache", behaviours.pop(0))
 
     (tmp_path / "cache").mkdir()
@@ -99,6 +99,7 @@ def dispatch(tmp_path, monkeypatch):
         (),
         {
             "partition": None,
+            "alternatives": (),
             "cpus": 3,
             "memory_mb": 6656,
             "gpus": 0,
@@ -296,3 +297,40 @@ def test_a_cluster_is_the_runs_only_provider():
         RunConfig.model_validate(
             {"sandbox": {"providers": ["slurm", "docker:runc"], "slurm": slurm}}
         )
+
+
+async def test_restarting_the_submitter_reconnects_without_a_second_create(tmp_path, monkeypatch):
+    from orbit.core.config import KubernetesProviderConfig, KubernetesQueue
+    from orbit.run.providers.cluster.kubernetes import KubernetesJob
+    from orbit.run.providers.cluster.provider import EpisodeJob
+
+    pool = KubernetesQueue(name="cpu", max_cpus=8, max_memory_mb=32768)
+    config = KubernetesProviderConfig(
+        namespace="team",
+        shared_claim="private",
+        shared_fs_dir=str(tmp_path / "cache"),
+        partitions=(pool,),
+        kind="Pod",
+    )
+    spec = _spec(tmp_path)
+    Path(spec.run_dir).mkdir(parents=True)
+    dispatcher = episodes.Dispatcher(config, Path("/engine/python3"))
+    size = EpisodeJob(pool, 2, 4096, 0, 1, 0)
+    marker = dispatcher.pending(Path(spec.run_dir), spec.episode_id)
+    staged = dispatcher._stage(spec, size, "", None, marker)
+    (staged.directory / "submitting").write_text("1")
+    seen = []
+
+    async def finish(job, queue_timeout):
+        assert job.directory == staged.directory
+        seen.append(job.id)
+        return episodes.Outcome(kind="result")
+
+    async def stop(job, *, cancel):
+        assert not cancel and not marker.exists()
+        seen.append(job.id)
+
+    monkeypatch.setattr(dispatcher, "_outcome", finish)
+    monkeypatch.setattr(KubernetesJob, "stop", stop)
+    await dispatcher.attempt(spec, size, "")
+    assert seen == [staged.name, staged.name]

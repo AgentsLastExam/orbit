@@ -1431,11 +1431,6 @@ def test_every_netstack_state_is_one_the_writer_takes(
     assert set(chains) == ({"ORBIT_HOST", "ORBIT_SEAL", "ORBIT_INPUT"} if isolated else set())
 
 
-def test_a_gvisor_sandbox_holds_the_declared_memory_and_what_the_sentry_takes() -> None:
-    assert gvisor.memory_mb(512) == 620
-    assert gvisor.memory_mb(8192) == 8308
-
-
 def test_gvisor_is_registered_as_its_readme_shows() -> None:
     """Every name, with exactly these arguments: flags a container's annotations may set, no
     engine's seccomp profile, raw sockets but no packet socket writes, and nf_tables without
@@ -2539,30 +2534,30 @@ async def test_a_feature_its_runtime_does_not_give_is_refused_before_anything_st
     [
         ("runc", (), [], "runc", "512m"),
         ("runc", (ContainerFeature.RAW_SOCKETS,), [], "runc", "512m"),
-        ("gvisor", (), [], "runsc", "620m"),
-        ("gvisor", (ContainerFeature.USER_NAMESPACES, ContainerFeature.FUSE), [], "runsc", "620m"),
-        ("gvisor", (ContainerFeature.MOUNT,), ["SYS_ADMIN"], "runsc", "620m"),
-        ("gvisor", (ContainerFeature.RAW_SOCKETS,), [], "runsc-net-raw", "620m"),
+        ("gvisor", (), [], "runsc", "512m"),
+        ("gvisor", (ContainerFeature.USER_NAMESPACES, ContainerFeature.FUSE), [], "runsc", "512m"),
+        ("gvisor", (ContainerFeature.MOUNT,), ["SYS_ADMIN"], "runsc", "512m"),
+        ("gvisor", (ContainerFeature.RAW_SOCKETS,), [], "runsc-net-raw", "512m"),
         (
             "gvisor",
             (ContainerFeature.RAW_SOCKETS, ContainerFeature.MOUNT),
             ["SYS_ADMIN"],
             "runsc-net-raw",
-            "620m",
+            "512m",
         ),
         (
             "gvisor",
             (ContainerFeature.NESTED_CONTAINERS,),
             ["NET_ADMIN", "SYS_ADMIN", "SYS_RESOURCE"],
             "runsc-nested",
-            "620m",
+            "512m",
         ),
         (
             "gvisor",
             (ContainerFeature.NESTED_CONTAINERS, ContainerFeature.MOUNT),
             ["NET_ADMIN", "SYS_ADMIN", "SYS_RESOURCE"],
             "runsc-nested",
-            "620m",
+            "512m",
         ),
     ],
 )

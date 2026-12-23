@@ -44,7 +44,13 @@ from orbit.core.sandbox import (
     snapshot_verifier_needs,
     verifiers_needs,
 )
-from orbit.core.taskspec import NetworkMode, NetworkPolicy, OperatingSystem, Resources
+from orbit.core.taskspec import (
+    ContainerFeature,
+    NetworkMode,
+    NetworkPolicy,
+    OperatingSystem,
+    Resources,
+)
 from orbit.run import image_recipes
 from orbit.run.image_recipes import Recipe
 from orbit.run.oci import Reference, api, qualified
@@ -67,7 +73,6 @@ from orbit.run.providers.cluster.provider import (
     _profiles,
     _rooms,
     _Snapshot,
-    step_memory_mb,
 )
 from orbit.run.providers.docker import gvisor
 
@@ -187,10 +192,10 @@ def test_a_job_is_sized_for_every_verifier_it_may_hold_in_turn():
         ),
     )
     solver = needs(Resources(cpus=2, memory_mb=2048)).model_copy(update={"verifier": verifiers})
-    assert _capacity(solver) == (3, step_memory_mb(6144), 0, 1)
+    assert _capacity(solver) == (3, 6144, 0, 1)
     assert _capacity(solver, (Resources(cpus=1, memory_mb=1024, gpus=1, nodes=2),)) == (
         3,
-        step_memory_mb(6144),
+        6144,
         1,
         2,
     )
@@ -207,6 +212,21 @@ def test_a_cluster_mounts_volumes_and_its_runtime_leaves_each_root_its_own_overl
         assert "--runtime-flag=allow-suid" in args
 
 
+def test_only_a_ptq_disk_can_bound_a_nested_engine_in_a_pod(tmp_path):
+    config = KubernetesProviderConfig(
+        namespace="orbit",
+        shared_claim="shared",
+        shared_fs_dir=str(tmp_path),
+        partitions=[dict(name="cpu", max_cpus=8, max_memory_mb=8192)],
+    )
+    for deviceless in (False, True):
+        config.deviceless = deviceless
+        profiles = _profiles(config.partitions[0], config)
+        features = set().union(*(profile.container_features for profile in profiles))
+        assert ContainerFeature.RAW_SOCKETS in features
+        assert (ContainerFeature.NESTED_CONTAINERS in features) is not config.deviceless
+
+
 def test_each_node_may_write_its_storage_less_what_its_snapshot_holds_there():
     resources = Resources(storage_mb=4096, nodes=2)
     assert _rooms(resources, ()) == [4096, 4096]
@@ -221,8 +241,8 @@ def test_the_largest_sandbox_a_profile_declares_fits_its_partition_beside_orbit(
         for profile in _profiles(part, provider().config):
             assert profile.max_memory_mb is not None
             held = JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB
-            assert step_memory_mb(profile.max_memory_mb) + held <= part.max_memory_mb
-            assert step_memory_mb(profile.max_memory_mb + 1) + held > part.max_memory_mb
+            assert profile.max_memory_mb + held <= part.max_memory_mb
+            assert profile.max_memory_mb + 1 + held > part.max_memory_mb
             assert profile.max_cpus == part.max_cpus - ENGINE_CPUS
 
 
@@ -232,7 +252,7 @@ def test_an_episodes_job_holds_its_largest_sandbox_the_worker_and_orbit():
     assert slurm.episode_job(solver) == EpisodeJob(
         partition=slurm.config.partitions[0],
         cpus=2 + ENGINE_CPUS,
-        memory_mb=step_memory_mb(2048) + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB,
+        memory_mb=2048 + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB,
         gpus=0,
         nodes=1,
         storage_mb=0,
@@ -246,7 +266,7 @@ def test_an_episodes_job_holds_its_largest_sandbox_the_worker_and_orbit():
     verified = slurm.episode_job(solver, separate)
     assert verified is not None and verified.partition.name == "small"
     assert (verified.cpus, verified.gpus) == (3 + ENGINE_CPUS, 1)
-    assert verified.memory_mb == step_memory_mb(4096) + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB
+    assert verified.memory_mb == 4096 + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB
     assert slurm.episode_job(needs(Resources(cpus=64))) is None
 
 
@@ -342,7 +362,7 @@ def chain(cpus=4, memory_mb=8192, gpus=2, nodes=1, *, held_by=None):
 
 
 def test_the_job_starts_sandboxes_while_they_fit_beside_what_runs():
-    held = chain(memory_mb=2 * step_memory_mb(2048))
+    held = chain(memory_mb=2 * 2048)
     first = held.reserve(Resources(cpus=2, memory_mb=2048, gpus=1))
     second = held.reserve(Resources(cpus=2, memory_mb=2048, gpus=1))
     assert (first, second) == ("1", "2")
@@ -411,7 +431,7 @@ def _snapshot_request(handle, **update):
 @pytest.mark.asyncio
 async def test_a_snapshot_boots_in_the_job_from_its_store_while_it_has_room(monkeypatch):
     slurm = in_job()
-    held = chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1, held_by=slurm)
+    held = chain(cpus=2, memory_mb=4096, gpus=1, held_by=slurm)
     handle, _ = _saved(slurm, held)
     booted, index, resolved, seed, stacks = await slurm._boot(
         _snapshot_request(handle), MIN_LEFT_SEC
@@ -442,7 +462,7 @@ async def test_a_separate_verifier_views_a_snapshots_candidates_and_keeps_their_
     snapshot's image, never of its VOLUMEs or engine's storage, which are its own image's; the
     layers it reads stay while it runs, however soon the snapshot goes, and go once it does."""
     slurm = in_job()
-    held = chain(cpus=4, memory_mb=2 * step_memory_mb(4096), gpus=2, held_by=slurm)
+    held = chain(cpus=4, memory_mb=2 * 4096, gpus=2, held_by=slurm)
     handle, _ = _saved(slurm, held, volumes=(VOLUMES,))
     started, ran = [], []
 
@@ -475,7 +495,7 @@ async def test_a_separate_verifier_views_a_snapshots_candidates_and_keeps_their_
 async def test_a_snapshot_the_job_would_not_last_is_written_out_and_handed_off(monkeypatch):
     """The only hand-off: the job's own snapshot, which the episode's next job boots from."""
     slurm = in_job()
-    held = chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1, held_by=slurm)
+    held = chain(cpus=2, memory_mb=4096, gpus=1, held_by=slurm)
     held.deadline = datetime.now(UTC) + timedelta(seconds=600)
     handle, snapshot = _saved(slurm, held)
     written = []
@@ -502,7 +522,7 @@ async def test_a_snapshot_the_job_would_not_last_is_written_out_and_handed_off(m
 @pytest.mark.asyncio
 async def test_a_fresh_sandbox_the_job_would_not_last_is_refused(monkeypatch):
     slurm = in_job()
-    held = chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1, held_by=slurm)
+    held = chain(cpus=2, memory_mb=4096, gpus=1, held_by=slurm)
     held.deadline = datetime.now(UTC) + timedelta(seconds=60)
     monkeypatch.setattr(images, "recorded", lambda config, image: {"user": "user"})
     request = _snapshot_request(None)
@@ -565,7 +585,7 @@ async def test_every_sandbox_of_the_episode_shares_the_one_job_its_first_opened(
 
     async def open_(seeds):
         opened.append(list(seeds))
-        return chain(cpus=4, memory_mb=2 * step_memory_mb(4096), gpus=2)
+        return chain(cpus=4, memory_mb=2 * 4096, gpus=2)
 
     async def control(job, *args, nodes, timeout=60):
         ran.append((args, tuple(nodes)))
@@ -622,7 +642,7 @@ async def test_a_new_job_boots_from_a_snapshot_an_earlier_one_wrote_out(tmp_path
 
     async def open_(seeds):
         opened.append(list(seeds))
-        return chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1)
+        return chain(cpus=2, memory_mb=4096, gpus=1)
 
     monkeypatch.setattr(slurm, "_open", open_)
     booted, _, resolved, loaded, stacks = await slurm._boot(_snapshot_request(handle), MIN_LEFT_SEC)
@@ -639,7 +659,7 @@ async def test_a_new_job_boots_from_a_snapshot_an_earlier_one_wrote_out(tmp_path
 
     # Into a job a Sandbox of the prepared image opened.
     other = in_job()
-    held = chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1, held_by=other)
+    held = chain(cpus=2, memory_mb=4096, gpus=1, held_by=other)
     ran = []
 
     async def control(job, *args, nodes, timeout=60):
@@ -786,8 +806,9 @@ def test_recovery_waits_for_a_killed_steps_disk_helper(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("status", [0, 1])
+@pytest.mark.parametrize("job_cgroup", [True, False])
 def test_job_step_release_depends_on_cleanup_and_the_store_is_always_released(
-    tmp_path, monkeypatch, status
+    tmp_path, monkeypatch, status, job_cgroup
 ):
     monkeypatch.chdir(tmp_path)
     box = tmp_path / worker.SANDBOXES / "1"
@@ -795,6 +816,9 @@ def test_job_step_release_depends_on_cleanup_and_the_store_is_always_released(
     (box / "request.json").write_text("{}")
     Path("allocation.json").write_text('{"gpus": 0}')
     Path("memory.events").write_text("oom_kill 0")
+    if not job_cgroup:
+        # A deviceless step's link can outlive even a private step cgroup.
+        worker.step_lock(str(tmp_path), "1").touch()
     step = SimpleNamespace(
         poll=lambda: -9, returncode=-9, terminate=lambda: None, wait=lambda **kw: -9
     )
@@ -817,7 +841,7 @@ def test_job_step_release_depends_on_cleanup_and_the_store_is_always_released(
             node="node",
             gpu_count=0,
             allocation=allocation,
-            sandboxes_in_job_cgroup=True,
+            sandboxes_in_job_cgroup=job_cgroup,
             open=lambda gpus: None,
             runtime_available=lambda cmd: None,
         ),
@@ -1097,7 +1121,7 @@ def test_both_builds_use_node_local_contexts_and_only_safe_proxies(
     tmp_path, monkeypatch, proxy, flag
 ):
     clear_proxies(monkeypatch)
-    job, store = tmp_path / "job", tmp_path / "store"
+    job, store = tmp_path / "job" / "recipe", tmp_path / "store"
     task, layer, python = job / "context", tmp_path / "layer", tmp_path / "python"
     for directory in (store, task, layer, python):
         directory.mkdir(parents=True)
@@ -1110,7 +1134,7 @@ def test_both_builds_use_node_local_contexts_and_only_safe_proxies(
     (job / "recipe.json").write_text(json.dumps({"key": "k", "framework": framework}))
     monkeypatch.setenv("SLURM_JOB_ID", "5")
     monkeypatch.setenv("https_proxy", proxy)
-    monkeypatch.setattr(worker, "store", lambda recipe: (str(store), ["podman"], tmp_path))
+    monkeypatch.setattr(worker, "podman", lambda directory: ["podman"])
     monkeypatch.setattr(worker, "hold_namespace", lambda *_: None)
     monkeypatch.setattr(worker, "clean", lambda *_: None)
     monkeypatch.setattr(worker, "output", lambda *_: "")
@@ -1140,7 +1164,7 @@ def test_both_builds_use_node_local_contexts_and_only_safe_proxies(
     monkeypatch.setattr(worker.subprocess, "run", run)
     monkeypatch.setattr(worker.subprocess, "Popen", save)
     with pytest.raises(RuntimeError, match="saved"):
-        worker.prepare()
+        worker.build(str(store))
     assert [argv[2] for argv in builds] == [flag, flag]
     assert not list(store.iterdir())
 
@@ -1266,7 +1290,7 @@ async def test_an_image_is_prepared_on_the_cluster_once_per_key(tmp_path, monkey
     _, reused = await images.prepare(config, recipe)
     assert not reused and prepared == [PREPARED, PREPARED]
     # Images are prepared where no GPU is held.
-    assert images.build_partition(config).name == "cpu"
+    assert images.build_partitions(config)[0].name == "cpu"
 
 
 def test_the_job_takes_a_sandbox_only_while_it_lasts_long_enough():
@@ -1510,7 +1534,7 @@ async def test_a_sandbox_spans_as_many_nodes_as_its_partition_allows(resources, 
 
 
 def test_a_job_of_several_nodes_holds_each_sandbox_on_its_first_nodes():
-    held = chain(cpus=4, memory_mb=step_memory_mb(4096), gpus=2, nodes=2)
+    held = chain(cpus=4, memory_mb=4096, gpus=2, nodes=2)
     assert held.reserve(Resources(cpus=1, memory_mb=512, nodes=3)) is None
     group = held.reserve(Resources(cpus=4, memory_mb=4096, gpus=2, nodes=2))
     assert group == "1"
@@ -1554,7 +1578,7 @@ async def test_each_node_of_a_sandbox_boots_from_the_same_node_of_its_snapshot(
     that node, with that node's volumes."""
     monkeypatch.setenv("HOME", str(tmp_path))
     slurm = in_job(max_nodes=2)
-    held = chain(cpus=2, memory_mb=step_memory_mb(4096), gpus=1, nodes=2, held_by=slurm)
+    held = chain(cpus=2, memory_mb=4096, gpus=1, nodes=2, held_by=slurm)
     handle, snapshot = _group_snapshot(slurm, held)
     started = []
 
@@ -2250,18 +2274,19 @@ async def test_cancelling_a_queued_build_removes_the_secret_before_stopping_the_
         return Path("/engine/python")
 
     async def submit(job, **resources):
-        spec = (job.directory / "recipe.json").read_text()
-        assert json.loads(spec)["build_secrets"] == ["hf_token"]
-        assert "private-token" not in spec + str(resources)
-        assert not (job.directory / "context/build-secrets").exists()
-        assert (job.directory / "build-secrets/hf_token").read_text() == "private-token"
+        assert "private-token" not in str(resources)
 
     async def state(job):
-        assert (job.directory / "build-secrets/hf_token").exists()
+        path = next(job.directory.glob("*.ready")).with_suffix("")
+        spec = (path / "recipe.json").read_text()
+        assert json.loads(spec)["build_secrets"] == ["hf_token"]
+        assert "private-token" not in spec
+        assert not (path / "context/build-secrets").exists()
+        assert (path / "build-secrets/hf_token").read_text() == "private-token"
         raise asyncio.CancelledError
 
     async def stop(job, *, cancel):
-        assert cancel and not (job.directory / "build-secrets").exists()
+        assert cancel and not list(job.directory.glob("*/build-secrets"))
 
     monkeypatch.setattr(images, "engine", engine)
     monkeypatch.setattr(images, "_framework", lambda config, user: (tmp_path, tmp_path))
@@ -2283,7 +2308,14 @@ async def test_an_image_is_prepared_by_the_engines_python_on_the_cluster(tmp_pat
 
     async def submit(job, **resources):
         submitted.append(resources)
-        (job.directory / "prepared").write_text(json.dumps({"image": OTHER}))
+
+    async def state(job):
+        path = next(job.directory.glob("*.ready")).with_suffix("")
+        (path / "image.tar.gz").write_bytes(b"image")
+        (path / "prepared").write_text(json.dumps({"image": OTHER}))
+        return "RUNNING"
+
+    monkeypatch.setattr(slurm_module.SlurmJob, "state", state)
 
     async def stop(job, **_):
         stopped.append(job.name)
@@ -2318,9 +2350,15 @@ async def test_only_the_tasks_own_build_failing_is_the_tasks(tmp_path, monkeypat
         return Path("/cache/engine/abc/python/bin/python3")
 
     async def submit(job, **resources):
-        # As the worker's own `write` leaves them.
-        (job.directory / "failed").write_text(json.dumps(step))
-        (job.directory / "error").write_text(json.dumps("it failed"))
+        pass
+
+    async def state(job):
+        path = next(job.directory.glob("*.ready")).with_suffix("")
+        (path / "failed").write_text(json.dumps(step))
+        (path / "error").write_text(json.dumps("it failed"))
+        return "RUNNING"
+
+    monkeypatch.setattr(slurm_module.SlurmJob, "state", state)
 
     async def stop(job, **_):
         pass
@@ -2489,3 +2527,382 @@ async def test_a_sandbox_holds_its_tasks_before_its_agent_is_elevated(monkeypatc
     written = [step for step in order if gvisor.PIDS_MAX in step]
     assert written and written[0][-1] == str(SANDBOX_PIDS_LIMIT)
     assert order.index(written[0]) < order.index(("elevation",))
+
+
+@pytest.mark.parametrize("sealed,fail", [(True, False), (False, False), (False, True)])
+def test_a_deviceless_pod_step_uses_its_link_until_removal(tmp_path, monkeypatch, sealed, fail):
+    """A native Pod step uses the same disk and network as a machine's own store, including
+    when Orbit reopens or seals it from outside its step and when startup fails."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ORBIT_BATCH_CPUS", "0")
+    monkeypatch.setenv("PATH", "/bin")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0})
+    monkeypatch.setattr(worker.shutil, "which", lambda tool: tool)
+    monkeypatch.setattr(worker, "podman", lambda directory: ["podman"])
+    monkeypatch.setattr(worker, "node_store", lambda: dict(directory=str(tmp_path), runsc="runsc"))
+    box = worker.SANDBOXES / "1"
+    box.mkdir(parents=True)
+    worker.write(
+        box / "request.json",
+        dict(
+            nodes=[dict(image="image", disk=dict(disk_mb=512))],
+            cpus=1,
+            gpus=0,
+            env={},
+            shm_mb=64,
+            runtime_args=[],
+            sealed=sealed,
+            max_layers=8,
+            python="python",
+            end_processes="end",
+        ),
+    )
+    (box / "stop").write_text("save")
+    events = []
+
+    def check(pid, limit):
+        assert limit == tmp_path
+        events.append(pid)
+        if fail and pid == 13:
+            raise RuntimeError("Sentry outside the cgroup")
+
+    monkeypatch.setattr(
+        worker,
+        "delegated",
+        SimpleNamespace(
+            workload_manager="kubernetes",
+            deviceless=True,
+            node="pod",
+            join=lambda: tmp_path,
+            sandboxes_in_job_cgroup=True,
+            verify_process=check,
+        ),
+    )
+    monkeypatch.setattr(worker, "output", lambda *args: "12" if "Conmon" in args[-2] else "13")
+    monkeypatch.setattr(worker, "within", lambda *args: pytest.fail("there is no ptq process"))
+
+    def namespace(command, mode, directory, name):
+        assert "step-command" in command
+        events.append(mode)
+        if mode == "link":
+            (Path(directory) / worker.LINKS / name).mkdir(parents=True)
+
+    def start(command, flags, stored, name, disk, node):
+        assert node["disk"]["deviceless"]
+        assert f"--network=ns:{tmp_path}/n/sandbox-1/sandbox" in flags
+        assert f"--runtime-flag=overlay2=all:dir={tmp_path}/q/1.0/mnt/store,size=512m" in flags
+        assert "--cgroups=no-conmon" in flags
+        events.append("start")
+        return [], [], 0
+
+    def open_link(command, directory, name):
+        assert command == ["podman"]  # the bridge must not hold the step's lock
+        events.append("open")
+
+    def save(*args, **kwargs):
+        for mode in ("block", "open"):
+            monkeypatch.setattr(sys, "argv", ["worker.py", mode, "1"])
+            worker.main()
+        events.append("save")
+        return dict(image="snapshot")
+
+    monkeypatch.setattr(worker, "in_namespace", namespace)
+    monkeypatch.setattr(worker, "run_container", start)
+    monkeypatch.setattr(worker, "save", save)
+    monkeypatch.setattr(worker, "open_link", open_link)
+    monkeypatch.setattr(
+        worker, "close_link", lambda *a, gone=False: events.append("gone" if gone else "block")
+    )
+    monkeypatch.setattr(worker, "remove_container", lambda *a, **kw: events.append("remove"))
+    expected = ["link", "start", *([] if sealed else ["open"]), 12, 13]
+    if fail:
+        with pytest.raises(RuntimeError, match="Sentry outside"):
+            worker.start("1")
+        assert not (box / worker.NODES / "0" / "ready").exists()
+    else:
+        worker.start("1")
+        assert json.loads((box / worker.NODES / "0" / "saved").read_text())["image"] == "snapshot"
+        expected += ["block", "open", "save"]
+    assert events == [*expected, "remove", "gone", "unlink", "unlay"]
+
+
+def test_a_deviceless_pod_checks_its_own_network_tools_before_boot(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        worker,
+        "delegated",
+        SimpleNamespace(workload_manager="kubernetes", deviceless=True, node="pod"),
+    )
+    monkeypatch.setattr(worker.shutil, "which", lambda tool: None if tool == "passt" else tool)
+    box = worker.SANDBOXES / "1"
+    box.mkdir(parents=True)
+    worker.write(box / "request.json", dict(nodes=[{}]))
+    with pytest.raises(RuntimeError, match="needs passt on pod"):
+        worker.start("1")
+    worker.write(box / "request.json", dict(nodes=[{}, {}]))
+    with pytest.raises(RuntimeError, match="single Kubernetes node"):
+        worker.start("1")
+
+
+def test_passt_uses_a_short_private_socket_until_the_bridge_connects(tmp_path, monkeypatch):
+    box = tmp_path / worker.LINKS / ("sandbox-" + "x" * 110)
+    box.mkdir(parents=True)
+    sockets = []
+
+    def run(argv, **kwargs):
+        if argv[0] == "passt":
+            path = Path(argv[argv.index("--socket") + 1])
+            assert path.parent.parent == Path("/tmp")
+            assert path.parent.stat().st_mode & 0o777 == 0o700
+            pid_path = Path(argv[argv.index("--pid") + 1])
+            assert pid_path.parent == path.parent
+            pid_path.write_text("17\n")
+            path.touch()
+            sockets.append(path)
+        return subprocess.CompletedProcess(argv, 0)
+
+    def bridge(argv, **kwargs):
+        assert sockets[0].is_file() and str(sockets[0]) in argv
+        worker.write(box / "bridge.pid", 18)
+
+    monkeypatch.setattr(worker, "link_sealed", lambda *args: True)
+    monkeypatch.setattr(worker, "output", lambda *args: "[]")
+    monkeypatch.setattr(worker.subprocess, "run", run)
+    monkeypatch.setattr(worker.subprocess, "Popen", bridge)
+    worker.open_link(["podman"], str(tmp_path), box.name)
+    assert worker.read(box / "passt.pid") == "17"
+    assert not sockets[0].parent.exists()
+
+
+def test_a_failed_reopening_reseals_the_live_pod_step(monkeypatch):
+    def fail(*args):
+        raise RuntimeError("bridge failed")
+
+    closed = []
+    monkeypatch.setattr(worker, "open_link", fail)
+    monkeypatch.setattr(worker, "close_link", lambda *args: closed.append(args))
+    with pytest.raises(RuntimeError, match="bridge failed"):
+        worker.set_network(["podman"], "/store", "sandbox-1", linked=True, sealed=False)
+    assert closed == [(["podman"], "/store", "sandbox-1")]
+
+
+@pytest.mark.asyncio
+async def test_one_slurm_submission_includes_only_compatible_partitions(tmp_path, monkeypatch):
+    import shlex
+
+    cpu, gpu, large = provider().config.partitions
+    config = SlurmProviderConfig(
+        shared_fs_dir=str(tmp_path),
+        partitions=(
+            cpu,
+            cpu.model_copy(update={"name": "cpu-large"}),
+            cpu.model_copy(update={"name": "other", "qos": "other"}),
+            cpu.model_copy(update={"name": "ib", "constraint": "ib"}),
+            cpu.model_copy(update={"name": "short", "max_memory_mb": 10751}),
+            gpu,
+            large.model_copy(update={"allow_cpu_jobs": True}),
+        ),
+        build_cpus=3,
+        build_memory_mb=10752,
+    )
+    assert config.queue_timeout_sec is None
+    size = ClusterProvider(config).episode_job(needs(Resources(cpus=2, memory_mb=8192)))
+    assert size and size.memory_mb == 8192 + 512 + 2048
+    job = managers.create_job(config, size.partition, size.alternatives)
+    assert images.build_partitions(config) == job.partitions
+    calls = []
+
+    async def submit(*args):
+        calls.append(shlex.split(args[-1]))
+        return "100"
+
+    monkeypatch.setattr(slurm_module, "slurm", submit)
+    await job.submit(cpus=3, memory_mb=10752, gpus=0, minutes=5, storage_mb=1024, argv=["true"])
+    (args,) = calls
+    assert job.id == "100" and args.count("sbatch") == 1
+    assert "--partition=cpu,cpu-large,large" in args and "--tmp=1024M" in args
+    assert not any(arg.startswith("--gres") for arg in args)
+    config.build_queue = "cpu-large"
+    assert [p.name for p in images.build_partitions(config)] == ["cpu-large"]
+    config.build_cpus = 65
+    with pytest.raises(ProviderStartError, match="build resources"):
+        images.build_partitions(config)
+
+
+@pytest.mark.parametrize("kind", ["Pod", "Job"])
+def test_kubernetes_ors_whole_eligible_pool_selectors(kind, tmp_path):
+    cpu = dict(
+        name="cpu", max_cpus=16, max_memory_mb=16384, node_selector={"pool": "cpu", "zone": "a"}
+    )
+    gpu = dict(
+        cpu,
+        name="gpu",
+        max_gpus=2,
+        gpu_model={"name": "H100"},
+        node_selector={"pool": "h100", "zone": "b"},
+        allow_cpu_jobs=True,
+    )
+    config = KubernetesProviderConfig(
+        kind=kind,
+        namespace="test",
+        shared_claim="shared",
+        shared_fs_dir=str(tmp_path),
+        partitions=[
+            cpu,
+            gpu,
+            dict(gpu, name="reserved", min_gpus=1),
+            dict(gpu, name="excluded", allow_cpu_jobs=False),
+        ],
+    )
+    size = ClusterProvider(config).episode_job(needs(Resources(cpus=2, memory_mb=8192)))
+    assert size and size.memory_mb == 8192
+    job = managers.create_job(config, size.partition, size.alternatives)
+    assert [p.name for p in job.partitions] == ["cpu", "gpu"]
+    manifest = json.loads(
+        job.script("true", cpus=2, memory_mb=8192, gpus=0, minutes=2, storage_mb=512)
+    )
+    spec = manifest["spec"] if kind == "Pod" else manifest["spec"]["template"]["spec"]
+    assert spec["nodeSelector"] == config.node_labels
+    terms = spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+    assert [
+        {e["key"]: e["values"][0] for e in term["matchExpressions"]}
+        for term in terms["nodeSelectorTerms"]
+    ] == [cpu["node_selector"], gpu["node_selector"]]
+    assert spec["containers"][0]["resources"]["requests"] == {
+        "cpu": "2",
+        "memory": "8192Mi",
+        "ephemeral-storage": "512Mi",
+    }
+
+
+@pytest.mark.asyncio
+async def test_builder_queue_timeout_is_opt_in_and_stops_at_start(tmp_path, monkeypatch):
+    config = provider().config
+    builder = images.Builder(config)
+    job = managers.create_job(config, config.partitions[0])
+    job.directory = tmp_path
+    recipe = Recipe(key=PREPARED, source="solver-local")
+    builder.queued = asyncio.get_running_loop().time() - 100000
+    states = iter(("PENDING", "RUNNING"))
+
+    async def state():
+        return next(states)
+
+    async def observed(_):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(job, "state", state)
+    monkeypatch.setattr(asyncio, "sleep", observed)
+    with pytest.raises(asyncio.CancelledError):
+        await builder._prepared(job, tmp_path, recipe)
+    config.queue_timeout_sec = 900
+    with pytest.raises(ProviderStartError, match="queueing"):
+        await builder._prepared(job, tmp_path, recipe)
+    builder.checked = 0.0
+    with pytest.raises(asyncio.CancelledError):
+        await builder._prepared(job, tmp_path, recipe)
+
+
+@pytest.mark.asyncio
+async def test_one_builder_for_unique_sources_and_none_for_warm_cache(tmp_path, monkeypatch):
+    from tests.support import write_task
+
+    from orbit.run.cli.tasks import _prepare_images
+    from orbit.run.tasksets.manifest import load_tasks
+
+    for i, source in enumerate(["a", "a", "b", "c"]):
+        write_task(
+            tmp_path / "tasks" / str(i),
+            name=f"example/task{i}",
+            dockerfile=f"FROM scratch\nRUN echo {source}\n",
+        )
+    config = RunConfig.model_validate(
+        {
+            "sandbox": {
+                "providers": ["slurm"],
+                "slurm": {
+                    "partitions": [{"name": "cpu", "max_cpus": 32, "max_memory_mb": 65536}],
+                    "shared_fs_dir": str(tmp_path / "cache"),
+                    "build_concurrency": 2,
+                    "build_cpus": 12,
+                    "build_memory_mb": 40960,
+                    "build_storage_mb": 10000,
+                },
+            }
+        }
+    )
+    registry = ProviderRegistry(config)
+    submitted, stopped = [], []
+    active = 0
+    peak = 0
+    calls = []
+
+    async def engine(config):
+        return Path("/engine/python")
+
+    async def submit(job, **resources):
+        submitted.append(resources)
+        assert json.loads((job.directory / "builder.json").read_text())["concurrency"] == 2
+
+    async def prepared(self, job, directory, recipe):
+        nonlocal active, peak
+        calls.append(recipe.key)
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.02)
+        active -= 1
+        assert (directory / "context/Dockerfile").is_file()
+        (directory / "image.tar.gz").write_bytes(b"archive")
+        return {"image": recipe.key, "size": 64}
+
+    async def stop(job, *, cancel):
+        stopped.append(cancel)
+
+    monkeypatch.setattr(images, "engine", engine)
+    monkeypatch.setattr(images, "_framework", lambda config, user: (tmp_path, tmp_path))
+    monkeypatch.setattr(images.Builder, "_prepared", prepared)
+    monkeypatch.setattr(slurm_module.SlurmJob, "submit", submit)
+    monkeypatch.setattr(slurm_module.SlurmJob, "stop", stop)
+    try:
+        for _ in range(2):
+            tasks = load_tasks(tmp_path / "tasks")
+            results = await _prepare_images(tasks, registry)
+            assert [r.task for r in results if r.role == "solver"] == [
+                str(t.spec.name) for t in tasks
+            ]
+    finally:
+        await registry.close()
+    assert peak == 2 and len(calls) == len(set(calls)) == 3 and stopped == [False]
+    (request,) = submitted
+    assert (request["cpus"], request["memory_mb"], request["storage_mb"]) == (12, 40960, 10000)
+
+
+@pytest.mark.asyncio
+async def test_builder_drains_before_handing_work_to_a_fresh_job(tmp_path, monkeypatch):
+    config = provider().config.model_copy(update={"shared_fs_dir": str(tmp_path)})
+    recipe = Recipe(key=PREPARED, source="solver-local")
+    stopped = []
+
+    async def engine(config):
+        return Path("/engine/python")
+
+    async def submit(job, **request):
+        assert request["minutes"] == config.walltime_minutes
+
+    async def stop(job, *, cancel):
+        stopped.append((job, cancel))
+
+    monkeypatch.setattr(images, "engine", engine)
+    monkeypatch.setattr(slurm_module.SlurmJob, "submit", submit)
+    monkeypatch.setattr(slurm_module.SlurmJob, "stop", stop)
+    async with images.Builder(config) as builder:
+        async with builder._allocation(recipe) as first:
+            builder.started = asyncio.get_running_loop().time() - config.walltime_minutes * 60
+            later = builder._allocation(recipe)
+            pending = asyncio.create_task(later.__aenter__())
+            await asyncio.sleep(0)
+            assert not stopped and not pending.done()
+        assert await pending is not first
+        await later.__aexit__(None, None, None)
+        assert stopped == [(first, False)]
+    assert len(stopped) == 2

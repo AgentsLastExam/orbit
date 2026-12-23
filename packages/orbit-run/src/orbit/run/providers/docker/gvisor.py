@@ -56,7 +56,6 @@ __all__ = [
     "export_upper",
     "filters",
     "hold_tasks",
-    "memory_mb",
     "netstack",
     "overlaid",
     "pids_limit",
@@ -121,7 +120,7 @@ ENGINE_STORAGE = ("/var/lib/docker", "/var/lib/containerd", "/var/lib/containers
 #: images/runtimes/gvisor/build.sh; the id of that build, which ``build.sh --id`` prints and
 #: which tells the builds of one version apart; and what ``runsc --version`` reports of it.
 VERSION = "0.1.0"
-BUILD_ID = "f3416e9ad24f"
+BUILD_ID = "a2fe29af1014"
 BUILD = f"+orbit.{VERSION}.{BUILD_ID}"
 #: The ``runsc`` command that lists the NVIDIA driver versions nvproxy supports.
 DRIVERS = ("nvproxy", "list-supported-drivers")
@@ -159,6 +158,15 @@ _SEAL_DROP_PREF = 21
 SEAL_PROBE = tc.show(VETH, "egress", _SEAL_DROP_PREF)
 
 
+def podman_features(*, deviceless: bool) -> tuple[frozenset[ContainerFeature], ...]:
+    """An inner engine's storage is a plain bind mount. Only ptq can limit it."""
+    common = {ContainerFeature.FUSE, ContainerFeature.USER_NAMESPACES, ContainerFeature.MOUNT}
+    raw = frozenset(common | {ContainerFeature.RAW_SOCKETS})
+    if deviceless:
+        return (raw,)
+    return raw, frozenset(common | {ContainerFeature.NESTED_CONTAINERS})
+
+
 def podman_runtime(features: Sequence[ContainerFeature]) -> tuple[str, list[str]]:
     """The runtime Docker would run a Sandbox with ``features`` under, and what gives Podman's
     container of it the same: that runtime's arguments as runtime flags, and its
@@ -182,18 +190,6 @@ def podman_runtime(features: Sequence[ContainerFeature]) -> tuple[str, list[str]
     if ContainerFeature.MOUNT in features and "SYS_ADMIN" not in caps:
         args.append("--cap-add=SYS_ADMIN")
     return runtime, args
-
-
-def memory_mb(memory_mb: int) -> int:
-    """The container memory that leaves a gVisor sandbox's processes what its Task declared.
-
-    The Sentry, the gofer and the stubs are charged to the container, the Sentry keeps 16 MiB
-    of it free, and the memory watcher runs beside guestd. Beside the framework's
-    processes alone, one process got 24 to 72 MiB less than under runc with 60 MiB and 1 MiB
-    per GiB added, at 512 MiB, 2, 4 and 8 GiB alike, as the Sentry's own memory varied from
-    run to run: 108 MiB puts runc's share in the middle of that spread.
-    """
-    return memory_mb + 108 + memory_mb // 1024
 
 
 def pids_limit(tasks: int) -> int:

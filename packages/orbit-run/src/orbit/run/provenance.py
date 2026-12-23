@@ -219,6 +219,7 @@ def agent_provenance(
         authentication=authentication or AuthenticationProvenance(),
         instruction_prefix=given.instruction_prefix if given else "",
         instruction_suffix=given.instruction_suffix if given else "",
+        append_run_info=given.append_run_info if given else True,
         env=agent_env or (),
         mcp_headers=agent_mcp_headers,
     )

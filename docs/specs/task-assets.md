@@ -48,7 +48,10 @@ Each Task source repository has one Hugging Face dataset,
 `<namespace>/<source-repository-name>`, in that namespace's `assets` collection. The
 namespace is `agents-last-exam` unless `ORBIT_ASSETS_NAMESPACE` names another. The
 repository name comes from the `origin` URL, else the main Git directory, never a linked
-worktree's directory. Dataset paths mirror source paths, such as
+worktree's directory. A Task with more than 1,000 asset files is published as one
+`orbit-assets.tar.gz` at its dataset Task path to avoid per-file transfers. Its regular
+files are below `task/` at their usual asset paths. Pull and restore expand it before
+installing the Task, including executable bits. Otherwise dataset paths mirror source paths, such as
 `tasks/example/tests/assets/expected.json`. Every file of an asset root is uploaded, whatever
 an ignore rule says. A Git repository among the assets is refused, since Git cannot store its
 `.git` directory; pack it into an archive the stage unpacks.

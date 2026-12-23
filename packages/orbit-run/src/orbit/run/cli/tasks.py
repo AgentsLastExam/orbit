@@ -75,6 +75,7 @@ from orbit.run.provenance import (
     gateway_provenance,
 )
 from orbit.run.providers import ProviderRegistry
+from orbit.run.providers.cluster import ClusterProvider
 from orbit.run.providers.fleet import FleetClient, FleetProvider
 from orbit.run.recording import atomic_write_json
 from orbit.run.retained import (
@@ -248,11 +249,16 @@ async def _run_one(
                 else result.verdict.status
             )
 
+        interrupted: dict[str, list[str]] = defaultdict(list)
         completed: dict[str, list[Path]] = defaultdict(list)
         if settings.resume:
             for row in ledger.episodes(run_id):
                 if row.succeeded:
                     completed[row.identity].append(run_dir / row.episode_path)
+                elif row.status == "interrupted" and services.dispatcher is not None:
+                    marker = services.dispatcher.pending(run_dir, row.episode_id)
+                    if marker is not None and marker.is_file():
+                        interrupted[row.identity].append(row.episode_id)
         pending = []
         for task in tasks:
             agent_resources = task_agent_resources(task, settings, resolved.source)
@@ -298,6 +304,10 @@ async def _run_one(
                 if done == settings.episodes:
                     break
             for _ in range(settings.episodes - done):
+                if interrupted[identity]:
+                    episode_id = interrupted[identity].pop()
+                    pending.append(one(task, episode_id, inputs, agent_resources))
+                    continue
                 episode_id = f"{task_component(task.spec.name)}-{uuid.uuid4().hex[:8]}"
                 ledger.queue_episode(
                     episode_id=episode_id,
@@ -905,6 +915,10 @@ async def _prepare_images(
     )
     if continued is not None:
         continued.require_keeper(tasks[0])
+    selected = providers.get(tasks[0].provider) if tasks and tasks[0].provider else None
+    concurrency = selected.config.build_concurrency if isinstance(selected, ClusterProvider) else 1
+    slots = asyncio.Semaphore(concurrency)
+    locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
     by_source: dict[str, PreparedTaskImage] = {}
     by_identity: dict[tuple[str, ImageKind, str, tuple[str, ...]], PreparedTaskImage] = {}
 
@@ -932,26 +946,31 @@ async def _prepare_images(
                 "base_ref": spec.base_ref,
                 "user": spec.user,
                 "build_secrets": spec.build_secrets,
+                "keep_alive": spec.keep_alive,
+                "multinode": spec.multinode,
             }
         )
-        image = None if spec.base_ref is not None else by_source.get(key)
-        if image is not None:
-            return _reused_result(task, role, image)
-        result = await (
-            prepare_task_image_result(task, providers.get(provider))
-            if role == "solver"
-            else prepare_verifier_image_result(task, providers.get(provider), role=role)
-        )
-        assert result is not None
-        image = by_identity.setdefault(
-            (provider, result.image.kind, result.image.prepared_identity, spec.build_secrets),
-            result.image,
-        )
-        by_source[key] = image
-        return result if image is result.image else _reused_result(task, role, image)
+        async with locks[key], slots:
+            image = None if spec.base_ref is not None else by_source.get(key)
+            if image is not None:
+                return _reused_result(task, role, image)
+            result = await (
+                prepare_task_image_result(task, providers.get(provider))
+                if role == "solver"
+                else prepare_verifier_image_result(task, providers.get(provider), role=role)
+            )
+            assert result is not None
+            image = by_identity.setdefault(
+                (provider, result.image.kind, result.image.prepared_identity, spec.build_secrets),
+                result.image,
+            )
+            by_source[key] = image
+            return result if image is result.image else _reused_result(task, role, image)
 
     async def verifier(
-        task: ManifestTask, role: Literal["verifier", "validation"]
+        task: ManifestTask,
+        role: Literal["verifier", "validation"],
+        results: list[ImagePreparationResult],
     ) -> PreparedTaskImage | None:
         """The image of a verifier of its own: its own, or the very one its solver runs."""
         placed = task.spec.validation_spec if role == "validation" else task.spec.verify
@@ -969,22 +988,40 @@ async def _prepare_images(
         results.append(result)
         return result.image
 
-    results: list[ImagePreparationResult] = []
-    for task in tasks:
+    async def one(task: ManifestTask) -> list[ImagePreparationResult]:
+        results: list[ImagePreparationResult] = []
         assert task.provider is not None
         task.asset_observation = observe_task_assets(task)
         solver = await prepared(task, "solver", task.provider)
         results.append(solver)
         task.prepared_image = solver.image
-        task.prepared_verifier_image = await verifier(task, "verifier")
+        task.prepared_verifier_image = await verifier(task, "verifier", results)
         task.prepared_validation_image = (
             None
             if not validates_separately(task)
             else task.prepared_verifier_image
             if shares_verifier_image(task)
-            else await verifier(task, "validation")
+            else await verifier(task, "validation", results)
         )
-    return tuple(results)
+        return results
+
+    if not isinstance(selected, ClusterProvider):
+        ordered = []
+        for task in tasks:
+            ordered.extend(await one(task))
+        return tuple(ordered)
+
+    # Duplicate sources wait outside the semaphore. A slow shared solver must
+    # not block every slot while other Tasks have independent images to build.
+    async with selected.build_images():
+        pending = [asyncio.create_task(one(task)) for task in tasks]
+        try:
+            groups = await asyncio.gather(*pending)
+            return tuple(result for group in groups for result in group)
+        finally:
+            for item in pending:
+                item.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 def _reused_result(

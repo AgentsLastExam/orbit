@@ -576,7 +576,7 @@ class HandedOff(Exception):
     def __init__(
         self,
         *,
-        snapshot: RetainedSandbox,
+        snapshot: RetainedSandbox | None,
         provider: str,
         image: PreparedTaskImage | None,
         planned_saves: int,
@@ -584,7 +584,7 @@ class HandedOff(Exception):
         agent_time: AgentTime,
         session: NativeContinuation | None,
     ) -> None:
-        super().__init__(f"the episode goes on from snapshot {snapshot.handle} in its next process")
+        super().__init__(f"the episode continues at {turn.began} in its next process")
         self.snapshot = snapshot
         self.provider = provider
         self.image = image
@@ -684,6 +684,7 @@ class EpisodeProtocol:
         check_validation: bool = False,
         instruction_prefix: str = "",
         instruction_suffix: str = "",
+        append_run_info: bool = True,
         skip_verification: bool = False,
     ) -> None:
         self.harness = harness
@@ -701,6 +702,7 @@ class EpisodeProtocol:
         """The Run's text above the Task's instruction in the first prompt alone."""
         self.instruction_suffix = instruction_suffix
         """The Run's text below it, above what the framework states there."""
+        self.append_run_info = append_run_info
         self.skip_verification = skip_verification
         """End once the agent's evidence is captured, with no verifier and no rewards."""
 
@@ -739,6 +741,8 @@ class EpisodeProtocol:
                     "an episode goes on in its next process with the protocol it began with: "
                     "one continuing an earlier episode continues it there too"
                 )
+            if continued.turn.verifier_ready:
+                return await self._resume_verifier(task, ctx, continued)
             solver = await self._timed(ctx, Phase.PROVISION, self._take_over(ctx, continued))
             budget = _AgentTime(continued.agent_time.total, used=continued.agent_time.used)
         logs = (
@@ -819,6 +823,21 @@ class EpisodeProtocol:
                     raise ctx.agent_stop from error
                 raise
             self._record_progress(ctx, budget, "verifying", solver)
+            if self._changes_worker(ctx, solver, validation=False):
+                snapshot = None
+                provider = solver.sandbox.allocation.provider
+                if handle is not None:
+                    await solver.sandbox.export_snapshot(handle)
+                    provider, snapshot = ctx.sandboxes.hand_off(handle)
+                raise HandedOff(
+                    provider=provider,
+                    snapshot=snapshot,
+                    image=solver.image,
+                    planned_saves=0,
+                    turn=TurnCursor(began="verifying", verifier_ready=True, views=viewed),
+                    agent_time=AgentTime(total=budget.total, used=budget.used),
+                    session=solver.continuation,
+                )
             try:
                 rewards = await self._verify_then_release(
                     task,
@@ -1524,10 +1543,87 @@ class EpisodeProtocol:
             turn=_Turn(turn.prompt, turn.continuation, turn.round, turn.segment, moved=True),
         )
 
+    @staticmethod
+    def _changes_worker(ctx: EpisodeContext, solver: _Solver, *, validation: bool) -> bool:
+        stage = ctx.spec.validation_spec if validation else ctx.spec.verify
+        return (
+            stage.environment_mode is not VerificationMode.SHARED
+            and stage.resources is not None
+            and solver.sandbox.requires_handoff(stage.resources.as_resources())
+        )
+
+    async def _resume_verifier(
+        self, task: Task, ctx: EpisodeContext, continued: EpisodeContinuation
+    ) -> Verdict:
+        """Run a collected submission without booting the solver on verifier resources."""
+        cursor = continued.turn
+        saved = continued.snapshot
+        if cursor.began == "verifying":
+            ctx.verified_rewards = await self._verify_then_release(
+                task,
+                ctx,
+                snapshot=saved.handle if saved else None,
+                viewed=cursor.views,
+                image=continued.image
+                if ctx.spec.verify.environment_mode is VerificationMode.SNAPSHOT
+                else None,
+            )
+            return Verdict.completed(await task.score(ctx), metrics=ctx.metrics)
+
+        index = cursor.round
+        assert index is not None and saved is not None
+        directory = ctx.run_dir / "validation" / str(index)
+        trajectory = directory / "trajectory.json"
+        artifacts = None
+        if ctx.spec.validation_spec.environment_mode is VerificationMode.SEPARATE:
+            artifacts = ctx.artifacts.for_validation(directory)
+            artifacts.resume()
+        try:
+            feedback = await self._validate(
+                task,
+                ctx,
+                index,
+                saved.handle,
+                continued.image,
+                artifacts,
+                cursor.views,
+                trajectory if trajectory.is_file() else None,
+            )
+        finally:
+            if artifacts is not None:
+                artifacts.cleanup()
+        if self.validation_rounds:
+            assert ctx.agent_run is not None
+            prompt = _round_prompt(
+                ctx.validation_rounds[-1],
+                self.validation_rounds,
+                self.validation_rounds - index,
+                feedback,
+                continued.agent_time.total - continued.agent_time.used,
+                reward_decimals=ctx.spec.reward_decimals,
+            )
+            turn = TurnCursor(
+                began="round", round=index, prompt=prompt, continuation=ctx.agent_run.continuation
+            )
+        else:
+            # Calibration only checks validation once, then scores the saved solver.
+            turn = TurnCursor(began="verifying")
+        provider, snapshot = ctx.sandboxes.hand_off(saved.handle)
+        raise HandedOff(
+            provider=provider,
+            snapshot=snapshot,
+            image=continued.image,
+            planned_saves=continued.planned_saves,
+            turn=turn,
+            agent_time=continued.agent_time,
+            session=continued.session,
+        )
+
     async def _take_over(self, ctx: EpisodeContext, continued: EpisodeContinuation) -> _Solver:
         """The solver the episode's earlier process handed off, booted from its snapshot, which
         this episode's lease owns as the snapshot of a move, with the request that process
         would have booted it with."""
+        assert continued.snapshot is not None
         handle = continued.snapshot.handle
         sandbox = await self._boot_when_there_is_room(
             ctx, handle, continued.image, validations=continued.planned_saves
@@ -1647,8 +1743,10 @@ class EpisodeProtocol:
         """Move the solver first where its Sandbox would not last a verifier's ``limit``, so
         that the verifier, booted from it or run in it, does; where its Provider boots it only
         in the episode's next process, the episode goes on there, at the verification
-        ``cursor`` names. A verifier of a stopped agent, which a later process would not
-        know stopped, verifies where it is, or fails to."""
+        ``cursor`` names. A stopped agent only hands off its collected submission
+        when the verifier needs a different Worker."""
+        if self._changes_worker(ctx, solver, validation=cursor.began == "validating"):
+            return
         if _lasts(solver.sandbox, limit) or ctx.agent_stop is not None:
             return
         earlier = ctx.continued.turn if ctx.continued is not None else None
@@ -1726,22 +1824,20 @@ class EpisodeProtocol:
         )
 
     def _instruction(self, ctx: EpisodeContext) -> str:
-        """The first prompt: the instruction as the Run gives it, or the message a
-        continuation was given in its place, and below it the terms of the agent's work, its
-        rounds and its time, and the machine the solver was given, as provisioning recorded
-        it."""
+        """The first prompt, optionally followed by the terms and the solver's allocation."""
         spec = ctx.spec
-        terms = _terms(
+        message = self.resume.source.message if self.resume is not None else None
+        given = self._given(spec.instruction) if message is None else message
+        if not self.append_run_info:
+            return given
+        info = _terms(
             self.validation_rounds,
             self.timeouts.agent_time(spec),
             scored=not self.skip_verification,
         )
-        below = [terms] if terms else []
         if ctx.resource_allocation is not None:
-            below.append(_machine(ctx.resource_allocation))
-        message = self.resume.source.message if self.resume is not None else None
-        given = self._given(spec.instruction) if message is None else message
-        return given + "\n\n---\n\n" + "".join(below) if below else given
+            info += _machine(ctx.resource_allocation)
+        return given + "\n\n---\n\n" + info
 
     def _given(self, instruction: str) -> str:
         """The Task's instruction, verbatim, between the Run's prefix and suffix, each a blank
@@ -1886,6 +1982,15 @@ class EpisodeProtocol:
                     extra={"orbit_data": {"round": index, "handle": handle}},
                 )
                 await self._release_rounds(ctx, earlier)
+            if self._changes_worker(ctx, solver, validation=True):
+                await solver.sandbox.export_snapshot(handle)
+                raise self._handing_off(
+                    ctx,
+                    solver,
+                    budget,
+                    _HandedOff(handle, planned),
+                    TurnCursor(began="validating", round=index, verifier_ready=True, views=viewed),
+                )
             try:
                 feedback = await self._validate(
                     task, ctx, index, handle, solver.image, artifacts, viewed, trajectory
@@ -1921,6 +2026,7 @@ class EpisodeProtocol:
                     left,
                     feedback,
                     budget.remaining,
+                    reward_decimals=ctx.spec.reward_decimals,
                 )
                 turn = _Turn(prompt, ctx.agent_run.continuation, index)
             try:
@@ -2666,7 +2772,7 @@ class EpisodeProtocol:
         try:
             # As in Harbor, reward.json wins; reward.txt holds the one number alone.
             rewards = raw[reward] if reward in raw else _reward_from_text(raw[text])
-            result = read_result(rewards, raw.get(record))
+            result = read_result(rewards, raw.get(record), reward_decimals=ctx.spec.reward_decimals)
         except (ValueError, TypeError, UnicodeError) as exc:
             raise VerifierOutputError(f"{stage}/ wrote an invalid result: {exc}") from exc
         result = Redactor(ctx.secrets, patterns=False).json(result)
@@ -3218,6 +3324,7 @@ class EpisodeProtocol:
                 {
                     "ORBIT_EPISODE_ID": ctx.episode_id,
                     "ORBIT_LLM_JUDGE_LOG_PATH": str(layout.path(stage, "llm-judge.jsonl")),
+                    "ORBIT_REWARD_DECIMALS": str(ctx.spec.reward_decimals),
                     "ORBIT_VERIFY_CONFIG_PATH": str(layout.path(stage, "config.json")),
                     "ORBIT_TASK_INSTRUCTION_PATH": str(layout.path(stage, "instruction.md")),
                     "ORBIT_AGENT_JUDGE_LOG_PATH": str(layout.path(stage, "agent-judge.jsonl")),
@@ -3706,9 +3813,15 @@ def _listed(items: Sequence[str], conjunction: str = "and", *, serial: bool = Fa
 
 def _machine(allocation: ResourceAllocation) -> str:
     """The paragraph that states the machine the agent has, each one of several nodes: the
-    allocation's CPUs and memory are each node's, its GPUs all nodes' together."""
+    allocation's CPUs, memory and storage are each node's, its GPUs all nodes' together."""
     count = max(len(allocation.nodes), 1)
-    resources = [_counted(allocation.cpus, "CPU"), f"{_gib(allocation.memory_mb)} of memory"]
+    disk = allocation.storage_mb
+    space = f"{disk} MiB" if disk % 1024 else _gib(disk)
+    resources = [
+        _counted(allocation.cpus, "CPU"),
+        f"{_gib(allocation.memory_mb)} of memory",
+        f"{space} of writable disk space at startup",
+    ]
     gpu = allocation.gpu
     if gpu is not None:
         each = gpu.requested_count // count
@@ -3761,14 +3874,20 @@ def _terms(rounds: int, seconds: float, *, scored: bool = True) -> str:
 
 
 def _round_prompt(
-    record: ValidationRound, rounds: int, left: int, feedback: str | None, seconds_left: float
+    record: ValidationRound,
+    rounds: int,
+    left: int,
+    feedback: str | None,
+    seconds_left: float,
+    *,
+    reward_decimals: int,
 ) -> str:
     """The prompt that gives the agent one validation round's result: framework-owned and
     minimal, which round it was of how many, and its score, or that it has none and why, the
     feedback of the stage that validates verbatim, if it wrote any, the rounds left, or that
     the next submission is final, and the time the agent has left."""
     result = (
-        f"score {record.reward:.3f}"
+        f"score {record.reward:.{reward_decimals}f}"
         if record.reward is not None
         else f"no score ({record.status.value})"
     )

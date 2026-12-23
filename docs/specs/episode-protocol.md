@@ -95,14 +95,18 @@ stays within the Task's execution boundary. The first failure stops the
 batch so dependent actions cannot run against an unexpected state. The trajectory
 retains the witnessed prefix on interruption.
 
-Below that text, the first prompt of an autonomous Harness states the terms of the work:
-that ending its turn submits it, what each [validation round](#validation-rounds) gives it,
-its time limit and what is scored if it runs out, and the machine its Sandbox was actually
-given (CPUs, memory, GPUs, and each node of a [multi-node](task-authoring.md#nodes)
-Sandbox), since tools in a container may report the Host's. It says nothing of what the
-work is checked against: the agent could game what it is told, so what it needs to know of
-that is the instruction's. In a Run that [skips verification](#verify) nothing is submitted
-or scored, so the terms state only the time limit.
+By default, Orbit appends the time limit and the terms of submission to an autonomous
+Harness's first prompt. It explains what ending a turn submits, what each
+[validation round](#validation-rounds) gives the agent and what is scored on timeout.
+Only the Task's instruction can say what the work is checked against, since the agent
+could game a disclosed check. A Run that [skips verification](#verify) omits the
+submission and scoring rules.
+
+The same prompt describes the Sandbox's CPUs, memory, writable disk space at startup
+and GPUs per [node](task-authoring.md#nodes), since tools in a container may report the
+Host's resources. Setting `agent.append_run_info = false` in the Run omits the separator
+and everything Orbit appends, including multi-node access instructions. Limits, scoring
+and later prompts are unchanged.
 
 Only the oracle's calibration case is uploaded, and only for an oracle episode. `tests/`
 and `validation/` are absent in every turn but for the read-only copy that `visibility`
@@ -263,13 +267,23 @@ limits count across the turns, which share one session, closed between turns. A 
 whose verifier produces no score is given to the agent as unscored and the episode goes on;
 a save or boot that fails ends the episode without a score.
 
-The prompts are framework-owned and minimal: the first states the terms
+The prompts are framework-owned and minimal: the first states the terms by default
 ([Agent or oracle](#agent-or-oracle)), and each round's gives which round it was, its score
 or why it has none, the stage's [feedback](verification.md#feedback) verbatim, the rounds
 left and the time left. Neither says what the work is checked against. Rounds need a
 Harness with native resume and a leaf that saves as many snapshots in a row as the solver
 plans ([Provider selection](sandbox-image.md#provider-selection)); a Run that lacks either
 is refused before provisioning.
+
+### Changing allocations
+
+A Provider with fixed resources can return a collected submission to the
+dispatcher when the next Sandbox requires a different allocation. Verification
+then begins directly from that submission. This prevents a smaller verifier from
+receiving the solver's larger budget or having to boot that solver first.
+A validation round also preserves the solver snapshot for the following turn.
+Every handoff belongs to the same episode, trajectory and budget. If the agent
+stopped early, final verification adds the score to its original failure status.
 
 ### Moves
 

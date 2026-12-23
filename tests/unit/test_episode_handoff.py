@@ -656,3 +656,98 @@ async def test_a_verifier_no_job_lasts_ends_the_episode(
     assert result.verdict.status is not Status.COMPLETED
     assert result.verdict.failure is not None
     assert "outlasts" in result.verdict.failure.message
+
+
+@pytest.mark.asyncio
+async def test_a_collected_round_runs_only_the_verifier_then_returns_to_the_solver(
+    tmp_path: Path, verifiers: Verifiers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store: dict[str, dict[str, bytes]] = {}
+    task = rounds_task(
+        tmp_path,
+        rounds=1,
+        verifier={
+            "environment_mode": "snapshot",
+            "environment": {"cpus": 4, "memory_mb": 2048},
+            "reward_decimals": 6,
+        },
+    )
+    task.prepared_image = IMAGE
+    first = JobProvider("first", store, held=500.0, boots=None)
+    middle = JobProvider("middle", store, held=500.0, boots=None)
+    last = JobProvider("last", store, held=500.0, boots=None)
+
+    async def export(sandbox: MemorySandbox, handle: str) -> None:
+        store[handle] = dict(first.snapshots[handle])
+
+    monkeypatch.setattr(MemorySandbox, "export_snapshot", export)
+    monkeypatch.setattr(
+        MemorySandbox,
+        "requires_handoff",
+        lambda self, resources: self.sandbox_id.startswith("first-"),
+    )
+    record = await _job(tmp_path, task, first, JobHarness(30.0, 5.0))
+    assert isinstance(record, EpisodeContinuation)
+    assert record.turn.verifier_ready and record.turn.began == "validating"
+    record = await _job(
+        tmp_path,
+        task,
+        middle,
+        JobHarness(30.0, 5.0),
+        EpisodeContinuation.model_validate_json(record.model_dump_json()),
+    )
+    assert isinstance(record, EpisodeContinuation)
+    assert len(middle.sandboxes) == 1 and middle.sandboxes[0].request.role == SandboxRole.VERIFIER
+    assert record.turn.began == "round" and len(record.validation_rounds) == 1
+    assert record.agent_time.used == 30.0
+    harness = JobHarness(30.0, 5.0)
+    result = await _job(tmp_path, task, last, harness, record)
+    assert isinstance(result, EpisodeResult)
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert [item.index for item in result.record.validation_rounds] == [1]
+    assert len(harness.prompts) == 1
+    assert harness.prompts[0].startswith("Validation round 1 of 1: score 0.333333.")
+    assert not store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verifier_available", [True, False])
+async def test_final_verifier_on_another_worker_still_scores_a_timed_out_agent(
+    tmp_path: Path, verifiers: Verifiers, monkeypatch: pytest.MonkeyPatch, verifier_available: bool
+) -> None:
+    class PartialWork(JobHarness):
+        async def _turn(
+            self, prompt: str, sandbox: Any, session: HarnessSession, timeout_sec: float
+        ) -> AgentRun:
+            await sandbox.write_file(ROUNDS_WORK, b"line\n")
+            return await super()._turn(prompt, sandbox, session, timeout_sec)
+
+    store: dict[str, dict[str, bytes]] = {}
+    task = _snapshot_task(tmp_path)
+    first = JobProvider("first", store, held=500.0, boots=None)
+    last = JobProvider("last", store, held=500.0, boots=None)
+
+    async def export(sandbox: MemorySandbox, handle: str) -> None:
+        store[handle] = dict(first.snapshots[handle])
+
+    monkeypatch.setattr(MemorySandbox, "export_snapshot", export)
+    monkeypatch.setattr(MemorySandbox, "requires_handoff", lambda self, resources: True)
+    record = await _job(
+        tmp_path, task, first, PartialWork(500.0), timeouts=RunTimeouts(agent=50.0, verify=100.0)
+    )
+    assert isinstance(record, EpisodeContinuation)
+    assert record.turn.verifier_ready and record.turn.began == "verifying"
+    last.fail = lambda request: not verifier_available
+    result = await _job(
+        tmp_path,
+        task,
+        last,
+        JobHarness(),
+        EpisodeContinuation.model_validate_json(record.model_dump_json()),
+    )
+    assert isinstance(result, EpisodeResult)
+    assert result.verdict.status is Status.TIMEOUT
+    assert result.verdict.failure is not None and result.verdict.failure.phase == "agent"
+    assert result.verdict.rewards == ({"reward": 0.333} if verifier_available else None)
+    assert verifiers.runs == ([("/opt/orbit/tests", "last-1")] if verifier_available else [])
+    assert not store

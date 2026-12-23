@@ -87,8 +87,7 @@ class Allocation:
         self.control = group / f"orbit-control-{os.getpid()}"
         self.enabled: set[str] = set()
         self.cpus = sorted(os.sched_getaffinity(0))
-        #: Whether each Sandbox is pinned to its CPUs, which only a job that sees no more
-        #: CPUs than it holds can do.
+        #: Whether each Sandbox is pinned to a disjoint set of CPUs within the job.
         self.pinned = True
         self.gpus = gpu_ids
         self.steps: dict[str, tuple[Path, set[int], set[str]]] = {}
@@ -227,6 +226,35 @@ class SharedAllocation(Allocation):
         self.steps.pop(index)
 
 
+class ContainerAllocation(SharedAllocation):
+    """Exactly one Sandbox at a time in a Kubernetes container of its own."""
+
+    def open(self) -> None:
+        self.pinned = False
+        quota, period = (self.group / "cpu.max").read_text().split()
+        if quota == "max" or int(period) <= 0 or int(quota) != len(self.cpus) * int(period):
+            raise RuntimeError(f"{self.group}: cpu.max does not grant {len(self.cpus)} CPUs")
+
+    def kills(self) -> int:
+        return int(
+            dict(line.split() for line in (self.group / "memory.events").read_text().splitlines())[
+                "oom_kill"
+            ]
+        )
+
+    def launch(self, index: str, request: dict, script: str, log):
+        if self.steps or (request["cpus"], request["gpus"]) != (len(self.cpus), len(self.gpus)):
+            raise RuntimeError("Sandbox needs a dedicated Worker with matching CPUs and GPUs")
+        job_memory_cgroup(self.group, request["memory_mb"])
+        self.before = self.kills()
+        return super().launch(index, request, script, log)
+
+    def end(self, index: str, counters: Path) -> None:
+        super().end(index, counters)
+        if counters.parent.is_dir():
+            counters.write_text(f"oom_kill {self.kills() - self.before}\n")
+
+
 def process_cgroup(pid: int | str = "self") -> Path:
     for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
         if line.startswith("0::"):
@@ -266,6 +294,7 @@ def job_memory_cgroup(own: Path, memory_mb: int) -> Path:
 class Delegated:
     def __init__(self, config: dict):
         self.workload_manager = config["workload_manager"]
+        self.deviceless = self.workload_manager == "kubernetes" and config.get("deviceless", False)
         self.job = os.environ[config["job_variable"]]
         self.gpu_count = config["gpus"]
         self.cpu_count = config.get("cpus")
@@ -286,7 +315,12 @@ class Delegated:
 
     def open(self, visible: list[dict]) -> None:
         gpus = [gpu["id"] for gpu in allocated(visible, self.gpu_count)]
-        if self.sandboxes_in_job_cgroup:
+        if self.workload_manager == "kubernetes":
+            own = process_cgroup()
+            if job_memory_cgroup(own, self.memory_mb) != own:
+                raise RuntimeError("the Worker needs its own memory limit")
+            allocation = ContainerAllocation(own, gpus)
+        elif self.sandboxes_in_job_cgroup:
             allocation = SharedAllocation(job_memory_cgroup(process_cgroup(), self.memory_mb), gpus)
         else:
             allocation = Allocation(Path(self.cgroup), gpus)
@@ -295,8 +329,7 @@ class Delegated:
                 raise RuntimeError(
                     f"job requested {self.cpu_count} CPUs, affinity permits {len(allocation.cpus)}"
                 )
-            # A job that sees more CPUs than it holds, as a Pod does without Kubernetes'
-            # static CPU manager, pins none: other jobs share them, and its quota holds it.
+            # With delegated cgroups a quota suffices even without a private cpuset.
             allocation.pinned = len(allocation.cpus) == self.cpu_count
             allocation.cpus = allocation.cpus[: self.cpu_count]
         allocation.open()
@@ -336,6 +369,9 @@ class Delegated:
 
     def join(self) -> Path:
         limit = Path(os.environ["ORBIT_BATCH_STEP_CGROUP"])
+        if self.workload_manager == "kubernetes":
+            self.verify_process(os.getpid(), limit)
+            return limit
         if self.sandboxes_in_job_cgroup:
             os.sched_setaffinity(0, {int(cpu) for cpu in os.environ["ORBIT_BATCH_CPUS"].split(",")})
             return limit

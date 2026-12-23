@@ -120,7 +120,7 @@ class RewardsSandbox:
 
 def _context(tmp_path: Path) -> SimpleNamespace:
     return SimpleNamespace(
-        spec=SimpleNamespace(os=OperatingSystem.LINUX),
+        spec=SimpleNamespace(os=OperatingSystem.LINUX, reward_decimals=3),
         verification_secrets=(),
         secrets=(),
         run_dir=tmp_path,
@@ -195,6 +195,14 @@ async def test_harbor_s_reward_txt_is_read_without_reward_json(
     observed = await EpisodeProtocol(NopHarness())._read_result(_context(tmp_path), sandbox)
     assert observed == {"reward": expected}
     assert json.loads((tmp_path / "verification.json").read_text()) == observed
+
+
+@pytest.mark.asyncio
+async def test_harbor_reward_uses_task_precision(tmp_path: Path) -> None:
+    ctx = _context(tmp_path)
+    ctx.spec.reward_decimals = 2
+    sandbox = RewardsSandbox(None, text=b"0.1249")
+    assert await EpisodeProtocol(NopHarness())._read_result(ctx, sandbox) == {"reward": 0.12}
 
 
 @pytest.mark.asyncio

@@ -20,10 +20,10 @@ observed.
 ## ATIF trajectory
 
 `trajectory.json` is a Harbor ATIF v1.8 document, checked against that schema before it
-atomically replaces the previous one. Step IDs start at 1 and are contiguous. The complete
-instruction, between the Run's prefix and suffix where it sets them and followed by what the
-framework states below it, is the first user content; each later turn's prompt is a user
-message of the same native session, so one trajectory covers every turn. Native tool-use
+atomically replaces the previous one. Step IDs start at 1 and are contiguous. The first
+user message records the [first prompt](episode-protocol.md#agent-or-oracle) as sent,
+including any prefix, suffix and appended run information. Each later turn's prompt is a
+user message of the same native session, so one trajectory covers every turn. Native tool-use
 and result events form one agent step, and every observation's `source_call_id` resolves to
 a tool call in that step. A call that a tool's own program made, rather than a model, is a
 separate agent step with `llm_call_count: 0`, so no export treats it as sampled output.

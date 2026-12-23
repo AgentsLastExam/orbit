@@ -39,12 +39,16 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import errno
 import fcntl
 import hashlib
+import ipaddress
 import json
+import mmap
 import os
 import platform
 import runpy
+import select
 import shutil
 import signal
 import socket
@@ -90,8 +94,6 @@ SNAPSHOT_REPOSITORY = "localhost/orbit-snapshot"
 #: A snapshot whose image stacks more is flattened to one.
 MAX_LAYERS = 200
 LOADED_REPOSITORY = "localhost/orbit-image"
-#: Below the cache: the images prepared for the cluster, each by its key.
-IMAGES = "images"
 #: Each allocation's Podman store on its node, below its configured directory.
 STORE_PREFIX = "orbit-slurm-"
 #: In each store, the ID of the job it belongs to.
@@ -101,6 +103,22 @@ RUNROOT_LINKS = "/tmp"
 #: Below each store: the volume layers its snapshots keep, and each Sandbox node's disk, a
 #: quota passthrough FUSE (ptq) of a directory there, with its views' mount points.
 LAYERS, DISKS = "v", "q"
+#: Below each store: the network of each Sandbox that has no pasta's, by its ID
+#: (:func:`lay_link`): its two namespaces, each kept by a mount, and the link's PID files.
+LINKS = "n"
+#: Such a Sandbox's link: its end and the other end, their MTU, pasta's own, the Sandbox's
+#: address and its gateway's, and the address it asks for names, which passt forwards to
+#: the machine's resolver, as Podman has pasta do.
+LINK, LINK_OUTER, LINK_MTU = "eth0", "tap0", 65520
+LINK_ADDRESS, LINK_GATEWAY, LINK_RESOLVER = "10.0.2.100", "10.0.2.2", "169.254.1.1"
+#: How the bridge reads its end of the link (``packet(7)``): a ring of this many frames the
+#: kernel fills, as the account cannot raise a socket's buffer past three frames of the MTU.
+SOL_PACKET, PACKET_RX_RING, PACKET_VERSION, PACKET_IGNORE_OUTGOING = 263, 5, 10, 23
+RING_FRAME, RING_FRAMES = 1 << 17, 256
+#: What the bridge holds for passt, which takes frames slower than a Sandbox sends them.
+BRIDGE_QUEUE = 16 << 20
+#: What a socket of an interface that went down, or is gone, reports.
+LINK_DOWN = (errno.ENETDOWN, errno.ENODEV, errno.ENXIO)
 #: Copies a layer as a whole, its root's owner and mode included: reflinked where the
 #: filesystem can.
 COPY = (
@@ -359,7 +377,16 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
         output(*command, "image", "inspect", "-f", "{{json .Config.Volumes}}", image) or "null"
     )
     engines = list(request["engines"])  # type: ignore[call-overload]
+    if engines and request.get("deviceless"):
+        raise RuntimeError("nested container storage requires the ptq disk")
     stacks: dict[str, dict[str, object]] | None = request["stacks"]  # type: ignore[assignment]
+    if request.get("single_overlay"):
+        # runsc caps each overlay independently. Keep candidates and image VOLUMEs
+        # in the single root overlay. Separate verifiers receive copied artifacts.
+        if stacks:
+            raise RuntimeError("cannot import independent volume overlays on this Worker")
+        declared = {}
+        stacks = {}
     roots = {
         each: output(*command, "image", "mount", each) for each in dict.fromkeys([image, fill])
     }
@@ -403,18 +430,29 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
             raise RuntimeError(str(request["full"]).format(path=directory, free_mb=free))
         (disk / "src").mkdir(parents=True)
         (disk / "mnt").mkdir()
-        quota = int(request["disk_mb"]) + extra + extra // int(request["share"])  # type: ignore[call-overload]
-        with (disk / "ptq.log").open("wb") as log:
-            server = subprocess.Popen(
-                [str(request["ptq"]), *PTQ, "--quota-mb", str(quota), f"{disk}/src", f"{disk}/mnt"],
-                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )  # fmt: skip
-        deadline = time.monotonic() + 30
-        while not os.path.ismount(disk / "mnt"):
-            if server.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError("the Sandbox's disk did not mount: " + read(disk / "ptq.log"))
-            time.sleep(0.05)
+        if request.get("deviceless"):
+            # No /dev/fuse for ptq: the disk is the directory itself, bound where ptq would
+            # serve it, and gVisor's overlay holds what is written there to its size
+            # (:func:`creating`).
+            subprocess.run(["mount", "--bind", f"{disk}/src", f"{disk}/mnt"], check=True)
+            server_pid = 0
+        else:
+            quota = int(request["disk_mb"]) + extra + extra // int(request["share"])  # type: ignore[call-overload]
+            with (disk / "ptq.log").open("wb") as log:
+                server = subprocess.Popen(
+                    [str(request["ptq"]), *PTQ, "--quota-mb", str(quota), f"{disk}/src",
+                     f"{disk}/mnt"],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )  # fmt: skip
+            deadline = time.monotonic() + 30
+            while not os.path.ismount(disk / "mnt"):
+                if server.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(
+                        "the Sandbox's disk did not mount: " + read(disk / "ptq.log")
+                    )
+                time.sleep(0.05)
+            server_pid = server.pid
         for part in ("store", "volumes"):
             (disk / "mnt" / part).mkdir()
         mounts = []
@@ -440,7 +478,7 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
                         cwd=store / LAYERS, check=True,
                     )  # fmt: skip
             mounts.append(dict(each, source=str(source), number=number))
-        return dict(mounts=mounts, server=server.pid)
+        return dict(mounts=mounts, server=server_pid)
     finally:
         for each in roots:
             subprocess.run(
@@ -917,6 +955,232 @@ def keep(
         subprocess.run([*command, "umount", holder], check=False, stdout=subprocess.DEVNULL)
 
 
+def lay_link(directory: str, name: str) -> None:
+    """In Podman's namespace: the network of a Sandbox on a machine without ``/dev/net/tun``,
+    which pasta cannot make. A network namespace of the store's own, kept by a mount as
+    ``ip netns`` keeps one, with a loopback and one end of a link; the other end is in a
+    second namespace, which has no other interface and so leads nowhere. That end is down:
+    nothing leaves the Sandbox until :func:`open_link` carries its frames out."""
+    box = Path(directory) / LINKS / name
+    box.mkdir(parents=True)
+    inner, outer = str(box / "sandbox"), str(box / "outer")
+    for path in (inner, outer):
+        Path(path).touch()
+        subprocess.run(["unshare", f"--net={path}", "true"], check=True)
+    subprocess.run(
+        ["nsenter", f"--net={outer}", "ip", "link", "add", LINK_OUTER, "mtu", str(LINK_MTU),
+         "type", "veth", "peer", "name", LINK, "mtu", str(LINK_MTU), "netns", inner],
+        check=True,
+    )  # fmt: skip
+    for argv in (
+        ["link", "set", "lo", "up"],
+        ["link", "set", LINK, "up"],
+        ["addr", "add", f"{LINK_ADDRESS}/24", "dev", LINK],
+        # On the link whatever its state: its other end is down.
+        ["route", "add", "default", "via", LINK_GATEWAY, "dev", LINK, "onlink"],
+    ):
+        subprocess.run(["nsenter", f"--net={inner}", "ip", *argv], check=True)
+
+
+def unlay_link(directory: str, name: str) -> None:
+    """In Podman's namespace: remove a Sandbox's link and its namespaces."""
+    box = Path(directory) / LINKS / name
+    if box.is_dir():
+        unmount_below(box)
+        subprocess.run(["rm", "-rf", "--one-file-system", "--", str(box)], check=True)
+
+
+def _in_link(command: list[str], box: Path) -> list[str]:
+    """How a command runs in the namespace that holds the outer end of a Sandbox's link."""
+    return [*command, "unshare", "nsenter", f"--net={box}/outer"]
+
+
+def link_sealed(command: list[str], directory: str, name: str) -> bool:
+    """Whether a Sandbox's link is sealed: its outer end is down."""
+    shown = output(
+        *_in_link(command, Path(directory) / LINKS / name), "ip", "-j", "link", "show", LINK_OUTER
+    )
+    return "UP" not in json.loads(shown)[0]["flags"]
+
+
+def open_link(command: list[str], directory: str, name: str) -> None:
+    """Open a Sandbox's link (:func:`lay_link`) to public hosts. passt, as the account and in
+    this machine's network namespace, is the user-mode NAT pasta would be, on a socket in
+    place of the tap device there is none of; a bridge in the link's outer namespace carries
+    frames between the link and that socket, and only those for a public address
+    (:func:`bridge`). Neither is the Sandbox's process, and both end as the link is sealed."""
+    box = Path(directory) / LINKS / name
+    if not link_sealed(command, directory, name) and _runs(read(box / "bridge.pid"), b"bridge"):
+        return
+    close_link(command, directory, name)  # what a failed opening or an ended bridge left
+    # Distribution AppArmor profiles let passt write under /tmp but not necessarily
+    # in the store. Keep its socket path short and private until the bridge connects.
+    with tempfile.TemporaryDirectory(prefix="orbit-passt-", dir="/tmp") as scratch:
+        connect_link(command, box, Path(scratch))
+
+
+def connect_link(command: list[str], box: Path, scratch: Path) -> None:
+    endpoint = str(scratch / "passt.sock")
+    pid = scratch / "passt.pid"
+    with (box / "passt.out").open("wb") as said:
+        started = subprocess.run(
+            ["passt", "--ipv4-only", "--one-off", "--socket", endpoint,
+             "--pid", str(pid), "--stderr",
+             "--mtu", str(LINK_MTU), "--address", LINK_ADDRESS, "--netmask", "255.255.255.0",
+             "--gateway", LINK_GATEWAY, "--dns-forward", LINK_RESOLVER,
+             # The gateway's address is not this machine's loopback, and nothing is offered.
+             "--no-map-gw", "--no-dhcp"],
+            cwd=box, stdin=subprocess.DEVNULL, stdout=said, stderr=subprocess.STDOUT,
+        )  # fmt: skip
+    if started.returncode:
+        raise RuntimeError("passt did not start: " + read(box / "passt.out")[-2000:])
+    write(box / "passt.pid", int(read(pid)))
+    net = _in_link(command, box)
+    subprocess.run([*net, "ip", "link", "set", LINK_OUTER, "up"], check=True)
+    # This machine's own addresses, which passt would reach as the machine does.
+    own = [
+        each["local"]
+        for interface in json.loads(output("ip", "-j", "-4", "addr", "show"))
+        for each in interface.get("addr_info", [])
+    ]
+    with (box / "bridge.log").open("wb") as log:
+        carrier = subprocess.Popen(
+            [*net, sys.executable, "-I", __file__, "bridge", LINK_OUTER, endpoint,
+             LINK_RESOLVER, *own],
+            cwd=box, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )  # fmt: skip
+    deadline = time.monotonic() + 30
+    while not (box / "bridge.pid").exists():
+        if carrier.poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError("the Sandbox's link did not open: " + read(box / "bridge.log"))
+        time.sleep(0.05)
+
+
+def close_link(command: list[str], directory: str, name: str, *, gone: bool = False) -> None:
+    """Seal a Sandbox's link: its outer end down, past which no frame goes whatever becomes
+    of the processes. The bridge ends as its interface goes down, and passt as its one
+    client leaves; either that stays is ended. A Sandbox that is ``gone`` sends nothing, so
+    a link that was never laid whole, with no end to take down, is no failure."""
+    box = Path(directory) / LINKS / name
+    if not box.is_dir():
+        return
+    down = [*_in_link(command, box), "ip", "link", "set", LINK_OUTER, "down"]
+    subprocess.run(down, check=not gone, stderr=subprocess.DEVNULL if gone else None)
+    for record, program in (("bridge.pid", b"bridge"), ("passt.pid", b"passt")):
+        pid = read(box / record)
+        deadline = time.monotonic() + 5
+        while _runs(pid, program):
+            if time.monotonic() > deadline:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(pid), signal.SIGKILL)
+            time.sleep(0.05)
+        (box / record).unlink(missing_ok=True)
+
+
+def _runs(pid: str, program: bytes) -> bool:
+    """Whether the process a file names ``pid`` lives and is ``program``: a number outlives
+    its process."""
+    try:
+        return alive(int(pid)) and program in Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except (OSError, ValueError):
+        return False
+
+
+def admitted(frame: bytes, resolver: bytes, verdicts: dict[bytes, bool]) -> bool:
+    """Whether the bridge passes an Ethernet ``frame`` of a Sandbox's on to passt, which
+    connects to wherever it is addressed from this machine: ARP, which passt answers, and
+    IPv4 to a public address. So the machine's own addresses, its private networks, a
+    cluster's Services and a cloud's metadata service stay out of the Sandbox's reach, as
+    under the egress proxy. The ``resolver``'s address takes DNS alone."""
+    kind = frame[12:14]
+    if kind == b"\x08\x06":
+        return True
+    if kind != b"\x08\x00" or len(frame) < 34:
+        return False
+    target = frame[30:34]
+    if target == resolver:
+        # Port 53 of TCP or UDP, which a first fragment alone shows.
+        header = 14 + (frame[14] & 0x0F) * 4
+        return (
+            frame[23] in (socket.IPPROTO_TCP, socket.IPPROTO_UDP)
+            and not int.from_bytes(frame[20:22], "big") & 0x1FFF
+            and frame[header + 2 : header + 4] == b"\x00\x35"
+        )
+    verdict = verdicts.get(target)
+    if verdict is None:
+        address = ipaddress.IPv4Address(target)
+        verdict = address.is_global and not address.is_multicast
+        if len(verdicts) < 1 << 16:
+            verdicts[target] = verdict
+    return verdict
+
+
+def bridge(interface: str, path: str, resolver: str, *own: str) -> None:
+    """In the outer namespace of a Sandbox's link, until the link goes down or passt ends:
+    carry each frame the Sandbox sends on ``interface`` that is :func:`admitted` to passt's
+    socket at ``path``, behind its length as QEMU's stream sockets frame it, and each frame
+    of passt's to the interface. None goes to the machine's ``own`` addresses, public or
+    not."""
+    packet = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))  # ETH_P_ALL
+    packet.setsockopt(SOL_PACKET, PACKET_IGNORE_OUTGOING, 1)
+    packet.setsockopt(SOL_PACKET, PACKET_VERSION, 1)  # TPACKET_V2
+    shape = struct.pack("4I", RING_FRAME, RING_FRAMES, RING_FRAME, RING_FRAMES)
+    packet.setsockopt(SOL_PACKET, PACKET_RX_RING, shape)
+    ring = mmap.mmap(packet.fileno(), RING_FRAME * RING_FRAMES)
+    packet.bind((interface, 0))
+    stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stream.connect(path)
+    stream.setblocking(False)
+    packet.setblocking(False)
+    write("bridge.pid", os.getpid())
+    address = ipaddress.IPv4Address(resolver).packed
+    verdicts = {ipaddress.IPv4Address(each).packed: False for each in own}
+    out, back, slot = bytearray(), b"", 0
+    while True:
+        readable, writable, _ = select.select([packet, stream], [stream] if out else [], [])
+        if packet in readable:
+            while True:
+                base = slot * RING_FRAME
+                # tpacket2_hdr: its status, the frame's length, how much of it is here, where.
+                status, length, kept, start = struct.unpack_from("3IH", ring, base)
+                if not status & 1:  # TP_STATUS_USER
+                    break
+                frame = ring[base + start : base + start + kept]
+                # Whole, and while passt keeps up: a frame dropped is sent again, as on a wire.
+                whole = kept == length and len(out) < BRIDGE_QUEUE
+                if whole and admitted(frame, address, verdicts):
+                    out += kept.to_bytes(4, "big") + frame
+                struct.pack_into("I", ring, base, 0)  # the kernel's again
+                slot = (slot + 1) % RING_FRAMES
+            if packet.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) in LINK_DOWN:
+                return
+        if stream in writable:
+            with contextlib.suppress(BlockingIOError):
+                del out[: stream.send(out)]
+        if stream in readable:
+            try:
+                received = stream.recv(1 << 20)
+            except BlockingIOError:
+                continue
+            if not received:
+                return  # passt ended
+            back += received
+            at = 0
+            while len(back) - at >= 4:
+                size = int.from_bytes(back[at : at + 4], "big")
+                if len(back) - at < 4 + size:
+                    break
+                try:
+                    packet.send(back[at + 4 : at + 4 + size])
+                except OSError as error:
+                    # A frame the interface does not take is lost, as on a wire.
+                    if error.errno in LINK_DOWN:
+                        return
+                at += 4 + size
+            back = back[at:]
+
+
 def network(command: list[str], name: str, *, sealed: bool) -> None:
     """Seal or open the network namespace of the container ``name``, which holds a Sandbox
     or, for one of several nodes, its pod's: drop or pass every packet of its interface,
@@ -1238,7 +1502,9 @@ def runtime(command: list[str], cache: Path, version: str, build: str) -> Path:
     with (cache / (name + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not found.is_dir():
-            image = "ghcr.io/agentslastexam/orbit-gvisor:" + version
+            # A later release can replace the version tag while this Run is still queued.
+            arch = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
+            image = f"ghcr.io/agentslastexam/orbit-gvisor:{version}-{build}-{arch}"
             subprocess.run([*command, "pull", "-q", image], check=True, stdout=subprocess.DEVNULL)
             published = output(
                 *command, "image", "inspect", "-f", '{{index .Labels "orbit.gvisor.build"}}', image
@@ -1451,6 +1717,9 @@ def clean(command: list[str], directory: str) -> None:
         forget_runroot(directory)
         return
     try:
+        # A failed step's removal may have left a bridge outside its cgroup.
+        for link in (Path(directory) / LINKS).glob("sandbox-*"):
+            close_link(command, directory, link.name, gone=True)
         subprocess.run([*command, "rm", "-a", "-f", "-v", "-t", "1"], check=True)
         release(command, directory)
     except Exception as exc:
@@ -1477,22 +1746,60 @@ def build_proxy() -> list[str]:
 
 
 def prepare() -> None:
-    """Pull a Task's image, or build it from its context, add the framework layer the recipe
-    describes, and save the result below the cache under the recipe's key; record what was
-    prepared in ``prepared``, or in ``error`` which step failed and why."""
-    recipe = json.loads(Path("recipe.json").read_text())
-    directory, command, node_local_dir = store(recipe)
-    archive = Path.cwd().parent / IMAGES / f"{recipe['key']}.tar.gz"
-    job = delegated.job if delegated is not None else os.environ["SLURM_JOB_ID"]
-    part = archive.with_name(f"{archive.name}.{job}.part")
+    """Serve this Run's recipes with one warm, node-local Podman store."""
+    spec = json.loads(Path("builder.json").read_text())
+    directory, command, node_local_dir = store(spec)
+    active: dict[Path, tuple[subprocess.Popen, float]] = {}
     try:
         if delegated is not None:
             delegated.runtime_available(podman_program(), sandbox=False)
         hold_namespace(command, node_local_dir)
+        while not read("stop"):
+            for path, (process, deadline) in list(active.items()):
+                status = process.poll()
+                if status is None:
+                    if time.monotonic() > deadline:
+                        write(path / "error", "image preparation timed out")
+                        raise RuntimeError("image preparation timed out")
+                    continue
+                if status and not read(path / "error"):
+                    write(path / "error", f"image worker exited with status {status}")
+                del active[path]
+            for ready in Path.cwd().glob("*.ready"):
+                if len(active) >= spec["concurrency"]:
+                    break
+                path = ready.with_suffix("")
+                recipe = json.loads((path / "recipe.json").read_text())
+                ready.unlink()
+                # Every build has relative paths (including its secrets and iidfiles).
+                # Isolate its working directory and process group, retaining the store.
+                with (path / "build.log").open("wb") as log:
+                    process = subprocess.Popen(
+                        [sys.executable, "-I", str(Path(__file__).resolve()), "build", directory],
+                        cwd=path,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                active[path] = (process, time.monotonic() + recipe["budget_sec"])
+            time.sleep(0.25)
+    finally:
+        for process, _ in active.values():
+            if process.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        clean(command, directory)
+
+
+def build(directory: str) -> None:
+    """Build one recipe, then publish its archive before reporting success."""
+    recipe = json.loads(Path("recipe.json").read_text())
+    command = podman(directory)
+    try:
         prepared = framed(command, recipe, directory=directory)
         try:
-            archive.parent.mkdir(mode=0o700, exist_ok=True)
-            with part.open("wb") as file:
+            with Path("image.tar.gz").open("wb") as file:
                 saver = subprocess.Popen(
                     [*command, "save", str(prepared["image"])], stdout=subprocess.PIPE
                 )
@@ -1501,7 +1808,6 @@ def prepare() -> None:
                 saver.stdout.close()
                 if saver.wait() or gzip.returncode:
                     raise RuntimeError(f"could not save the prepared image {prepared['image']}")
-            part.replace(archive)
         except BaseException:
             write("failed", "save")
             raise
@@ -1513,9 +1819,6 @@ def prepare() -> None:
         if isinstance(exc, SystemExit):
             write("error", f"{json.loads(read('failed'))}: the job was ended")
         raise
-    finally:
-        part.unlink(missing_ok=True)
-        clean(command, directory)
 
 
 @contextlib.contextmanager
@@ -1590,7 +1893,7 @@ def framed(
             with build_context("context", directory) as context, build_secrets(recipe) as flags:
                 step = "build"
                 subprocess.run(
-                    [*command, "build", *proxy, *flags, "-q", "--iidfile", "built",
+                    [*command, "build", *proxy, *flags, "--layers", "-q", "--iidfile", "built",
                      "--file", f"{context}/Dockerfile", context],
                     check=True,
                     stdout=subprocess.DEVNULL,
@@ -1614,7 +1917,7 @@ def framed(
             build_context(framework["python"], directory) as python,
         ):
             subprocess.run(
-                [*command, "build", *proxy, "-q", "--iidfile", "framed",
+                [*command, "build", *proxy, "--layers", "-q", "--iidfile", "framed",
                  "--build-context", "python=" + python,
                  "--file", "Framework.Dockerfile", context],
                 check=True,
@@ -1655,7 +1958,7 @@ def set_up(command: list[str], directory: str, spec: dict[str, object], rank: in
 
 
 def step_lock(directory: str, index: str) -> Path:
-    """A job-cgroup step's foreground commands hold this lock while they can change its store."""
+    """A step's foreground commands hold this lock where cleanup can outlive its cgroup."""
     return Path(directory) / f"step-{index}.lock"
 
 
@@ -1688,9 +1991,10 @@ def finish_step(
     directory: str, index: str, code: int, removals: dict[str, subprocess.Popen]
 ) -> bool:
     if delegated is not None:
-        if delegated.sandboxes_in_job_cgroup and code:
-            # A killed step can leave a disk helper finishing its mounts or a snapshot
-            # holder being created. Keep its resources until cleanup has finished.
+        if code and (delegated.sandboxes_in_job_cgroup or step_lock(directory, index).exists()):
+            # A killed step can leave a disk helper finishing its mounts, a snapshot holder
+            # being created or a link opened by a control process outside the step cgroup.
+            # Keep its resources until cleanup has finished.
             if index not in removals:
                 with (SANDBOXES / index / "step.log").open("ab") as log:
                     removals[index] = subprocess.Popen(
@@ -1838,11 +2142,14 @@ def creating(
     shm_mb: int,
     runtime_args: list[str],
     limit: Path | None,
+    size_mb: int | None = None,
 ) -> list[str]:
     """How Podman creates the container ``name`` of a Sandbox's node under Orbit's runsc in
     the store ``stored`` names, its root and volumes overlaid by gVisor with their file store
     on its ``disk`` (:func:`lay_disk`). gVisor keeps it below the memory of the cgroup
-    ``limit``, where it has one; its own cgroups it ignores, as the account may create none."""
+    ``limit``, where it has one; its own cgroups it ignores, as the account may create none.
+    Where the disk is no ptq's, gVisor holds each overlay to ``size_mb`` itself."""
+    overlay = f"--runtime-flag=overlay2=all:dir={stored['directory']}/{DISKS}/{disk}/mnt/store"
     return [
         *command,
         "create",
@@ -1854,7 +2161,7 @@ def creating(
         "--runtime-flag=ignore-cgroups",
         *(["--runtime-flag=enclosing-cgroup=" + str(limit)] if limit is not None else []),
         # gVisor's own overlay of the root and the volumes, its file store on the disk.
-        f"--runtime-flag=overlay2=all:dir={stored['directory']}/{DISKS}/{disk}/mnt/store",
+        overlay + (f",size={size_mb}m" if size_mb else ""),
         f"--shm-size={shm_mb}m",
         *runtime_args,
     ]
@@ -1880,7 +2187,7 @@ def run_container(
     """Lay a Sandbox node's ``disk`` and its volumes (:func:`lay_disk`), create its container
     ``name`` over them as ``flags`` say, from ``node``'s image, and start it. Its volumes,
     the runtime flags every later command of Podman's gives it, and the pid of its disk's
-    server."""
+    server (zero where gVisor alone limits the disk)."""
     laid = json.loads(
         in_namespace(
             command, "disk", stored["directory"],
@@ -1899,6 +2206,48 @@ def run_container(
     return mounts, runtime_flags, int(laid["server"])
 
 
+def single_network(command: list[str], directory: str, name: str, *, deviceless: bool) -> list[str]:
+    """Set up a single-node Sandbox's network and return the flags to attach it."""
+    if not deviceless:
+        # pasta's network, on which the gateway's address is not the machine's loopback: a
+        # Sandbox never reaches a service that listens there alone.
+        return ["--network=pasta:--no-map-gw"]
+    # No /dev/net/tun for pasta: a namespace of the store's own, whose link is down
+    # until the Sandbox is opened, and the resolver passt forwards, with no domain of
+    # the machine's to search.
+    in_namespace(command, "link", directory, name)
+    return [
+        f"--network=ns:{directory}/{LINKS}/{name}/sandbox",
+        f"--dns={LINK_RESOLVER}",
+        "--dns-search=.",
+    ]
+
+
+def set_network(
+    command: list[str],
+    directory: str,
+    name: str,
+    *,
+    linked: bool,
+    sealed: bool,
+    initial: bool = False,
+) -> None:
+    # A new link starts sealed, a new pasta network open.
+    if initial and linked == sealed:
+        return
+    if not linked:
+        network(command, name, sealed=sealed)
+    elif sealed:
+        close_link(command, directory, name)
+    else:
+        try:
+            open_link(command, directory, name)
+        except BaseException:
+            # A control command can fail after the link came up, with the Sandbox still live.
+            close_link(command, directory, name)
+            raise
+
+
 def start(index: str) -> None:
     """Run node ``SLURM_PROCID`` of the Sandbox ``index``: its share of the group's network
     and the shared directory where it has several nodes or that directory, its disk and its
@@ -1914,6 +2263,16 @@ def start(index: str) -> None:
         time.sleep(0.5)
     spec = json.loads((box / "request.json").read_text())
     node, count = spec["nodes"][rank], len(spec["nodes"])
+    deviceless = delegated is not None and delegated.deviceless
+    if deviceless:
+        if count != 1:
+            raise RuntimeError("deviceless cluster Sandboxes need a single Kubernetes node")
+        tools = ("ip", "nsenter", "unshare", "passt")
+        missing = [tool for tool in tools if shutil.which(tool) is None]
+        if missing:
+            raise RuntimeError(f"deviceless networking needs {', '.join(missing)} on {this_node()}")
+        node["disk"]["deviceless"] = True
+        node["disk"]["single_overlay"] = True
     own.mkdir(parents=True, exist_ok=True)
     if job_nodes()[rank] != this_node():
         # Every control step finds a node's part of the Sandbox by the node's place in the job.
@@ -1924,7 +2283,7 @@ def start(index: str) -> None:
     pinned = delegated is None or bool(os.environ["ORBIT_BATCH_CPUS"])
     if delegated is not None and delegated.sandboxes_in_job_cgroup:
         # No cgroup of its own: its CPUs are pinned, and the job's limit alone holds its memory.
-        if len(os.sched_getaffinity(0)) != spec["cpus"]:
+        if pinned and len(os.sched_getaffinity(0)) != spec["cpus"]:
             raise RuntimeError(
                 f"the Sandbox is not pinned to its {spec['cpus']} CPUs on {this_node()}"
             )
@@ -1937,11 +2296,13 @@ def start(index: str) -> None:
             f"The scheduler did not enforce the requested CPU, memory and zero-swap allocation on "
             f"{this_node()}"
         )
-    command = podman(stored["directory"])
+    directory = stored["directory"]
+    command = base_command = podman(directory)
     job_cgroups = delegated is not None and delegated.sandboxes_in_job_cgroup
-    if job_cgroups:
-        lock = str(step_lock(stored["directory"], index))
-        command = [sys.executable, "-I", __file__, "step-command", lock, *command]
+    if job_cgroups or deviceless:
+        lock = step_lock(directory, index)
+        lock.touch()
+        command = [sys.executable, "-I", __file__, "step-command", str(lock), *command]
     name = container(index)
     gpus = devices() if spec["gpus"] else []
     if gpus and delegated is not None:
@@ -1963,7 +2324,10 @@ def start(index: str) -> None:
         shm_mb=int(spec["shm_mb"]),
         runtime_args=list(spec["runtime_args"]),
         limit=limit,
+        size_mb=int(node["disk"]["disk_mb"]) if deviceless else None,
     )
+    if deviceless:
+        flags.append("--image-volume=ignore")
     if delegated is not None:
         # Keep conmon and the runtime in this exact delegated job step.
         flags.append("--cgroups=no-conmon")
@@ -1972,7 +2336,7 @@ def start(index: str) -> None:
     try:
         sealing, hcas = name, []
         if count == 1:
-            flags.append("--network=pasta:--no-map-gw")
+            flags += single_network(command, directory, name, deviceless=deviceless)
         else:
             pods = [f"router-{index}", f"group-{index}"]
             pod = group_up(command, box, index, rank, count, spec["shm_mb"])
@@ -1996,9 +2360,17 @@ def start(index: str) -> None:
                 f"--runtime-flag=shared-mount={SHARED}={owner}",
             ]
         mounts, runtime_flags, server = run_container(command, flags, stored, name, disk, node)
-        within(server, limit)
-        if spec["sealed"]:
-            network(command, sealing, sealed=True)
+        if not deviceless:
+            within(server, limit)
+        # A bridge outlives its opener. It must not hold the step lock that removal needs.
+        set_network(
+            base_command if deviceless else command,
+            directory,
+            sealing,
+            linked=deviceless,
+            sealed=spec["sealed"],
+            initial=True,
+        )
         conmon = int(output(*command, "inspect", "--format", "{{.State.ConmonPid}}", name))
         if delegated is not None:
             delegated.verify_process(conmon, limit)
@@ -2010,6 +2382,7 @@ def start(index: str) -> None:
             dict(
                 container=name,
                 network=sealing,
+                deviceless=deviceless,
                 runtime_flags=runtime_flags,
                 image=node["image"],
                 devices=gpus,
@@ -2050,22 +2423,22 @@ def start(index: str) -> None:
         if delegated is None or not delegated.sandboxes_in_job_cgroup:
             # Only a private step cgroup can report a host OOM for this Sandbox.
             (own / "memory").write_text((limit / "memory.events").read_text())
-        if job_cgroups:
-            remove_container(command, name)
+        if job_cgroups or deviceless:
+            remove(command, directory, name, disk, check_lookup=True)
         else:
             subprocess.run(
                 [*command, "rm", "-f", "-t", "1", name],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-        if pods:
-            subprocess.run(
-                [*command, "pod", "rm", "-f", "-t", "1", *pods],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        # Its disk goes with it, but what its snapshot took.
-        in_namespace(command, "unlay", stored["directory"], disk)
+            if pods:
+                subprocess.run(
+                    [*command, "pod", "rm", "-f", "-t", "1", *pods],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            # Its disk goes with it, but what its snapshot took.
+            in_namespace(command, "unlay", stored["directory"], disk)
 
 
 def save(
@@ -2226,14 +2599,17 @@ def memory_scope(memory_mb: int) -> Path:
 def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
     """Start a Sandbox of a machine's own store ``directory``, outside any job: its container
     ``name`` under Orbit's runsc, over its disk and volumes, on its own network namespace of
-    pasta's, sealed where ``spec`` asks, its processes on ``spec``'s CPUs and with its
-    ``gpus`` where it names them. Nothing of this process's holds it: it runs until it is
+    pasta's, or on a link of the store's own where the machine has no ``/dev/net/tun``
+    (:func:`lay_link`), sealed where ``spec`` asks, its processes on ``spec``'s CPUs and with
+    its ``gpus`` where it names them. Nothing of this process's holds it: it runs until it is
     removed. Its volumes, the runtime flags every later command of Podman's gives it, its
     disk's server's pid and its Sentry's, which the machine's ``nvidia-smi`` lists."""
     command = podman(directory)
     name, disk = str(spec["name"]), str(spec["disk_id"])
     stored = dict(directory=directory, runsc=str(spec["runsc"]), ptq=str(spec["ptq"]))
     limit = memory_scope(int(spec["memory_mb"]))  # type: ignore[call-overload]
+    #: Without /dev/fuse and /dev/net/tun (``[sandbox.podman].deviceless``).
+    deviceless = bool(spec.get("deviceless"))
     flags = creating(
         command,
         stored,
@@ -2243,10 +2619,8 @@ def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
         shm_mb=int(spec["shm_mb"]),  # type: ignore[call-overload]
         runtime_args=list(spec["runtime_args"]),  # type: ignore[call-overload]
         limit=limit,
+        size_mb=int(spec["disk"]["disk_mb"]) if deviceless else None,  # type: ignore[index]
     )
-    # pasta's network, on which the gateway's address is not the machine's loopback: a
-    # Sandbox never reaches a service that listens there alone.
-    flags.append("--network=pasta:--no-map-gw")
     flags.append("--cgroups=no-conmon")
     if spec.get("gpus"):
         flags += attaching(str(gpu) for gpu in spec["gpus"])  # type: ignore[attr-defined]
@@ -2254,9 +2628,11 @@ def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
         # conmon, runsc and the Sentry inherit it, and gVisor counts its CPUs by it.
         os.sched_setaffinity(0, [int(cpu) for cpu in spec["cpus"]])  # type: ignore[attr-defined]
     try:
+        flags += single_network(command, directory, name, deviceless=deviceless)
         mounts, runtime_flags, server = run_container(command, flags, stored, name, disk, spec)
-        if spec["sealed"]:
-            network(command, name, sealed=True)
+        set_network(
+            command, directory, name, linked=deviceless, sealed=bool(spec["sealed"]), initial=True
+        )
         sentry = int(output(*command, "inspect", "--format", "{{.State.Pid}}", name))
         within(sentry, limit)
     except BaseException:
@@ -2273,6 +2649,9 @@ def remove(
     either may be gone already. A container that is still there keeps its disk, and the
     failure its record, by which a later removal tries again."""
     remove_container(command, name, check_lookup=check_lookup)
+    if (Path(directory) / LINKS / name).is_dir():
+        close_link(command, directory, name, gone=True)
+        in_namespace(command, "unlink", directory, name)
     in_namespace(command, "unlay", directory, disk)
 
 
@@ -2345,9 +2724,12 @@ def main() -> None:
                 write("error", f"{this_node()}: {exc}")
             raise
         return
-    if mode == "prepare":
+    if mode in ("prepare", "build"):
         try:
-            prepare()
+            if mode == "prepare":
+                prepare()
+            else:
+                build(args[0])
         except Exception as exc:
             write("error", str(exc))
             raise
@@ -2369,6 +2751,12 @@ def main() -> None:
         return
     if mode == "unlay":
         unlay(args[0], args[1])
+        return
+    if mode in ("link", "unlink"):
+        (lay_link if mode == "link" else unlay_link)(*args)
+        return
+    if mode == "bridge":
+        bridge(*args)
         return
     if mode == "account":
         print(account(args[0], args[1], args[2]))
@@ -2403,16 +2791,23 @@ def main() -> None:
         return
     if mode == "network":
         command = podman(args[0])
+        # On a link of the store's own, where the machine gave it no pasta's.
+        linked = (Path(args[0]) / LINKS / args[1]).is_dir()
         if args[2] == "state":
-            print(json.dumps(sealed(command, args[1])))
+            state = link_sealed(command, *args[:2]) if linked else sealed(command, args[1])
+            print(json.dumps(state))
         else:
-            network(command, args[1], sealed=args[2] == "block")
+            set_network(command, *args[:2], linked=linked, sealed=args[2] == "block")
         return
     if mode == "save":
         given = json.loads(args[1])
         command = podman(args[0])
         stored = dict(directory=args[0], runsc=given.pop("runsc"))
-        print(json.dumps(save(command, stored, given.pop("name"), **given)))
+        name = given.pop("name")
+        saved = save(command, stored, name, **given)
+        # Stopped, it sends nothing: what carried its link ends, where it had one.
+        close_link(command, args[0], name, gone=True)
+        print(json.dumps(saved))
         return
     if mode == "runtime":
         found = runtime(podman(args[0]), Path(args[0]), args[1], args[2])
@@ -2439,7 +2834,13 @@ def main() -> None:
         rank = job_nodes().index(this_node())
         box = json.loads((SANDBOXES / args[0] / NODES / str(rank) / "ready").read_text())
     if mode in ("block", "open"):
-        network(command, box["network"], sealed=mode == "block")
+        set_network(
+            command,
+            stored["directory"],
+            box["network"],
+            linked=box.get("deviceless", False),
+            sealed=mode == "block",
+        )
     elif mode == "exec":
         os.execvp(
             command[0],

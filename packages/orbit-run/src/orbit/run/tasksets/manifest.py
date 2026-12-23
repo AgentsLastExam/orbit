@@ -480,6 +480,7 @@ def _spec(config: TaskConfig, folder: TaskFolder, name: TaskId) -> TaskSpec:
                 else None
             ),
         },
+        reward_decimals=config.verifier.reward_decimals,
         validation_rounds=config.agent.validation_rounds,
         validation_visible=bool(
             config.verifier.validation and config.verifier.validation.visibility

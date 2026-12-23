@@ -59,7 +59,9 @@ it. Only `--concurrency` raises parallelism above one in `run` and `calibrate`.
 Sandboxes ([Choose Providers](../../docs/guides/development.md#choose-providers)).
 `agent.instruction_prefix` and `agent.instruction_suffix` put the Run's text around every
 Task's instruction in the agent's first prompt
-([Episode protocol](../../docs/specs/episode-protocol.md#agent-or-oracle)),
+([Episode protocol](../../docs/specs/episode-protocol.md#agent-or-oracle)).
+Use `--set agent.append_run_info=false` to keep just that text and the instruction,
+omitting the time limit, submission rules and machine details from the first prompt.
 `[agent.env]` sets variables for every Task's agent
 ([Variables](../../docs/specs/task-authoring.md#variables)), and `agent.mcp_servers` adds
 MCP servers, each `{ builtin = "cua-desktop" }` or `{ path = "server.toml" }`, a file

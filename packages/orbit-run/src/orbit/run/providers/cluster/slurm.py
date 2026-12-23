@@ -88,7 +88,7 @@ class SlurmJob(Job):
             f"--nodes={nodes}",
             "--ntasks-per-node=1",
             f"--job-name={self.name}",
-            f"--partition={self.partition.name}",
+            "--partition=" + ",".join(p.name for p in self.partitions),
             f"--cpus-per-task={cpus}",
             f"--mem={memory_mb}M",
             f"--time={minutes}",
@@ -103,6 +103,8 @@ class SlurmJob(Job):
             "--error=" + str(self.directory / "job.log").replace("%", "%%"),
             "--open-mode=append",
         ]
+        if storage_mb:
+            args.append(f"--tmp={storage_mb}M")
         if self.partition.qos:
             args.append("--qos=" + self.partition.qos)
         if self.config.account:

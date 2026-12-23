@@ -246,6 +246,8 @@ class AgentProvenance(BaseModel):
     """The Run's text above the Task's instruction in the agent's first prompt."""
     instruction_suffix: str = Field(default="", exclude_if=lambda value: not value)
     """The Run's text below it, above what the framework states."""
+    append_run_info: bool = Field(default=True, exclude_if=lambda value: value)
+    """Whether the Run enables the framework's additions to the first prompt."""
     env: tuple[AgentVariableProvenance, ...] = Field(default=(), exclude_if=lambda value: not value)
     """The Run's ``[agent.env]``, given to every command of the agent's turns."""
     mcp_headers: tuple[AgentVariableProvenance, ...] = Field(

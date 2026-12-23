@@ -141,6 +141,21 @@ cgroup. Probe the scope before lending the leaf, check the kernel limits on ever
 and verify the Sentry stayed inside. A host without a usable user manager needs a
 different Provider. Scheduler-owned steps continue to use their scheduler's cgroups.
 
+## Rootless Podman without FUSE or TUN
+
+**Problem.** A container can allow user and network namespaces while withholding the
+devices ptq and pasta need.
+
+**Decision.** Only an explicit `deviceless` request uses gVisor overlay limits and an
+isolated network namespace with a veth link. The worker seals the link from the outside.
+When open, the bridge filters traffic before it reaches passt. Both modes still verify
+the user scope and the Sentry's cgroup. A Pod-wide limit cannot replace that scope.
+
+On Ubuntu, AppArmor can deny passt access to the store, including a Pod's `/scratch`.
+The worker opens `passt.out` itself, puts the socket and PID file in a private directory
+under `/tmp`, and saves the PID for cleanup. Once the bridge connects it can remove the
+directory. The socket path also stays under the Unix path length limit.
+
 ## pasta, without the gateway's loopback
 
 **Decision.** The static build carries pasta, not slirp4netns. pasta runs with

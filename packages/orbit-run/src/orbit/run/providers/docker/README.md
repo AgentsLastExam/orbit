@@ -196,8 +196,8 @@ why):
   server answers nothing in netstack, so the Provider writes the default bridge's
   `/etc/resolv.conf`, naming the Host's upstream servers, and the daemon needs its default
   bridge.
-- **Memory.** The container's limit is `memory_mb + 108 + memory_mb / 1024` MiB, as the
-  Sentry, the gofer and the stubs are charged to it; the allocation records `memory_mb`.
+- **Memory.** The container's limit is `memory_mb` MiB, including the Sentry, gofer
+  and stubs.
   Orbit's runtime kills in the Sentry, one process at a time, 16 MiB below the limit, and
   `--oom-score-adj 500` ranks every stub above the Sentry and the gofer for the Host's OOM
   killer ([Memory](../README.md#memory)).

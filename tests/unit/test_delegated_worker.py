@@ -56,17 +56,16 @@ def test_the_worker_holds_sandboxes_in_the_subtree_orbit_gave_it(tmp_path, monke
 
 @pytest.mark.parametrize(("seen", "pinned"), [(4, "0,1"), (64, "")])
 def test_a_job_that_sees_more_cpus_than_it_holds_pins_none(tmp_path, monkeypatch, seen, pinned):
-    """A Pod without Kubernetes' static CPU manager sees every CPU of its node: its
-    Sandboxes are held by their CPU quota alone, never pinned to the node's first CPUs."""
-    monkeypatch.setenv("ORBIT_KUBERNETES_JOB", "orbit-1")
+    """A delegated batch job may have an exclusive CPU set or a quota alone."""
+    monkeypatch.setenv("PBS_JOBID", "orbit-1")
     monkeypatch.setattr(worker.os, "sched_getaffinity", lambda pid: set(range(seen)))
     monkeypatch.setattr(worker.Allocation, "open", lambda self: None)
     started = []
     monkeypatch.setattr(worker.subprocess, "Popen", lambda argv, env, **kw: started.append(env))
     context = worker.Delegated(
         {
-            "workload_manager": "kubernetes",
-            "job_variable": "ORBIT_KUBERNETES_JOB",
+            "workload_manager": "pbs",
+            "job_variable": "PBS_JOBID",
             "gpus": 0,
             "cpus": 4,
             "cgroup": str(tmp_path),
@@ -148,6 +147,43 @@ def test_a_job_whose_cgroup_is_not_delegated_holds_sandboxes_in_its_own(tmp_path
     delegated.verify_process(1, tmp_path)
     with pytest.raises(RuntimeError, match="left the Sandbox resource cgroup"):
         delegated.verify_process(1, tmp_path / "elsewhere")
+
+
+@pytest.mark.parametrize("deviceless", [True, False])
+def test_a_pod_uses_its_verified_quota_without_pinning(tmp_path, monkeypatch, deviceless):
+    monkeypatch.setenv("JOB", "pod-123")
+    monkeypatch.setattr(worker, "process_cgroup", lambda: tmp_path)
+    (tmp_path / "memory.max").write_text(str(4096 << 20))
+    (tmp_path / "memory.swap.max").write_text("0")
+    allowed = {2, 4, 5, 8, 10, 11}
+    monkeypatch.setattr(worker.os, "sched_getaffinity", lambda pid: allowed)
+    settings = dict(
+        workload_manager="kubernetes", job_variable="JOB", gpus=0, cpus=4, memory_mb=4096
+    )
+    pod = worker.Delegated(dict(settings, deviceless=deviceless))
+    for limit in ("max 100000", "200000 100000", "500000 100000"):
+        (tmp_path / "cpu.max").write_text(limit)
+        with pytest.raises(RuntimeError, match=r"cpu\.max"):
+            pod.open([])
+    (tmp_path / "cpu.max").write_text("200000 50000")
+    pod.open([])
+    assert isinstance(pod.allocation, worker.ContainerAllocation)
+    assert not pod.allocation.pinned
+    request = dict(nodes=["pod"], cpus=4, gpus=0, memory_mb=4096)
+    with pytest.raises(RuntimeError, match="matching"):
+        pod.allocation.launch("1", dict(request, cpus=2), "worker.py", None)
+    events = tmp_path / "memory.events"
+    events.write_text("oom_kill 3")
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda argv, **kwargs: kwargs["env"])
+    for index in ("1", "2"):
+        env = pod.allocation.launch(index, request, "worker.py", None)
+        assert env["ORBIT_BATCH_CPUS"] == ""
+        with pytest.raises(RuntimeError, match="dedicated"):
+            pod.allocation.launch("3", request, "worker.py", None)
+        events.write_text("oom_kill 4")
+        pod.allocation.end(index, tmp_path / index)
+    assert (tmp_path / "1").read_text().strip() == "oom_kill 1"
+    assert (tmp_path / "2").read_text().strip() == "oom_kill 0"
 
 
 def test_a_job_whose_cgroup_is_not_delegated_must_pin_and_limit(tmp_path, monkeypatch):

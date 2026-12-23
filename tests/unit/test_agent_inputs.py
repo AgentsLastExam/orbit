@@ -134,6 +134,29 @@ async def test_the_prefix_and_suffix_wrap_the_instruction_in_the_first_prompt_al
     assert users == wrapped.prompts
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_omitting_run_info_changes_only_the_first_prompt(
+    tmp_path: Path, verifiers: Verifiers, wrapped: bool
+) -> None:
+    task = _task(tmp_path, rounds=1)
+    harness = TurnsHarness()
+    result = await _run(
+        tmp_path,
+        task,
+        harness,
+        instruction_prefix=PREFIX if wrapped else "",
+        instruction_suffix=SUFFIX if wrapped else "",
+        append_run_info=False,
+    )
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    first, second = harness.prompts
+    instruction = task.spec.instruction
+    assert first == (PREFIX + "\n" + instruction + "\n" + SUFFIX if wrapped else instruction)
+    assert harness.timeouts[0] == task.spec.timeouts.agent
+    assert second.startswith("Validation round 1 of 1:") and "Time left:" in second
+
+
 def test_the_oracle_receives_the_instruction_alone() -> None:
     protocol = EpisodeProtocol(
         OracleHarness(), instruction_prefix=PREFIX, instruction_suffix=SUFFIX
@@ -166,6 +189,9 @@ def test_the_prefix_suffix_and_env_are_part_of_the_run_configuration(tmp_path: P
         load_run_config(run_path=path, overrides=["agent.env.WANDB_MODE=offline"]).config_hash,
     }
     assert len(hashes) == 4
+    plain = load_run_config(run_path=path, overrides=["agent.append_run_info=false"])
+    assert not plain.agent.append_run_info
+    assert plain.reuse_hash != config.reuse_hash
 
 
 def test_the_lock_records_what_the_run_gave_its_agent_never_a_value() -> None:
@@ -619,6 +645,7 @@ async def test_orbit_run_gives_the_env_to_an_agent_and_none_to_the_oracle(
                 "name": agent,
                 "instruction_prefix": "First.",
                 "instruction_suffix": "Last.",
+                "append_run_info": False,
                 "env": {"WANDB_API_KEY": "${WANDB_API_KEY}"},
             }
         }
@@ -631,11 +658,13 @@ async def test_orbit_run_gives_the_env_to_an_agent_and_none_to_the_oracle(
         assert SECRET in variables.secrets
         assert provenance.env == (AgentVariableProvenance(name="WANDB_API_KEY", source="env_file"),)
         assert (provenance.instruction_prefix, provenance.instruction_suffix) == ("First.", "Last.")
+        assert provenance.model_dump()["append_run_info"] is False
     else:
         # Not even resolved: the oracle needs none of the .env's agent keys.
         assert variables.agent == {}
         assert (provenance.env, provenance.instruction_prefix) == ((), "")
     assert (protocol.instruction_prefix, protocol.instruction_suffix) == ("First.", "Last.")
+    assert protocol.append_run_info is False
 
 
 @pytest.mark.asyncio

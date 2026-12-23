@@ -128,6 +128,7 @@ sudo = false                                # Orbit; sudo works exactly when tru
 validation_rounds = 0                       # Orbit; validation results it gets; default 0
 
 [verifier]
+reward_decimals = 3                         # Orbit; 0 to 15, default 3, for all stages
 timeout_sec = 600                           # positive seconds; default 600
 environment_mode = "separate"               # shared | separate | snapshot (Orbit)
 env = { REFERENCE_DB = "${REFERENCE_DB}" }  # the verifier only
@@ -719,8 +720,9 @@ nothing and that expects `{ reward = 0 }`.
 
 `expect` includes `reward`. Each value is a number the result must equal, or `[lo, hi]`, a
 closed interval it must lie in. Orbit compares `reward` with the
-[stored reward](verification.md#result). An exact expected reward has at most three decimal
-places. A reward interval must contain at least one multiple of `0.001`.
+[stored reward](verification.md#result). An exact expected reward must fit the Task's
+`[verifier].reward_decimals`. A reward interval must contain at least one value at that
+precision. These rules apply to both `expect` and `expect_validation`.
 
 Any other key names a number of the Episode's Verification Result, so a measured value
 takes an interval. A table names an object of the result. Its keys name the numbers and

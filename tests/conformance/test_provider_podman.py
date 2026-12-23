@@ -43,7 +43,7 @@ class TestPodmanProvider(ProviderConformance):
                 for sandbox in (first, second):
                     visible = await sandbox.exec(["cat", "/proc/meminfo"])
                     total = int(visible.stdout.splitlines()[0].split()[1])
-                    assert total == gvisor.memory_mb(sandbox.request.resources.memory_mb) * 1024
+                    assert total == sandbox.request.resources.memory_mb * 1024
                 # Bound the probe even on a regression that drops the kernel limit.
                 pressure = await first.exec(
                     ["python3", "-c", "held = [bytearray(8 << 20) for _ in range(192)]"],

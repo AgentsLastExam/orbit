@@ -347,6 +347,7 @@ def _context(tmp_path: Path, variables: TaskVariables, *, secrets: tuple[str, ..
         home="/home/user",
         session=SimpleNamespace(token="episode-token"),
         spec=SimpleNamespace(
+            reward_decimals=3,
             os=OperatingSystem.LINUX,
             verify=VerifySpec(
                 environment_mode="separate",
@@ -383,6 +384,8 @@ async def test_each_stage_receives_its_tables_beneath_the_framework_variables(
     assert setup is not None and verify is not None
     assert {key: setup[key] for key in ("SHARED", "ONLY")} == variables.environment
     assert setup["ORBIT_STAGE_DIR"] == "/opt/orbit/stage"
+    assert "ORBIT_REWARD_DECIMALS" not in setup
+    assert verify["ORBIT_REWARD_DECIMALS"] == "3"
     # The separate verifier declared its own [verifier.environment].env.
     assert "ONLY" not in verify and verify["OWN"] == "own" and verify["SHARED"] == "verifier"
 

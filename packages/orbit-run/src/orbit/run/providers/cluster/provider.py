@@ -36,8 +36,8 @@ import itertools
 import json
 import logging
 import re
-from collections.abc import Sequence
-from contextlib import AsyncExitStack, suppress
+from collections.abc import AsyncIterator, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,7 +50,7 @@ from orbit.core.capability import (
     accepts_model,
     unmet,
 )
-from orbit.core.config import ClusterPartition, ClusterProviderConfig
+from orbit.core.config import ClusterPartition, ClusterProviderConfig, KubernetesProviderConfig
 from orbit.core.errors import (
     GuestUnreachableError,
     MemoryExhaustedError,
@@ -81,6 +81,8 @@ from orbit.run.image_recipes import Recipe
 from orbit.run.providers import memory, relay, storage
 from orbit.run.providers.cluster import images, managers, worker
 from orbit.run.providers.cluster.job import (
+    ENGINE_CPUS,
+    ENGINE_OVERHEAD_MB,
     SHARED,
     SNAPSHOTS,
     Allocation,
@@ -100,13 +102,6 @@ from orbit.run.transport import GuestClient
 
 #: The worker, Podman's namespace and the control commands of every Sandbox in the job.
 JOB_OVERHEAD_MB = 512
-#: Orbit's own process in the job, on its first node: the episode's protocol, its Harness's
-#: driver and its Gateway.
-ENGINE_OVERHEAD_MB = 2048
-#: The CPUs Orbit's own process keeps of the job, which no Sandbox takes.
-ENGINE_CPUS = 1
-#: What a Sandbox's own step holds beside its container: the step's process and conmon.
-STEP_OVERHEAD_MB = 32
 #: How long a Sandbox's step may take to start once the job's worker runs.
 START_TIMEOUT_SEC = 900
 #: How long copying a snapshot's shared directory for a Sandbox booted from it may take.
@@ -118,26 +113,9 @@ MIN_LEFT_SEC = 300
 USER = "user"
 
 
-def step_memory_mb(memory_mb: int) -> int:
-    """The memory of the step that holds a Sandbox of ``memory_mb``: gVisor's Sentry, gofer
-    and stubs are charged to it, as to a docker:gvisor container."""
-    return gvisor.memory_mb(memory_mb) + STEP_OVERHEAD_MB
-
-
-def _largest_memory_mb(partition: ClusterPartition) -> int:
-    """The largest Sandbox an episode's job on ``partition`` holds beside the worker and
-    Orbit's own process."""
-    room = partition.max_memory_mb - JOB_OVERHEAD_MB - ENGINE_OVERHEAD_MB
-    memory_mb = room - STEP_OVERHEAD_MB - 108
-    while memory_mb > 1 and step_memory_mb(memory_mb) > room:
-        memory_mb -= 1
-    return max(1, memory_mb)
-
-
 def _profiles(
     partition: ClusterPartition, config: ClusterProviderConfig
 ) -> tuple[CapabilityProfile, ...]:
-    common = {ContainerFeature.FUSE, ContainerFeature.USER_NAMESPACES, ContainerFeature.MOUNT}
     return tuple(
         CapabilityProfile(
             provider=config.workload_manager,
@@ -150,14 +128,21 @@ def _profiles(
             gpus=partition.gpu_model is not None,
             gpu_models=(partition.gpu_model,) if partition.gpu_model else (),
             max_cpus=max(1, partition.max_cpus - ENGINE_CPUS),
-            max_memory_mb=_largest_memory_mb(partition),
+            max_memory_mb=max(
+                1,
+                partition.max_memory_mb
+                - ENGINE_OVERHEAD_MB
+                - (0 if isinstance(config, KubernetesProviderConfig) else JOB_OVERHEAD_MB),
+            ),
             max_nodes=partition.max_nodes,
-            container_features=frozenset(common | {feature}),
+            container_features=features,
             volumes=True,
             # A job's wall time, less what it keeps to drain.
             max_duration_sec=(config.walltime_minutes - config.drain_minutes) * 60,
         )
-        for feature in (ContainerFeature.RAW_SOCKETS, ContainerFeature.NESTED_CONTAINERS)
+        for features in gvisor.podman_features(
+            deviceless=isinstance(config, KubernetesProviderConfig) and config.deviceless
+        )
     )
 
 
@@ -170,9 +155,13 @@ def _engines(resources: Resources) -> tuple[str, ...]:
     return ()
 
 
+def _container_size(resources: Resources) -> tuple[int, int, int, int]:
+    return (*_size(resources), resources.nodes)
+
+
 def _size(resources: Resources) -> tuple[int, int, int]:
     """CPUs, step memory and GPUs a Sandbox of ``resources`` holds on each of its nodes."""
-    return resources.cpus, step_memory_mb(resources.memory_mb), resources.gpus
+    return resources.cpus, resources.memory_mb, resources.gpus
 
 
 def _booted(needs: SandboxNeeds) -> list[Resources]:
@@ -289,6 +278,8 @@ class _Chain:
         """A new Sandbox's index in the job, if it fits beside what runs on each of the
         nodes it spans."""
         size, count = _size(resources), resources.nodes
+        if isinstance(self.job.config, KubernetesProviderConfig) and not self.fits(resources):
+            return None
         capacity = (self.cpus, self.memory_mb, self.gpus)
         if self.closed or count > len(self.nodes):
             return None
@@ -309,6 +300,8 @@ class _Chain:
         """Whether a Sandbox of ``resources`` fits the job with nothing beside it."""
         size = _size(resources)
         capacity = (self.cpus, self.memory_mb, self.gpus)
+        if isinstance(self.job.config, KubernetesProviderConfig):
+            return _container_size(resources) == (*capacity, len(self.nodes))
         return resources.nodes <= len(self.nodes) and all(
             s <= c for s, c in zip(size, capacity, strict=True)
         )
@@ -520,6 +513,16 @@ class ClusterSandbox(TunneledSandbox):
         self._relay = relays[0]
         await self.join(relays)
 
+    def requires_handoff(self, resources: Resources) -> bool:
+        return isinstance(self.provider.config, KubernetesProviderConfig) and not self.chain.fits(
+            resources
+        )
+
+    async def export_snapshot(self, handle: str) -> None:
+        snapshot = self.provider.snapshots[handle]
+        if not snapshot.archives:
+            await self.provider.write_out(self.chain, snapshot)
+
     async def snapshot(
         self, *, roles: tuple[Literal["solver", "verifier"], ...], reason: str
     ) -> RetainedSandbox:
@@ -598,6 +601,7 @@ class EpisodeJob:
     storage_mb: int
     """What its images and its Sandboxes' disks may take of a node's own disk, where its
     workload manager schedules disk; else 0."""
+    alternatives: tuple[ClusterPartition, ...] = ()
 
 
 class ClusterProvider(Provider):
@@ -613,6 +617,7 @@ class ClusterProvider(Provider):
         self.name = config.workload_manager
         self.architecture = config.architecture
         self.current = current
+        self.builder: images.Builder | None = None
         #: The partition the job runs in.
         self.partition = (
             next((part for part in config.partitions if part.name == current.partition), None)
@@ -638,27 +643,31 @@ class ClusterProvider(Provider):
             profile for p in self.config.partitions for profile in _profiles(p, self.config)
         )
 
-    def _partition(
+    def _partitions(
         self, needs: SandboxNeeds, *, separate: Sequence[Resources] = (), placing: bool = True
-    ) -> ClusterPartition | None:
-        """The first queue whose job holds ``needs`` and the ``separate`` verifiers beside
-        the worker and Orbit's own process. ``placing`` the job, one without GPUs goes to a
-        queue without them; a verifier is no job's own, and runs in its solver's."""
-        cpus, memory_mb, gpus, nodes = _capacity(needs, separate)
-        # Where the cluster has a partition without GPUs, a job without them goes to one.
-        cpu_only = not gpus and any(not part.max_gpus for part in self.config.partitions)
+    ) -> tuple[ClusterPartition, ...]:
+        """All eligible queues that can share a single scheduler request."""
+        dedicated = isinstance(self.config, KubernetesProviderConfig)
+        if dedicated:
+            cpus, memory_mb, gpus, nodes = _container_size(needs.resources)
+            needs = needs.model_copy(update={"verifier": None})
+        else:
+            cpus, memory_mb, gpus, nodes = _capacity(needs, separate)
+            memory_mb += JOB_OVERHEAD_MB
+        eligible = []
         for part in self.config.partitions:
             if (
-                (placing and cpu_only and part.max_gpus)
+                (placing and not gpus and not managers.allows_cpu(self.config, part))
                 or gpus > part.max_gpus
                 or cpus + ENGINE_CPUS > part.max_cpus
-                or memory_mb + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB > part.max_memory_mb
+                or memory_mb + ENGINE_OVERHEAD_MB > part.max_memory_mb
+                or (dedicated and gpus < part.min_gpus)
                 or nodes > part.max_nodes
             ):
                 continue
             if any(not unmet(profile, needs) for profile in _profiles(part, self.config)):
-                return part
-        return None
+                eligible.append(part)
+        return managers.compatible(eligible, gpus)
 
     def episode_job(
         self,
@@ -666,15 +675,15 @@ class ClusterProvider(Provider):
         separate: Sequence[Resources] = (),
         prepared: Sequence[PreparedTaskImage] = (),
     ) -> EpisodeJob | None:
-        """The job an episode runs in: on the first queue that serves it, of as many nodes as
+        """The job an episode runs in: on compatible queues, of as many nodes as
         the most its solver or a verifier spans, each with room for the largest of them, one
         at a time, the solver, every verifier booted from its snapshots and each ``separate``
         verifier, beside the worker and Orbit's own process; None where no queue serves it.
         Where the workload manager schedules disk, it asks for room on each node's own for
         its ``prepared`` images, the solver's and its snapshot verifiers' ``storage_mb`` and
         the largest separate verifier's."""
-        part = self._partition(needs, separate=separate)
-        if part is None:
+        parts = self._partitions(needs, separate=separate)
+        if not parts:
             return None
         cpus, memory_mb, gpus, nodes = _capacity(needs, separate)
         storage_mb = 0
@@ -684,8 +693,11 @@ class ClusterProvider(Provider):
                 + max((each.storage_mb for each in separate), default=0)
                 + sum(images.loaded_mb(self.config, each) for each in prepared)
             )
+        if isinstance(self.config, KubernetesProviderConfig):
+            return EpisodeJob(parts[0], *_container_size(needs.resources), storage_mb, parts[1:])
         return EpisodeJob(
-            partition=part,
+            partition=parts[0],
+            alternatives=parts[1:],
             cpus=cpus + ENGINE_CPUS,
             memory_mb=memory_mb + JOB_OVERHEAD_MB + ENGINE_OVERHEAD_MB,
             gpus=gpus,
@@ -697,7 +709,10 @@ class ClusterProvider(Provider):
         if self.current is not None:
             # The job was sized for its episode: each Sandbox is admitted by what it holds.
             return ()
-        if self._partition(needs, placing=role is SandboxRole.SOLVER) is None:
+        if not self._partitions(
+            needs,
+            placing=role is SandboxRole.SOLVER or isinstance(self.config, KubernetesProviderConfig),
+        ):
             return (
                 f"no configured {self.name} queue serves that episode's job"
                 + (" with the verifier booted from its snapshot" if needs.verifier else ""),
@@ -711,10 +726,12 @@ class ClusterProvider(Provider):
         partitions = (
             self.config.partitions
             if not needs
-            else tuple(part for need in needs if (part := self._partition(need)) is not None)
+            else tuple(part for need in needs for part in self._partitions(need))
         )
         # Images are prepared in a job of the build partition's.
-        names = {part.name for part in partitions} | {images.build_partition(self.config).name}
+        names = {part.name for part in partitions} | {
+            p.name for p in images.build_partitions(self.config)
+        }
         await managers.preflight(
             self.config, [part for part in self.config.partitions if part.name in names]
         )
@@ -750,10 +767,20 @@ class ClusterProvider(Provider):
         _resolved(self.config, image)
         return image
 
+    @asynccontextmanager
+    async def build_images(self) -> AsyncIterator[None]:
+        """Reuse the builder until the CLI finishes preparing this set of Tasks."""
+        async with images.Builder(self.config) as builder:
+            self.builder = builder
+            try:
+                yield
+            finally:
+                self.builder = None
+
     async def prepare_recipe(self, recipe: Recipe) -> tuple[PreparedTaskImage, bool]:
         """Prepare an image on the cluster, once per key; return it and whether an earlier
         preparation had."""
-        return await images.prepare(self.config, recipe)
+        return await images.prepare(self.config, recipe, self.builder)
 
     async def create(self, request: SandboxRequest) -> ClusterSandbox:
         if self.current is None:
@@ -1047,12 +1074,15 @@ class ClusterProvider(Provider):
                     extra={"orbit_data": {"job": job.id, "error": str(error)}},
                 )
             raise
+        dedicated = isinstance(self.config, KubernetesProviderConfig)
         return _Chain(
             job=job,
             ready=ready,
             seeds=tuple("sha256:" + str(seed["image"]) for seed in each),
-            cpus=current.cpus - ENGINE_CPUS,
-            memory_mb=current.memory_mb - JOB_OVERHEAD_MB - ENGINE_OVERHEAD_MB,
+            cpus=current.cpus if dedicated else current.cpus - ENGINE_CPUS,
+            memory_mb=current.memory_mb
+            if dedicated
+            else current.memory_mb - JOB_OVERHEAD_MB - ENGINE_OVERHEAD_MB,
             gpus=current.gpus,
             deadline=current.deadline,
         )
@@ -1134,7 +1164,7 @@ class ClusterProvider(Provider):
             runtime_args=args,
             gpus=resources.gpus,
             cpus=resources.cpus,
-            memory_mb=step_memory_mb(resources.memory_mb),
+            memory_mb=resources.memory_mb,
             shm_mb=memory.shm_mb(resources.memory_mb),
             env=env,
             sealed=sealed,

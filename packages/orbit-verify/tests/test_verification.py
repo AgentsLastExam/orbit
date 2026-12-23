@@ -107,6 +107,33 @@ def test_feedback_is_bounded_text(verify_env, feedback, problem):
 
 
 @pytest.mark.parametrize(
+    ("decimals", "raw", "expected"),
+    [(0, 0.5, 1.0), (2, 0.1249, 0.12), (6, 0.1234015, 0.123402), (15, 0.000000000000001, 1e-15)],
+)
+def test_task_precision_applies_to_sdk_files_and_direct_results(
+    verify_env, monkeypatch, decimals, raw, expected
+):
+    verifier, _ = verify_env
+    monkeypatch.setenv("ORBIT_REWARD_DECIMALS", str(decimals))
+    value = {"reward": raw, "details": {"reward": raw}}
+    write(value)
+    result = {**value, "reward": expected}
+    assert json.loads((verifier / "verification.json").read_text()) == result
+    assert json.loads((verifier / "reward.json").read_text()) == {"reward": expected}
+    assert (
+        read_result(json.dumps({"reward": raw}), json.dumps(value), reward_decimals=decimals)
+        == result
+    )
+
+
+def test_explicit_host_precision_takes_precedence_over_the_environment(monkeypatch):
+    monkeypatch.setenv("ORBIT_REWARD_DECIMALS", "2")
+    assert read_result('{"reward":0.123456}', reward_decimals=6) == {"reward": 0.123456}
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        read_result('{"reward":1.0001}', reward_decimals=2)
+
+
+@pytest.mark.parametrize(
     ("raw_score", "expected"),
     [
         (0, 0.0),

@@ -1,16 +1,21 @@
-"""Kubernetes Jobs of one worker Pod: ``kubectl create`` submits one, ``kubectl get`` watches
-it and finds it by its unique name, and ``kubectl delete`` ends it (:mod:`delegated` holds
-what a Job shares with PBS and LSF jobs). The Pod runs the worker image with the shared claim
-at the cache's path and an ``emptyDir`` for its Podman store; its RuntimeClass gives it what
-the worker needs (README)."""
+"""Kubernetes worker Pods, submitted in Jobs or directly through ``kubectl``.
+The Pod runs the worker image with the shared claim at the cache's path and an
+``emptyDir`` for its Podman store. Each workload has a unique name for recovery.
+"""
 
 from __future__ import annotations
 
 import json
 import os
-from collections.abc import Sequence
+import sys
+from collections.abc import Mapping, Sequence
 
-from orbit.core.config import ClusterPartition, ClusterProviderConfig, KubernetesProviderConfig
+from orbit.core.config import (
+    ClusterPartition,
+    ClusterProviderConfig,
+    KubernetesProviderConfig,
+    KubernetesQueue,
+)
 from orbit.core.errors import ProviderStartError
 from orbit.run import orbit_image
 from orbit.run.providers.cluster.delegated import (
@@ -19,9 +24,17 @@ from orbit.run.providers.cluster.delegated import (
     Status,
     command,
 )
-from orbit.run.providers.cluster.job import cache
+from orbit.run.providers.cluster.job import (
+    ENGINE_CPUS,
+    ENGINE_OVERHEAD_MB,
+    Allocation,
+    CurrentAllocation,
+    JobReady,
+    cache,
+    write,
+)
 
-#: The label that names a Job's Pod by its Job.
+#: The label that identifies a job's worker Pod with or without a Job controller.
 JOB_LABEL = "orbit.run/job"
 
 
@@ -36,28 +49,33 @@ def _ended(pod: dict) -> str:
     shown = pod.get("status", {})
     if shown.get("phase") == "Succeeded":
         return "COMPLETED"
+    for container in shown.get("containerStatuses") or ():
+        ended = container.get("state", {}).get("terminated", {})
+        if ended.get("reason") == "OOMKilled":
+            return "OUT_OF_MEMORY"
+        if ended.get("exitCode"):
+            return f"FAILED: {container.get('name')} exited {ended['exitCode']}"
     if shown.get("phase") != "Failed":
         return ""
     reason, message = shown.get("reason", ""), shown.get("message", "")
     if reason == "DeadlineExceeded":
         return "TIMEOUT"
-    worker = next(iter(shown.get("containerStatuses") or ()), {}).get("state", {})
-    if worker.get("terminated", {}).get("reason") == "OOMKilled":
-        return "OUT_OF_MEMORY"
     # An eviction, for the node's disk or memory, says why: never a preemption.
     return f"{reason.upper() or 'FAILED'}: {message}" if message else "FAILED"
 
 
-def status(job: dict, pods: Sequence[dict]) -> Status:
-    """The status of ``job``, as ``kubectl get`` shows it and its Pod: by the Pod where it
-    ended, else by the Job's own conditions, as a Pod on a lost node still shows it running
-    while the Job controller fails the Job."""
-    if job["metadata"].get("deletionTimestamp"):
-        return Status("COMPLETING", reason="the Job is being deleted")
+def status(job: dict | None, pods: Sequence[dict]) -> Status:
+    """A terminal Pod reports its own outcome. Where a Job owns it, the controller can
+    also fail the Job while a Pod on a lost node still appears to be running."""
+    if job is None and not pods:
+        return Status()
+    resource = job if job is not None else pods[0]
+    if resource["metadata"].get("deletionTimestamp"):
+        return Status("COMPLETING", reason=f"the {resource['kind']} is being deleted")
     for pod in pods:
         if ended := _ended(pod):
             return Status(ended=ended)
-    for condition in job.get("status", {}).get("conditions", ()):
+    for condition in (job or {}).get("status", {}).get("conditions", ()):
         if condition.get("status") != "True":
             continue
         if condition["type"] == "Complete":
@@ -84,14 +102,20 @@ class KubernetesJob(DelegatedJob):
     COMMANDS = ("kubectl",)
     JOB_VARIABLE = "ORBIT_KUBERNETES_JOB"
     schedules_disk = True
+    helpers = (*DelegatedJob.helpers, "kube_worker.py")
 
     @classmethod
     async def preflight(
         cls, config: ClusterProviderConfig, partitions: Sequence[ClusterPartition]
     ) -> None:
-        """Check that ``kubectl`` reaches the namespace and the claim every Job mounts."""
+        """The submitter needs workload access, not permission to inspect claims."""
         assert isinstance(config, KubernetesProviderConfig)
-        await command(*kubectl(config, "get", "persistentvolumeclaim", config.shared_claim))
+        resource = "pods" if config.kind == "Pod" else "jobs.batch"
+        for verb in ("create", "get", "delete"):
+            await command(*kubectl(config, "auth", "can-i", verb, resource))
+        if config.kind == "Job":
+            for kind in ("jobs.batch", "pods"):
+                await command(*kubectl(config, "auth", "can-i", "list", kind))
 
     def submission(
         self, *, cpus: int, memory_mb: int, gpus: int, minutes: int, log: str
@@ -101,7 +125,7 @@ class KubernetesJob(DelegatedJob):
     def script(
         self, line: str, *, cpus: int, memory_mb: int, gpus: int, minutes: int, storage_mb: int
     ) -> bytes:
-        """The Job's manifest, whose one Pod runs ``line`` as its first process."""
+        """The manifest for one worker Pod running ``line``."""
         limits = {"cpu": str(cpus), "memory": f"{memory_mb}Mi"}
         if gpus:
             limits["nvidia.com/gpu"] = str(gpus)
@@ -109,57 +133,97 @@ class KubernetesJob(DelegatedJob):
         # Sandbox past its storage_mb gets ENOSPC from its own disk.
         disk = {"ephemeral-storage": f"{storage_mb}Mi"} if storage_mb else {}
         labels = {JOB_LABEL: self.name}
+        image = self.config.worker_image or orbit_image("orbit-kubernetes-worker")
+        claim = {"name": "cache", "mountPath": str(cache(self.config))}
+        env = [
+            {"name": self.JOB_VARIABLE, "value": self.name},
+            {"name": KubernetesAllocation.QUEUE_VARIABLE, "value": self.partition.name},
+        ]
+        volumes = [
+            {"name": "cache", "persistentVolumeClaim": {"claimName": self.config.shared_claim}},
+            {"name": "store", "emptyDir": {}},
+        ]
+        security = {"seccompProfile": {"type": "Unconfined"}}
+        if not self.config.deviceless:
+            security["appArmorProfile"] = {"type": "Unconfined"}
+        mounts = [claim, {"name": "store", "mountPath": self.config.node_local_dir}]
+        worker = {
+            "name": "worker",
+            "image": image,
+            "args": ["sh", "-c", line],
+            "securityContext": security,
+            "env": [*env, {"name": "HOME", "value": self.config.node_local_dir}],
+            "resources": {"requests": limits | disk, "limits": limits},
+            "volumeMounts": mounts,
+        }
+        containers = [worker]
+        if (self.directory / "episode.json").is_file():
+            control = {"name": "control", "mountPath": "/run/orbit"}
+            mounts.append(control)
+            volumes.append({"name": "control", "emptyDir": {}})
+            helper = str(self.directory / "kube_worker.py")
+            worker["args"] = ["catatonit", "--", "python3", "-I", helper, "serve"]
+            engine = {"cpu": str(ENGINE_CPUS), "memory": f"{ENGINE_OVERHEAD_MB}Mi"}
+            containers.append(
+                {
+                    "name": "orbit",
+                    "image": image,
+                    "args": ["python3", "-I", helper, "run", "sh", "-c", line],
+                    "env": [
+                        *env,
+                        {"name": "HOME", "value": "/tmp"},
+                        {"name": "NVIDIA_VISIBLE_DEVICES", "value": "void"},
+                    ],
+                    "securityContext": {
+                        "seccompProfile": {"type": "RuntimeDefault"},
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {"drop": ["ALL"]},
+                    },
+                    "resources": {"requests": engine, "limits": engine},
+                    "volumeMounts": [claim, control],
+                }
+            )
         pod = {
             "restartPolicy": "Never",
-            # The Pod's deadline runs from before its image is pulled, and Orbit's wall time
-            # from its own start, so the Pod keeps the drain beyond it; a Job's deadline would
-            # run from its submission, its wait in the queue included.
             "activeDeadlineSeconds": (minutes + self.config.drain_minutes) * 60,
             "automountServiceAccountToken": False,
             "enableServiceLinks": False,
-            # The pause container is the Pod's first process and reaps what Podman orphans.
-            "shareProcessNamespace": True,
-            "nodeSelector": self.config.node_labels | self.partition.node_selector,
-            "securityContext": {
-                "runAsUser": os.getuid(),
-                "runAsGroup": os.getgid(),
-                # Rootless Podman makes namespaces and mounts.
-                "seccompProfile": {"type": "Unconfined"},
-                "appArmorProfile": {"type": "Unconfined"},
-            },
-            "containers": [
-                {
-                    "name": "worker",
-                    "image": self.config.worker_image or orbit_image("orbit-kubernetes-worker"),
-                    # The image's entrypoint gives the account its entry and execs this, so
-                    # Orbit is the container's one process, as the worker splits its cgroup.
-                    "args": ["sh", "-c", line],
-                    "env": [
-                        {"name": "HOME", "value": self.config.node_local_dir},
-                        {"name": self.JOB_VARIABLE, "value": self.name},
-                        {"name": KubernetesAllocation.QUEUE_VARIABLE, "value": self.partition.name},
-                    ],
-                    "resources": {"requests": limits | disk, "limits": limits},
-                    "volumeMounts": [
-                        {"name": "cache", "mountPath": str(cache(self.config))},
-                        {"name": "store", "mountPath": self.config.node_local_dir},
-                    ],
-                }
-            ],
-            "volumes": [
-                {
-                    "name": "cache",
-                    "persistentVolumeClaim": {"claimName": self.config.shared_claim},
-                },
-                {"name": "store", "emptyDir": {}},
-            ],
+            "nodeSelector": self.config.node_labels,
+            "securityContext": {"runAsUser": os.getuid(), "runAsGroup": os.getgid()},
+            "containers": containers,
+            "volumes": volumes,
         }
+        selectors = [p.node_selector for p in self.partitions if isinstance(p, KubernetesQueue)]
+        if len(selectors) == 1:
+            pod["nodeSelector"] = selectors[0] | self.config.node_labels
+        elif all(selectors):
+            # Each term is a complete pool. An empty selector already accepts every
+            # platform-matching node, whereas an empty Kubernetes term matches none.
+            terms = [
+                {
+                    "matchExpressions": [
+                        {"key": key, "operator": "In", "values": [value]}
+                        for key, value in selector.items()
+                    ]
+                }
+                for selector in selectors
+            ]
+            pod["affinity"] = {
+                "nodeAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": terms}
+                }
+            }
         if self.config.runtime_class:
             pod["runtimeClassName"] = self.config.runtime_class
+        metadata = {"name": self.name, "labels": labels}
+        if self.config.kind == "Pod":
+            return json.dumps(
+                {"apiVersion": "v1", "kind": "Pod", "metadata": metadata, "spec": pod}
+            ).encode()
         manifest = {
             "apiVersion": "batch/v1",
             "kind": "Job",
-            "metadata": {"name": self.name, "labels": labels},
+            "metadata": metadata,
             "spec": {
                 "backoffLimit": 0,
                 "ttlSecondsAfterFinished": 86400,
@@ -169,15 +233,48 @@ class KubernetesJob(DelegatedJob):
         return json.dumps(manifest).encode()
 
     def submitted(self, out: str) -> str | None:
-        return self.name if out == f"job.batch/{self.name}" else None
+        resource = "pod" if self.config.kind == "Pod" else "job.batch"
+        return self.name if out == f"{resource}/{self.name}" else None
+
+    async def _submit(self, argv: list[str], script: bytes) -> None:
+        try:
+            await super()._submit(argv, script)
+        except ProviderStartError:
+            if not await self.find():
+                raise
+            self.id = self.name
+            write(self.directory / "job-id", self.id.encode())
+
+    async def _owned(self) -> dict | None:
+        """Adopt and delete only the object carrying our label, for both kinds."""
+        kind = self.config.kind
+        out = await command(
+            *kubectl(
+                self.config, "get", kind.lower(), self.name, "--ignore-not-found", "-o", "json"
+            )
+        )
+        if not out:
+            return None
+        try:
+            obj = json.loads(out)
+            meta = obj["metadata"]
+            if (
+                obj["kind"] == kind
+                and meta["name"] == self.name
+                and meta["labels"].get(JOB_LABEL) == self.name
+            ):
+                return obj
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ProviderStartError(f"kubectl returned no valid Orbit {kind} {self.name}") from exc
+        raise ProviderStartError(f"{kind} {self.name} does not belong to this job")
 
     async def find(self) -> str:
-        out = await command(
-            *kubectl(self.config, "get", "job", self.name, "--ignore-not-found", "-o", "name")
-        )
-        return self.name if out else ""
+        return self.name if await self._owned() else ""
 
     async def status(self, *, history: bool) -> Status:
+        if self.config.kind == "Pod":
+            pod = await self._owned()
+            return status(None, [pod] if pod else [])
         listing = await command(
             *kubectl(self.config, "get", "jobs,pods", "-l", f"{JOB_LABEL}={self.id}", "-o", "json")
         )
@@ -190,20 +287,46 @@ class KubernetesJob(DelegatedJob):
         return status(jobs[0], pods) if jobs else Status()
 
     async def cancel(self) -> None:
-        await command(
-            *kubectl(
-                self.config, "delete", "job", self.id, "--ignore-not-found",
-                "--cascade=foreground", "--wait=false",
+        obj = await self._owned()
+        if obj and not obj["metadata"].get("deletionTimestamp"):
+            cascade = ["--cascade=foreground"] if self.config.kind == "Job" else []
+            await command(
+                *kubectl(
+                    self.config,
+                    "delete",
+                    self.config.kind.lower(),
+                    self.id,
+                    "--ignore-not-found",
+                    *cascade,
+                    "--wait=false",
+                )
             )
-        )  # fmt: skip
 
     async def stop(self, *, cancel: bool = False) -> None:
         await super().stop(cancel=cancel)
         if self.id:
-            # A Job that ended by itself stays, and its Pod's emptyDir, until it is deleted.
+            # Finished Pods also keep their emptyDir until deletion.
             await self.cancel()
 
 
 class KubernetesAllocation(DelegatedAllocation):
     JOB_VARIABLE = "ORBIT_KUBERNETES_JOB"
     QUEUE_VARIABLE = "ORBIT_KUBERNETES_QUEUE"
+
+    def __init__(self, config: ClusterProviderConfig, current: CurrentAllocation) -> None:
+        super().__init__(config, current)
+        self.name = self.id + "w"
+        self.directory = cache(config) / self.name
+
+    @property
+    def sandbox_memory_limited(self) -> bool:
+        return True
+
+    async def open(self, spec: Mapping[str, object]) -> JobReady:
+        return await Allocation.open(self, spec)
+
+    def step(self, *args: str, node: str) -> list[str]:
+        if node != self.nodes[0]:
+            return self.remote_step(*args, node=node)
+        helper = cache(self.config) / self.id / "kube_worker.py"
+        return [sys.executable, "-I", str(helper), "step", *args]

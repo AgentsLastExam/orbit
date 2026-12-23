@@ -105,7 +105,7 @@ def test_a_full_disk_fails_a_write_and_the_episode_goes_on(cluster) -> None:
     task = write_task(
         shared / "full-disk",
         name="orbit/kubernetes-full-disk",
-        dockerfile=_IMAGE,
+        dockerfile=_IMAGE + 'VOLUME ["/home/researcher"]\n',
         config={
             "environment": {"cpus": 1, "memory_mb": 2048, "storage_mb": 1024},
             "agent": {"user": "researcher"},
@@ -119,16 +119,24 @@ python3 - > filled <<'PYTHON'
 import os
 written = 0
 try:
+    with open("/tmp/root-fill", "wb") as root:
+        for _ in range(16):
+            root.write(os.urandom(32 << 20))
+            written += 32
+        root.flush()
+        os.fsync(root.fileno())
     with open("fill", "wb") as file:
-        while True:
+        while written < 2048:
             file.write(os.urandom(32 << 20))
             file.flush()
             os.fsync(file.fileno())
             written += 32
 except OSError as error:
+    # A full overlay also has no space to flush stdout to the verifier's evidence file.
+    os.unlink("fill")
+    os.unlink("/tmp/root-fill")
     print(written, error.errno)
 PYTHON
-rm fill
 echo solved > answer
 """,
         test="""#!/bin/sh
@@ -147,8 +155,7 @@ test "$written" -ge $((room - 64)) && test "$written" -le "$room"
 
 @pytest.mark.parametrize("cpus", [2, 4])
 def test_a_sandbox_counts_its_own_cpus(cluster, cpus: int) -> None:
-    """Under the default CPU manager a Pod sees every CPU of its node, and its Sandboxes run
-    unpinned: each counts the CPUs its quota gives it, not the node's."""
+    """Each Sandbox counts its own CPUs under a quota or a pinned CPU set."""
     config, shared = cluster
     task = write_task(
         shared / f"cpus-{cpus}",
@@ -165,3 +172,24 @@ def test_a_sandbox_counts_its_own_cpus(cluster, cpus: int) -> None:
         f'test "$(cat cpu_count)" = {cpus}\n' + _VERIFY,
     )
     _run(config, task)
+
+
+@pytest.mark.parametrize("mode", ["separate", "snapshot"])
+def test_a_verifier_gets_its_own_worker_when_resources_change(cluster, mode):
+    config, shared = cluster
+    task = write_task(
+        shared / "resize",
+        name="orbit/kubernetes-resize",
+        dockerfile=_IMAGE,
+        config={
+            "artifacts": ["/home/researcher/answer"],
+            "environment": {"cpus": 2, "memory_mb": 2048},
+            "agent": {"user": "researcher"},
+            "verifier": {"environment_mode": mode, "environment": {"cpus": 3, "memory_mb": 3072}},
+        },
+        solve='#!/bin/sh\nset -eu\ntest "$(nproc)" = 2\necho solved > "$HOME/answer"\n',
+        test='#!/bin/sh\nset -eu\ntest "$(nproc)" = 3\n' + _VERIFY,
+    )
+    result = _run(config, task)
+    assert len(result.segments) == 1
+    assert result.segments[0].allocation.memory_limited
