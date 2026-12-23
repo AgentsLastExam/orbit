@@ -271,7 +271,10 @@ class TestWitnessing:
         assert initial.llm_call_count == 0
         assert decision.message == "Submit"
         assert decision.extra["orbit"]["native_event_ids"] == ["r1"]
-        assert decision.tool_calls[-1].extra["orbit"]["automatic"] is True
+        for step in (initial, decision):
+            capture = step.tool_calls[-1].extra["orbit"]
+            assert capture["automatic"] and capture["accepted"]
+            assert "rejection" not in capture
         assert final.message == "Submitted" and final.extra["orbit"]["native_event_ids"] == ["r2"]
 
     async def test_capture_failure_keeps_the_dispatched_action(self, tmp_path: Path) -> None:
@@ -286,6 +289,7 @@ class TestWitnessing:
         click, capture = env.trajectory_steps[0].tool_calls
         assert click.extra["orbit"]["accepted"]
         assert not capture.extra["orbit"]["accepted"]
+        assert capture.extra["orbit"]["rejection"] == "capture interrupted"
 
     @pytest.mark.asyncio
     async def test_every_observation_and_action_reaches_the_trace(self, tmp_path: Path) -> None:

@@ -429,7 +429,11 @@ class SandboxEnv(TaskEnv):
             if is_capture(action):
                 skipped = action.type == "zoom" and any(not r.ok for r in outcomes)
                 accepted = png is not None and not skipped
-                rejection = "skipped after earlier failure" if skipped else "capture interrupted"
+                rejection = None
+                if not accepted:
+                    rejection = (
+                        "skipped after earlier failure" if skipped else "capture interrupted"
+                    )
             else:
                 accepted = outcomes[index].ok
                 rejection = None if accepted else outcomes[index].text
