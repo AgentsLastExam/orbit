@@ -30,8 +30,12 @@ of the Task's own build or the image it names (the framework layer, listed in
   image's Python and `PYTHON*` variables nor the agent's files change it. Every account may
   run it, so the agent's desktop tool and Harness helpers need no Python of the image's; the
   agent's PATH never includes it;
-- Cua Driver at a pinned version, the one desktop capture and input implementation, with
-  usage reports off, since the Task never asked for one to report on it;
+- Cua Driver at a pinned version for screen capture, pointer queries and ordinary
+  desktop actions, with usage reports off. A guest worker handles held keys, mouse
+  buttons and motion with a pressed button using X11 XTest on Linux, SendInput on
+  Windows or CoreGraphics on macOS. Each guestd connection or desktop MCP process
+  owns its holds and releases them on disconnect. The guest needs a desktop session
+  with permission to post input. Unavailable input fails explicitly.
 - sudo, installed with the image's package manager when the image lacks it, so any
   sandbox can be granted elevation; an image with neither serves only a Task that asks for
   none, and the grant itself is never part of the image ([Permissions](#permissions));

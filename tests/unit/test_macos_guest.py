@@ -52,7 +52,7 @@ def test_macos_framework_capture_and_input_use_task_account(
     monkeypatch.setattr(gui.subprocess, "run", run)
     assert gui.capture_screen() == b"png"
     assert (
-        gui.dispatch_actions(
+        gui.InputSession().dispatch_actions(
             [
                 {"type": "click", "coordinate": [500, 500]},
                 {"type": "type", "text": "hello"},

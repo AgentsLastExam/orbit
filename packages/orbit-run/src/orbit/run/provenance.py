@@ -48,6 +48,7 @@ from orbit.core.result import SandboxOutcome
 from orbit.core.sandbox import PreparedTaskImage, ResolvedImage, ResourceAllocation
 from orbit.core.taskspec import ImageSpec, NetworkMode, TaskSpec, VerifySpec
 from orbit.run import __version__
+from orbit.run.harnesses.computer_use import ComputerUseHarness
 from orbit_verify import JudgeInvocation
 
 __all__ = [
@@ -167,6 +168,8 @@ def agent_provenance(
         else None
     )
     harness_settings = settings.agent.settings if settings else {}
+    if isinstance(harness, ComputerUseHarness):
+        harness_settings = harness.settings.model_dump(mode="json", exclude_none=True)
     given = settings.agent if settings and agent_env is not None else None
     native_limits = {key: value for key, value in harness_settings.items() if key in _NATIVE_LIMITS}
     resource_records = (

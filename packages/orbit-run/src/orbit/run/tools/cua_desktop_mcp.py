@@ -21,6 +21,7 @@ def _load_gui() -> Any:
 
 
 gui = _load_gui()
+_inputs = gui.InputSession()
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER = {"name": "cua-desktop", "version": "0.3.0"}
@@ -413,37 +414,37 @@ def _call(name: str, arguments: Any) -> dict[str, Any]:
 
     if name == "key":
         keys = [_normalize_key(key) for key in args["keys"]]
-        gui.dispatch_actions([{"type": "key", "keys": keys}])
+        _inputs.dispatch_actions([{"type": "key", "keys": keys}])
         return _text(f"Pressed: {'+'.join(keys)}")
 
     if name in {"key_down", "key_up"}:
         keys = [_normalize_key(key) for key in args["keys"]]
-        gui.dispatch_actions([{"type": name, "keys": keys}])
+        _inputs.dispatch_actions([{"type": name, "keys": keys}])
         return _text(f"{'Key down' if name == 'key_down' else 'Key up'}: {'+'.join(keys)}")
 
     if name == "type":
         text = args["text"]
-        gui.dispatch_actions([{"type": "type", "text": text}])
+        _inputs.dispatch_actions([{"type": "type", "text": text}])
         preview = text[:50] + "..." if len(text) > 50 else text
         return _text(f'Typed: "{preview}"')
 
     if name == "hold_key":
         keys = [_normalize_key(key) for key in args["keys"]]
-        gui.dispatch_actions([{"type": "key_down", "keys": keys}])
-        time.sleep(args["duration"])
-        gui.dispatch_actions([{"type": "key_up", "keys": list(reversed(keys))}])
+        _inputs.dispatch_actions(
+            [{"type": "hold_key", "keys": keys, "duration_ms": round(args["duration"] * 1000)}]
+        )
         return _text(f"Held {'+'.join(keys)} for {args['duration']}s")
 
     if name == "mouse_move":
         coordinate = args["coordinate"]
-        gui.dispatch_actions([{"type": "move", "coordinate": coordinate}])
+        _inputs.dispatch_actions([{"type": "move", "coordinate": coordinate}])
         return _text(f"Moved cursor to {coordinate}")
 
     if name == "click":
         coordinate = args.get("coordinate")
         button = args.get("button", "left")
         clicks = args.get("clicks", 1)
-        gui.dispatch_actions(
+        _inputs.dispatch_actions(
             [
                 {
                     "type": "click",
@@ -460,7 +461,7 @@ def _call(name: str, arguments: Any) -> dict[str, Any]:
         coordinate = args["coordinate"]
         start = args.get("start_coordinate")
         button = args.get("button", "left")
-        gui.dispatch_actions(
+        _inputs.dispatch_actions(
             [{"type": "drag", "coordinate": start, "to": coordinate, "button": button}]
         )
         return _text(
@@ -469,7 +470,7 @@ def _call(name: str, arguments: Any) -> dict[str, Any]:
 
     if name in {"mouse_down", "mouse_up"}:
         button = args.get("button", "left")
-        gui.dispatch_actions([{"type": name, "button": button}])
+        _inputs.dispatch_actions([{"type": name, "button": button}])
         return _text(f"{'Mouse down' if name == 'mouse_down' else 'Mouse up'}: {button}")
 
     if name == "scroll":
@@ -484,7 +485,7 @@ def _call(name: str, arguments: Any) -> dict[str, Any]:
                 "amount": args["amount"],
             }
         )
-        gui.dispatch_actions(actions)
+        _inputs.dispatch_actions(actions)
         suffix = f" at {coordinate}" if coordinate is not None else ""
         return _text(f"Scrolled {args['direction']} {args['amount']}{suffix}")
 
@@ -521,7 +522,7 @@ def _call(name: str, arguments: Any) -> dict[str, Any]:
 
     if name == "cursor_position":
         x, y = gui.cursor_position()
-        return _text(f"Cursor at [{x}, {y}]")
+        return _text(f"Cursor at [{round(x)}, {round(y)}]")
 
     if name == "get_screen_size":
         width, height = gui.screen_size()
@@ -578,4 +579,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    finally:
+        _inputs.close()

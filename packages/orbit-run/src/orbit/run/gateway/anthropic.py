@@ -59,9 +59,24 @@ def _fields(usage: object) -> dict[str, int]:
     return {name: int(values.get(name) or 0) for name in _USAGE_FIELDS}
 
 
+def _compaction_fields(usage: object) -> dict[str, int]:
+    # Top-level totals already include every non-compaction iteration.
+    counts = dict.fromkeys(_USAGE_FIELDS, 0)
+    if isinstance(usage, dict):
+        for item in usage.get("iterations") or ():
+            if isinstance(item, dict) and item.get("type") == "compaction":
+                for name, count in _fields(item).items():
+                    counts[name] += count
+    return counts
+
+
 def extract_usage(payload: dict[str, Any]) -> tuple[CallUsage, str | None]:
     """Read token counts and stop reason from a non-streaming response."""
-    return _call_usage(_fields(payload.get("usage"))), payload.get("stop_reason")
+    usage = payload.get("usage")
+    counts = _fields(usage)
+    for name, count in _compaction_fields(usage).items():
+        counts[name] += count
+    return _call_usage(counts), payload.get("stop_reason")
 
 
 def usage_from_stream(events: list[bytes]) -> tuple[CallUsage, str | None]:
@@ -78,6 +93,7 @@ def usage_from_stream(events: list[bytes]) -> tuple[CallUsage, str | None]:
     rather than an unmeasured one.
     """
     observed = dict.fromkeys(_USAGE_FIELDS, 0)
+    compacted = dict.fromkeys(_USAGE_FIELDS, 0)
     stop_reason: str | None = None
     for line in b"".join(events).splitlines():
         if not line.startswith(b"data:"):
@@ -95,7 +111,9 @@ def usage_from_stream(events: list[bytes]) -> tuple[CallUsage, str | None]:
             continue
         for name, value in _fields(usage).items():
             observed[name] = max(observed[name], value)
-    return _call_usage(observed), stop_reason
+        for name, value in _compaction_fields(usage).items():
+            compacted[name] = max(compacted[name], value)
+    return _call_usage({k: v + compacted[k] for k, v in observed.items()}), stop_reason
 
 
 def stream_completed(events: list[bytes]) -> bool:

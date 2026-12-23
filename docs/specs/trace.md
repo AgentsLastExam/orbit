@@ -34,7 +34,13 @@ Orbit's extensions live under `extra.orbit`:
   linked to them;
 - `attachments`: non-image BlobRefs; `mcp`: the logical MCP server and tool;
 - `caller`: on a call a tool's program made, the call that ran the program;
-- `normalized_action`: the CUA action of the same MCP call;
+- `normalized_action` records an environment action or a desktop action parsed from MCP.
+  A policy records whether the action succeeded and explains rejected or skipped actions.
+  For one model call that expands to several inputs, `normalized_actions` preserves
+  their order. The original name, ID and arguments stay in the ATIF tool call.
+- `automatic`: a screenshot supplied by a policy's protocol. An initial frame has
+  `llm_call_count: 0` and consumes no action step. Later frames share the decision
+  that requested them, including its public text and provider response ID where available;
 - `incomplete`, `incomplete_reason`: a valid prefix after `agent_interrupted`,
   `collection_failed`, or `conversion_failed` when the parser raised;
 - `parse_issues`: records, each with a `reason`, of evidence the parser could not convert;
@@ -43,6 +49,22 @@ Orbit's extensions live under `extra.orbit`:
 - `resumed_from`: in an episode that continues an earlier one, the earlier episode and
   trajectory, and `native_steps`, the session's steps before this episode. Such an episode
   records only its own part of the session.
+
+The policy records the rendered prompt and the available `agent.tool_definitions`
+once. Its settings belong in the RunLock. A screenshot records the pixels supplied
+to the policy after cropping and resizing, so a reader can recover the visible
+image without a second copy of the desktop. A change in context is a system step
+using [Harbor's ATIF context convention](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md#vii-context-management-convention)
+in `extra.context_management`. A `pruning`/`truncate` step lists the affected
+observation step IDs in `extra.orbit.removed_image_steps`. Only their images leave
+the active context. A `compaction`/`replace` step supplies the new prefix in its
+observation. Retained turns follow it as `is_copied_context` steps without new
+inferences, metrics or evicted images. Readers must exclude copies from action targets.
+
+A policy summary has its own Gateway link. A provider boundary within a response
+follows that decision and consumes no separate Gateway call. This ordering keeps
+the new summary out of the request that produced it. An opaque replacement cannot
+supply a readable prefix. Earlier steps remain available for audit.
 
 Images and audio are ATIF media parts whose `source.path` is episode-relative; their bytes
 stay in `blobs/`, never inline base64. Subagents are embedded `subagent_trajectories` with
@@ -177,10 +199,14 @@ token_data = "none"            # or "exact"
 - `native_logs = "minimal"` deletes the mirrored Harness logs after a complete conversion,
   whatever parse issues it reports, so a run whose native logs matter asks for `debug`. A
   failed or interrupted conversion keeps them.
-- `transport_payloads = "debug"` may keep provider payloads under `logs/gateway/`.
+- `transport_payloads = "debug"` retains redacted request and response payloads
+  under `logs/gateway/` for diagnostics. Inline media repeat in those payloads.
+  The [desktop decision reader](../../packages/orbit-run/src/orbit/run/harnesses/computer_use/README.md#decision-context)
+  uses only ATIF and its media files.
 - `token_data = "exact"` accepts only a non-streaming response's `orbit_token_data` object of
-  observed token data, which moves into the linked ATIF step; malformed evidence fails
-  conversion and stays under `logs/gateway/tokens/`.
+  observed token data, which moves into the linked agent step. A system summary
+  cannot carry ATIF metrics, so its tokens stay under `logs/gateway/tokens/`.
+  Malformed agent evidence fails conversion and stays there as well.
 
 ## Verification result
 

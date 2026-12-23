@@ -14,6 +14,7 @@ dependencies = [
     "yarl>=1.17",
     "zstandard>=0.25",
     "numpy>=2.5.5",
+    "pillow>=11.3",
 ]
 
 [project.scripts]

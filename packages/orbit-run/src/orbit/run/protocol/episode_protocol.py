@@ -32,6 +32,7 @@ from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Literal, cast
 
 from orbit.core.config import RunTimeouts
+from orbit.core.env import PolicyCommand
 from orbit.core.episode import (
     AgentTime,
     ArtifactSink,
@@ -2333,18 +2334,46 @@ class EpisodeProtocol:
         )
         instruction = self._given(ctx.spec.instruction)
         builder.add(source="user", message=instruction)
+
+        async def execute(action: PolicyCommand) -> ExecResult:
+            if action.name not in harness.extra_tools:
+                raise AgentError("extra tool disabled")
+            recorded = _RecordedSandbox(
+                ctx,
+                sandbox,
+                component=f"policy-{action.name}",
+                env={**ctx.variables.values.environment, **ctx.variables.agent},
+            )
+            argv = harness.extra_tools[action.name](action, ctx.spec.os)
+            result = await recorded.exec(
+                argv, identity=Identity.AGENT, cwd=ctx.session.workdir or ctx.home, timeout_sec=30
+            )
+            redact = Redactor(ctx.secrets)
+            return result.model_copy(
+                update={"stdout": redact(result.stdout), "stderr": redact(result.stderr)}
+            )
+
         async with SandboxEnv(
             sandbox,
+            execute=execute if harness.extra_tools else None,
+            screenshot_size=harness.screenshot_size,
             instruction=instruction,
             trajectory=builder,
             blobs=ctx.blobs,
             max_steps=self.max_steps,
             stall_limit=self.stall_limit,
         ) as env:
-            with _attributed(ctx):
-                closing = await harness.rollout(
-                    env, ctx.session.model_copy(update={"home": ctx.home})
+            try:
+                with _attributed(ctx):
+                    closing = await harness.rollout(
+                        env, ctx.session.model_copy(update={"home": ctx.home})
+                    )
+            except (asyncio.CancelledError, Exception):
+                self._persist_trajectory(
+                    ctx, _mark_incomplete(builder.build(), "agent_interrupted")
                 )
+                ctx.trajectory_written = True
+                raise
         if closing:
             builder.add(source="agent", message=closing)
         self._persist_trajectory(ctx, builder.build())
@@ -3247,7 +3276,7 @@ class EpisodeProtocol:
                 orbit["transport_call_ids"] = call_ids
                 extra["orbit"] = orbit
                 updates: dict[str, object] = {"extra": extra}
-                if len(call_ids) == 1:
+                if len(call_ids) == 1 and step.source == "agent":
                     exact = _exact_token_metrics(ctx.run_dir, call_ids[0])
                     if exact is not None:
                         updates["metrics"] = _merge_metrics(step.metrics, exact)

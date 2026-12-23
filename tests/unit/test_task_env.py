@@ -253,6 +253,44 @@ class TestGuards:
 
 
 class TestWitnessing:
+    async def test_automatic_frames_and_model_decisions(self, tmp_path: Path, monkeypatch) -> None:
+        delays = []
+
+        async def redraw(delay):
+            delays.append(delay)
+
+        monkeypatch.setattr("asyncio.sleep", redraw)
+        env = make_env(tmp_path, FakeSandbox(), max_steps=2)
+        assert (await env.reset(screenshot=True)).screenshot_png == b"frame-1"
+        result = await env.step(CLICK, screenshot=True, response_id="r1", message="Submit")
+        assert result.observation.screenshot_png == b"frame-2"
+        assert result.observation.step == 1 and not result.done
+        assert (await env.step([], message="Submitted", response_id="r2")).terminated
+        assert delays == []
+        initial, decision, final = env.trajectory_steps
+        assert initial.llm_call_count == 0
+        assert decision.message == "Submit"
+        assert decision.extra["orbit"]["native_event_ids"] == ["r1"]
+        for step in (initial, decision):
+            capture = step.tool_calls[-1].extra["orbit"]
+            assert capture["automatic"] and capture["accepted"]
+            assert "rejection" not in capture
+        assert final.message == "Submitted" and final.extra["orbit"]["native_event_ids"] == ["r2"]
+
+    async def test_capture_failure_keeps_the_dispatched_action(self, tmp_path: Path) -> None:
+        class Unavailable(FakeSandbox):
+            async def screenshot(self) -> bytes:
+                raise TimeoutError
+
+        env = make_env(tmp_path, Unavailable())
+        await env.reset()
+        with pytest.raises(TimeoutError):
+            await env.step(CLICK, screenshot=True)
+        click, capture = env.trajectory_steps[0].tool_calls
+        assert click.extra["orbit"]["accepted"]
+        assert not capture.extra["orbit"]["accepted"]
+        assert capture.extra["orbit"]["rejection"] == "capture interrupted"
+
     @pytest.mark.asyncio
     async def test_every_observation_and_action_reaches_the_trace(self, tmp_path: Path) -> None:
         env = make_env(tmp_path, FakeSandbox())
@@ -329,3 +367,96 @@ class TestStepwisePolicy:
 
         assert seen == [0, 1, 2]
         assert closing == "stopped at step 2"
+
+
+async def test_static_screens_do_not_end_a_default_episode(tmp_path):
+    env = make_env(tmp_path, FakeSandbox(frozen=True))
+    await env.reset(screenshot=True)
+    for _ in range(8):
+        result = await env.step([DesktopAction(type="wait", duration_ms=100)], screenshot=True)
+        assert not result.done
+
+
+async def test_command_is_an_ordering_barrier_and_failure_skips_the_tail(tmp_path):
+    from orbit.core.env import PolicyCommand
+    from orbit.core.errors import AgentError
+    from orbit.core.sandbox import ExecResult
+
+    sandbox = FakeSandbox()
+
+    async def execute(action):
+        assert sandbox.dispatched == [CLICK]
+        assert action.arguments == {"command": "false"}
+        return ExecResult(exit_code=1, stderr="test error")
+
+    batch = [*CLICK, PolicyCommand(name="shell", arguments={"command": "false"}), *CLICK]
+    env = make_env(tmp_path, sandbox)
+    await env.reset()
+    with pytest.raises(AgentError, match="disabled"):
+        await env.step(batch)
+    assert not sandbox.dispatched
+    env = make_env(tmp_path, sandbox, execute=execute)
+    await env.reset()
+    result = await env.step(batch, screenshot=True)
+    assert sandbox.dispatched == [CLICK]
+    assert [r.ok for r in result.observation.results] == [True, False, False]
+    assert "test error" in result.observation.results[1].text
+    assert "skipped" in result.observation.results[2].text
+    assert result.observation.screenshot_png == b"frame-1"
+    assert [c.extra["orbit"]["accepted"] for c in env.trajectory_steps[-1].tool_calls] == [
+        True,
+        False,
+        False,
+        True,
+    ]
+
+
+async def test_cursor_query_uses_the_model_frame_and_is_recorded_before_the_next_move(tmp_path):
+    class Desktop(FakeSandbox):
+        async def cursor_position(self):
+            assert self.dispatched == [CLICK]
+            return 193 / 3840 * 1000, 729 / 2160 * 1000
+
+    desktop = Desktop()
+    async with make_env(tmp_path, desktop) as env:
+        await env.reset()
+        step = await env.step(
+            [*CLICK, DesktopAction(type="cursor_position", cursor_size=(3840, 2160)), *CLICK]
+        )
+        assert step.observation.results[1].text == "[193, 729]"
+        assert env.trajectory_steps[-1].observation.results[1].content == "[193, 729]"
+        assert desktop.dispatched == [CLICK, CLICK]
+        await env.step([DesktopAction(type="key_down", keys=("shift",))])
+        await env.reset()
+        assert desktop.dispatched[-1] == [{"type": "release_inputs"}]
+
+
+@pytest.mark.parametrize("model_calls", [False, True])
+async def test_skipped_zoom_retains_the_full_screen_and_reports_failure(tmp_path, model_calls):
+    from orbit.core.env import PolicyCall
+
+    env = make_env(tmp_path, FakeSandbox(accept=0))
+    zoom = DesktopAction(type="zoom", coordinate=(0, 0), to=(250, 500))
+    calls = [PolicyCall("click", "a", CLICK, {}), PolicyCall("zoom", "b", [zoom], {})]
+    step = await env.step([*CLICK, zoom], calls=calls if model_calls else [])
+    assert step.observation.screenshot_png == b"frame-1"
+    assert len(step.observation.results) == 1 and not step.observation.results[0].ok
+    turn = env.trajectory_steps[-1]
+    assert turn.tool_calls[-1].extra["orbit"]["accepted"] is False
+    assert turn.observation.results[-1].content[-1].type == "image"
+
+
+async def test_interrupted_zoom_never_claims_it_was_captured(tmp_path):
+    from orbit.core.env import PolicyCall
+
+    class Unavailable(FakeSandbox):
+        async def screenshot(self):
+            raise TimeoutError
+
+    env = make_env(tmp_path, Unavailable())
+    zoom = DesktopAction(type="zoom", coordinate=(0, 0), to=(250, 500))
+    with pytest.raises(TimeoutError):
+        await env.step([zoom], calls=[PolicyCall("zoom", "a", [zoom], {})])
+    turn = env.trajectory_steps[-1]
+    assert turn.tool_calls[0].extra["orbit"]["accepted"] is False
+    assert turn.observation.results[0].content == "capture interrupted"

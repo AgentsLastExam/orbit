@@ -1117,3 +1117,42 @@ def test_only_a_failed_call_says_how_the_provider_failed_it() -> None:
     assert TransportCall(**call, disposition="failed", upstream_error="overloaded")
     with pytest.raises(ValidationError, match="upstream_error is valid only for failed calls"):
         TransportCall(**call, disposition="forwarded", upstream_error="overloaded")
+
+
+def test_claude_compaction_counts_the_extra_iteration_once():
+    usage = {
+        "input_tokens": 5,
+        "output_tokens": 3,
+        "cache_read_input_tokens": 11,
+        "iterations": [
+            {
+                "type": "compaction",
+                "input_tokens": 52000,
+                "output_tokens": 200,
+                "cache_creation_input_tokens": 6,
+            },
+            {
+                "type": "message",
+                "input_tokens": 5,
+                "output_tokens": 3,
+                "cache_read_input_tokens": 11,
+            },
+        ],
+    }
+    expected = CallUsage(
+        input_tokens=52022, output_tokens=203, cache_read_tokens=11, cache_write_tokens=6
+    )
+    assert extract_usage({"usage": usage})[0] == expected
+    events = [b"data: " + json.dumps({"type": "message_delta", "usage": usage}).encode() + b"\n\n"]
+    assert usage_from_stream(events)[0] == expected
+    # The start event can carry the ordinary input while the delta carries compaction.
+    start = {
+        "type": "message_start",
+        "message": {"usage": {"input_tokens": 5, "cache_read_input_tokens": 11}},
+    }
+    delta = {
+        "type": "message_delta",
+        "usage": {"iterations": usage["iterations"], "output_tokens": 3},
+    }
+    stream = [b"data: " + json.dumps(event).encode() + b"\n\n" for event in (start, delta, delta)]
+    assert usage_from_stream(stream)[0] == expected

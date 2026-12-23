@@ -44,6 +44,7 @@ from typing import Any, BinaryIO, ClassVar, TextIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from gui import InputSession
 from protocol import (
     CHUNK_BYTES,
     ERR_BAD_REQUEST,
@@ -99,6 +100,7 @@ class Handler:
         self._emit = emit
         self._reader = reader
         self._connection = connection
+        self.inputs = InputSession()
 
     def dispatch(self, req_id: int, op: str, params: dict[str, Any]) -> dict[str, Any]:
         handler = getattr(self, f"op_{op}", None)
@@ -579,10 +581,14 @@ class Handler:
         return ok(req_id, png_b64=base64.b64encode(png).decode("ascii"))
 
     def op_input(self, req_id: int, params: dict[str, Any]) -> dict[str, Any]:
-        from gui import dispatch_actions
-
-        applied = dispatch_actions(params.get("actions") or [])
+        applied = self.inputs.dispatch_actions(params.get("actions") or [])
         return ok(req_id, applied=applied)
+
+    def op_cursor_position(self, req_id: int, params: dict[str, Any]) -> dict[str, Any]:
+        from gui import cursor_position
+
+        x, y = cursor_position()
+        return ok(req_id, x=x, y=y)
 
     def op_screen_size(self, req_id: int, params: dict[str, Any]) -> dict[str, Any]:
         from gui import screen_size
@@ -1387,6 +1393,13 @@ def serve_stream(
         writer.flush()
 
     handler = Handler(emit, reader, connection)
+    try:
+        _serve_requests(reader, claim, handler, emit)
+    finally:
+        handler.inputs.close()
+
+
+def _serve_requests(reader: BinaryIO, claim: Claim | None, handler: Handler, emit: Any) -> None:
     authenticated = claim is None
     last_acknowledged_exec: int | None = None
     while raw := reader.readline():

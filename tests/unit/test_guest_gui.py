@@ -12,7 +12,13 @@ from orbit.run.guestd import gui
 pytestmark = pytest.mark.unit
 
 
-def test_cua_driver_is_the_only_gui_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_grid_edge_is_inside_the_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gui.sys, "platform", "linux")
+    monkeypatch.setattr(gui, "screen_size", lambda: (1280, 720))
+    assert gui._to_pixels((1000, 1000)) == (1279, 719)
+
+
+def test_cua_driver_handles_screenshots_and_clicks(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gui.sys, "platform", "linux")
     calls: list[tuple[str, dict[str, object]]] = []
 
@@ -34,7 +40,7 @@ def test_cua_driver_is_the_only_gui_backend(monkeypatch: pytest.MonkeyPatch) -> 
 
     assert gui.capture_screen() == b"png"
     assert gui.capture_screen(640) == b"png"
-    assert gui.dispatch_actions([{"type": "click", "coordinate": [500, 500]}]) == 1
+    assert gui.InputSession().dispatch_actions([{"type": "click", "coordinate": [500, 500]}]) == 1
     assert calls == [
         ("get_desktop_state", {}),
         ("get_desktop_state", {"max_image_dimension": 640}),
@@ -152,7 +158,7 @@ def test_drag_without_a_start_begins_at_the_cursor(monkeypatch):
         return {}
 
     monkeypatch.setattr(gui, "_call", call)
-    assert gui.dispatch_actions([{"type": "drag", "to": [750, 750]}]) == 1
+    assert gui.InputSession().dispatch_actions([{"type": "drag", "to": [750, 750]}]) == 1
     drag = next(arguments for name, arguments in calls if name == "drag")
     assert (drag["from_x"], drag["from_y"]) == (960, 540)
     assert (drag["to_x"], drag["to_y"]) == (1440, 810)
@@ -172,7 +178,7 @@ def test_mouse_actions_without_coordinates_use_current_cursor(monkeypatch):
 
     monkeypatch.setattr(gui, "_call", call)
     assert (
-        gui.dispatch_actions(
+        gui.InputSession().dispatch_actions(
             [{"type": "click"}, {"type": "scroll", "direction": "down", "amount": 3}]
         )
         == 2
@@ -200,7 +206,9 @@ def test_desktop_coordinates_match_each_driver_contract(monkeypatch, platform, a
 
     monkeypatch.setattr(gui.sys, "platform", platform)
     monkeypatch.setattr(gui, "_call", call)
-    gui.dispatch_actions([{"type": action, "coordinate": [250, 250], "to": [750, 750]}])
+    gui.InputSession().dispatch_actions(
+        [{"type": action, "coordinate": [250, 250], "to": [750, 750]}]
+    )
     args = calls[-1][1]
     size = backing if platform == "darwin" else 1
     if action == "drag":
@@ -227,7 +235,7 @@ def test_macos_current_cursor_is_converted_to_screenshot_pixels(monkeypatch, act
 
     monkeypatch.setattr(gui.sys, "platform", "darwin")
     monkeypatch.setattr(gui, "_call", call)
-    gui.dispatch_actions([{"type": action, "to": [750, 750]}])
+    gui.InputSession().dispatch_actions([{"type": action, "to": [750, 750]}])
     args = calls[-1][1]
     keys = ("from_x", "from_y") if action == "drag" else ("x", "y")
     assert tuple(args[k] for k in keys) == (512, 384)
@@ -251,7 +259,9 @@ def test_macos_input_takes_native_pixels_when_the_screenshot_is_scaled_down(monk
 
     monkeypatch.setattr(gui.sys, "platform", "darwin")
     monkeypatch.setattr(gui, "_call", call)
-    gui.dispatch_actions([{"type": action, "coordinate": [250, 250], "to": [750, 750]}])
+    gui.InputSession().dispatch_actions(
+        [{"type": action, "coordinate": [250, 250], "to": [750, 750]}]
+    )
     args = calls[-1][1]
     keys = ("from_x", "from_y") if action == "drag" else ("x", "y")
     assert tuple(args[k] for k in keys) == (512, 384)
@@ -268,7 +278,7 @@ def test_macos_refuses_unknown_screenshot_geometry(monkeypatch, width):
     monkeypatch.setattr(gui.sys, "platform", "darwin")
     monkeypatch.setattr(gui, "_call", call)
     with pytest.raises(gui.GuiUnavailable, match="screenshot dimensions"):
-        gui.dispatch_actions([{"type": "click", "coordinate": [500, 500]}])
+        gui.InputSession().dispatch_actions([{"type": "click", "coordinate": [500, 500]}])
     assert calls == ["get_desktop_state"]
 
 
@@ -276,7 +286,7 @@ def test_macos_refuses_unknown_screenshot_geometry(monkeypatch, width):
 def test_wait_preserves_explicit_duration(monkeypatch, duration, seconds):
     sleeps = []
     monkeypatch.setattr(gui.time, "sleep", sleeps.append)
-    gui.dispatch_actions([{"type": "wait", "duration_ms": duration}])
+    gui.InputSession().dispatch_actions([{"type": "wait", "duration_ms": duration}])
     assert sleeps == [seconds]
 
 
@@ -319,3 +329,78 @@ def test_the_variables_of_the_desktop_session_are_read_by_an_isolated_python(
     gui._session_environment(type("Account", (), {"pw_name": "user"})())
     ((python, isolated, code, *_),) = seen
     assert (python, isolated, code) == (gui.sys.executable, "-I", "-c")
+
+
+def test_hold_failure_releases_the_whole_session_in_reverse_order(monkeypatch):
+    import io
+
+    from orbit.run.guestd import held_input
+
+    events = []
+
+    class Device:
+        def keycode(self, key):
+            return {"shift": 50, "ctrl": 37}[key]
+
+        def send(self, kind, code, down):
+            events.append((kind, code, down))
+
+        def move(self, x, y, button):
+            events.append(("move", x, y, button))
+
+    def interrupt(_):
+        raise RuntimeError("timed hold interrupted")
+
+    monkeypatch.setattr(held_input, "X11", Device)
+    monkeypatch.setattr(held_input.sys, "platform", "linux")
+    monkeypatch.setattr(held_input.time, "sleep", interrupt)
+    commands = [
+        {"type": "key_down", "keys": ["shift"]},
+        {"type": "mouse_down", "button": "right"},
+        {"type": "move", "point": [123, 456]},
+        {"type": "hold_key", "keys": ["Shift", "ctrl"], "duration_ms": 1},
+    ]
+    monkeypatch.setattr(held_input.sys, "stdin", io.StringIO("\n".join(map(json.dumps, commands))))
+    output = io.StringIO()
+    monkeypatch.setattr(held_input.sys, "stdout", output)
+    held_input.main()
+    assert json.loads(output.getvalue().splitlines()[-1]) == {"error": "timed hold interrupted"}
+    assert events == [
+        ("key", 50, True),
+        ("mouse", 3, True),
+        ("move", 123, 456, 3),
+        ("key", 37, True),
+        ("key", 37, False),
+        ("mouse", 3, False),
+        ("key", 50, False),
+    ]
+
+
+def test_held_inputs_are_owned_by_one_connection(monkeypatch):
+    import io
+
+    from orbit.run.guestd import main
+
+    closed = []
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+
+        def dispatch_actions(self, actions):
+            self.calls.append(actions)
+            return len(actions)
+
+        def close(self):
+            closed.append(self.calls)
+
+    monkeypatch.setattr(main, "InputSession", Session)
+    press = [{"type": "key_down", "keys": ["ctrl"]}]
+    release = [{"type": "key_up", "keys": ["ctrl"]}]
+    for batches in ([press, release], [press]):
+        lines = [
+            json.dumps({"id": i, "op": "input", "params": {"actions": a}})
+            for i, a in enumerate(batches)
+        ]
+        main.serve_stream(io.BytesIO("\n".join(lines).encode()), io.StringIO())
+    assert closed == [[press, release], [press]]

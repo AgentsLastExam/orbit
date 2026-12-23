@@ -49,6 +49,7 @@ from orbit.core.taskspec import (
     OperatingSystem,
     Resources,
 )
+from orbit.core.trace import DesktopAction
 
 __all__ = ["ProviderConformance"]
 
@@ -1190,8 +1191,11 @@ class ProviderConformance:
 
         request = await self.request(image=self.gui_image)
         async with await self.provider.create(request) as sandbox:
-            applied = await sandbox.inject_input([{"type": "move", "coordinate": [500, 500]}])
+            applied = await sandbox.inject_input(
+                [DesktopAction(type="move", coordinate=(400, 600))]
+            )
             assert applied == 1, "the desktop accepted no input"
+            assert await sandbox.cursor_position() == pytest.approx((400, 600), abs=2)
 
     @pytest.mark.asyncio
     async def test_a_missing_desktop_is_reported_not_faked(self) -> None:

@@ -45,6 +45,7 @@ def test_actions_and_returns_match_reference(monkeypatch: pytest.MonkeyPatch) ->
     gui = FakeGui()
     sleeps: list[float] = []
     monkeypatch.setattr(cua_desktop_mcp, "gui", gui)
+    monkeypatch.setattr(cua_desktop_mcp, "_inputs", gui)
     monkeypatch.setattr(cua_desktop_mcp.time, "sleep", sleeps.append)
 
     assert cua_desktop_mcp._call("key", {"keys": ["Control", "C"]}) == {
@@ -64,7 +65,7 @@ def test_actions_and_returns_match_reference(monkeypatch: pytest.MonkeyPatch) ->
     assert cua_desktop_mcp._call("hold_key", {"keys": ["Shift"], "duration": 0.25}) == {
         "content": [{"type": "text", "text": "Held shift for 0.25s"}]
     }
-    assert sleeps == [0.25]
+    assert not sleeps
     assert gui.actions == [
         {"type": "key", "keys": ["ctrl", "c"]},
         {
@@ -73,8 +74,7 @@ def test_actions_and_returns_match_reference(monkeypatch: pytest.MonkeyPatch) ->
             "to": [800, 600],
             "button": "right",
         },
-        {"type": "key_down", "keys": ["shift"]},
-        {"type": "key_up", "keys": ["shift"]},
+        {"type": "hold_key", "keys": ["shift"], "duration_ms": 250},
     ]
 
 
@@ -100,6 +100,7 @@ def test_screen_results_and_optional_save_path(
 def test_a_screenshot_is_capped_as_the_run_configures(monkeypatch: pytest.MonkeyPatch) -> None:
     gui = FakeGui()
     monkeypatch.setattr(cua_desktop_mcp, "gui", gui)
+    monkeypatch.setattr(cua_desktop_mcp, "_inputs", gui)
     monkeypatch.delenv(cua_desktop_mcp.SCREENSHOT_MAX_DIMENSION, raising=False)
     cua_desktop_mcp._call("screenshot", {})
     monkeypatch.setenv(cua_desktop_mcp.SCREENSHOT_MAX_DIMENSION, "768")

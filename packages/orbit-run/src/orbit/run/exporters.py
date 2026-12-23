@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterator
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
@@ -19,13 +22,112 @@ from orbit.core.trajectory import (
 from orbit.core.verdict import FINAL_STATUSES, Status
 
 __all__ = [
+    "ComputerUseSample",
     "PrimeRlSample",
+    "computer_use_samples",
     "harbor_result",
     "harbor_trajectory",
     "prime_rl_samples",
     "prime_verifiers_record",
     "scalar_reward",
 ]
+
+
+class ComputerUseSample(BaseModel):
+    """Public ATIF context and the next decision. Media remain episode-relative."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    context: tuple[AtifStep, ...]
+    target: AtifStep
+
+
+def _without_image(step: AtifStep) -> AtifStep:
+    if step.observation is None:
+        raise IncompleteTrainingDataError("missing observation at image eviction")
+    results = []
+    for result in step.observation.results:
+        if isinstance(result.content, list):
+            parts = [p for p in result.content if p.type != "image"]
+            result = result.model_copy(update={"content": parts})
+        results.append(result)
+    if results == step.observation.results:
+        raise IncompleteTrainingDataError("missing image at eviction")
+    return step.model_copy(
+        update={"observation": step.observation.model_copy(update={"results": results})}
+    )
+
+
+def computer_use_samples(episode: Path) -> Iterator[ComputerUseSample]:
+    """Project an ATIF trajectory into decision prefixes without reading transport logs.
+
+    The tools belong to trajectory.agent.tool_definitions. A native replacement
+    arrives inside the response, so only the *next* input can include it.
+    """
+    trajectory = AtifTrajectory.model_validate_json((episode / "trajectory.json").read_bytes())
+    if trajectory.agent.name != "computer-use" or not trajectory.agent.tool_definitions:
+        raise IncompleteTrainingDataError(
+            "expected a computer-use trajectory with tool definitions"
+        )
+    context: dict[int, AtifStep] = {}
+    checked: set[str] = set()
+    opaque = False
+    for step in trajectory.steps:
+        extra = step.extra or {}
+        orbit = extra.get("orbit", {})
+        change = extra.get("context_management")
+        if step.source == "system" and change:
+            if change == {"type": "pruning", "boundary": "truncate"}:
+                removed = orbit.get("removed_image_steps")
+                if not isinstance(removed, list) or not removed:
+                    raise IncompleteTrainingDataError("missing image eviction evidence")
+                for sid in removed:
+                    if type(sid) is not int or sid not in context:
+                        raise IncompleteTrainingDataError("unknown image eviction step")
+                    pruned = _without_image(context[sid])
+                    if pruned.llm_call_count == 0 and not pruned.is_copied_context:
+                        # The automatic reset contributed only the initial screenshot.
+                        del context[sid]
+                    else:
+                        context[sid] = pruned
+                continue
+            if change != {"type": "compaction", "boundary": "replace"}:
+                raise IncompleteTrainingDataError("unknown context transformation")
+            opaque = bool(orbit.get("opaque")) or not (
+                step.observation and any(result.content for result in step.observation.results)
+            )
+            context.clear()
+        if step.source == "agent" and step.llm_call_count != 0 and not step.is_copied_context:
+            if opaque:
+                raise IncompleteTrainingDataError("missing or opaque replacement context")
+            yield ComputerUseSample(
+                context=tuple(context.values()),
+                target=AtifStep(
+                    source="agent",
+                    step_id=step.step_id,
+                    message=step.message,
+                    tool_calls=[c.model_copy(update={"extra": None}) for c in step.tool_calls or ()]
+                    or None,
+                ),
+            )
+        for result in step.observation.results if step.observation else ():
+            for part in result.content if isinstance(result.content, list) else ():
+                if part.type != "image" or part.source is None:
+                    continue
+                path = part.source.path
+                if path in checked:
+                    continue
+                match = re.fullmatch(r"blobs/image/sha256-([0-9a-f]{64})\.png", path)
+                if match is None or part.source.media_type != "image/png":
+                    raise IncompleteTrainingDataError("invalid screenshot reference")
+                try:
+                    with (episode / path).open("rb") as stream:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                except OSError as exc:
+                    raise IncompleteTrainingDataError("missing screenshot") from exc
+                if digest != match[1]:
+                    raise IncompleteTrainingDataError("corrupt screenshot")
+                checked.add(path)
+        context[step.step_id] = step
 
 
 class PrimeRlSample(BaseModel):
@@ -170,7 +272,7 @@ def prime_rl_samples(
     context_has_media = False
     for step in trajectory.steps:
         context_has_media = context_has_media or _has_media(step)
-        if step.source != "agent" or step.metrics is None:
+        if step.source != "agent" or step.is_copied_context or step.metrics is None:
             continue
         metrics = step.metrics
         prompt = metrics.prompt_token_ids
@@ -266,7 +368,9 @@ def _append_step(
         {
             "parent": parent,
             "message": message,
-            "sampled": step.source == "agent" and step.llm_call_count != 0,
+            "sampled": step.source == "agent"
+            and step.llm_call_count != 0
+            and not step.is_copied_context,
             "timestamp": _timestamp(step.timestamp),
         }
     )

@@ -19,6 +19,7 @@ CUA_DESKTOP_NAME = "cua-desktop"
 _SOURCES = (
     Path(__file__).resolve().parent / "cua_desktop_mcp.py",
     Path(__file__).resolve().parents[1] / "guestd" / "gui.py",
+    Path(__file__).resolve().parents[1] / "guestd" / "held_input.py",
 )
 
 

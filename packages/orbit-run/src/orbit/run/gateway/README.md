@@ -52,6 +52,10 @@ It replaces the authentication and hop-by-hop headers and forwards the client's 
   once an output ceiling is reached.
 - A request without an output ceiling is forwarded without one.
 
+Anthropic reports server-side compaction separately in `usage.iterations`. Orbit
+adds those iterations to the ordinary totals for the call, including cache usage,
+so the Run's limits cover both the summary and the decision.
+
 ## Refusals
 
 Each refusal is a `refused` call in the Transport Trace naming its `refusal_limit`, and

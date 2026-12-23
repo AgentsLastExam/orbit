@@ -34,7 +34,7 @@ from tests.support import (
     write_task,
 )
 
-from .trajectory import LIVE, MODELS, llm_audit_evidence
+from .trajectory import LIVE, MODELS, desktop_action_types, llm_audit_evidence
 
 pytestmark = [pytest.mark.integration, pytest.mark.needs_docker]
 
@@ -440,10 +440,9 @@ async def test_real_llm_reads_and_edits_the_windows_desktop(tmp_path: Path) -> N
         json.loads(line)
         for line in (result.run_dir / "trace.transport.jsonl").read_text().splitlines()
     ]
-    calls = [call for step in trajectory["steps"] for call in step.get("tool_calls") or ()]
-    actions = [call["extra"]["orbit"]["normalized_action"] for call in calls]
-    assert any(action["type"] == "screenshot" for action in actions)
-    assert any(action["type"] in {"type", "key"} for action in actions)
+    kinds = desktop_action_types(trajectory["steps"])
+    assert "screenshot" in kinds
+    assert kinds & {"type", "key"}
     screenshots = [
         content
         for step in trajectory["steps"]

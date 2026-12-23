@@ -47,7 +47,11 @@ def build_harness(settings: RunConfig) -> Harness:
         case "computer-use":
             from orbit.run.harnesses.computer_use import ComputerUseHarness
 
-            return ComputerUseHarness(model=settings.agent.model, **settings.agent.settings)
+            return ComputerUseHarness(
+                model=settings.agent.model,
+                dialect=settings.gateway.dialect,
+                settings=settings.agent.settings,
+            )
         case "claude-code":
             _require_gateway_dialect(settings, "anthropic")
             return ClaudeCodeHarness(
