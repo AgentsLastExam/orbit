@@ -76,6 +76,7 @@ from orbit.core.sandbox import (
 from orbit.core.task import Task
 from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem, Resources
 from orbit.run import guestd, image_recipes
+from orbit.run.gpu import cuda_probe
 from orbit.run.guestd import nodes as ssh
 from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.image_recipes import Recipe
@@ -382,6 +383,10 @@ async def _gpu_allocation(
                 f"{chain.job.workload_manager} GPU allocation does not match guest devices "
                 f"on {ready.node}: {out} {err}"
             )
+        code, _, err, timed_out = await client.exec(cuda_probe(resources.gpus), timeout_sec=120)
+        if code != 0 or timed_out:
+            detail = "timed out" if timed_out else err.strip()[-2000:] or f"exit code {code}"
+            raise ProviderStartError(f"CUDA preflight failed on {ready.node}: {detail}")
     devices = tuple(device for ready in readies for device in ready.devices)
     ids = tuple(device.id for device in devices)
     return GpuAllocation(

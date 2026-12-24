@@ -293,8 +293,9 @@ installs NVIDIA's into the image a GPU Sandbox boots
 
 ### GPU memory
 
-A Sandbox whose Task names `gpu_memory_mb` may share each of its GPUs with other such
-Sandboxes; one that names none takes its GPUs whole. A capability profile says how a leaf
+A Sandbox takes its GPUs whole by default. Sharing requires both an operator opt-in and
+a Task that names `gpu_memory_mb`. Device memory accounting can miss managed memory,
+so sharing risks interference with another episode's score. A capability profile says how a leaf
 holds such a Sandbox, shared under a limit, shared and watched, or whole, and each GPU
 model's memory where the leaf knows it, so selection never chooses a leaf whose admission
 could not serve the need. A leaf that shares a GPU:

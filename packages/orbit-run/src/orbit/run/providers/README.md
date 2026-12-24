@@ -55,8 +55,8 @@ Each Provider states its capability profiles in `profiles()`, compared by
 
 | Provider id | Starts | GPUs | Snapshots | Container features | Also refuses |
 |---|---|---|---|---|---|
-| `docker:runc` | Linux containers, on the machine's architecture, under a rootful daemon ([Docker writable storage](docker/README.md#docker-writable-storage)) | the Host's NVIDIA GPUs that `sandbox.docker.gpus` allows, by the models and memory nvidia-smi reports, shared by `gpu_memory_mb` and watched ([GPU memory](#gpu-memory)); none without a working nvidia-smi | yes | `raw_sockets` | — |
-| `docker:gvisor` | Linux containers, on the machine's architecture | as `docker:runc`'s, shared under a limit | yes | `user_namespaces`, `fuse` and `mount`, with `raw_sockets` in one profile and `nested_containers` in another | — |
+| `docker:runc` | Linux containers, on the machine's architecture, under a rootful daemon ([Docker writable storage](docker/README.md#docker-writable-storage)) | the Host's NVIDIA GPUs that `sandbox.docker.gpus` allows, by the models and memory nvidia-smi reports, whole by default, watched when shared ([GPU memory](#gpu-memory)); none without a working nvidia-smi | yes | `raw_sockets` | — |
+| `docker:gvisor` | Linux containers, on the machine's architecture | as `docker:runc`'s, limited when shared | yes | `user_namespaces`, `fuse` and `mount`, with `raw_sockets` in one profile and `nested_containers` in another | — |
 | `podman:gvisor` | Linux containers on the machine's architecture with pinned CPUs and a private memory limit ([Podman](podman/README.md#podman)) | as `docker:gvisor`'s, among those `sandbox.podman.gpus` allows | yes | as `docker:gvisor`'s | — |
 | `slurm`, `pbs`, `lsf`, [`kubernetes`](cluster/README.md#kubernetes) | Linux containers on the cluster's `architecture`, x86-64 by default. Only [Slurm](cluster/README.md#slurm-nodes) can span multiple nodes. | whole GPUs of the partition's model, on each node | yes | as `docker:gvisor`'s | an episode that fits no configured partition, including any verifier booted from the solver's snapshot |
 | `firecracker` | Linux containers on x86-64, up to 32 CPUs | none | eight in a row | `perf`, `bpf`, `io_uring`, `raw_sockets`, `user_namespaces`, `mount` | — |
@@ -214,7 +214,7 @@ models it got with `orbit.core.capability.accepts_model`, which applies that rul
 
 | Provider | How it gives only the models the Task accepts |
 |---|---|
-| Docker | Reads the Host's GPUs with `nvidia-smi` and leases only those among `sandbox.docker.gpus`, or among all when it is unset, of an accepted model, whole or by memory ([GPU memory](#gpu-memory)). Too few refuses the Sandbox before it starts, and the container must then show exactly the leased UUIDs. `docker:gvisor` attaches them as runc does ([gVisor](docker/README.md#docker-on-gvisor)). The allocation records each GPU as the Host's `nvidia-smi` reports it |
+| Docker | Reads the Host's GPUs with `nvidia-smi` and leases only those among `sandbox.docker.gpus`, or among all when it is unset, of an accepted model, whole or by memory ([GPU memory](#gpu-memory)). A local Run waits for busy whole GPUs. The container must show exactly the leased UUIDs. `docker:gvisor` attaches them as runc does ([gVisor](docker/README.md#docker-on-gvisor)). The allocation records each GPU as the Host's `nvidia-smi` reports it |
 | Podman | As Docker, among `sandbox.podman.gpus`; each GPU is attached by its CDI device ([Podman](podman/README.md#podman)) |
 | Slurm, PBS, LSF | A partition names its one model (`gpu_model`); the job's GPUs are checked against the Task's names, the partition's model and the devices the guest sees |
 | GCE | Knows each model by the name `nvidia-smi` gives it (`machines.GPUS`) and asks for those the Task's names accept, in the order of its names, or, when it names none, every model, cheapest first; a Windows Sandbox only T4 and L4, as virtual workstations. The guest's `nvidia-smi` is read once it boots: another count, or a model the Task does not accept, destroys the Sandbox before any Task code runs |
@@ -227,12 +227,23 @@ A Task's `gpu_memory_mb` is what its Sandbox needs on each GPU
 ([GPUs](../../../../../../docs/specs/task-authoring.md#gpus)), each process's CUDA context
 included: a context took 516 MiB with the bare driver API and 608 MiB under PyTorch 2.7 on
 an H100 with driver 570, so a Task of two PyTorch processes needs 1216 MiB before its first
-tensor. `docker:runc`, `docker:gvisor` and `podman:gvisor` share a GPU among Sandboxes that
-name it. Daytona and the clusters give whole GPUs, and Daytona, whose GPU types state no
-memory, never checks `gpu_memory_mb`; GCE gives whole GPUs too and offers a Sandbox only the
-models whose memory, from its table, is at least its `gpu_memory_mb`. A Docker or Podman
-profile gives, as each model's memory, the most it admits a shared Sandbox with on an empty
-GPU of it, so a Sandbox that needs more goes to the next listed Provider.
+tensor. By default Docker and Podman give a Sandbox whole GPUs. The Task's
+`gpu_memory_mb` filters devices by capacity. A local Run waits for idle devices
+when the request fits, including at validation, verification and restore. It polls
+every five seconds without holding the admission lock. Cancel the Run to stop
+waiting. A kept Sandbox holds its devices until destroyed.
+
+Only enable `share_gpus = true` in `[sandbox.docker]` or `[sandbox.podman]`
+(or `--share-gpus` on a Fleet Node) for workloads that tolerate interference.
+Sharing requires the Task to name `gpu_memory_mb` too. Managed memory such as
+`cudaMallocManaged` can escape nvproxy's accounting and exhaust another
+Sandbox's memory during scoring. Use the default for benchmarks.
+
+Local gVisor preflight boots a real Sandbox even for CPU Tasks. For the first GPU
+request per leaf, it executes a small CUDA kernel on each assigned device and checks
+the answer. A Run attaching to an already running solver skips this extra GPU
+lease to avoid waiting for its own device. Cluster jobs run the kernel on each node at GPU Sandbox startup.
+The check uses the CUDA driver and Orbit's Python and needs no PyTorch.
 
 **Admission.** A Docker leaf admits a Sandbox to the Host's GPUs under one lock per Docker
 daemon, and the running containers' labels record what each Sandbox holds. A Podman leaf
@@ -240,12 +251,14 @@ admits under one lock per store, whose records hold what each Sandbox leased, an
 a sharing Sandbox uses from its Sentry's row in nvidia-smi, by the PID its record keeps.
 Runs through different daemons or stores on one Host, such as each user's rootless one, see
 what each other's Sandboxes use, through nvidia-smi, but not what they reserved and do not
-use yet.
+use yet. An unrelated program can start after admission. For guaranteed exclusivity
+across users, reserve whole physical GPUs through the scheduler and disable device
+sharing there. Fleet Nodes return a capacity refusal for placement to retry.
 
 | Sandbox | May take a GPU | Of those, takes |
 |---|---|---|
-| without `gpu_memory_mb` | that no Orbit Sandbox holds | the one with the most free memory |
-| with `gpu_memory_mb` | that no Orbit Sandbox holds whole, and whose headroom is at least `gpu_memory_mb` plus the leaf's `gpu_memory_margin_mb` in `sandbox.docker` or `sandbox.podman` (4096 by default) | the one with the most headroom |
+| whole (default) | with no Orbit holder or visible compute process | the one with the most free memory |
+| sharing enabled and `gpu_memory_mb` set | that no Orbit Sandbox holds whole, and whose headroom is at least `gpu_memory_mb` plus the leaf's `gpu_memory_margin_mb` in `sandbox.docker` or `sandbox.podman` (4096 by default) | the one with the most headroom |
 
 Headroom is `memory.free` less what each Orbit Sandbox sharing the GPU reserved and does not
 use yet. The margin is for other tenants' jobs, which grow after they start; it cannot cover

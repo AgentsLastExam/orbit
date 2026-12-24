@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import fcntl
 import hashlib
 import io
+import logging
 import re
+import time
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import BinaryIO, Literal
 
-from orbit.core.errors import ProviderCapabilityError
-from orbit.core.sandbox import GpuDevice
+from orbit.core.episode import EpisodeContext
+from orbit.core.errors import ProviderCapabilityError, ProviderCapacityError
+from orbit.core.sandbox import GpuDevice, Sandbox
 
 _UUID = re.compile(
     r"^GPU-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
@@ -58,6 +63,62 @@ def parse_nvidia_smi(output: str) -> tuple[GpuDevice, ...]:
     if not devices:
         raise ProviderCapabilityError("nvidia-smi reported no physical GPUs")
     return tuple(devices)
+
+
+def cuda_probe(count: int) -> list[str]:
+    """Execute and verify a kernel on each assigned GPU without image-specific packages."""
+    from orbit.run import cudaprobe, guestd
+
+    return [guestd.PYTHON["linux"], "-I", "-c", Path(cudaprobe.__file__).read_text(), str(count)]
+
+
+class GpusBusy(ProviderCapacityError):
+    """Local devices fit, but another process or Sandbox is using them."""
+
+    def __init__(
+        self, message: str, check: Callable[[], Awaitable[object]], candidates: tuple[str, ...]
+    ) -> None:
+        super().__init__(message)
+        self.check = check
+        self.candidates = frozenset(candidates)
+
+
+async def when_idle(
+    create: Callable[[], Awaitable[Sandbox]], ctx: EpisodeContext | None = None
+) -> Sandbox:
+    """Wait only on local whole GPU contention. Fleet Nodes report capacity directly."""
+    waiting = False
+    while True:
+        started = time.monotonic()
+        try:
+            return await create()
+        except GpusBusy as busy:
+            check = busy.check
+            if not waiting:
+                logging.getLogger("orbit.execution").info("Waiting for idle GPUs: %s", busy)
+                waiting = True
+        # The failed attempt has released its lock and cleaned up. Charge a successful
+        # boot to the phase as usual, but exclude the wait and unsuccessful attempts.
+        timer = ctx.phase_timer if ctx is not None else None
+        end = timer.when() if timer else None
+        if timer is not None:
+            timer.reschedule(None)
+        try:
+            # Poll only the admission records. A new disk, network and boot are
+            # needed only once there is room. Admission rechecks under the lock.
+            while True:
+                await asyncio.sleep(5)
+                try:
+                    await check()
+                except ProviderCapacityError:
+                    continue
+                break
+        finally:
+            if timer is not None and end is not None:
+                elapsed = time.monotonic() - started
+                timer.reschedule(end + elapsed)
+                if ctx is not None and ctx.phase_deadline is not None:
+                    ctx.phase_deadline += elapsed
 
 
 class GpuLease:

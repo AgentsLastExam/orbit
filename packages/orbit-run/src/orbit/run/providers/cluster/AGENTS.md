@@ -469,3 +469,9 @@ worker reuses Podman's overlay and link, seals the link on a failed open and cle
 the bridge even if the step dies. The Worker checks its own CPU, memory and swap limits
 without pinning. On Kubernetes use one size-limited root overlay for every writable
 image path so a second volume cannot multiply the storage allowance.
+
+## Check CUDA inside the allocation
+
+A driver version match and a successful device listing can still leave a Sandbox
+unable to compute. Run a tiny CUDA kernel on each assigned GPU during startup.
+The login machine may have a different driver or no GPU at all.

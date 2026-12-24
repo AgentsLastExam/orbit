@@ -219,21 +219,24 @@ async def test_a_run_says_which_sandboxes_that_share_a_gpu_are_only_watched(
         },
     )
     whole = _task(tmp_path / "whole", {"environment": {"gpus": 1}})
-    notices = await ProviderRegistry(_settings("docker:runc", "docker:gvisor")).select(
-        [shared, whole]
-    )
+    assert await ProviderRegistry(_settings("docker:runc")).select([shared, whole]) == ()
+    notices = await ProviderRegistry(
+        _settings("docker:runc", "docker:gvisor", docker={"share_gpus": True})
+    ).select([shared, whole])
     # One line for the leaf, counting its solver and its verifier.
     assert notices == (
         "docker:runc watches the gpu_memory_mb of 2 Sandboxes rather than enforcing it: a "
         "process past its share is killed",
     )
     assert (
-        await ProviderRegistry(_settings("docker:gvisor", "docker:runc")).select([shared, whole])
+        await ProviderRegistry(
+            _settings("docker:gvisor", "docker:runc", docker={"share_gpus": True})
+        ).select([shared, whole])
         == ()
     )
     # More than any GPU here has is refused before anything starts.
     big = _task(tmp_path / "big", {"environment": {"gpus": 1, "gpu_memory_mb": 90000}})
-    with pytest.raises(ProviderCapabilityError, match=r"\(76993 MiB\), none with gpu_memory_mb"):
+    with pytest.raises(ProviderCapabilityError, match=r"\(81089 MiB\), none with gpu_memory_mb"):
         await ProviderRegistry(_settings("docker:runc")).select([big])
 
 
@@ -1225,3 +1228,50 @@ async def test_a_kubernetes_cluster_runs_single_node_episodes_and_needs_its_sett
         _settings("kubernetes")
     with pytest.raises(ConfigError, match="its own cluster configuration"):
         leaf("kubernetes")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["docker:gvisor", "podman:gvisor"])
+async def test_cuda_preflight_keeps_the_gpu_and_retries_a_failed_kernel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    from tests.support import MemorySandbox
+
+    leaf = _Leaf(name)
+    registry = ProviderRegistry(_settings(name), {name: leaf})
+    task = _selected(_task(tmp_path / "gpu", {"environment": {"gpus": 2}}), name)
+    probes: list[list[str]] = []
+
+    async def execute(self: MemorySandbox, argv: list[str], *, timeout_sec: int) -> ExecResult:
+        assert timeout_sec == 120 and argv[-1] == "2" and "cuLaunchKernel" in argv[-2]
+        probes.append(argv)
+        return ExecResult(exit_code=int(len(probes) == 1), stderr="cuInit failed")
+
+    monkeypatch.setattr(MemorySandbox, "exec", execute)
+    with pytest.raises(ProviderStartError, match="CUDA preflight failed: cuInit failed"):
+        await registry.preflight([task])
+    await registry.preflight([task])
+    await registry.preflight([task])
+    assert len(leaf.destroyed) == len(probes) == 2
+    assert [request.resources.gpus for request in leaf.requests] == [2, 2]
+
+
+@pytest.mark.asyncio
+async def test_podman_preflight_boots_a_plain_cpu_sandbox_once(tmp_path: Path) -> None:
+    leaf = _Leaf("podman:gvisor")
+    registry = ProviderRegistry(_settings(leaf.id), {leaf.id: leaf})
+    task = _selected(_task(tmp_path / "cpu"), leaf.id)
+    await registry.preflight([task])
+    await registry.preflight([task])
+    assert len(leaf.destroyed) == len(leaf.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_preflight_never_waits_for_the_gpu_of_a_solver_it_is_reattaching(
+    tmp_path: Path,
+) -> None:
+    leaf = _Leaf("podman:gvisor")
+    registry = ProviderRegistry(_settings(leaf.id), {leaf.id: leaf})
+    task = _selected(_task(tmp_path / "gpu", {"environment": {"gpus": 1}}), leaf.id)
+    await registry.preflight([task], reattaching=True)
+    assert [request.resources.gpus for request in leaf.requests] == [0]

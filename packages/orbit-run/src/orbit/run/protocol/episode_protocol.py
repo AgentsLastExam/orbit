@@ -131,6 +131,7 @@ from orbit.run.protocol.log_mirror import (
     LogMirror,
 )
 from orbit.run.protocol.provisioning import (
+    acquire,
     network_settings,
     provision_validation_verifier,
     provision_verifier,
@@ -896,13 +897,13 @@ class EpisodeProtocol:
         request = solver_request(ctx, validations=self.validations)
         resume = self.resume
         if resume is None:
-            sandbox = await ctx.sandboxes.acquire(request)
+            sandbox = await acquire(ctx, request)
         elif resume.native_logs is not None:
-            sandbox = await ctx.sandboxes.acquire(request)
+            sandbox = await acquire(ctx, request)
             await _restore_native_logs(sandbox, spec.os, resume.native_logs, self.harness.logs)
         elif resume.attach is None:
-            sandbox = await ctx.sandboxes.acquire(
-                request.model_copy(update={"snapshot": resume.source.handle})
+            sandbox = await acquire(
+                ctx, request.model_copy(update={"snapshot": resume.source.handle})
             )
             await _require_snapshot_episode(
                 sandbox, spec.os, resume.source.handle, resume.source.episode_id
@@ -949,8 +950,8 @@ class EpisodeProtocol:
         solver's resources and network, held ``lasting`` seconds where given; ``validations``
         still to come save it in turn."""
         request = solver_request(ctx, validations=validations, image=image)
-        return await ctx.sandboxes.acquire(
-            request.model_copy(update={"snapshot": handle, "duration_sec": lasting})
+        return await acquire(
+            ctx, request.model_copy(update={"snapshot": handle, "duration_sec": lasting})
         )
 
     async def _boot_when_there_is_room(
@@ -1100,9 +1101,7 @@ class EpisodeProtocol:
         booted from it: the declared artifacts, but for the volumes the verifier mounts views
         of, which it returns."""
         # Not the verifier: the RunLock records the one of the verifier's image.
-        reader = await ctx.sandboxes.acquire(
-            verifier_request(self.timeouts, ctx, snapshot=source.handle)
-        )
+        reader = await acquire(ctx, verifier_request(self.timeouts, ctx, snapshot=source.handle))
         try:
             await _require_snapshot_episode(reader, ctx.spec.os, source.handle, source.episode_id)
             ctx.home = reader.agent_home
@@ -2953,7 +2952,8 @@ class EpisodeProtocol:
                 "the verifier cannot mount views of the solver's volumes; they are copied",
                 extra={"orbit_data": {"error": str(error)}},
             )
-        reader = await ctx.sandboxes.acquire(
+        reader = await acquire(
+            ctx,
             verifier_request(self.timeouts, ctx, snapshot=handle).model_copy(
                 update={"resources": ctx.spec.resources.model_copy(update={"sudo": False})}
             ),
@@ -3503,6 +3503,8 @@ class EpisodeProtocol:
         )
         outcome = "succeeded"
         previous_timeout = ctx.phase_timeout_sec
+        previous_timer = ctx.phase_timer
+        ctx.phase_timer = None
         previous_deadline = ctx.phase_deadline
         ctx.phase_timeout_sec = timeout_sec
         ctx.phase_deadline = None if timeout_sec is None else started + timeout_sec
@@ -3516,7 +3518,8 @@ class EpisodeProtocol:
             ):
                 if timeout_sec is None:
                     return await coro
-                async with asyncio.timeout(timeout_sec):
+                async with asyncio.timeout(timeout_sec) as timer:
+                    ctx.phase_timer = timer
                     return await coro
         except TimeoutError as exc:
             outcome = "timed_out"
@@ -3562,6 +3565,7 @@ class EpisodeProtocol:
             )
             ctx.current_phase = None
             ctx.phase_timeout_sec = previous_timeout
+            ctx.phase_timer = previous_timer
             ctx.phase_deadline = previous_deadline
 
 

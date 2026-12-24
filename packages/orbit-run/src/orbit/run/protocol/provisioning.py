@@ -24,6 +24,16 @@ from orbit.core.taskspec import (
     VerificationMode,
     VerifySpec,
 )
+from orbit.run.gpu import when_idle
+
+
+async def acquire(
+    ctx: EpisodeContext, request: SandboxRequest, *, validation: bool = False
+) -> Sandbox:
+    """A lease after any local GPU queue, including when restoring a snapshot."""
+    if validation:
+        return await when_idle(lambda: ctx.sandboxes.acquire(request, validation=True), ctx)
+    return await when_idle(lambda: ctx.sandboxes.acquire(request), ctx)
 
 
 def _visible_dir(operating_system: OperatingSystem) -> PurePath:
@@ -172,8 +182,9 @@ async def provision_verifier(
     image: PreparedTaskImage | None = None,
 ) -> Sandbox:
     """The verifier of ``tests/``, recorded in the RunLock."""
-    sandbox = await ctx.sandboxes.acquire(
-        verifier_request(timeouts, ctx, snapshot=snapshot, volumes_from=volumes_from, image=image)
+    sandbox = await acquire(
+        ctx,
+        verifier_request(timeouts, ctx, snapshot=snapshot, volumes_from=volumes_from, image=image),
     )
     ctx.verifier_started_image = sandbox.request.prepared_image
     ctx.verifier_resolved_image = sandbox.resolved_image
@@ -221,7 +232,7 @@ async def provision_validation_verifier(
         volumes_from=handle if viewed and mode is VerificationMode.SEPARATE else None,
         image=image,
     )
-    sandbox = await ctx.sandboxes.acquire(request, validation=True)
+    sandbox = await acquire(ctx, request, validation=True)
     if mode is not VerificationMode.SHARED and ctx.validation_resolved_image is None:
         ctx.validation_started_image = sandbox.request.prepared_image
         ctx.validation_resolved_image = sandbox.resolved_image

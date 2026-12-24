@@ -540,7 +540,10 @@ measures). Under rootful Docker Orbit's user cannot signal a container's process
 runsc limits a sandbox's device memory on each GPU by an annotation; nothing
 limits a runc container's.
 
-**Solution.** [GPU memory](../README.md#gpu-memory): `gpu_memory_mb` shares a GPU among the
+**Decision.** CUDA managed memory can exhaust a neighbouring verifier's GPU even
+under an allocation limit. Default to whole GPUs, skipping active compute contexts and
+Orbit reservations. A local Run waits outside the lock. Only when the operator enables
+[sharing](../README.md#gpu-memory) does `gpu_memory_mb` share a GPU among the
 Sandboxes that name it, admitted by headroom plus a margin under one lock until the Sandbox
 has started, limited by the annotation under gVisor, and, under either runtime, watched
 every 5 s by the leaf's watchdog. Past its share, a runc Sandbox loses its largest process

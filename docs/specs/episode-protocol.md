@@ -52,6 +52,11 @@ on every exit path, and SIGTERM cancels a command as Ctrl-C does, so a superviso
 
 ### Provision
 
+When a local Run can satisfy a whole GPU request but all suitable devices are busy, it
+waits for capacity. Queue time counts toward elapsed wall time and is excluded from
+the verifier's deadline so another episode cannot consume the scoring budget.
+An impossible device count or model fails before waiting.
+
 Each Sandbox comes from the Provider the Run selected for its Task and role; a
 continuation continues on the Provider that kept its solver. The Provider admits the
 requested resources, creates the sandbox, and returns the image and allocation it actually

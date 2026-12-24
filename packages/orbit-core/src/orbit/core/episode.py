@@ -8,6 +8,7 @@ budgets are enforced) hold by construction rather than by review.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -459,6 +460,7 @@ class EpisodeContext:
     phase_callback: Callable[[Phase], None] | None = None
     failure_phase: Phase | None = None
     phase_timeout_sec: float | None = None
+    phase_timer: asyncio.Timeout | None = None
     phase_deadline: float | None = None
     """Monotonic time by which the current phase must finish, when it is bounded."""
 

@@ -496,7 +496,10 @@ async def test_reverification_retries_only_with_fresh_verifiers(
     verifier = {"shared": None, "separate": "podman:gvisor", "snapshot": "docker:runc"}[mode]
     assert chosen == [("docker:runc", verifier)] * calls
     ((checked,), options) = host_checks.await_args
-    assert ([task.spec.name for task in checked], options) == ([task.spec.name], {"solvers": False})
+    assert ([task.spec.name for task in checked], options) == (
+        [task.spec.name],
+        {"solvers": False, "reattaching": not snapshot},
+    )
     assert host_checks.await_count == 1
     assert (source.run_dir / "result.json").read_bytes() == original
     assert len(list((tmp_path / "runs").glob("*/*/result.json"))) == 1

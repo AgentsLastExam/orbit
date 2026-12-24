@@ -185,7 +185,9 @@ async def _run_one(
                 if continued is not None
                 else None
             )
-            await providers.preflight(tasks)
+            await providers.preflight(
+                tasks, reattaching=resume is not None and resume.attach is not None
+            )
             services = await start_episode_services(settings, authentication, subscription, tasks)
         except OrbitError as error:
             typer.echo(f"{error}", err=True)
@@ -560,7 +562,11 @@ async def _reverify(
             )
             planned.append((task, source, episode_id, inputs))
         try:
-            await providers.preflight([task for task, *_ in planned], solvers=False)
+            await providers.preflight(
+                [task for task, *_ in planned],
+                solvers=False,
+                reattaching=any(source.solver.outcome == "retained" for _, source, *_ in planned),
+            )
         except OrbitError as error:
             typer.echo(str(error), err=True)
             return EXIT_BAD_REFERENCE
