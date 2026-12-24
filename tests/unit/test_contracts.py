@@ -451,6 +451,12 @@ def test_docker_image_is_harbor_s_name_for_image() -> None:
                 "::/0",
                 "::ffff:127.0.0.1",
                 "fe80::1",
+                # Names that resolve there wherever the Host is.
+                "localhost",
+                "LocalHost.",
+                "app.localhost",
+                "*.localhost",
+                "metadata.google.internal",
             )
         ),
         (
@@ -765,6 +771,8 @@ def test_harbor_s_spellings_are_accepted() -> None:
 def test_listed_hosts_take_harbor_s_normal_form() -> None:
     hosts = ["PyPI.org.", " files.pythonhosted.org", "10.0.0.1", "10.0.0.0/8", "2001:0DB8::1"]
     normal = ("pypi.org", "files.pythonhosted.org", "10.0.0.1", "10.0.0.0/8", "2001:db8::1")
+    # A name that only begins like one of the Host's is another host.
+    hosts, normal = [*hosts, "localhost.example.org"], (*normal, "localhost.example.org")
     agent = config({"agent": {"network_mode": "allowlist", "allowed_hosts": hosts}}).agent
     assert agent.allowed_hosts == normal
     agent = config({"agent": {"network_mode": "blocklist", "blocked_hosts": hosts}}).agent

@@ -80,6 +80,7 @@ __all__ = [
     "host_listed",
     "is_credential_header",
     "is_credential_name",
+    "reaches_host",
 ]
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
@@ -180,6 +181,15 @@ _HOST_NETWORKS = tuple(
         "fe80::/10",
     )
 )
+#: Names that resolve into those networks wherever the Host is: ``localhost`` and every name
+#: below it (RFC 6761), and the name of Google Cloud's metadata service.
+_HOST_NAMES = ("*.localhost", "metadata.google.internal")
+
+
+def reaches_host(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Whether a connection from the Host to ``address`` reaches the Host itself or, on a
+    cloud machine, its metadata service, so that no list may lead there."""
+    return any(address in network for network in _HOST_NETWORKS)
 
 
 def _distinct[T: str](names: tuple[T, ...]) -> tuple[T, ...]:
@@ -1252,6 +1262,10 @@ def _normal_host(host: str) -> str:
         if not _ALLOWED_HOST.fullmatch(name):
             raise ValueError(
                 f"{host!r} is not a hostname, *.hostname, address or CIDR range"
+            ) from None
+        if host_listed(name.removeprefix("*."), _HOST_NAMES):
+            raise ValueError(
+                f"{host} reaches the Host itself or its cloud metadata service"
             ) from None
         return name
     if any(

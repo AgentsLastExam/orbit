@@ -169,10 +169,10 @@ class TestProxyEnforcement:
         server, session = proxy
         session.suspended = True
         assert (await self.connect(server, "example.com:443", session.token))[0] == 407
-        # The verifier's phase: its hosts, not the agent's.
-        session.policy, session.suspended = allowlist("localhost"), False
+        # The verifier's phase: its hosts, not the agent's; its own is admitted and not found.
+        session.policy, session.suspended = allowlist("verifier.invalid"), False
         assert (await self.connect(server, "example.com:443", session.token))[0] == 403
-        assert (await self.connect(server, "localhost:1", session.token))[0] == 502
+        assert (await self.connect(server, "verifier.invalid:1", session.token))[0] == 502
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("purpose", ["agent", "judge"])
@@ -334,25 +334,27 @@ class TestBlocklist:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "target",
+        ("target", "reason"),
         [
-            "127.0.0.1:22",
-            "[::1]:22",
-            "localhost:22",
-            "10.0.0.1:443",
-            "169.254.169.254:80",
-            "[::ffff:169.254.169.254]:80",
-            "[64:ff9b::a9fe:a9fe]:80",
+            ("127.0.0.1:22", "reaches the Host itself"),
+            ("[::1]:22", "reaches the Host itself"),
+            ("localhost:22", "reaches the Host itself"),
+            ("10.0.0.1:443", "is not a public address"),
+            ("169.254.169.254:80", "its cloud metadata service"),
+            ("[::ffff:169.254.169.254]:80", "its cloud metadata service"),
+            ("[64:ff9b::a9fe:a9fe]:80", "its cloud metadata service"),
         ],
     )
-    async def test_the_host_s_own_networks_are_refused(self, proxy, target: str) -> None:  # type: ignore[no-untyped-def]
+    async def test_the_host_s_own_networks_are_refused(
+        self, proxy, target: str, reason: str
+    ) -> None:  # type: ignore[no-untyped-def]
         """The tunnel leaves from the Host, so a host that is not public would reach its
         loopback, its networks or its cloud metadata, which no Sandbox reaches."""
         server, session = proxy
         head, _, writer = await self.open(server, target, session.token)
         writer.close()
         assert head.startswith("HTTP/1.1 403")
-        assert "is not a public address" in head
+        assert reason in head
 
     @pytest.mark.asyncio
     async def test_a_name_is_judged_by_every_address_it_resolves_to(  # type: ignore[no-untyped-def]
@@ -469,3 +471,94 @@ class TestBlocklist:
             await asyncio.wait_for(upstream.closed.wait(), 5)
             writer.close()
         assert upstream.received == b"SSH-2.0-client\r\n"
+
+
+class TestAllowlistAddresses:
+    """An allowlist admits names, and a name is the host its addresses are: one that resolves
+    to the Host or its cloud metadata service is refused, while a host on a private network
+    stays reachable by the name a Task gives it."""
+
+    @pytest.fixture
+    async def proxy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> AsyncIterator[tuple[EgressProxy, GatewaySession]]:
+        resolve = socket.getaddrinfo
+        fake = {
+            "answers.test": ["127.0.0.1"],
+            "metadata.test": ["169.254.169.254"],
+            "split.test": ["8.8.8.8", "127.0.0.1"],
+        }
+
+        def getaddrinfo(host, port, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if host in fake:
+                return [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))
+                    for address in fake[host]
+                ]
+            return resolve(host, port, *args, **kwargs)
+
+        monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+        registry = SessionRegistry()
+        # Built directly: a Task that lists localhost fails to load.
+        session = registry.open(egress("localhost", *fake))
+        server = EgressProxy(registry, host="127.0.0.1")
+        await server.start()
+        try:
+            yield server, session
+        finally:
+            await server.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("name", "reason"),
+        [
+            ("localhost", "reaches the Host itself"),
+            ("answers.test", "(127.0.0.1) reaches the Host itself"),
+            ("split.test", "(127.0.0.1) reaches the Host itself"),
+            ("metadata.test", "(169.254.169.254) reaches the Host itself or its cloud metadata"),
+        ],
+    )
+    async def test_an_allowed_name_never_reaches_the_host(  # type: ignore[no-untyped-def]
+        self, proxy, name: str, reason: str
+    ) -> None:
+        """With localhost allowed, an agent reached a server on the Host that a blocklist
+        refused; an allowed name that resolves there is refused as well."""
+        server, session = proxy
+        upstream = _Upstream()
+        listener = await asyncio.start_server(upstream.serve, "127.0.0.1", 0)
+        try:
+            port = listener.sockets[0].getsockname()[1]
+            head, _, writer = await TestBlocklist.open(server, f"{name}:{port}", session.token)
+            writer.close()
+        finally:
+            listener.close()
+        assert head.startswith("HTTP/1.1 403"), head
+        assert reason in head
+        assert not upstream.connected.is_set()
+
+    @pytest.mark.asyncio
+    async def test_a_connection_that_reaches_the_host_itself_is_closed(  # type: ignore[no-untyped-def]
+        self, proxy, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A name may resolve to the Host's own public address, which only the connection
+        shows."""
+        monkeypatch.setattr(proxy_module, "_unreachable", lambda address, policy: None)
+        server, session = proxy
+        upstream = _Upstream()
+        listener = await asyncio.start_server(upstream.serve, "127.0.0.1", 0)
+        try:
+            port = listener.sockets[0].getsockname()[1]
+            head, _, writer = await TestBlocklist.open(
+                server, f"answers.test:{port}", session.token
+            )
+            writer.close()
+        finally:
+            listener.close()
+        assert head.startswith("HTTP/1.1 403")
+        assert "is the Host itself" in head
+        assert upstream.received == b""
+
+    def test_a_host_on_a_private_network_is_reached_by_its_name(self) -> None:
+        policy = allowlist("db.corp.example")
+        assert proxy_module._unreachable("10.9.9.9", policy) is None
+        assert proxy_module._unreachable("10.9.9.9", blocklist("github.com")) is not None
