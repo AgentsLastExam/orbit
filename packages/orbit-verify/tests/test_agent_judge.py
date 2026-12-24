@@ -22,7 +22,7 @@ def agent_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Path
     config = tmp_path / "config.json"
     config.write_text(json.dumps({"agent": codex_config()}))
     monkeypatch.setenv("ORBIT_HOME", str(workspace))
-    monkeypatch.setenv("ORBIT_STAGE_DIR", str(tmp_path))
+    monkeypatch.setenv("ORBIT_STAGE_DIR", str(tmp_path / "tests"))
     monkeypatch.setenv("ORBIT_TASK_INSTRUCTION_PATH", str(instruction))
     monkeypatch.setenv("ORBIT_AGENT_JUDGE_LOG_PATH", str(log))
     monkeypatch.setenv("ORBIT_VERIFY_CONFIG_PATH", str(config))

@@ -496,7 +496,7 @@ async def test_a_turn_that_did_not_end_by_itself_is_the_last_and_its_last_submis
     solvers = {sandbox.sandbox_id: sandbox for sandbox in provider.sandboxes}
     cut = solvers[harness.sandboxes[-1]]
     assert solvers[scored].request.snapshot == cut.request.snapshot is not None
-    given = solvers[scored].files["/opt/orbit/tests/trajectory.jsonl"]
+    given = solvers[scored].files["/opt/orbit/verification/trajectory.jsonl"]
     assert given == (result.run_dir / "validation/1/trajectory.jsonl").read_bytes()
     # The episode's trajectory still has the cut turn.
     episode = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
@@ -1960,6 +1960,7 @@ async def test_each_round_gets_the_trajectory_of_the_turns_so_far_and_records_it
 
     from tests.unit.test_verification_recording import invocation
 
+    path = "/opt/orbit/verification/trajectory.jsonl"
     staged: list[tuple[bool, list[str], str | None]] = []
     judged = json.dumps({"invocation": dataclasses.asdict(invocation())}) + "\n"
     exec_ = MemorySandbox.exec
@@ -1967,13 +1968,11 @@ async def test_each_round_gets_the_trajectory_of_the_turns_so_far_and_records_it
     async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
         if list(argv) == ["bash", "test.sh"] and options.get("cwd") == f"/opt/orbit/{stage}":
             round_ = self.request.role is SandboxRole.VERIFIER
-            data = AtifTrajectory.from_jsonl(
-                self.files[f"/opt/orbit/{stage}/trajectory.jsonl"]
-            ).root
+            data = AtifTrajectory.from_jsonl(self.files[path]).root
             said = [text_of(step) for step in data.steps if step.source == "agent"]
             staged.append((round_, said, (options.get("env") or {}).get("ORBIT_TRAJECTORY_PATH")))
             if round_:
-                self.files[f"/opt/orbit/{stage}/llm-judge.jsonl"] = judged.encode()
+                self.files["/opt/orbit/verification/llm-judge.jsonl"] = judged.encode()
         return await exec_(self, argv, **options)
 
     monkeypatch.setattr(MemorySandbox, "exec", exec)
@@ -1981,9 +1980,8 @@ async def test_each_round_gets_the_trajectory_of_the_turns_so_far_and_records_it
     task = _task(tmp_path, rounds=2, validation_dir=stage == "validation")
     result = await _run(tmp_path, RoundsProvider(), task, harness)
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    path = f"/opt/orbit/{stage}/trajectory.jsonl"
     rounds = [(True, ["turn 1"], path), (True, ["turn 1", "turn 2"], path)]
-    final = [(False, ["turn 1", "turn 2", "turn 3"], "/opt/orbit/tests/trajectory.jsonl")]
+    final = [(False, ["turn 1", "turn 2", "turn 3"], path)]
     assert staged == (rounds if stage == "validation" else rounds + final)
     # The round's own copy, complete, its earlier round's prompt marked as the final one is.
     kept = AtifTrajectory.from_jsonl(
@@ -2032,8 +2030,11 @@ async def test_each_verifier_receives_redacted_large_claude_text(
 
     files = {box.sandbox_id: box.files for box in provider.sandboxes}
     assert len(verifiers.runs) == 3
-    for root, sandbox_id in verifiers.runs:
+    root = "/opt/orbit/verification"
+    for stage, sandbox_id in verifiers.runs:
         staged = files[sandbox_id]
+        assert f"{stage}/trajectory.jsonl" not in staged
+        assert not any(path.startswith(f"{stage}/blobs/") for path in staged)
         step = AtifTrajectory.from_jsonl(staged[f"{root}/trajectory.jsonl"]).root.steps[-1]
         [message] = step.extensions[ORBIT]["attachments"]
         [tool] = step.actions[0].extensions[ORBIT]["attachments"]

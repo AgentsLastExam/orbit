@@ -223,6 +223,12 @@ an Agent Judge call the scan cannot see fails in the verifier.
 
 ## Runtime
 
+`ORBIT_STAGE_DIR` holds the Task's own `tests/` or `validation/` files. Orbit puts the
+instruction, trajectory and text blobs, Judge configuration, programs, private homes
+and logs in a separate `verification/` directory under the framework root. This keeps
+Task assets with the same names intact and verifier fingerprints independent of the
+episode. The [result directory](#result) remains dedicated to verifier output.
+
 The framework stages `orbit_verify` and its pinned JSON Schema dependency in the verifier's
 Python, selected as `ORBIT_VERIFY_PYTHON` ([Task authoring](task-authoring.md#tests)), and
 records both in provenance. Built-in checks return dictionaries with `score`, `diagnostic`,

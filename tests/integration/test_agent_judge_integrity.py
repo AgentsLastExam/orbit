@@ -149,6 +149,8 @@ async def test_root_agent_judge_repairs_in_place_without_republishing_mutations(
         "assert 'ORBIT_OPENAI_API_KEY' not in os.environ\n"
         "assert not (Path(os.environ['HOME']) / '.codex/auth.json').exists()\n"
         "assert os.environ['ORBIT_AGENT_JUDGE_TOKEN']\n"
+        "assert Path(os.environ['HOME']).parent == Path('/opt/orbit/verification/agent')\n"
+        "assert 'ORBIT_TRAJECTORY_PATH' not in os.environ\n"
         "sys.stdin.read()\n"
         "name = Path(sys.argv[0]).name\n"
         "resumed = 'resume' in sys.argv or '--resume' in sys.argv\n"

@@ -356,10 +356,9 @@ async def test_shared_keep_returns_one_sanitized_actionable_handle(tmp_path: Pat
             "docker",
             "exec",
             container,
-            "test",
-            "!",
-            "-e",
-            "/opt/orbit/tests/config.json",
+            "sh",
+            "-c",
+            "test ! -e /opt/orbit/tests && test ! -e /opt/orbit/verification",
         )
         assert await probe.wait() == 0
         credentials = await asyncio.create_subprocess_exec(

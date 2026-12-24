@@ -25,7 +25,8 @@ def agent_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Path
     instruction.write_text("Create a working program.")
     log = tmp_path / "agent-judge.jsonl"
     monkeypatch.setenv("ORBIT_HOME", str(workspace))
-    monkeypatch.setenv("ORBIT_STAGE_DIR", str(tmp_path))
+    monkeypatch.setenv("ORBIT_STAGE_DIR", str(tmp_path / "tests"))
+    monkeypatch.setenv("ORBIT_VERIFY_CONFIG_PATH", str(tmp_path / "config.json"))
     monkeypatch.setenv("ORBIT_TASK_INSTRUCTION_PATH", str(instruction))
     monkeypatch.setenv("ORBIT_AGENT_JUDGE_LOG_PATH", str(log))
     monkeypatch.setenv("JUDGE_KEY", "provider-secret")
@@ -224,7 +225,7 @@ def test_codex_command_root_home_cwd_version_and_final_response(
     assert 'model_providers.orbit_verify.base_url="https://api.openai.com/v1"' in argv
     assert "model_providers.orbit_verify.supports_websockets=false" in argv
     assert kwargs["cwd"] == agent_env["workspace"]
-    assert kwargs["env"]["HOME"].startswith(str(agent_env["log"].parent))
+    assert Path(kwargs["env"]["HOME"]) == agent_env["log"].parent / "agent" / "judge-1"
     assert Path(kwargs["env"]["CODEX_HOME"]).is_dir()
     assert kwargs["env"]["OPENAI_BASE_URL"] == "https://api.openai.com"
     assert invocation.adapter_version == "1.2.3"
@@ -316,7 +317,7 @@ def test_the_judge_runs_only_the_exact_cli_the_engine_installed(
     config = {"adapter": "codex-cli", "version": "1.2.3"}
     with pytest.raises(JudgeError, match="installed no codex-cli"):
         _agents._installed_binary(config)
-    installed = "/opt/orbit/judge/codex/1.2.3/codex"
+    installed = "/opt/orbit/verification/judge/codex/1.2.3/codex"
     assert _agents._installed_binary({**config, "executable": installed}) == (installed, "1.2.3")
     reports["version"] = "codex 9.9.9\n"
     with pytest.raises(JudgeError, match=r"version 9\.9\.9, expected 1\.2\.3"):

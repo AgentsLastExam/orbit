@@ -55,6 +55,11 @@ turns = {
     name: (home / name).read_text().splitlines() if (home / name).is_file() else []
     for name in ("shown", "written", "mounted")
 }
+stage = Path(os.environ["ORBIT_STAGE_DIR"])
+for key in ("ORBIT_TRAJECTORY_PATH", "ORBIT_TASK_INSTRUCTION_PATH", "ORBIT_VERIFY_CONFIG_PATH"):
+    path = Path(os.environ[key])
+    assert path.parent == stage.parent / "verification" and path.is_file()
+    assert not (stage / path.name).exists()
 trajectory = load_trajectory()
 prompts = sum(step["source"] == "user" for step in trajectory.document["trajectories"][0]["steps"])
 reward = min(1.0, len(lines) / 3)

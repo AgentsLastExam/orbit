@@ -283,6 +283,11 @@ NODES_NOTE = (
 class _StageLayout:
     root: PurePath
 
+    @property
+    def verification(self) -> PurePath:
+        """Per-invocation data, separate from the Task's staged files and reward output."""
+        return self.root / "verification"
+
     def path(self, *parts: str) -> PurePath:
         return self.root.joinpath(*parts)
 
@@ -322,12 +327,12 @@ rm -rf -- "$verifier"
 mkdir -m 0700 -- "$verifier"
 """
 
-#: Gives ``[verifier].user`` its stage and the verifier directory, and lets it through the
-#: framework's root, below which everything else stays the framework's alone.
+#: Keep the verification data private before letting the verifier traverse the root.
 _VERIFIER_USER_GRANT = """set -eu
-user="$1" framework="$2" stage="$3" verifier="$4"
+user="$1" framework="$2" stage="$3" verification="$4" verifier="$5"
+chmod -- 0700 "$verification"
+chown -R -- "$user" "$stage" "$verification" "$verifier"
 chmod -- o+x "$framework"
-chown -R -- "$user" "$stage" "$verifier"
 """
 
 #: Runs a command as ``[verifier].user``, by name or uid, as Harbor runs its verifier: the
@@ -2529,10 +2534,10 @@ class EpisodeProtocol:
             document = trajectory.read_bytes()
             blobs = trajectory_text_blobs(document, ctx.run_dir, secrets=ctx.secrets)
             for relative, source in blobs:
-                await sandbox.upload_file(str(source), str(root / relative))
-            await sandbox.write_file(str(layout.path(stage, "trajectory.jsonl")), document)
+                await sandbox.upload_file(str(source), str(layout.verification / relative))
+            await sandbox.write_file(str(layout.verification / "trajectory.jsonl"), document)
         await sandbox.write_file(
-            str(layout.path(stage, "instruction.md")), ctx.spec.instruction.encode("utf-8")
+            str(layout.verification / "instruction.md"), ctx.spec.instruction.encode("utf-8")
         )
         placed = ctx.spec.validation_spec if phase is Phase.VALIDATE else ctx.spec.verify
         # The verifier's own network, applied before its Judge's program is placed, which a
@@ -2542,7 +2547,6 @@ class EpisodeProtocol:
         await self._stage_verification_config(
             ctx,
             sandbox,
-            stage,
             stage_dir,
             fetch=sandbox.fetches_files and placed.network.mode is NetworkMode.OPEN,
         )
@@ -2571,6 +2575,7 @@ class EpisodeProtocol:
                     user,
                     str(layout.root),
                     str(root),
+                    str(layout.verification),
                     str(_verifier_dir(ctx.spec.os)),
                 ]
             )
@@ -2606,7 +2611,7 @@ class EpisodeProtocol:
                 # refuses [verifier].user.
                 await sandbox.exec(["chmod", "--", "o-x", str(layout.root)])
             # Keep Judge evidence even if the task exits, raises or times out.
-            invocations = await self._collect_judge_logs(ctx, sandbox, stage, records)
+            invocations = await self._collect_judge_logs(ctx, sandbox, records)
             if phase is Phase.VERIFY:
                 ctx.judge_invocations = invocations
             else:
@@ -2683,7 +2688,6 @@ class EpisodeProtocol:
         self,
         ctx: EpisodeContext,
         sandbox: Sandbox,
-        stage: Stage,
         stage_dir: Path,
         *,
         fetch: bool,
@@ -2695,6 +2699,7 @@ class EpisodeProtocol:
         that calls the Agent Judge, which has a session, also gets its program, which the
         verifier downloads itself with ``fetch``.
         """
+        verification = _layout(ctx.spec.os).verification
         payload, command_env = verifier_judge_config(
             ctx.verification_config, ctx.judge_tokens, sandbox.gateway_url
         )
@@ -2705,7 +2710,7 @@ class EpisodeProtocol:
                     sandbox,
                     agent["adapter"],
                     agent["version"],
-                    _layout(ctx.spec.os).path("judge").as_posix(),
+                    (verification / "judge").as_posix(),
                     fetch=fetch,
                 )
             except (AgentError, AgentUnsupportedError) as error:
@@ -2714,21 +2719,21 @@ class EpisodeProtocol:
                     f"{agent['version']}: {error}"
                 ) from error
         await sandbox.write_file(
-            str(_layout(ctx.spec.os).path(stage, "config.json")),
+            str(verification / "config.json"),
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
         )
         ctx.verification_command_env = command_env
         ctx.verification_secrets = tuple(command_env.values())
 
     async def _collect_judge_logs(
-        self, ctx: EpisodeContext, sandbox: Sandbox, stage: Stage, records: Path
+        self, ctx: EpisodeContext, sandbox: Sandbox, records: Path
     ) -> tuple[JudgeInvocation, ...]:
         """Copy a verifier stage's Judge logs into ``records`` and return what they invoked."""
         redactor = Redactor(ctx.secrets)
         invocations = []
         for name in ("llm-judge.jsonl", "agent-judge.jsonl"):
             try:
-                raw = await sandbox.read_file(str(_layout(ctx.spec.os).path(stage, name)))
+                raw = await sandbox.read_file(str(_layout(ctx.spec.os).verification / name))
             except Exception:
                 continue
             text = redactor(raw.decode("utf-8", errors="replace"))
@@ -3096,7 +3101,9 @@ class EpisodeProtocol:
             return True
         # A retained solver may be handed to another agent, so no stage or result of this
         # Task stays behind, only the agent's own state.
-        result = await self._clear_stages(ctx, sandbox, (Stage.SETUP, Stage.TESTS))
+        result = await self._clear_stages(
+            ctx, sandbox, (Stage.SETUP, Stage.TESTS, Stage.VALIDATION)
+        )
         if result.ok:
             result = await self._remove_paths(
                 ctx,
@@ -3130,16 +3137,18 @@ class EpisodeProtocol:
         sandbox: Sandbox,
         names: Sequence[str],
     ) -> ExecResult:
-        """Empty the framework's stage directories.
+        """Clear verification data and the named stages before scoring or retention.
 
-        A Windows base creates each one with its own ACL under the protected Orbit root, so
-        there only its contents go.
+        Preserve the ACLs on stage directories created by the Windows base.
         """
-        paths = [str(_layout(ctx.spec.os).path(name)) for name in names]
+        layout = _layout(ctx.spec.os)
+        paths = [str(layout.path(name)) for name in names]
         if ctx.spec.os is not OperatingSystem.WINDOWS:
-            return await self._remove_paths(ctx, sandbox, paths)
+            return await self._remove_paths(ctx, sandbox, [*paths, str(layout.verification)])
         return await sandbox.exec(
             _powershell(
+                _WINDOWS_VERIFIER_ENTRIES
+                + f"Remove-Entry {_powershell_literal(str(layout.verification))}\n"
                 f"foreach ($stage in {_powershell_list(paths)}) {{ "
                 "if (Test-Path -LiteralPath $stage) { "
                 "Get-ChildItem -LiteralPath $stage -Force -ErrorAction Stop | "
@@ -3392,18 +3401,18 @@ class EpisodeProtocol:
             env.update(
                 {
                     "ORBIT_EPISODE_ID": ctx.episode_id,
-                    "ORBIT_LLM_JUDGE_LOG_PATH": str(layout.path(stage, "llm-judge.jsonl")),
+                    "ORBIT_LLM_JUDGE_LOG_PATH": str(layout.verification / "llm-judge.jsonl"),
                     "ORBIT_REWARD_DECIMALS": str(ctx.spec.reward_decimals),
-                    "ORBIT_VERIFY_CONFIG_PATH": str(layout.path(stage, "config.json")),
-                    "ORBIT_TASK_INSTRUCTION_PATH": str(layout.path(stage, "instruction.md")),
-                    "ORBIT_AGENT_JUDGE_LOG_PATH": str(layout.path(stage, "agent-judge.jsonl")),
+                    "ORBIT_VERIFY_CONFIG_PATH": str(layout.verification / "config.json"),
+                    "ORBIT_TASK_INSTRUCTION_PATH": str(layout.verification / "instruction.md"),
+                    "ORBIT_AGENT_JUDGE_LOG_PATH": str(layout.verification / "agent-judge.jsonl"),
                     **ctx.verification_command_env,
                 }
             )
             if verify_python is not None:
                 env["ORBIT_VERIFY_PYTHON"] = verify_python
             if trajectory:
-                env["ORBIT_TRAJECTORY_PATH"] = str(layout.path(stage, "trajectory.jsonl"))
+                env["ORBIT_TRAJECTORY_PATH"] = str(layout.verification / "trajectory.jsonl")
             # Judges retry provider failures until this budget runs out, so a verdict is
             # recorded as failed before the phase deadline kills the verifier.
             if ctx.phase_deadline is not None:

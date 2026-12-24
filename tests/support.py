@@ -1116,7 +1116,8 @@ for process in /proc/[0-9]*; do
   fi
 done
 (setsid sleep 9999 > /dev/null 2>&1 &)
-for leaked in /opt/orbit/validation /opt/orbit/tests /logs/verifier/feedback.md; do
+for leaked in /opt/orbit/validation /opt/orbit/tests /opt/orbit/verification \\
+              /logs/verifier/feedback.md; do
   if [ -e "$leaked" ]; then echo "turn $turn: $leaked" >> {home}/leaks; fi
 done
 if [ -r /opt/validation/verify.py ]; then echo "turn $turn" >> {home}/shown; fi
