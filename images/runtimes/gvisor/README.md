@@ -64,6 +64,15 @@ the pinned release; a stock `runsc` lacks them. They change gVisor so that:
   GPUs' memory is on NUMA nodes up to 26, wrote past it and aborted CUDA processes as they
   exited.
 
+## Older Linux Hosts
+
+When `openat2` returns `ENOSYS`, mount setup pins each directory and refuses symlinks
+while creating file mount points such as `/etc/hostname`. Other errors remain errors.
+The fallback covers newly created private filestores and single-name checkpoints.
+Reopening a shared filestore and nested checkpoint names still require `openat2`.
+Verify the actual container startup on each Host. A kernel version alone cannot tell
+whether the system call is available.
+
 ## The fork
 
 [AgentsLastExam/gvisor](https://github.com/AgentsLastExam/gvisor)'s default branch, `orbit`,
@@ -87,6 +96,12 @@ binary with this list. Review additions and removals when updating the fork. Mat
 `nvidia-smi --query-gpu=driver_version --format=csv,noheader` on the Worker before
 launching a batch. An exact match is necessary. Also test a CUDA allocation on each
 GPU pool.
+
+The fork accepts additional exact preinstalled versions including `535.161.08`.
+Each added version passed the nvproxy structure comparison against its NVIDIA
+headers. These entries supply no installer checksums and do not enable driver
+downloads. Header checks alone cannot show that CUDA works on a given machine.
+Orbit's GPU startup probe launches a CUDA kernel and checks its result.
 
 The current series backports [580.196.11](https://github.com/gvisor/gvisor/pull/18251)
 and [620.70.10](https://github.com/gvisor/gvisor/pull/17979). Each uses the same proxied
@@ -280,6 +295,9 @@ the Sentry lower instead: an unprivileged process cannot go below the `oom_score
 user's systemd manager started with.
 
 ## GPU memory limit
+
+Orbit uses whole GPUs by default. Sharing is opt-in because managed memory can
+interfere with a neighbouring Sandbox even under this limit.
 
 A container asks for a limit on the device memory it may allocate on each of its GPUs, in
 bytes, with the annotation `dev.gvisor.flag.nvproxy-gpu-memory-limit`:
