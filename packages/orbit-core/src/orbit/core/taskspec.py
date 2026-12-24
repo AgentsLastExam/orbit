@@ -645,11 +645,10 @@ class VerifySpec(BaseModel):
     """``[verifier].user``: the account, by name or uid, ``tests/`` and ``validation/`` run
     as; ``None`` for the framework's identity."""
     network: NetworkPolicy = Field(
-        default=NetworkPolicy(mode=NetworkMode.OPEN),
-        exclude_if=lambda value: value.mode is NetworkMode.OPEN,
+        default=NetworkPolicy(), exclude_if=lambda value: value.mode is NetworkMode.BLOCK
     )
     """The network ``tests/`` and ``validation/`` run with (``TaskConfig.verifier_network``);
-    open unless the Task says otherwise."""
+    none by default, as the agent's, and then left out of a dump."""
 
     # --- validation ---
 
@@ -1489,7 +1488,7 @@ class _VerifierKeys(BaseModel):
     user: _RunAs | None = None
     """Harbor's account for the verifier, by name or uid; unset, the framework's identity."""
     network_mode: _NetworkModeName | None = None
-    """The verifier's own network; unset, Harbor's baseline applies
+    """The verifier's own network; unset, Harbor's baseline applies, else the agent's
     (``TaskConfig.verifier_network``)."""
     allowed_hosts: tuple[str, ...] | None = None
     blocked_hosts: tuple[str, ...] | None = None
@@ -1700,9 +1699,10 @@ class TaskConfig(BaseModel):
     @property
     def verifier_network(self) -> NetworkPolicy:
         """Harbor's resolution for ``tests/``: ``[verifier]``'s own policy; else, for a
-        verifier with a Sandbox of its own and a ``[verifier.environment]``, that table's
-        baseline, open when it names none, as Harbor's separate environment is; else
-        ``[environment]``'s baseline; else open, Orbit's default for verification."""
+        verifier with a Sandbox of its own, its ``[verifier.environment]``'s baseline; else
+        ``[environment]``'s; else the agent's. A verifier runs over the agent's work, beside
+        what the agent left running where it shares the agent's disk, so it reaches no more
+        than the agent unless the Task says so."""
         return self.network_of(self.verifier)
 
     def network_of(self, verifier: VerifierTable) -> NetworkPolicy:
@@ -1710,10 +1710,10 @@ class TaskConfig(BaseModel):
         of ``tests/``, or with :meth:`VerifierTable.for_validation`, of validation rounds."""
         if (own := verifier.network) is not None:
             return own
-        open_ = NetworkPolicy(mode=NetworkMode.OPEN)
-        if verifier.mode is not VerificationMode.SHARED and verifier.environment is not None:
-            return verifier.environment.network or open_
-        return self.environment.network or open_
+        environment = None if verifier.mode is VerificationMode.SHARED else verifier.environment
+        if environment is not None and (baseline := environment.network) is not None:
+            return baseline
+        return self.environment.network or self.agent_network
 
     @property
     def calibration_cases(self) -> tuple[CalibrationCase, ...]:

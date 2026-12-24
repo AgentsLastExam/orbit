@@ -133,7 +133,7 @@ timeout_sec = 600                           # positive seconds; default 600
 environment_mode = "separate"               # shared | separate | snapshot (Orbit)
 env = { REFERENCE_DB = "${REFERENCE_DB}" }  # the verifier only
 # user = "grader"                           # account it runs as on Linux and macOS; default root
-# network_mode = "no-network"               # default public
+# network_mode = "public"                   # default the agent's
 # allowed_hosts = ["pypi.org"]              # with allowlist, as in [agent]
 # blocked_hosts = ["github.com"]            # Orbit; with blocklist, as in [agent]
 
@@ -284,9 +284,12 @@ Task to check; the quality standard owns network-policy selection.
 
 `[verifier].network_mode` and its hosts are the verifier's network, and
 `[verifier.validation]`'s that of [validation rounds](#validation), in every topology. The
-default is `public`: a verifier runs the Task's trusted code, which often needs what the
-agent may not reach. Under `no-network` a verifier still reaches the Gateway, so its
-[Judges](verification.md#judge-tools) work. Setup, the Harness's installation and image
+default is the agent's: a verifier runs over the agent's work, and on the agent's disk
+beside what the agent left running or set to start, which a more open network would let
+fetch or change the answer. A Task whose verifier needs more, such as a live source to
+compare with, declares it, and `orbit lint` warns when a shared or snapshot verifier is
+`public` and the agent is not. Under `no-network` a verifier still reaches the Gateway, so
+its [Judges](verification.md#judge-tools) work. Setup, the Harness's installation and image
 builds have the network, as the Task's trusted preparation and ours.
 
 `[environment]` resources are the whole Sandbox's, the same on every Provider so that scores
@@ -774,7 +777,7 @@ These values differ from Harbor's:
 - `cpus` is 2, `memory_mb` 8192 and `[agent].timeout_sec` 1800, so that scores compare
   across Providers, where Harbor leaves the size to its backend and sets no time limit.
 - `[agent].user` is `user`, not the image's `USER`; `[agent].network_mode` is `no-network`,
-  not `public`; `build_timeout_sec` is 3600, not 600.
+  not `public`, and a verifier's is the agent's; `build_timeout_sec` is 3600, not 600.
 - `os = "windows"` is a VM with `.ps1` entries, where Harbor's is a container with `.bat`.
 - A collect hook without `user` runs as root, not the image's `USER`.
 - `artifacts` may be globs, and nothing undeclared is collected, where Harbor always

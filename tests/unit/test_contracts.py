@@ -139,17 +139,17 @@ def test_task_spec_hash_tracks_semantics() -> None:
     assert make_spec().spec_hash != make_spec(resources={"cpus": 4}).spec_hash
 
 
-def test_an_open_verifier_network_keeps_the_spec_hash() -> None:
-    """Open is the default, left out of a dump, so a Task that names no verifier network
-    keeps the hash it had; any other policy is part of it."""
-    assert "network" not in VerifySpec().model_dump()
-    assert make_spec(verify={"network": _OPEN}).spec_hash == make_spec().spec_hash
-    sealed = make_spec(verify={"network": _BLOCK})
-    assert sealed.spec_hash != make_spec().spec_hash
-    assert TaskSpec.model_validate_json(sealed.model_dump_json()) == sealed
+def test_a_verifier_has_no_network_by_default() -> None:
+    """No network, the agent's default, is the verifier's too, left out of a dump; any other
+    policy is part of the hash."""
+    assert VerifySpec().network == _BLOCK and "network" not in VerifySpec().model_dump()
+    assert make_spec(verify={"network": _BLOCK}).spec_hash == make_spec().spec_hash
+    opened = make_spec(verify={"network": _OPEN})
+    assert opened.spec_hash != make_spec().spec_hash
+    assert TaskSpec.model_validate_json(opened.model_dump_json()) == opened
     # Validation rounds may have a network of their own.
-    apart = make_spec(verify={"network": _BLOCK}, validation={"network": _OPEN})
-    assert apart.validation_spec.network == _OPEN and apart.spec_hash != sealed.spec_hash
+    apart = make_spec(verify={"network": _OPEN}, validation={"network": _BLOCK})
+    assert apart.validation_spec.network == _BLOCK and apart.spec_hash != opened.spec_hash
 
 
 def test_a_policy_without_a_blocklist_keeps_its_dump() -> None:
@@ -632,8 +632,8 @@ def test_the_agent_s_network_resolves_as_harbor_s_does(
 @pytest.mark.parametrize(
     ("verifier", "environment", "expected"),
     [
-        # Nothing named: open, Orbit's default for verification.
-        ({}, {}, _OPEN),
+        # Nothing named: the agent's, no network by default.
+        ({}, {}, _BLOCK),
         # [verifier]'s own policy wins in every topology.
         ({"network_mode": "no-network"}, {"network_mode": "public"}, _BLOCK),
         ({**_ALLOW_PYPI}, {}, _PYPI),
@@ -655,13 +655,13 @@ def test_the_agent_s_network_resolves_as_harbor_s_does(
             {},
             _BLOCK,
         ),
-        # ... and public when it names none, as Harbor's separate environment is, whatever
-        # [environment] says.
-        ({"environment": {**_OWN}}, {"network_mode": "no-network"}, _OPEN),
+        # ... and when it names none, [environment]'s, where Harbor's separate environment
+        # would be public.
+        ({"environment": {**_OWN}}, {"network_mode": "no-network"}, _BLOCK),
         (
             {"environment_mode": "snapshot", "environment": {**_OWN}},
-            {"network_mode": "no-network"},
-            _OPEN,
+            {**_ALLOW_PYPI},
+            _PYPI,
         ),
         (
             {"environment_mode": "snapshot", "environment": {**_OWN, "network_mode": "no-network"}},
@@ -684,6 +684,27 @@ def test_the_verifier_s_network_resolves_as_harbor_s_does(
     assert resolved.verifier_network == expected
     # The agent's own network is never the verifier's.
     assert resolved.agent_network == config({"environment": environment}).agent_network
+
+
+@pytest.mark.parametrize(
+    ("agent", "verifier", "expected"),
+    [
+        # A verifier that names no network has the agent's, in every topology...
+        ({"network_mode": "no-network"}, {}, _BLOCK),
+        ({**_ALLOW_PYPI}, {}, _PYPI),
+        ({**_BLOCK_GITHUB}, {"environment_mode": "snapshot"}, _NO_GITHUB),
+        ({"network_mode": "public"}, {"environment": {**_OWN}}, _OPEN),
+        # ... and one that names its own keeps it.
+        ({"network_mode": "no-network"}, {"network_mode": "public"}, _OPEN),
+        ({"network_mode": "public"}, {"environment": {**_OWN, **_ALLOW_PYPI}}, _PYPI),
+    ],
+)
+def test_a_verifier_without_a_network_of_its_own_has_the_agent_s(
+    agent: dict[str, object], verifier: dict[str, object], expected: NetworkPolicy
+) -> None:
+    """A verifier runs over the agent's work, and on the agent's disk beside what the agent
+    left running, so a Task that seals its agent and says nothing of its verifier seals both."""
+    assert config({"agent": agent, "verifier": verifier}).verifier_network == expected
 
 
 def test_a_verifier_s_network_obeys_the_agent_s_host_rules() -> None:
