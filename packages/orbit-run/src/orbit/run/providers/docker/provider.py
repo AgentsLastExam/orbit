@@ -16,8 +16,8 @@ filters in its network namespace, outside the sandbox, seal it instead (``gvisor
 runtime's entry in :data:`RUNTIMES` holds all that differs between them: its grants, GPUs,
 size, ``docker run`` flags and confinement.
 
-A Sandbox takes its GPUs whole, or shares each with others by the device memory its Task
-names, admitted by what is free and watched while it lives (``gpu_sharing.py``). Its root and
+A Sandbox takes idle GPUs whole by default. If the operator opts into sharing, the
+Task can reserve memory on each device (``gpu_sharing.py``). Its root and
 its volumes share a disk of its own (``disk.py``), which a rootless daemon gives only a gVisor
 Sandbox. Under rootless Docker, whose bridges are in a network namespace of rootlesskit's, a
 listener there relays each of its connections to the Host's Gateway and proxy
@@ -1738,12 +1738,14 @@ class DockerProvider(Provider):
         *,
         gpus: tuple[int, ...] = (),
         disk_dir: str = "",
+        share_gpus: bool = False,
         gpu_memory_margin_mb: int = GPU_MEMORY_MARGIN_MB,
         gpu_lock_dir: Path = Path("/tmp"),
         runtime: str = "runc",
     ) -> None:
         self.gpus = gpus
         self.disk_dir = disk_dir
+        self.share_gpus = share_gpus
         #: What a GPU must have free beyond a shared Sandbox's need to admit it.
         self.gpu_memory_margin_mb = gpu_memory_margin_mb
         #: Where the lock file of each Docker daemon's GPU admission is, which every user of
@@ -1786,7 +1788,7 @@ class DockerProvider(Provider):
                     snapshot=True,
                     gpus=bool(models),
                     gpu_models=models,
-                    gpu_hold=runtime.gpu_hold if models else GpuHold.WHOLE,
+                    gpu_hold=runtime.gpu_hold if models and self.share_gpus else GpuHold.WHOLE,
                     container_features=features,
                     volumes=True,
                 )
@@ -1814,7 +1816,9 @@ class DockerProvider(Provider):
                     " ".join(RUNTIMES[self.runtime].drivers),
                 )
                 devices = {}
-            self._gpu_models = gpu_sharing.models(devices, self.gpus, self.gpu_memory_margin_mb)
+            self._gpu_models = gpu_sharing.models(
+                devices, self.gpus, self.gpu_memory_margin_mb if self.share_gpus else 0
+            )
         return self._gpu_models
 
     async def _unsupported_drivers(self, devices: Mapping[int, GpuDevice]) -> list[str]:
@@ -1871,7 +1875,7 @@ class DockerProvider(Provider):
                 )
         if runtime.build or runtime.gpu_memory_flag:
             offered = bool(await self._models()) if not needs else False
-            shares = (
+            shares = self.share_gpus and (
                 any(need.resources.gpus and need.resources.gpu_memory_mb for need in needs)
                 or offered
             )
@@ -1975,10 +1979,14 @@ class DockerProvider(Provider):
         candidates: tuple[str, ...] = ()
         if resources.gpus:
             candidates = gpu_sharing.eligible(
-                await self._host_gpus(), self.gpus, resources, leaf="Docker"
+                await self._host_gpus(),
+                self.gpus,
+                resources,
+                leaf="Docker",
+                margin_mb=self.gpu_memory_margin_mb if self.share_gpus else 0,
             )
         #: What it reserves on each GPU, which it shares; None when it takes them whole.
-        shared = resources.gpu_memory_mb if resources.gpus else None
+        shared = resources.gpu_memory_mb if resources.gpus and self.share_gpus else None
         written = 0
         if request.snapshot is not None:
             resolved_image, written = await self._snapshot_image(request.snapshot, request)
@@ -2114,7 +2122,11 @@ class DockerProvider(Provider):
                 else contextlib.nullcontext()
             ):
                 if resources.gpus:
-                    admitted = await self._admit(resources, candidates)
+                    admitted = await gpu_sharing.reserve(
+                        lambda: self._admit(resources, candidates),
+                        whole=shared is None,
+                        candidates=candidates,
+                    )
                     argv += _gpu_run_args(tuple(device.id for device in admitted))
                     if shared is not None and runtime.gpu_memory_flag:
                         # An allocation past it fails as CUDA out of memory; the Sandbox goes on.
@@ -2138,6 +2150,20 @@ class DockerProvider(Provider):
                     if code == 0:
                         await sandbox_disk.started(container)
             if code != 0:
+                if (
+                    self.runtime == "gvisor"
+                    and "creating mount point" in stderr
+                    and "function not implemented" in stderr
+                ):
+                    raise ProviderStartError(
+                        f"gVisor mount setup failed. Check openat2 support on the Docker Host "
+                        f"and the installed Orbit runsc build: {stderr.strip()}"
+                    )
+                if self.runtime == "gvisor" and "/ns/net" in stderr and "no such file" in stderr:
+                    raise ProviderStartError(
+                        "gVisor may have exited before Docker set up networking. Check the "
+                        f"runsc gofer log for the first mount or startup error. {stderr.strip()}"
+                    )
                 if resources.gpus:
                     raise ProviderCapabilityError(
                         "Docker could not inject the selected NVIDIA GPUs through its "
@@ -2371,12 +2397,13 @@ class DockerProvider(Provider):
         self, resources: Resources, candidates: tuple[str, ...]
     ) -> tuple[GpuDevice, ...]:
         """The GPUs among ``candidates`` a Sandbox of ``resources`` takes, as nvidia-smi
-        reports them now. Called with the admission lock held."""
+        reports them now. Only a decision under the admission lock reserves them."""
         host = await self._host_gpus()
         holders = await _gpu_holders()
+        shared = resources.gpu_memory_mb if self.share_gpus else None
         sharing = {holder.container for holder in holders if holder.memory_mb is not None}
         in_use: Counter[tuple[str, str]] = Counter()
-        for process in await gpu_sharing.read_processes() if sharing else ():
+        for process in await gpu_sharing.read_processes() if shared and sharing else ():
             if process.container in sharing:
                 in_use[process.container, process.gpu] += process.used_mb
         return gpu_sharing.admit(
@@ -2384,7 +2411,8 @@ class DockerProvider(Provider):
             holders,
             in_use,
             count=resources.gpus,
-            memory_mb=resources.gpu_memory_mb,
+            memory_mb=shared,
+            busy=await gpu_sharing.busy_gpus() if shared is None else frozenset(),
             margin_mb=self.gpu_memory_margin_mb,
         )
 

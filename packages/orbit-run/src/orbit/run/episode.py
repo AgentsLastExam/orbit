@@ -74,6 +74,7 @@ from orbit.run import artifact_files, guestd
 from orbit.run.assets import observe_task_assets
 from orbit.run.gateway.server import Gateway
 from orbit.run.gateway.session import GatewaySession, Limits, SessionRegistry
+from orbit.run.gpu import GpusBusy
 from orbit.run.protocol.episode_protocol import SETUP_TIMEOUT_SEC, EpisodeProtocol, HandedOff
 from orbit.run.provenance import ProvenanceInputs, build_lock, judge_provenance
 from orbit.run.providers import ProviderRegistry
@@ -254,7 +255,24 @@ class _Lease:
                     f"no Provider was selected for a {request.role} Sandbox"
                 )
             provider = self.providers.get(selected)
-        sandbox = await provider.create(self._configured(request, policy))
+        try:
+            sandbox = await provider.create(self._configured(request, policy))
+        except GpusBusy as error:
+            # A kept solver or failed validation can hold a device indefinitely.
+            # Another suitable GPU may still become idle while we keep this one.
+            held = {
+                device.id
+                for entry in self.live + [entry for entry, _ in self.retained]
+                if entry.saved is None and entry.sandbox is not None
+                if (gpu := entry.sandbox.allocation.gpu) is not None
+                for device in gpu.observed_devices
+            }
+            if len(error.candidates - held) < request.resources.gpus:
+                raise ProviderCapabilityError(
+                    f"this episode still holds a GPU on {provider.id}; release it or provide "
+                    f"enough GPUs for both Sandboxes: {error}"
+                ) from error
+            raise
         self.live.append(
             _LeaseEntry(sandbox, provider, roles, policy, booted_from=origin, validation=validation)
         )

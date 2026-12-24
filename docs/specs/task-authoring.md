@@ -326,12 +326,10 @@ because a failure on another model would be scored as the agent's
 `gpu_memory_mb`, which requires `gpus`, is the device memory in MiB the Sandbox needs on
 each of its GPUs, each process's CUDA context included
 ([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#gpu-memory) gives
-its size). With it, a Provider that shares GPUs may give each to several such Sandboxes,
-holding each to what it named, so a Task that uses a few GiB does not take a whole 80 GB
-GPU; without it, the Sandbox takes its GPUs whole. Past it, an allocation fails as on a full
-GPU, or the process that made it is lost ([Sandbox image](sandbox-image.md#gpu-memory)). A
-Sandbox still sees the whole GPU, so a framework that sizes its memory pool from what the
-GPU reports must be configured to stay within the limit.
+its size). By default the Sandbox holds each GPU whole and this value sets a minimum
+capacity. Only an operator who enables sharing lets the Provider treat it as a share.
+In that mode, size memory pools explicitly because the Sandbox still sees the entire
+device. [GPU memory](sandbox-image.md#gpu-memory) explains the limits of isolation.
 
 ### Nodes
 

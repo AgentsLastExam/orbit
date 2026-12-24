@@ -352,6 +352,8 @@ class DockerProviderConfig(BaseModel):
     empty keeps them in their Docker volumes."""
     gpus: tuple[Annotated[int, Field(ge=0, strict=True)], ...] = ()
     """The Host's GPU indices Docker may lease; empty leases any of them."""
+    share_gpus: bool = Field(default=False, strict=True)
+    """Allow Sandboxes naming gpu_memory_mb to share a device despite interference risk."""
     gpu_memory_margin_mb: int = Field(default=GPU_MEMORY_MARGIN_MB, ge=0, strict=True)
     """The device memory, in MiB, a GPU must have free beyond a shared Sandbox's
     ``gpu_memory_mb`` to admit it: other tenants' jobs grow after they start."""
@@ -397,6 +399,8 @@ class PodmanProviderConfig(BaseModel):
     which it downloads into its cache."""
     gpus: tuple[Annotated[int, Field(ge=0, strict=True)], ...] = ()
     """The machine's GPU indices Podman may lease; empty leases any of them."""
+    share_gpus: bool = Field(default=False, strict=True)
+    """Allow Sandboxes naming gpu_memory_mb to share a device despite interference risk."""
     gpu_memory_margin_mb: int = Field(default=GPU_MEMORY_MARGIN_MB, ge=0, strict=True)
     """The device memory, in MiB, a GPU must have free beyond a shared Sandbox's
     ``gpu_memory_mb`` to admit it: other tenants' jobs grow after they start."""

@@ -2032,7 +2032,7 @@ async def test_a_leaf_offers_the_gpus_of_this_host_that_it_may_lease(
     (none,) = await DockerProvider().profiles()
     assert (none.gpus, none.gpu_models, none.gpu_hold) == (False, (), GpuHold.WHOLE)
     monkeypatch.setattr(DockerProvider, "_host_gpus", host_gpus)
-    every = DockerProvider()
+    every = DockerProvider(share_gpus=True)
     (runc,) = await every.profiles()
     # Each model's memory is the most a shared Sandbox is admitted with on an empty GPU of it:
     # its total less what the driver reserves and the default margin of 4096 MiB.
@@ -2042,10 +2042,10 @@ async def test_a_leaf_offers_the_gpus_of_this_host_that_it_may_lease(
     assert runc.gpu_hold is GpuHold.WATCHED
     await every.profiles()
     assert found == [1]  # read once
-    (configured,) = await DockerProvider(gpus=(0, 2)).profiles()
+    (configured,) = await DockerProvider(share_gpus=True, gpus=(0, 2)).profiles()
     assert configured.gpu_models == models[:1]
     h100 = Resources(gpus=1, gpu_types=("H100",))
-    assert await DockerProvider(gpus=(0, 2)).unserved(
+    assert await DockerProvider(share_gpus=True, gpus=(0, 2)).unserved(
         request(resources=h100).needs, user="user", role=SandboxRole.SHARED
     ) == (f"attaches {a100} (77354 MiB), none of gpu_types ['H100']",)
     # A need admission could never admit is refused before anything starts, though the GPU
@@ -2055,16 +2055,16 @@ async def test_a_leaf_offers_the_gpus_of_this_host_that_it_may_lease(
         await every.unserved(request(resources=big).needs, user="user", role=SandboxRole.SHARED)
         == ()
     )
-    assert await DockerProvider(gpus=(1,)).unserved(
+    assert await DockerProvider(share_gpus=True, gpus=(1,)).unserved(
         request(resources=big).needs, user="user", role=SandboxRole.SHARED
     ) == (f"attaches {H100} (76993 MiB), none with gpu_memory_mb 77000",)
-    tighter = DockerProvider(gpus=(1,), gpu_memory_margin_mb=8192)
+    tighter = DockerProvider(share_gpus=True, gpus=(1,), gpu_memory_margin_mb=8192)
     smaller = request(resources=big.model_copy(update={"gpu_memory_mb": 73000}))
     assert await tighter.unserved(smaller.needs, user="user", role=SandboxRole.SHARED) == (
         f"attaches {H100} (72897 MiB), none with gpu_memory_mb 73000",
     )
     # gVisor proxies the driver and limits a shared Sandbox's memory.
-    for in_gvisor in await DockerProvider(runtime="gvisor").profiles():
+    for in_gvisor in await DockerProvider(share_gpus=True, runtime="gvisor").profiles():
         assert (in_gvisor.gpus, in_gvisor.gpu_models) == (True, models)
         assert in_gvisor.gpu_hold is GpuHold.LIMIT
 
@@ -2448,7 +2448,7 @@ async def test_a_gvisor_leaf_whose_sandboxes_share_gpus_runs_a_runsc_that_limits
         if memory == "node"
         else [request(resources=Resources(gpus=1, gpu_memory_mb=memory)).needs]
     )
-    preflight = DockerProvider(runtime="gvisor").preflight(needs)
+    preflight = DockerProvider(runtime="gvisor", share_gpus=True).preflight(needs)
     if refused is not None:
         with pytest.raises(ProviderStartError, match=refused):
             await preflight
@@ -2698,6 +2698,11 @@ async def test_a_gvisor_sandbox_gets_its_gpus_as_a_runc_one_does(
     monkeypatch.setattr(
         "orbit.run.providers.docker.provider.resolve_prepared_container_image", resolved
     )
+
+    async def idle() -> frozenset[str]:
+        return frozenset()
+
+    monkeypatch.setattr("orbit.run.providers.docker.gpu_sharing.busy_gpus", idle)
     monkeypatch.setattr(DockerProvider, "_host_gpus", host_gpus)
     provider = DockerProvider(runtime="gvisor", gpu_lock_dir=tmp_path)
     monkeypatch.setattr(provider, "check_image", no_problems)
@@ -2751,6 +2756,11 @@ async def test_a_sandbox_whose_gpus_cannot_be_leased_leaves_no_network_behind(
     monkeypatch.setattr(
         "orbit.run.providers.docker.provider.resolve_prepared_container_image", resolved
     )
+
+    async def idle() -> frozenset[str]:
+        return frozenset()
+
+    monkeypatch.setattr("orbit.run.providers.docker.gpu_sharing.busy_gpus", idle)
     monkeypatch.setattr(DockerProvider, "_host_gpus", host_gpus)
     provider = DockerProvider(runtime=runtime, gpu_lock_dir=tmp_path)
     monkeypatch.setattr(provider, "check_image", no_problems)

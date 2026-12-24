@@ -74,6 +74,10 @@ jobs using that bundle and remove only the affected cache directory before retry
 
 ## Sizing image builds for a Run
 
+GPU Sandboxes check the assigned UUIDs and run a small CUDA kernel on each device
+before starting work. Ask the scheduler for whole physical GPUs. The scheduler and
+device plugin determine whether another job can share a GPU.
+
 A CPU queue can prepare a collection for several GPU models. Use `orbit prepare PATH`
 with the build site's configuration. It targets Linux containers for the configured
 architecture. Only the build itself can require a GPU here (`build_gpus`). At the

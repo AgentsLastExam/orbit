@@ -98,8 +98,9 @@ def test_only_configured_gpus_of_a_model_the_task_accepts_are_leased() -> None:
     assert eligible(host, (), rtx, leaf="Docker") == (OTHER,)
     with pytest.raises(ProviderCapabilityError, match=r"Docker may use 1 NVIDIA H100 80GB HBM3$"):
         eligible(host, (0,), rtx, leaf="Docker")
-    # Too few without gpu_types is admission's to refuse, as it is when GPUs are busy.
-    assert eligible(host, (), Resources(gpus=3), leaf="Docker") == (UUID, OTHER)
+    with pytest.raises(ProviderCapabilityError, match="needs 3 GPUs"):
+        eligible(host, (), Resources(gpus=3), leaf="Docker")
+    assert eligible(host, (), Resources(gpus=1, gpu_memory_mb=90000), leaf="Docker") == (OTHER,)
     with pytest.raises(ProviderCapabilityError, match="needs 2 GPUs of gpu_types"):
         eligible(host, (), rtx.model_copy(update={"gpus": 2}), leaf="Docker")
     with pytest.raises(ProviderCapabilityError, match="not discovered: 7"):
@@ -845,6 +846,11 @@ class Daemon:
         monkeypatch.setattr(DockerProvider, "_host_gpus", host_gpus)
         monkeypatch.setattr(DockerProvider, "check_image", no_problems)
         monkeypatch.setattr(DockerProvider, "_framed", framed)
+
+        async def busy() -> frozenset[str]:
+            return frozenset(item.gpu for item in processes or [])
+
+        monkeypatch.setattr(gpu_sharing, "busy_gpus", busy)
         monkeypatch.setattr(gpu_sharing, "read_processes", read_processes)
         monkeypatch.setattr("orbit.run.providers.docker.provider._bridge_mac", bridge_mac)
 
@@ -1009,7 +1015,7 @@ async def test_every_sandbox_is_labelled_with_what_it_holds_and_limited_where_it
 ) -> None:
     """Both labels on every Sandbox, empty where it holds nothing, so that an image's labels
     never stand in for Orbit's record; the lock is held while Docker starts it."""
-    provider = DockerProvider(runtime=runtime, gpu_lock_dir=tmp_path)
+    provider = DockerProvider(runtime=runtime, gpu_lock_dir=tmp_path, share_gpus=True)
     lock = tmp_path / "orbit-gpu-DAEMON-1.lock"
     held: list[bool] = []
 
@@ -1044,7 +1050,7 @@ async def test_every_sandbox_is_labelled_with_what_it_holds_and_limited_where_it
 async def test_a_refused_sandbox_starts_nothing_and_says_why_for_each_gpu(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    provider = DockerProvider(runtime="gvisor", gpu_lock_dir=tmp_path)
+    provider = DockerProvider(runtime="gvisor", gpu_lock_dir=tmp_path, share_gpus=True)
     holders = f"{A} orbit-a {G0}/40000\n{B} orbit-b {G1},{G2}/\n"
     daemon = Daemon(monkeypatch, holders=holders, processes=[_process(A, G0, 600)])
     with pytest.raises(ProviderCapacityError) as refused:
@@ -1156,7 +1162,7 @@ async def test_a_shared_sandbox_records_its_reservation_and_is_watched_while_a_r
     """The RunLock's allocation says what each GPU had at admission, what the Sandbox
     reserved on it and how it is held to that. It is watched until it is destroyed, kept or
     snapshotted, and again once a later Run reattaches to it."""
-    provider = DockerProvider(runtime=runtime, gpu_lock_dir=tmp_path)
+    provider = DockerProvider(runtime=runtime, gpu_lock_dir=tmp_path, share_gpus=True)
     _starts(monkeypatch, runtime)
     daemon = Daemon(monkeypatch, starts=True)
     monkeypatch.setattr(gpu_sharing, "WATCH_SEC", 0.01)
@@ -1231,3 +1237,110 @@ def test_an_allocation_reserves_memory_exactly_when_it_shares_its_gpus() -> None
     for hold, memory in ((GpuHold.WATCHED, None), (GpuHold.WHOLE, 1)):
         with pytest.raises(ValueError, match="exactly when it is shared"):
             GpuAllocation(**base, observed_devices=(), hold=hold, memory_mb=memory)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_compute_context_alone_marks_a_gpu_busy(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def query(*args: str, timeout: int) -> tuple[int, str, str]:
+        assert args[1] == "--query-compute-apps=gpu_uuid"
+        return 0, f"{G2}\n{G2}\n", ""
+
+    monkeypatch.setattr(gpu_sharing, "run", query)
+    assert await gpu_sharing.busy_gpus() == frozenset({G2})
+
+    async def broken(*args: str, timeout: int) -> tuple[int, str, str]:
+        return 0, "N/A", ""
+
+    monkeypatch.setattr(gpu_sharing, "run", broken)
+    with pytest.raises(ProviderStartError, match="idle GPUs"):
+        await gpu_sharing.busy_gpus()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime", ["gvisor", "runc"])
+async def test_default_memory_request_queues_for_a_whole_idle_gpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, runtime: str
+) -> None:
+    from orbit.run import gpu
+
+    provider = DockerProvider(runtime=runtime, gpu_lock_dir=tmp_path)
+    _starts(monkeypatch, runtime)
+    daemon = Daemon(monkeypatch, starts=True)
+    checks = 0
+
+    async def busy() -> frozenset[str]:
+        nonlocal checks
+        checks += 1
+        return frozenset({G2}) if checks < 3 else frozenset()
+
+    daemon.holders = f"{A} orbit-kept {G0},{G1}/\n"
+    monkeypatch.setattr(gpu_sharing, "busy_gpus", busy)
+    sleep = asyncio.sleep
+
+    async def pause(delay: float) -> None:
+        if delay == 5:
+            assert _free(tmp_path / "orbit-gpu-DAEMON-1.lock")
+            assert not daemon.runs()
+            await sleep(0.03)
+        else:
+            await sleep(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", pause)
+    request = _request(Resources(gpus=1, gpu_memory_mb=8192))
+    async with asyncio.timeout(1) as timer:
+        deadline = timer.when()
+        assert deadline is not None
+        ctx = SimpleNamespace(phase_timer=timer, phase_deadline=deadline)
+        sandbox = await gpu.when_idle(lambda: provider.create(request), ctx)  # type: ignore[arg-type]
+        assert ctx.phase_deadline == timer.when() and ctx.phase_deadline >= deadline + 0.05
+    assert checks == 4
+    assert sandbox.allocation.gpu is not None
+    assert sandbox.allocation.gpu.hold is GpuHold.WHOLE
+    assert sandbox.allocation.gpu.memory_mb is None
+    (run,) = daemon.runs()
+    assert "orbit.gpu_memory_mb=" in run
+    assert not any("nvproxy-gpu-memory-limit" in arg for arg in run)
+    await sandbox.destroy()
+
+
+@pytest.mark.asyncio
+async def test_cancel_an_idle_gpu_wait(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from orbit.run import gpu
+
+    daemon = Daemon(monkeypatch, holders=f"{A} orbit-held {G2}/\n")
+    provider = DockerProvider(gpus=(2,), gpu_lock_dir=tmp_path)
+    request = _request(Resources(gpus=1))
+    async with asyncio.timeout(2):
+        waiting = asyncio.create_task(gpu.when_idle(lambda: provider.create(request)))
+        while not any(call[0] == "ps" for call in daemon.calls):
+            await asyncio.sleep(0.01)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+    assert not daemon.runs()
+    assert _free(tmp_path / "orbit-gpu-DAEMON-1.lock")
+
+
+@pytest.mark.parametrize(
+    ("error", "diagnosis"),
+    [
+        ('creating mount point "/proc/fs/root/etc/hostname": function not implemented', "openat2"),
+        ("open /proc/1627149/ns/net: no such file or directory", "gofer log"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_early_gvisor_exit_preserves_the_cause(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: str, diagnosis: str
+) -> None:
+    daemon = Daemon(monkeypatch)
+
+    async def docker(*argv: str, **options: object) -> tuple[int, str, str]:
+        if argv[0] == "create":
+            return 1, "", error
+        return await daemon.docker(*argv, **options)
+
+    monkeypatch.setattr(docker_provider, "_docker", docker)
+    provider = DockerProvider(runtime="gvisor", gpu_lock_dir=tmp_path)
+    with pytest.raises(ProviderStartError, match=diagnosis) as failed:
+        await provider.create(_request(Resources()))
+    assert error in str(failed.value)

@@ -673,6 +673,10 @@ def _gpu_leaf(monkeypatch, tmp_path: Path, **config: object) -> PodmanProvider:
     async def host_gpus(self):
         return HOST
 
+    async def busy():
+        return frozenset()
+
+    monkeypatch.setattr(gpu_sharing, "busy_gpus", busy)
     monkeypatch.setattr(PodmanProvider, "_host_gpus", host_gpus)
     monkeypatch.setattr(PodmanProvider, "store", property(lambda self: _plain(tmp_path)))
     return PodmanProvider(PodmanProviderConfig(store_dir=str(tmp_path), **config))  # type: ignore[arg-type]
@@ -680,7 +684,7 @@ def _gpu_leaf(monkeypatch, tmp_path: Path, **config: object) -> PodmanProvider:
 
 @pytest.mark.asyncio
 async def test_its_profiles_offer_the_gpus_it_may_lease_shared_under_a_limit(monkeypatch, tmp_path):
-    profiles = await _gpu_leaf(monkeypatch, tmp_path, gpus=(1,)).profiles()
+    profiles = await _gpu_leaf(monkeypatch, tmp_path, gpus=(1,), share_gpus=True).profiles()
     # The most a shared Sandbox is admitted with on an empty one: less what the driver
     # reserves and the margin.
     model = GpuModel(name="NVIDIA H100 80GB HBM3", memory_mb=81559 - 470 - 4096)
@@ -695,7 +699,7 @@ async def test_its_profiles_offer_the_gpus_it_may_lease_shared_under_a_limit(mon
 async def test_a_lease_takes_what_the_stores_records_leave_and_is_recorded(monkeypatch, tmp_path):
     """Whole, a GPU no Sandbox of the store holds; shared, the one with the most headroom:
     free memory less what each sharing Sandbox reserved and its Sentry does not use yet."""
-    leaf = _gpu_leaf(monkeypatch, tmp_path)
+    leaf = _gpu_leaf(monkeypatch, tmp_path, share_gpus=True)
     folder = tmp_path / "sandboxes"
     folder.mkdir()
     held = {
@@ -835,17 +839,17 @@ async def test_a_sandbox_must_show_exactly_the_gpus_it_leased():
     it, since nvproxy shows no PCI address."""
     guest = _Guest(f"{G1}\n")
     allocation = await provider._gpu_allocation(
-        guest,
+        guest,  # type: ignore[arg-type]
         (HOST[1],),
-        Resources(gpus=1, gpu_memory_mb=8192),  # type: ignore[arg-type]
+        8192,
     )
     assert guest.ran[0] == ["ldconfig"]
     assert allocation.observed_devices == (HOST[1],)
     assert (allocation.hold, allocation.memory_mb) == (GpuHold.LIMIT, 8192)
-    whole = await provider._gpu_allocation(guest, (HOST[1],), Resources(gpus=1))  # type: ignore[arg-type]
+    whole = await provider._gpu_allocation(guest, (HOST[1],), None)  # type: ignore[arg-type]
     assert (whole.hold, whole.memory_mb, whole.lease_keys) == (GpuHold.WHOLE, None, (G1,))
     with pytest.raises(ProviderStartError, match=f"leased the GPUs {G0}, {G1} and shows {G1}"):
-        await provider._gpu_allocation(guest, (HOST[0], HOST[1]), Resources(gpus=2))  # type: ignore[arg-type]
+        await provider._gpu_allocation(guest, (HOST[0], HOST[1]), None)  # type: ignore[arg-type]
 
 
 def test_a_deviceless_machine_needs_no_fuse_device(monkeypatch, tmp_path):
@@ -1049,3 +1053,22 @@ def test_a_process_is_ended_by_its_number_only_while_it_is_that_program(tmp_path
     assert worker._runs(own, b"python") or worker._runs(own, b"pytest")
     assert not worker._runs(own, b"passt")
     assert not worker._runs("", b"passt") and not worker._runs("4194304", b"passt")
+
+
+@pytest.mark.asyncio
+async def test_default_lease_skips_compute_processes_and_idle_reservations(monkeypatch, tmp_path):
+    leaf = _gpu_leaf(monkeypatch, tmp_path)
+    assert all(profile.gpu_hold is GpuHold.WHOLE for profile in await leaf.profiles())
+
+    async def busy():
+        return frozenset({G2})
+
+    monkeypatch.setattr(gpu_sharing, "busy_gpus", busy)
+    resources = Resources(gpus=1, gpu_memory_mb=8192)
+    for index, expected in enumerate((G0, G1)):
+        record = {"id": str(index), "name": "occupied"}
+        await leaf._lease(record, resources, (G0, G1, G2))
+        assert record["gpus"] == [expected] and record["gpu_memory_mb"] is None
+    with pytest.raises(ProviderCapacityError, match="active compute process"):
+        await leaf._lease({"id": "3", "name": "waiting"}, resources, (G0, G1, G2))
+    assert not (tmp_path / "sandboxes" / "3.json").exists()

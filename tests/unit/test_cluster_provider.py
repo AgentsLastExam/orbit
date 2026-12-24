@@ -3056,3 +3056,40 @@ async def test_cluster_prepare_rejects_a_vm_before_building_any_container(tmp_pa
     assert await _prepare_only(str(root), config) != 0
     assert "example/vm: slurm prepares Linux container images only" in capsys.readouterr().err
     assert not (tmp_path / "cache").exists()
+
+
+@pytest.mark.asyncio
+async def test_cuda_failure_on_a_second_node_rejects_the_allocation():
+    from orbit.core.sandbox import GpuDevice
+    from orbit.run.providers.cluster import provider as cluster_provider
+
+    tested = []
+
+    class Guest:
+        def __init__(self, name):
+            self.name = name
+
+        async def exec(self, argv, **options):
+            if argv[0] == "ldconfig":
+                return 0, "", "", False
+            if argv[0] == "nvidia-smi":
+                return 0, f"GPU-{self.name}", "", False
+            assert "cuLaunchKernel" in argv[-2] and argv[-1] == "1"
+            tested.append(self.name)
+            return int(self.name == "n1"), "", "cuInit failed", False
+
+    nodes = ["n0", "n1"]
+    ready = [
+        job_module.StepReady(
+            node=node,
+            step="0",
+            image="image",
+            devices=(GpuDevice(id=f"GPU-{node}", model="H100", driver_version="535.161.08"),),
+        )
+        for node in nodes
+    ]
+    with pytest.raises(ProviderStartError, match="CUDA preflight failed on n1: cuInit failed"):
+        await cluster_provider._gpu_allocation(
+            [Guest(node) for node in nodes], ready, Resources(gpus=1), SimpleNamespace(), None
+        )
+    assert tested == nodes

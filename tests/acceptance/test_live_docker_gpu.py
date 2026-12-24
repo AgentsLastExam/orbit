@@ -282,7 +282,7 @@ async def _provider(runtime: str) -> tuple[DockerProvider, int]:
     if runtime == "gvisor":
         skip_without_gvisor()
     index = int(os.environ.get("ORBIT_TEST_DOCKER_GPU_INDEX", "0"))
-    provider = DockerProvider(gpus=(index,), runtime=runtime)
+    provider = DockerProvider(gpus=(index,), runtime=runtime, share_gpus=True)
     _PREPARED[index] = await prepare_reference(provider, _gpu_image_reference())
     return provider, index
 

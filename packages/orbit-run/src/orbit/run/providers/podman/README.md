@@ -55,7 +55,8 @@ directly.
   names what is missing: a CDI spec in `/etc/cdi` or `/var/run/cdi` naming each GPU, which
   an administrator generates with `sudo nvidia-ctk cdi generate
   --output=/etc/cdi/nvidia.yaml`, or a driver that `runsc nvproxy list-supported-drivers`
-  of Orbit's runsc lists.
+  of Orbit's runsc lists. The Run boots a probe even for a CPU-only Task and tests
+  CUDA computation on the first GPU allocation before any episode starts.
 - **Retention.** Nothing of Orbit's holds a running Sandbox, so a kept one outlives the
   process that made it. Its handle `podman:orbit-<id>` lets another `orbit` on the machine
   continue it, list it or destroy it. The user's systemd manager must stay up for a
@@ -80,6 +81,7 @@ store_dir = "/local/me/orbit"  # on this machine's own disk; Orbit's cache by de
 shared_fs_dir = "~/orbit"      # shared with other machines, as an NFS home; none by default
 podman = "/usr/bin/podman"     # by default the first on PATH, else Orbit's static build
 gpus = [0, 1]                  # the GPU indices it may lease; default all
+share_gpus = false            # give each Sandbox whole idle GPUs
 gpu_memory_margin_mb = 4096    # free beyond a shared Sandbox's gpu_memory_mb; default 4096
 deviceless = false             # set true to use neither /dev/fuse nor /dev/net/tun
 ```

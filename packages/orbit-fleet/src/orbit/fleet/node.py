@@ -123,6 +123,7 @@ def _provider(leaf_id: str, settings: NodeSettings) -> Provider:
             podman=PodmanProviderConfig(
                 store_dir=settings.podman_store_dir,
                 gpus=settings.gpus,
+                share_gpus=settings.share_gpus,
                 gpu_memory_margin_mb=settings.gpu_memory_margin_mb,
             ),
         )
@@ -132,6 +133,7 @@ def _provider(leaf_id: str, settings: NodeSettings) -> Provider:
             docker=DockerProviderConfig(
                 disk_dir=settings.docker_disk_dir,
                 gpus=settings.gpus,
+                share_gpus=settings.share_gpus,
                 gpu_memory_margin_mb=settings.gpu_memory_margin_mb,
             ),
         )
@@ -158,6 +160,7 @@ class NodeSettings:
     """At most this many macOS VMs, when the machine runs them; never more than two."""
     state_dir: Path = Path(".")
     gpus: tuple[int, ...] = ()
+    share_gpus: bool = False
     gpu_memory_margin_mb: int = GPU_MEMORY_MARGIN_MB
     docker_disk_dir: str = ""
     podman_store_dir: str = ""
