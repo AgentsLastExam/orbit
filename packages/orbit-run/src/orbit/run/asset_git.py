@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -81,7 +81,7 @@ def write_record(path: Path, value: BaseModel | dict[str, object]) -> None:
     temporary.replace(path)
 
 
-def _git(root: Path, *args: str) -> str:
+def _git(root: Path, *args: str, stdin: str | None = None) -> str:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
     token = hf_token()
     if token:
@@ -100,6 +100,7 @@ def _git(root: Path, *args: str) -> str:
             capture_output=True,
             text=True,
             env=env,
+            input=stdin,
             check=False,
         )
     except OSError as exc:
@@ -136,6 +137,41 @@ def _paths(task_path: str) -> list[str]:
 
 def _dataset_url(repo_id: str) -> str:
     return f"https://huggingface.co/datasets/{repo_id}"
+
+
+def _add_worktree(
+    dataset: Path, root: Path, task_path: str, commit: str, *, branch: str | None = None
+) -> None:
+    """Add ``root``, a worktree at ``commit`` of the dataset whose clone or worktree is
+    ``dataset``, on a new ``branch`` or detached, that checks out only the Task at
+    ``task_path`` and, as Git's cone mode does, the files directly above it, such as
+    ``.gitattributes``.
+
+    The dataset holds every Task of its repository; checking out and removing all of them
+    would cost what they all hold. The others stay in the index, so a commit keeps them.
+    Git 2.34, which Ubuntu 22.04 ships, has no ``set --cone``, so ``init --cone`` sets the
+    mode; ``set --stdin`` reads the C-quoted path literally, so a folder name with ``[``,
+    which newer Git refuses as an argument, or a leading ``"`` stays a name. Before Git
+    2.36, ``init`` rewrites the clone's shared configuration, as deleting a branch does,
+    hence the lock. A worktree that fails to set up is removed with its branch.
+    """
+    common = Path(_git(dataset, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    start = ("-b", branch) if branch else ("--detach",)
+    _git(dataset, "worktree", "add", "--no-checkout", *start, str(root), commit)
+    quoted = task_path.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    try:
+        with _repository_lock(common, exclusive=True):
+            _git(root, "sparse-checkout", "init", "--cone")
+            _git(root, "sparse-checkout", "set", "--stdin", stdin=f'"{quoted}"\n')
+        _git(root, "checkout", "--quiet")
+    except BaseException:
+        with _repository_lock(common, exclusive=True):
+            with suppress(AssetError):
+                _git(dataset, "worktree", "remove", "--force", str(root))
+            if branch:
+                with suppress(AssetError):
+                    _git(dataset, "branch", "--delete", "--force", branch)
+        raise
 
 
 def committed_executables(repo_id: str, commit: str, task_paths: Sequence[str]) -> set[str]:
@@ -268,11 +304,12 @@ def _initialize(
             _git(repository, "fetch", "origin", "main")
         base = _git(repository, "rev-parse", "refs/remotes/origin/main")
         workspace.parent.mkdir(parents=True, exist_ok=True)
-        _git(repository, "worktree", "add", "-b", branch, str(workspace), base)
+        task_path = selection.tasks[0].source.task_relative_path or ""
+        _add_worktree(repository, workspace, task_path, base, branch=branch)
         checkpoint = AssetCheckpoint(
             repo_id=repo_id,
             collection_slug=slug,
-            task_path=selection.tasks[0].source.task_relative_path or "",
+            task_path=task_path,
             workspace=workspace,
             base_commit=base,
             commit=base,
@@ -423,7 +460,7 @@ def _materialized(checkpoint: AssetCheckpoint) -> Iterator[Path]:
             root.mkdir()
             yield root
             return
-        _git(checkpoint.workspace, "worktree", "add", "--detach", str(root), checkpoint.commit)
+        _add_worktree(checkpoint.workspace, root, checkpoint.task_path, checkpoint.commit)
         try:
             paths = _paths(checkpoint.task_path)
             _git(root, "lfs", "checkout", *paths)
