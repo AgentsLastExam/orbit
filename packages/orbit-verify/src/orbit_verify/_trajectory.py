@@ -34,8 +34,8 @@ class Trajectory:
 
 def load_trajectory() -> Trajectory | None:
     """The agent's trajectory, or None where the episode recorded none, as when its agent
-    never started. An oracle's, as in calibration, holds the instruction and its final
-    message, its agent named ``oracle``.
+    never started. An oracle trajectory names the agent ``oracle`` and holds the
+    instruction and any final message the solution produced.
 
     A validation round receives the trajectory up to the turn that ended; ``tests/``, all of
     it; ``orbit reverify``, its source episode's. Retained message and tool-result text

@@ -12,18 +12,13 @@ or **episode**, Orbit provisions an isolated Sandbox, runs the agent, checks its
 work and cleans up. A **Run** groups episodes so you can repeat an experiment
 across agents or machines and inspect the conditions behind each result.
 
-- **Compatibility.** Bring [supported Harbor Tasks](#coming-from-harbor) or build
-  for Linux, Windows or macOS. Change the agent or where it runs without rewriting
-  the grader.
-- **Security.** [Control network access](#who-can-change-the-grade) outside the
-  agent's account. Keep model credentials on the Host and test submitted files
-  away from the agent's workspace.
-- **Efficiency.** [Run episodes in parallel](#parallel-rollouts) on local or
-  cluster hardware. Give one agent [multiple GPU nodes and days to work](#one-experiment-across-jobs)
-  even when the scheduler grants only a few hours at a time.
-
-[Follow one experiment](#one-experiment) · [Handle interruptions](#when-work-stops) ·
-[Inspect a result](#inspect-a-result) · [Compare with Harbor](#coming-from-harbor)
+| Research question | Where to start |
+|---|---|
+| Can I reuse a benchmark across agents and machines? | [Define one Task](#one-experiment) or [bring a Harbor Task](#coming-from-harbor). |
+| Two agents earned the same score. What did each do? | [Query their ATIF v2 trajectories](#compare-agent-behavior). |
+| Could a change in hardware explain a gain? | [Check the allocation and failure rate](#inspect-a-result). |
+| Can the agent influence how its work is graded? | [Trace the controls from setup through scoring](#who-can-change-the-grade). |
+| Does feedback help under a fixed compute budget? | [Repeat trials](#parallel-rollouts), [run across jobs](#one-experiment-across-jobs) and [handle interruptions](#when-work-stops). |
 
 ## One experiment
 
@@ -70,6 +65,43 @@ Read the [Task format](specs/task-authoring.md#validation), [calibration protoco
 and [validation tests](../tests/integration/test_validation_rounds.py).
 
 </details>
+
+## Compare agent behavior
+
+Suppose Claude Code and Codex submit equally good calendars. Did both run a
+conflict check before submitting? Orbit writes `trajectory.jsonl` in the
+[Agent Trajectory Interchange Format (ATIF) v2](specs/trace.md#atif-trajectory)
+for both. It pairs each tool call with its recorded output and gives recognized
+actions a common type. Claude Code's `Bash` and Codex's `exec_command` both become
+`shell_command` while keeping their original names and arguments.
+
+Run this query from the directory containing `runs/`. It prints the file,
+trajectory, step, native tool and command for each recorded shell call,
+including calls by subagents.
+
+```bash
+jq -r '
+  select(.type == "step")
+  | .trajectory_id as $id
+  | .step as $step
+  | $step.actions[]?
+  | select(.canonical.type == "shell_command")
+  | [input_filename, $id, $step.step_id, .name, .canonical.shell_command.command]
+  | @tsv
+' runs/*/*/trajectory.jsonl
+```
+
+A row tells you which command the agent requested. Inspect the action's
+`output` to see whether the check reported a conflict. If the log lacks a
+result, Orbit leaves it missing. A child
+trajectory identifies the action that launched it. An unfamiliar tool keeps
+its native evidence even when it has no common type.
+
+For [computer use](../packages/orbit-run/src/orbit/run/harnesses/computer_use/README.md#decision-context),
+follow an action to the screenshot the agent received. A desktop policy and a
+CLI using Orbit's desktop tools share the `orbit:desktop` action vocabulary.
+A batch can return a single image after several actions. The trajectory points
+to the image in the episode's `blobs/` directory, so keep the two together.
 
 ## Parallel rollouts
 
@@ -144,7 +176,25 @@ these outcomes before collecting a sample. Retain failed attempts for the audit.
 
 ## Who can change the grade?
 
-The agent controls its workspace. Decide how much of that workspace the grader should trust.
+[Verina's study of nine agent sandboxes](https://blog.verina.io/agent-sandbox-layers/)
+attributed 170 of 198 findings to policy, enforcement and trusted services.
+In an evaluation, a model gateway can reach the internet and a grader can read
+private tests. Each needs rules for what it can do on the agent's behalf.
+
+- **Before the agent starts**, the Provider checks that it can enforce the
+  requested network policy. Orbit keeps private tests and reference answers
+  out of the working environment. Task authors can explicitly share a read-only
+  copy of the validation material.
+- **During the attempt**, the Provider enforces network access outside the
+  agent's account. The Gateway holds model credentials, enforces the selected
+  model and records requests, including refusals.
+- **At submission**, Orbit records the trajectory before grading. With separate
+  verification, Orbit passes only the declared artifacts to a fresh Sandbox.
+  A Judge can change files while testing them. Those changes never replace
+  the artifacts Orbit collected from the agent.
+
+**How much of the agent's workspace should the grader trust?** Choose the
+verification mode that fits the submission.
 
 | Verification mode | Good fit | Exposure |
 |---|---|---|
@@ -159,8 +209,7 @@ Orbit routes model calls through a Host Gateway with episode credentials. Task a
 still control what they put in images, environment variables and feedback.
 
 **Can an offline agent still search the web through its model?**
-[Verina's sandbox study](https://blog.verina.io/agent-sandbox-layers/#cases) describes
-a gateway that checked only one of four API formats. Orbit checks requests in
+A hosted search runs on the model provider's network. Orbit checks requests in
 [each supported format](../packages/orbit-run/src/orbit/run/gateway/README.md#provider-side-network-tools).
 Unless the agent's network is `open`, the Gateway refuses recognized provider-side
 network tools and records the refusal. [Gateway tests](../tests/unit/test_gateway_web_tools.py)
@@ -260,9 +309,10 @@ directly, including `task.toml`, Docker image references, health checks and
 Compose sidecars and TPU selection need redesign. Check defaults such as time
 limits and network access before comparing scores.
 
-**Trajectory compatibility.** Orbit exports [ATIF v2.0](specs/trace.md#atif-trajectory).
-The [compatibility test](../tests/conformance/test_harbor_atif.py) reads an episode with
-tools, images, audio and a subagent through the official SDK and the Task verifier.
+**Trajectory compatibility.** Orbit writes [ATIF v2.0](#compare-agent-behavior)
+directly. The [compatibility test](../tests/conformance/test_harbor_atif.py) reads
+the same episode with the official SDK and the Task verifier, including tools,
+images, audio and a subagent.
 
 Keep [Harbor](https://github.com/harbor-framework/harbor/tree/b8879c5f53d6e50c594dfed252541cb615213876)
 when you need the official Terminal-Bench 2.0 harness, its dataset registry, or an
