@@ -242,7 +242,7 @@ score requires repeated trials.
 <details>
 <summary>Trace a surprising score back to a particular action</summary>
 
-Read `verification.json` for the check, `trajectory.json` for the conversation and
+Read `verification.json` for the check, `trajectory.jsonl` for the conversation and
 tools, `trace.transport.jsonl` for model traffic, and `trace.execution.jsonl` for
 execution events. Use `result.json` to locate validation rounds and solver segments.
 Keep raw logs and submitted artifacts private until reviewed for sensitive information.
@@ -260,10 +260,9 @@ directly, including `task.toml`, Docker image references, health checks and
 Compose sidecars and TPU selection need redesign. Check defaults such as time
 limits and network access before comparing scores.
 
-**Trajectory compatibility.** Orbit exports [Harbor ATIF v1.8](specs/trace.md#atif-trajectory).
-The [compatibility tests](../tests/conformance/test_harbor_atif.py) compare the pinned
-schema with Harbor's and run its validator on a trajectory with tools, images,
-audio, a subagent and a continuation.
+**Trajectory compatibility.** Orbit exports [ATIF v2.0](specs/trace.md#atif-trajectory).
+The [compatibility test](../tests/conformance/test_harbor_atif.py) reads an episode with
+tools, images, audio and a subagent through the official SDK and the Task verifier.
 
 Keep [Harbor](https://github.com/harbor-framework/harbor/tree/b8879c5f53d6e50c594dfed252541cb615213876)
 when you need the official Terminal-Bench 2.0 harness, its dataset registry, or an

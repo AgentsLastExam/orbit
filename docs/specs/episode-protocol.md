@@ -323,7 +323,8 @@ agent's time and limits spent, and the episode's progress so far. A later proces
 the same episode from that record, and its result, RunLock and trajectory describe the
 whole episode, so it stays one sample however long its agent works. The result records each
 solver Sandbox the agent worked in as a [segment](trace.md#result-and-run-status), and the
-trajectory marks each resuming prompt with `extra.orbit.moved`.
+trajectory marks each resuming prompt with `moved` in the
+[Orbit extension](trace.md#atif-trajectory).
 
 ## Reverification
 

@@ -5,22 +5,27 @@ from __future__ import annotations
 import base64
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
+from atif.v2 import (
+    Action,
+    ContentPart,
+    StepMetrics,
+)
+
 from orbit.core.harness import TrajectoryParseContext
 from orbit.core.trajectory import (
-    AtifAgent,
-    AtifContentPart,
-    AtifImageSource,
-    AtifMetrics,
-    AtifObservation,
-    AtifObservationResult,
-    AtifToolCall,
+    ORBIT,
+    ActionResult,
     AtifTrajectory,
     TrajectoryBuilder,
+    agent_metadata,
+    media_source,
 )
+from orbit.run.harnesses._actions import ToolResults, cli_action
 from orbit.run.harnesses._diagnostics import error_text
 from orbit.run.harnesses.base import (
     NativeResult,
@@ -51,7 +56,7 @@ class _Call:
     """A model call Grok's log records: when it completed and its usage."""
 
     timestamp: str | None
-    metrics: AtifMetrics | None
+    metrics: StepMetrics | None
 
 
 @dataclass
@@ -110,12 +115,22 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
             ),
         )
     )
-    results = {
-        str(event.get("tool_call_id")): event
-        for event in chat
-        if event.get("type") == "tool_result" and event.get("tool_call_id")
-    }
+    results = ToolResults[dict[str, Any]]()
+    occurrences: Counter[str] = Counter()
+    for event in chat:
+        if event.get("type") == "assistant":
+            for raw in event.get("tool_calls") or ():
+                if isinstance(raw, dict):
+                    key = str(raw.get("id") or "")
+                    results.call(key)
+                    occurrences[key] += 1
+        elif event.get("type") == "tool_result" and event.get("tool_call_id"):
+            results.result(str(event["tool_call_id"]), event)
     errors = _tool_errors(updates)
+    # The separate update stream identifies a status only by native ID.
+    ambiguous = {key for key in errors if occurrences[key] > 1}
+    for key in sorted(ambiguous):
+        issues.append({"reason": "ambiguous_tool_status", "action_id": key})
     log = _log(context, expected, issues) if chat else _Log()
     # The log names no message, so its records pair with the session's in order, and only
     # when both hold as many prompts and model calls.
@@ -138,16 +153,16 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
     builder = TrajectoryBuilder(
         trajectory_id=context.trajectory_id,
         session_id=expected,
-        agent=AtifAgent(
+        agent=agent_metadata(
             name="grok-build",
             version=context.agent_version,
             model_name=context.model or None,
         ),
-        extra=_parse_extra(context, chat, stream, issues),
+        extensions=_parse_extra(context, chat, stream, issues),
     )
     turn = 0
     if chat and not any(_is_prompt(event) for event in chat):
-        builder.add(source="user", message=recorded[0].prompt)
+        builder.add(source="user", content=recorded[0].prompt)
         turn = 1
     reasoning: list[str] = []
     for event in chat:
@@ -156,8 +171,8 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
                 _failure(builder, turns[min(turn, len(turns)) - 1])
             builder.add(
                 source="user",
-                message=_user_prompt(event.get("content")),
-                timestamp=next(prompt_times, None),
+                content=_user_prompt(event.get("content")),
+                start_time=next(prompt_times, None),
             )
             turn += 1
             continue
@@ -171,8 +186,8 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
         if event.get("type") != "assistant":
             continue
         model_call = next(model_calls, _Call(None, None))
-        calls: list[AtifToolCall] = []
-        observations: list[AtifObservationResult] = []
+        calls: list[Action] = []
+        observations: list[ActionResult] = []
         for raw_call in event.get("tool_calls") or ():
             if not isinstance(raw_call, dict):
                 continue
@@ -183,21 +198,19 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
                 name = arguments.pop("tool_name")
                 arguments = arguments.get("tool_input") or {}
             calls.append(
-                AtifToolCall(
-                    tool_call_id=call_id,
-                    function_name=name,
+                cli_action(
+                    action_id=call_id,
+                    name=name,
                     arguments=arguments,
-                    extra=_mcp_extra(name),
+                    extensions=_mcp_extra(name),
                 )
             )
-            if call_id in results:
+            if result := results.take(call_id):
                 observations.append(
-                    AtifObservationResult(
-                        source_call_id=call_id,
-                        content=_content(results[call_id].get("content"), context),
-                        extra=(
-                            {"orbit": {"is_error": True}} if errors.get(call_id, False) else None
-                        ),
+                    ActionResult(
+                        action_id=call_id,
+                        output=_content(result.get("content"), context),
+                        errored=None if call_id in ambiguous else errors.get(call_id, False),
                     )
                 )
         message = _message(event.get("content"))
@@ -205,11 +218,12 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
         if message or reasoning or calls:
             builder.add(
                 source="agent",
-                message=message or "",
-                reasoning_content="\n".join(reasoning).strip() or None,
-                tool_calls=calls or None,
-                observation=AtifObservation(results=observations) if observations else None,
-                timestamp=model_call.timestamp,
+                content=message or "",
+                reasoning="\n".join(reasoning).strip() or None,
+                reasoning_summarized=True,
+                actions=calls or None,
+                results=observations,
+                start_time=model_call.timestamp,
                 metrics=model_call.metrics,
             )
             reasoning.clear()
@@ -217,12 +231,12 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
         _failure(builder, turns[min(turn, len(turns)) - 1])
     # Without the native session, each turn is its prompt and the text it streamed.
     for item, events in zip(recorded[turn:], turns[turn:], strict=True):
-        builder.add(source="user", message=item.prompt)
+        builder.add(source="user", content=item.prompt)
         if message := _stream_final_message_from_events(events):
-            builder.add(source="agent", message=message)
+            builder.add(source="agent", content=message)
         _failure(builder, events)
     if not any(step.source == "agent" for step in builder.steps) and context.final_message:
-        builder.add(source="agent", message=context.final_message)
+        builder.add(source="agent", content=context.final_message)
     return builder.build()
 
 
@@ -278,7 +292,7 @@ def _is_prompt(event: dict[str, Any]) -> bool:
 def _failure(builder: TrajectoryBuilder, events: list[dict[str, Any]]) -> None:
     """A failure only the invocation's stdout reports, at the end of its turn."""
     if error := _turn_error(events):
-        builder.add(source="system", message=error)
+        builder.add(source="system", content=error)
 
 
 def _terminal_session_id(text: str) -> str | None:
@@ -377,25 +391,25 @@ def _user_prompt(value: Any) -> str:
     return match.group(1) if match else text
 
 
-def _content(value: Any, context: TrajectoryParseContext) -> str | list[AtifContentPart]:
+def _content(value: Any, context: TrajectoryParseContext) -> str | list[ContentPart]:
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
-    parts: list[AtifContentPart] = []
+    parts: list[ContentPart] = []
     cursor = 0
     for match in _DATA_URL.finditer(text):
         if match.start() > cursor:
-            parts.append(AtifContentPart(type="text", text=text[cursor : match.start()]))
+            parts.append(ContentPart(type="text", text=text[cursor : match.start()]))
         blob = context.blobs.put(base64.b64decode(match.group(2)), media_type=match.group(1))
         parts.append(
-            AtifContentPart(
+            ContentPart(
                 type="image",
-                source=AtifImageSource(media_type=match.group(1), path=blob.path),
+                source=media_source(blob),
             )
         )
         cursor = match.end()
     if not parts:
         return text
     if cursor < len(text):
-        parts.append(AtifContentPart(type="text", text=text[cursor:]))
+        parts.append(ContentPart(type="text", text=text[cursor:]))
     return parts
 
 
@@ -404,7 +418,7 @@ def _mcp_extra(name: str) -> dict[str, Any] | None:
     if "__" not in logical:
         return None
     server, tool = logical.split("__", 1)
-    return {"orbit": {"mcp": {"server": server, "tool": tool}}}
+    return {ORBIT: {"mcp": {"server": server, "tool": tool}}}
 
 
 def _parse_extra(
@@ -423,4 +437,4 @@ def _parse_extra(
         data["limitations"] = [
             "Native tool and conversation records are unavailable; stdout text only."
         ]
-    return {"orbit": data} if data else None
+    return {ORBIT: data} if data else None

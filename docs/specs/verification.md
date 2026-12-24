@@ -159,21 +159,29 @@ from pathlib import Path
 from orbit_verify import judge, load_trajectory
 
 trajectory = load_trajectory()
-steps = [s for s in trajectory.document["steps"] if s["source"] == "agent"]
+root = trajectory.document["trajectories"][0]
+steps = [s for s in root["steps"] if s["source"] == "agent"]
 review = judge("llm", "process", prompt="Rate the agent's checks:\n" + json.dumps(steps))
 
 Path("/tmp/process.json").write_text(json.dumps(steps, indent=1))
 audit = judge("agent", "audit", prompt="Audit the process.", files=["/tmp/process.json"])
 ```
 
-The verifier receives `trajectory.json` with its referenced UTF-8 text blobs at their
+`load_trajectory()` locates the file through `ORBIT_TRAJECTORY_PATH`. On a root user
+step, `step.get("extensions", {}).get("orbit:trace", {}).get("validation_round")`
+identifies the round whose feedback the Host delivered in that step.
+See [Orbit metadata](trace.md#atif-trajectory).
+
+The verifier receives `trajectory.jsonl`. The helper assembles its v2 records into
+`document["trajectories"]`, one entry per agent with `trajectory` metadata and `steps`.
+Tool results are in each action's `output`. Referenced UTF-8 text blobs are staged at their
 `blobs/text/*` paths beside it. The Host redacts configured credentials before storing
 trajectory text blobs. The Host withholds text attachments with a non-UTF-8 charset,
 invalid UTF-8 bytes or a credential known to the current run, including when reverifying
 older episodes.
 
-`load_trajectory()` expands retained messages and tool results, including in embedded
-subagents. Omitted or missing text and ambiguous markers report `unresolved_text_blob`
+`load_trajectory()` expands retained messages and tool results, including in child
+trajectories. Omitted or missing text and ambiguous markers report `unresolved_text_blob`
 unless the trajectory already has an incomplete reason. The helper preserves each marker
 it cannot resolve. Images and audio stay in the episode's `blobs/` on the Host for Tasks
 that need them.

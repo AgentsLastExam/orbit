@@ -5,7 +5,7 @@ only stable identifiers, references or small run-level projections.
 
 | Artifact | Owns | Does not own |
 |---|---|---|
-| `trajectory.json` | agent-visible messages, reasoning actually exposed, tool calls and results, images, audio, subagents | setup and verify commands, rewards |
+| `trajectory.jsonl` | agent-visible messages, reasoning actually exposed, tool calls and results, images, audio, subagents | setup and verify commands, rewards |
 | `trace.transport.jsonl` | Gateway calls in every authentication mode (Judge calls marked `purpose: judge`), retries, refusals, token usage, call-to-step links | conversation messages |
 | `trace.execution.jsonl` | framework phases, Task and framework commands, their output, policy, cleanup failures | agent-owned tool calls, rewards |
 | `result.json` | terminal status, every named reward, failure, phase timings, the agent's native continuation, its validation rounds, the solver Sandboxes it worked in, a kept one replaced by its snapshot once `orbit sandbox save` saves it | conversation, provenance |
@@ -19,59 +19,60 @@ observed.
 
 ## ATIF trajectory
 
-`trajectory.json` is a Harbor ATIF v1.8 document, checked against that schema before it
-atomically replaces the previous one. Step IDs start at 1 and are contiguous. The first
-user message records the [first prompt](episode-protocol.md#agent-or-oracle) as sent,
-including any prefix, suffix and appended run information. Each later turn's prompt is a
-user message of the same native session, so one trajectory covers every turn. Native tool-use
-and result events form one agent step, and every observation's `source_call_id` resolves to
-a tool call in that step. A call that a tool's own program made, rather than a model, is a
-separate agent step with `llm_call_count: 0`, so no export treats it as sampled output.
+Orbit atomically publishes a single [ATIF v2.0][atif] trajectories document as
+`trajectory.jsonl`. A `meta` record identifies the version and document type. Each
+`trajectory` record precedes its `step` records. The root comes first. Each child names
+its parent trajectory, spawning step and action. Step IDs start at 1 in each trajectory.
+Action IDs are unique within a trajectory. When a CLI reuses an ID, Orbit scopes it to
+its step and preserves the original as `native_action_id`.
 
-Orbit's extensions live under `extra.orbit`:
+[atif]: https://github.com/harbor-framework/atif/blob/main/spec/v2.0/SPEC.md
 
-- `native_event_ids`, `transport_call_ids`: native identities, and the Gateway calls
-  linked to them;
-- `attachments`: non-image BlobRefs; `mcp`: the logical MCP server and tool;
-- `caller`: on a call a tool's program made, the call that ran the program;
-- `normalized_action` records an environment action or a desktop action parsed from MCP.
-  A policy records whether the action succeeded and explains rejected or skipped actions.
-  For one model call that expands to several inputs, `normalized_actions` preserves
-  their order. The original name, ID and arguments stay in the ATIF tool call.
-- `automatic`: a screenshot supplied by a policy's protocol. An initial frame has
-  `llm_call_count: 0` and consumes no action step. Later frames share the decision
-  that requested them, including its public text and provider response ID where available;
-- `incomplete`, `incomplete_reason`: a valid prefix after `agent_interrupted`,
-  `collection_failed`, or `conversion_failed` when the parser raised;
-- `parse_issues`: records, each with a `reason`, of evidence the parser could not convert;
-- `validation_round`, `moved`: on the user step where a validation round's next turn, or a
-  [moved](episode-protocol.md#moves) turn, begins;
-- `resumed_from`: in an episode that continues an earlier one, the earlier episode and
-  trajectory, and `native_steps`, the session's steps before this episode. Such an episode
-  records only its own part of the session.
+The first user step holds the [first prompt](episode-protocol.md#agent-or-oracle) as
+sent. Later prompts in the same session stay in order. `content` contains typed parts,
+including reasoning and, where interleaving is known, action markers. Each entry in
+`actions` keeps the native tool name, arguments, output parts and reported failure.
+A missing result has no output or success flag. A deterministic script dispatch is a
+system step. Its action names the enclosing call through `parent_action_id`.
 
-The policy records the rendered prompt and the available `agent.tool_definitions`
-once. Its settings belong in the RunLock. A screenshot records the pixels supplied
-to the policy after cropping and resizing, so a reader can recover the visible
-image without a second copy of the desktop. A change in context is a system step
-using [Harbor's ATIF context convention](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md#vii-context-management-convention)
-in `extra.context_management`. A `pruning`/`truncate` step lists the affected
-observation step IDs in `extra.orbit.removed_image_steps`. Only their images leave
-the active context. A `compaction`/`replace` step supplies the new prefix in its
-observation. Retained turns follow it as `is_copied_context` steps without new
-inferences, metrics or evicted images. Readers must exclude copies from action targets.
+`action.canonical` adds cross-Harness semantics such as `shell_command`, `file_read` or
+`subagent` when known. MCP provenance lives at `canonical.mcp`. An unknown tool keeps
+its original evidence. Media parts refer to immutable bytes by episode-relative
+`source.uri`, `digest` and `size_bytes`. Token IDs, masks and log probabilities require
+observed evidence. `event_ids` identifies native records. A Gateway link names the
+trajectory and step that own the call, including in child sessions. Only successful
+agent calls qualify. Ambiguous response IDs stay unlinked with a parse issue.
 
-A policy summary has its own Gateway link. A provider boundary within a response
-follows that decision and consumes no separate Gateway call. This ordering keeps
-the new summary out of the request that produced it. An opaque replacement cannot
-supply a readable prefix. Earlier steps remain available for audit.
+`step.compaction` records context changes. `replace` removes the selected steps and
+puts the summary first in the active context. `truncate` drops whole steps and
+`append` adds a summary at the end. `orbit:remove_images` removes image parts
+from active content and action outputs, leaving the original steps and blobs intact.
+Inclusive ranges refer to preceding original step IDs. Replay preserves current context order.
+A replacement can target a newer summary that precedes older retained turns in the
+active context. Disjoint ranges are truncated before replacing the range at the head.
+Only the summary step owns any separate inference. A boundary returned inside an agent
+response follows that decision and affects its successor. Unknown boundaries, opaque
+summaries and missing replacement ranges prevent exact replay.
 
-Images and audio are ATIF media parts whose `source.path` is episode-relative; their bytes
-stay in `blobs/`, never inline base64. Subagents are embedded `subagent_trajectories` with
-unique `trajectory_id` values, referenced from the spawning call's result; the root's
-`parse_issues` cover the whole tree. Token IDs, masks, log probabilities and other training
-fields are written only from exact observed evidence: Orbit never retokenizes text or
-invents missing fields.
+Desktop policies and the built-in desktop MCP server share the same action vocabulary.
+The ATIF canonical catalog has no desktop primitive. A canonical `extension` with
+namespace `orbit:desktop` holds the normalized action, including
+coordinates on the inclusive 0–1000 grid and durations in milliseconds. A single tool
+call can expand into several ordered actions under `canonical.multi.actions`. Its
+original arguments, outcome and final image stay on the enclosing action. The initial
+screen is a system image without an invented tool call. The rendered prompt and
+`trajectory.agent.tools` each appear once before the first decision.
+
+Orbit-specific evidence uses `extensions["orbit:trace"]`. This includes
+`attachments`, `transport_call_ids`, `native_tool` and `native_action_id`.
+Root `parse_issues` describe unconverted evidence.
+`incomplete_reason` distinguishes `agent_interrupted`, `collection_failed` and
+`conversion_failed`. The Host marks the root user step that delivers round N's feedback with
+`validation_round: N` by matching the prompt it sent, in order. This lets a verifier
+identify the start of the next turn even if an agent quotes the feedback. A prompt
+that resumes a [move](episode-protocol.md#moves) carries `moved`. A continuing episode records
+only its own segment. Its `resumed_from` names the earlier episode and trajectory and
+gives the number of preceding `native_steps` when known.
 
 ## Transport trace
 
@@ -146,8 +147,8 @@ when Git reports a clean working tree. A reader cannot retrieve it from that rev
 `validation_rounds` lists each [validation round](episode-protocol.md#validation-rounds):
 its status, reward, failure, times and the feedback file the agent was shown.
 When an interrupted turn leaves a previous submission to score, `scored_round` names
-its round. Its trajectory is `validation/<round>/trajectory.json`. The episode's own
-`trajectory.json` still includes the interrupted turn.
+its round. Its trajectory is `validation/<round>/trajectory.jsonl`. The episode's own
+`trajectory.jsonl` still includes the interrupted turn.
 `segments` lists each solver Sandbox the agent worked in, since each turn after a round or a
 [move](episode-protocol.md#moves) runs in a new one, with how it began, its allocation, the
 snapshot it booted from and the agent's time it spent; time between segments is no one's.
@@ -179,7 +180,7 @@ runs/<run>/<episode>/
   result.json        # the last attempt; only this result counts
   progress.json      # how far the same attempt got
   lock.json          # its provenance
-  trajectory.json    # its evidence, when produced
+  trajectory.jsonl    # its evidence, when produced
   validation/1/      # each validation round's result, feedback and Judge logs
   attempts/1/        # an attempt a later retry replaced, with its complete records
 ```
@@ -199,14 +200,11 @@ token_data = "none"            # or "exact"
 - `native_logs = "minimal"` deletes the mirrored Harness logs after a complete conversion,
   whatever parse issues it reports, so a run whose native logs matter asks for `debug`. A
   failed or interrupted conversion keeps them.
-- `transport_payloads = "debug"` retains redacted request and response payloads
-  under `logs/gateway/` for diagnostics. Inline media repeat in those payloads.
-  The [desktop decision reader](../../packages/orbit-run/src/orbit/run/harnesses/computer_use/README.md#decision-context)
-  uses only ATIF and its media files.
+- `transport_payloads = "debug"` may keep provider payloads under `logs/gateway/`.
 - `token_data = "exact"` accepts only a non-streaming response's `orbit_token_data` object of
-  observed token data, which moves into the linked agent step. A system summary
-  cannot carry ATIF metrics, so its tokens stay under `logs/gateway/tokens/`.
-  Malformed agent evidence fails conversion and stays there as well.
+  observed token data. Orbit removes a linked file from `logs/gateway/tokens/` only
+  after publishing the final trajectory and its links. Unmatched or ambiguous files
+  stay there, as do all files if conversion or publication fails.
 
 ## Verification result
 
@@ -218,9 +216,11 @@ the feedback the agent was shown. See [Verification](verification.md).
 
 ## Interoperability
 
-Harbor consumes `trajectory.json` directly with the complete reward map. The Prime Verifiers
-export carries messages, tools, direct subagents, linked model calls, timings and every
-named reward, and raises on audio, which its schema cannot represent. The Prime-RL export
-requires exact token data and raises `IncompleteTrainingDataError` without it. A destination
-that takes one number needs a caller-supplied aggregation. Schema parity with Harbor is
-checked by `tests/conformance/test_harbor_atif.py`.
+The Harbor export returns ATIF v2 JSONL bytes. Rewards travel separately as a complete
+map. The [conformance test](../../tests/conformance/test_harbor_atif.py) reads the file
+with the official ATIF SDK and Orbit's standalone verifier. The Prime Verifiers export
+carries messages, tools, subagents, linked calls, timings and rewards. It rejects audio.
+The Prime-RL export requires observed prompt and completion tokens with one log
+probability per completion token. Its loss mask must select exactly the completion
+positions. Missing or misaligned evidence raises `IncompleteTrainingDataError`.
+A destination that takes one number needs a caller-supplied aggregation.

@@ -7,6 +7,7 @@ import tomllib
 from pathlib import Path, PurePosixPath
 
 import pytest
+from atif.v2 import StepMetrics
 from tests.unit.test_cli_harnesses import FakeSandbox, resources, session
 
 from orbit.core.config import load_run_config
@@ -18,7 +19,10 @@ from orbit.core.errors import (
 )
 from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, TrajectoryParseContext
 from orbit.core.taskspec import OperatingSystem, StdioMcpServer, StreamableHttpMcpServer
-from orbit.core.trajectory import AtifMetrics
+from orbit.core.trajectory import (
+    ORBIT,
+    text_of,
+)
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.base import INVOCATIONS_PATH, STDOUT_PATH
 from orbit.run.harnesses.forgecode import ForgecodeHarness
@@ -356,19 +360,19 @@ def test_a_launch_and_its_resume_convert_in_native_order(tmp_path: Path) -> None
     write_resumed_run(tmp_path)
     trajectory = ForgecodeHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert trajectory.session_id == SESSION_ID
-    assert not trajectory.extra
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert trajectory.root.session_id == SESSION_ID
+    assert not trajectory.root.trajectory.extensions
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         step
         for prompt in RESUMED_PROMPTS
         for step in [("user", prompt), ("agent", ""), ("agent", "Done.")]
     ]
-    for turn, step in enumerate(trajectory.steps[1::3], 1):
-        (call,) = step.tool_calls or ()
-        assert (call.tool_call_id, call.function_name) == (f"call-{turn}", "shell")
-        (result,) = step.observation.results  # type: ignore[union-attr]
-        assert (result.source_call_id, result.content) == (call.tool_call_id, "ok")
-        assert step.metrics is not None and step.metrics.prompt_tokens == 10 * turn
+    for turn, step in enumerate(trajectory.root.steps[1::3], 1):
+        (call,) = step.actions
+        assert (call.action_id, call.name) == (f"call-{turn}", "shell")
+        (result,) = step.actions
+        assert (result.action_id, result.output[0].text) == (call.action_id, "ok")
+        assert step.metrics is not None and step.metrics.input_tokens == 10 * turn
 
 
 def test_without_an_export_each_turn_keeps_its_prompt_and_outcome(tmp_path: Path) -> None:
@@ -376,10 +380,10 @@ def test_without_an_export_each_turn_keeps_its_prompt_and_outcome(tmp_path: Path
     shutil.rmtree(tmp_path / ".forge-orbit/dumps")
     trajectory = ForgecodeHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", prompt) for prompt in RESUMED_PROMPTS
     ]
-    orbit = trajectory.extra["orbit"]  # type: ignore[index]
+    orbit = trajectory.root.trajectory.extensions[ORBIT]  # type: ignore[index]
     assert orbit["parse_issues"] == [
         {"reason": "native_session_unavailable", "session_id": SESSION_ID}
     ]
@@ -476,30 +480,31 @@ def test_delegation_mcp_names_and_failures_convert(tmp_path: Path) -> None:
     )
     trajectory = ForgecodeHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "Delegate."),
         ("agent", ""),
         ("system", "forge did not finish the turn"),
     ]
-    agent = trajectory.steps[1]
-    assert agent.reasoning_content == "plan"
-    _, derive = agent.tool_calls or ()
-    assert derive.extra == {"orbit": {"mcp": {"server": "Task-Proof", "tool": "derive"}}}
-    delegated, failed = agent.observation.results  # type: ignore[union-attr]
-    (ref,) = delegated.subagent_trajectory_ref or ()
-    assert ref.session_id == child_id
-    (child,) = trajectory.subagent_trajectories or ()
+    agent = trajectory.root.steps[1]
+    assert agent.content[0].reasoning.text == "plan"
+    _, derive = agent.actions
+    assert (derive.canonical.mcp.server_name, derive.canonical.mcp.tool_name) == (
+        "Task-Proof",
+        "derive",
+    )
+    delegated, failed = agent.actions
+    ref = delegated.canonical.subagent
+    assert trajectory.get_trajectory(ref.trajectory_id).session_id == child_id
+    (child,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
     assert child.trajectory_id == ref.trajectory_id == f"forge-trajectory-subagent-{child_id}"
-    assert [step.message for step in child.steps] == ["Sum.", "", "Summed."]
+    assert [text_of(step) for step in child.steps] == ["Sum.", "", "Summed."]
     # A nested delegation embeds in the trajectory of the conversation that spawned it.
-    (grandchild,) = child.subagent_trajectories or ()
+    (grandchild,) = trajectory.children_of(child.trajectory_id) or ()
     assert grandchild.trajectory_id == f"{child.trajectory_id}-subagent-{grandchild_id}"
-    (nested,) = child.steps[1].observation.results  # type: ignore[union-attr]
-    assert [ref.trajectory_id for ref in nested.subagent_trajectory_ref or ()] == [
-        grandchild.trajectory_id
-    ]
-    assert failed.extra == {"orbit": {"is_error": True}} and failed.content == "boom"
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    (nested,) = child.steps[1].actions
+    assert [nested.canonical.subagent.trajectory_id] == [grandchild.trajectory_id]
+    assert failed.errored and failed.output[0].text == "boom"
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "unlinked_subagent", "session_id": "orphan-a"},
         {"reason": "unlinked_subagent", "session_id": "orphan-b"},
     ]
@@ -535,14 +540,16 @@ def test_each_model_call_keeps_its_own_reported_usage(tmp_path: Path) -> None:
 
     trajectory = ForgecodeHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert [step.metrics for step in trajectory.steps if step.source == "agent"] == [
-        AtifMetrics(prompt_tokens=1300, completion_tokens=40, cached_tokens=1000),
+    assert [step.metrics for step in trajectory.root.steps if step.source == "agent"] == [
+        StepMetrics(input_tokens=1300, output_tokens=40, cache_read_tokens=1000),
         None,
         None,
         None,
         None,
     ]
-    assert all(step.timestamp is None and step.extra is None for step in trajectory.steps)
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert all(
+        step.start_time is None and step.extensions is None for step in trajectory.root.steps
+    )
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "invalid_token_usage", "session_id": SESSION_ID, "message": 5}
     ]

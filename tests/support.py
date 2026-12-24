@@ -58,7 +58,11 @@ from orbit.core.taskspec import (
     Resources,
 )
 from orbit.core.trace import ExecutionLog
-from orbit.core.trajectory import AtifAgent, AtifTrajectory, TrajectoryBuilder
+from orbit.core.trajectory import (
+    AtifTrajectory,
+    TrajectoryBuilder,
+    agent_metadata,
+)
 from orbit.run import guestd, orbit_image
 from orbit.run.harnesses.base import CliHarness
 from orbit.run.providers import ProviderRegistry, machine_arch
@@ -1144,19 +1148,18 @@ printf '{{"session_id": "%s", "result": "turn %s"}}\\n' {shlex.quote(session_id)
 
     def parse_trajectory(self, context):  # type: ignore[no-untyped-def]
         """Each turn's prompt as a user message and its result as the agent's answer."""
-        from orbit.core.trajectory import AtifAgent, TrajectoryBuilder
         from orbit.run.harnesses.base import invocations
 
         builder = TrajectoryBuilder(
             trajectory_id=context.trajectory_id,
             session_id=context.session_id,
-            agent=AtifAgent(name=self.name, version=context.agent_version),
+            agent=agent_metadata(name=self.name, version=context.agent_version),
         )
         for invocation in invocations(context):
-            builder.add(source="user", message=invocation.prompt)
+            builder.add(source="user", content=invocation.prompt)
             answer = self.read_result(invocation.stdout).final_message
             if answer:
-                builder.add(source="agent", message=answer)
+                builder.add(source="agent", content=answer)
         return builder.build()
 
 
@@ -1274,13 +1277,13 @@ class TurnsHarness(AutonomousHarness):
         builder = TrajectoryBuilder(
             trajectory_id=context.trajectory_id,
             session_id=context.session_id,
-            agent=AtifAgent(name=self.name, version="1"),
+            agent=agent_metadata(name=self.name, version="1"),
         )
         session = context.logs_dir / ".turns" / "session.jsonl"
         for line in session.read_text().splitlines():
             event = json.loads(line)
-            builder.add(source="user", message=event["user"])
-            builder.add(source="agent", message=event["agent"])
+            builder.add(source="user", content=event["user"])
+            builder.add(source="agent", content=event["agent"])
         return builder.build()
 
 
@@ -1452,26 +1455,20 @@ def check_steps_against_gateway(
         if record["kind"] == "call" and record["disposition"] == "forwarded"
     }
     assert set(loop) <= calls.keys(), "every loop call reached the Gateway"
-    untimed = [step.step_id for step in trajectory.steps if not step.timestamp]
-    assert untimed == ([] if timed else [step.step_id for step in trajectory.steps]), untimed
-    steps = [
-        step for step in trajectory.steps if step.source == "agent" and step.llm_call_count != 0
-    ]
+    untimed = [step.step_id for step in trajectory.root.steps if not step.start_time]
+    assert untimed == ([] if timed else [step.step_id for step in trajectory.root.steps]), untimed
+    steps = [step for step in trajectory.root.steps if step.source == "agent"]
     assert len(steps) == len(loop), ([step.step_id for step in steps], loop)
     for step, response in zip(steps, loop, strict=True):
         call = calls[response]
-        named = [
-            native
-            for native in ((step.extra or {}).get("orbit") or {}).get("native_event_ids") or ()
-            if native in calls
-        ]
+        named = [native for native in step.event_ids if native in calls]
         assert named == ([response] if linked else []), (step.step_id, named, response)
         metrics = step.metrics
         if not metered:
             assert metrics is None, step.step_id
             continue
         assert metrics is not None, f"step {step.step_id} has no usage"
-        assert (metrics.prompt_tokens, metrics.cached_tokens, metrics.completion_tokens) == (
+        assert (metrics.input_tokens, metrics.cache_read_tokens, metrics.output_tokens) == (
             call["input_tokens"],
             call.get("cache_read_tokens") or 0,
             call["output_tokens"],

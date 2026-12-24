@@ -22,7 +22,7 @@ from orbit.core.errors import AgentError, AgentRefusalError, HarnessLimitError, 
 from orbit.core.harness import AgentRun, AutonomousHarness, HarnessSession
 from orbit.core.sandbox import Identity, Sandbox
 from orbit.core.trace import read_jsonl
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import ORBIT, AtifTrajectory, text_of
 from orbit.core.verdict import Status
 from orbit.run.episode import run_episode, run_episode_with_retries
 from orbit.run.gateway.server import Gateway
@@ -106,11 +106,9 @@ async def test_a_hanging_agent_times_out_and_keeps_its_trace(
     assert result.verdict.rewards == {"reward": 0.0}  # verified: it left nothing behind
     assert elapsed < GRACE_SEC
 
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
-    assert trajectory.steps[0].source == "user"
-    assert trajectory.extra["orbit"]["incomplete"] is True
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
+    assert trajectory.root.steps[0].source == "user"
+    assert trajectory.root.trajectory.extensions[ORBIT]["incomplete"] is True
     assert any(phase.phase == "agent" for phase in result.record.phases)
 
 
@@ -412,13 +410,10 @@ async def test_native_limit_records_layer_and_preserves_partial_evidence(
     task_root = write_repo(tmp_path / "repo")
     result = await run_one(task_root, tmp_path / "runs", NativeLimitedHarness())
     assert result.verdict.status is Status.BUDGET_EXCEEDED
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
     # The instruction as it was sent, with what the framework states below it.
     expected = load_tasks(task_root)[0].spec.instruction + "\n\n---\n\nYour time limit is "
-    assert isinstance(trajectory.steps[0].message, str)
-    assert trajectory.steps[0].message.startswith(expected)
+    assert text_of(trajectory.root.steps[0]).startswith(expected)
     assert result.verdict.failure is not None
     assert "max_turns" in result.verdict.failure.message
 

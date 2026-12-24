@@ -192,8 +192,13 @@ def test_agent_receives_selected_evidence_during_initial_and_repair_calls(
     artifact = agent_env["workspace"] / "report.pdf"
     artifact.write_bytes(b"%PDF-1.7\n\xff\xfe\x00")
     # The verifier's own trajectory is no resource of the Judge's: it reads what it is given.
-    trajectory = agent_env["workspace"] / "trajectory.json"
-    trajectory.write_text('{"steps":[]}')
+    trajectory = agent_env["workspace"] / "trajectory.jsonl"
+    trajectory.write_text(
+        '{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"trajectories"}}\n'
+        '{"type":"trajectory","trajectory_id":"t","trajectory":{"agent":{"name":"x","version":"1"}}}\n'
+        '{"type":"step","trajectory_id":"t","step":{"step_id":1,"source":"user",'
+        '"content":[{"type":"text","text":"Solver only."}]}}\n'
+    )
     monkeypatch.setenv("ORBIT_TRAJECTORY_PATH", str(trajectory))
     calls = []
 
@@ -205,6 +210,7 @@ def test_agent_receives_selected_evidence_during_initial_and_repair_calls(
         assert "Create a working program." in kwargs["input"]
         assert f"file: {artifact}" in kwargs["input"]
         assert str(trajectory) not in kwargs["input"]
+        assert "Solver only." not in kwargs["input"]
         assert "ORBIT_TRAJECTORY_PATH" not in kwargs["env"]
         assert "%PDF" not in kwargs["input"]
         choice = "invalid" if len(calls) == 1 else "yes"

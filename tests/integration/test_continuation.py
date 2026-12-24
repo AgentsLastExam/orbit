@@ -29,7 +29,7 @@ from orbit.core.harness import Harness
 from orbit.core.lock import RunLock, TaskSource
 from orbit.core.sandbox import Provider, SandboxRequest, SandboxRole
 from orbit.core.taskspec import OperatingSystem
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import ORBIT, AtifTrajectory, text_of
 from orbit.core.verdict import Status
 from orbit.run.episode import EpisodeResult, run_episode
 from orbit.run.gateway.server import Gateway
@@ -251,7 +251,7 @@ async def _chain(
 
 
 def _trajectory(result: EpisodeResult) -> AtifTrajectory:
-    return AtifTrajectory.model_validate_json((result.run_dir / "trajectory.json").read_text())
+    return AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
 
 
 def _text(content: object) -> str:
@@ -330,27 +330,32 @@ async def test_kept_episodes_continue_and_a_superseded_one_is_refused(
 
     # One native session, one trajectory segment per episode, each beginning at its prompt.
     segments = [_trajectory(result) for result in (first, second, third)]
-    assert len({segment.session_id for segment in segments}) == 1
+    assert len({segment.root.session_id for segment in segments}) == 1
     for segment in segments:
-        assert segment.steps[0].source == "user"
-        assert sum(step.source == "user" for step in segment.steps) == 1
+        assert segment.root.steps[0].source == "user"
+        assert sum(step.source == "user" for step in segment.root.steps) == 1
     # Each records the prompt it was sent: the message where the Run gave one.
-    prompts = [_text(segment.steps[0].message) for segment in segments]
+    prompts = [text_of(segment.root.steps[0]) for segment in segments]
     instruction = chain.task.spec.instruction
     assert [prompt.split("\n\n---\n\n")[0] for prompt in prompts] == [
         instruction,
         MESSAGE,
         instruction,
     ]
-    links = [((segment.extra or {}).get("orbit") or {}).get("resumed_from") for segment in segments]
+    links = [
+        ((segment.root.trajectory.extensions or {}).get(ORBIT) or {}).get("resumed_from")
+        for segment in segments
+    ]
     assert links[0] is None
     assert links[1] == {
         "episode_id": first.record.episode_id,
-        "trajectory_id": segments[0].trajectory_id,
-        "native_steps": len(segments[0].steps),
+        "trajectory_id": segments[0].root.trajectory_id,
+        "native_steps": len(segments[0].root.steps),
     }
-    assert links[2]["native_steps"] == len(segments[0].steps) + len(segments[1].steps)
-    assert "parse_issues" not in json.dumps([segment.extra for segment in segments[1:]])
+    assert links[2]["native_steps"] == len(segments[0].root.steps) + len(segments[1].root.steps)
+    assert "parse_issues" not in json.dumps(
+        [segment.root.trajectory.extensions for segment in segments[1:]]
+    )
 
 
 @pytest.mark.asyncio
@@ -395,8 +400,10 @@ async def test_a_snapshot_is_continued_by_concurrent_forks(
         # The Task's image is recorded as prepared, the snapshot as what actually booted.
         assert lock.image.prepared_identity == chain.task.prepared_image.prepared_identity
     segments = [_trajectory(result) for result in (first, left, right, third)]
-    assert len({segment.session_id for segment in segments}) == 1
-    assert "parse_issues" not in json.dumps([segment.extra for segment in segments[1:]])
+    assert len({segment.root.session_id for segment in segments}) == 1
+    assert "parse_issues" not in json.dumps(
+        [segment.root.trajectory.extensions for segment in segments[1:]]
+    )
 
 
 @pytest.mark.asyncio
@@ -430,7 +437,7 @@ async def test_a_kept_solver_saved_later_is_continued_from_its_snapshot(
         assert lock.resumed_from is not None
         assert (lock.resumed_from.retention, lock.resumed_from.handle) == ("snapshot", handle)
     segments = [_trajectory(result) for result in (first, second)]
-    assert len({segment.session_id for segment in segments}) == 1
+    assert len({segment.root.session_id for segment in segments}) == 1
 
 
 @pytest.mark.asyncio
@@ -490,6 +497,6 @@ async def test_a_snapshot_saved_on_one_machine_continues_on_another(
             await here._collect()
             assert not (store / "snapshots" / f"{identity}.json").exists()
         segments = [_trajectory(result) for result in (first, second)]
-        assert len({segment.session_id for segment in segments}) == 1
+        assert len({segment.root.session_id for segment in segments}) == 1
     finally:
         shutil.rmtree(shared, ignore_errors=True)

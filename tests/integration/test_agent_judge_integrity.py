@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from orbit.core.config import AgentJudgeConfig, VerificationConfig
+from orbit.core.trajectory import AtifTrajectory, TrajectoryBuilder, agent_metadata
 from orbit.core.verdict import Status
 from orbit.run.episode import run_episode
 from orbit.run.gateway.server import Gateway
@@ -27,8 +28,12 @@ def test_multiple_agent_judges_allow_later_checks_without_touching_solver_trajec
 ) -> None:
     record = tmp_path / "agent-judge.jsonl"
     config = tmp_path / "config.json"
-    trajectory = tmp_path / "trajectory.json"
-    trajectory.write_text('{"schema_version":"ATIF-v1.8","steps":[]}')
+    trajectory = tmp_path / "trajectory.jsonl"
+    builder = TrajectoryBuilder(
+        trajectory_id="root", agent=agent_metadata(name="test", version="1")
+    )
+    builder.add(source="user", content="Solve it.")
+    trajectory.write_bytes(builder.build().to_jsonl())
     before = trajectory.read_bytes()
     config.write_text(
         '{"agent":{"adapter":"codex-cli","version":"1.0.0","model":"m",'
@@ -243,8 +248,8 @@ async def test_root_agent_judge_repairs_in_place_without_republishing_mutations(
     assert invocation["attempts"][1]["request_id"] == invocation["attempts"][0]["request_id"]
     assert (result.run_dir / "agent-judge.jsonl").is_file()
     assert not (result.run_dir / "artifacts" / "output" / "post-judge.txt").exists()
-    trajectory = json.loads((result.run_dir / "trajectory.json").read_text())
-    assert trajectory["agent"]["name"] == "oracle"
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes()).root
+    assert trajectory.trajectory.agent.name == "oracle"
     assert "agent_trajectory" not in record
     for path in result.run_dir.rglob("*"):
         if path.is_file():

@@ -21,7 +21,7 @@ from orbit.core.harness import EffectiveAgentResources, HarnessSession, Trajecto
 from orbit.core.sandbox import Identity, Sandbox
 from orbit.core.taskspec import OperatingSystem
 from orbit.core.trace import read_jsonl
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import ORBIT, AtifTrajectory, text_of
 from orbit.run.gateway.server import Gateway
 from orbit.run.gateway.session import GatewaySession
 from orbit.run.harnesses.base import CONTINUE_PROMPT, CliHarness
@@ -232,18 +232,16 @@ async def test_cli_runs_a_scripted_episode_through_the_gateway(tmp_path: Path, n
         assert leaked <= set(harness.credentials), leaked
         trajectory = await mirrored_trajectory(tmp_path, episode, prompts[0], native_id)
 
-    assert not (trajectory.extra or {}).get("orbit", {}).get("parse_issues")
-    users = [step.message for step in trajectory.steps if step.source == "user"]
+    assert not (trajectory.root.trajectory.extensions or {}).get(ORBIT, {}).get("parse_issues")
+    users = [text_of(step) for step in trajectory.root.steps if step.source == "user"]
     assert users == list(prompts)
-    calls = [call for step in trajectory.steps for call in step.tool_calls or ()]
-    results = {
-        result.source_call_id
-        for step in trajectory.steps
-        if step.observation
-        for result in step.observation.results
-    }
-    assert len(calls) == 3 and {call.tool_call_id for call in calls} <= results
-    assert [step.message for step in trajectory.steps if step.source == "agent"].count(FINAL) >= 3
+    calls = [call for step in trajectory.root.steps for call in step.actions]
+    assert len(calls) == 3
+    assert all(call.output or call.errored is not None for call in calls)
+    assert all(call.canonical and call.canonical.type == "shell_command" for call in calls)
+    assert [text_of(step) for step in trajectory.root.steps if step.source == "agent"].count(
+        FINAL
+    ) >= 3
     transport = read_jsonl(tmp_path / "trace.transport.jsonl").records
     calls_made = [record for record in transport if record["kind"] == "call"]
     assert len(calls_made) >= 6 and len(calls_made) == len(model.requests)
@@ -292,7 +290,7 @@ DELEGATION: dict[str, tuple[str, Callable[[str], dict[str, object]]]] = {
 
 @pytest.mark.parametrize("name", sorted(DELEGATION))
 async def test_cli_subagents_link_to_the_calls_that_spawned_them(tmp_path: Path, name: str) -> None:
-    """A delegation that itself delegates: each child embeds in its spawner's trajectory."""
+    """A delegation that itself delegates: each child links to its spawning action."""
     case = CASES[name]
     tool, arguments = DELEGATION[name]
     model = ScriptedModel(
@@ -312,16 +310,15 @@ async def test_cli_subagents_link_to_the_calls_that_spawned_them(tmp_path: Path,
             tmp_path, episode, prompt, run.continuation.native_session_id
         )
 
-    assert not (trajectory.extra or {}).get("orbit", {}).get("parse_issues")
-    (child,) = trajectory.subagent_trajectories or ()
-    assert child.trajectory_id.startswith(f"{trajectory.trajectory_id}-subagent-")
+    assert not (trajectory.root.trajectory.extensions or {}).get(ORBIT, {}).get("parse_issues")
+    (child,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
+    assert child.trajectory_id.startswith(f"{trajectory.root.trajectory_id}-subagent-")
     refs = [
-        ref
-        for step in trajectory.steps
-        if step.observation
-        for result in step.observation.results
-        for ref in result.subagent_trajectory_ref or ()
+        call.canonical.subagent
+        for step in trajectory.root.steps
+        for call in step.actions
+        if call.canonical and call.canonical.subagent
     ]
     assert [ref.trajectory_id for ref in refs] == [child.trajectory_id]
-    for grandchild in child.subagent_trajectories or ():
+    for grandchild in trajectory.children_of(child.trajectory_id) or ():
         assert grandchild.trajectory_id.startswith(f"{child.trajectory_id}-subagent-")

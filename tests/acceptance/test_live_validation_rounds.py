@@ -14,7 +14,11 @@ from pathlib import Path
 
 import pytest
 
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import (
+    ORBIT,
+    AtifTrajectory,
+    text_of,
+)
 from orbit.run.scaffold import scaffold_task
 from tests.support import edit_task_config
 
@@ -64,13 +68,13 @@ def test_an_agent_uses_its_validation_rounds(tmp_path: Path, agent: str) -> None
     assert all(item["status"] == "completed" for item in rounds), rounds
     lock = json.loads((episode / "lock.json").read_text())
     assert lock["validation_rounds"] == 2
-    trajectory = AtifTrajectory.model_validate_json((episode / "trajectory.json").read_text())
+    trajectory = AtifTrajectory.from_jsonl((episode / "trajectory.jsonl").read_bytes())
     marked = {
-        (step.extra or {}).get("orbit", {}).get("validation_round"): step
-        for step in trajectory.steps
+        (step.extensions or {}).get(ORBIT, {}).get("validation_round"): step
+        for step in trajectory.root.steps
         if step.source == "user"
     }
-    assert {1, 2} <= set(marked), trajectory.extra
-    assert "Validation round 2 of 2" in str(marked[2].message)
+    assert {1, 2} <= set(marked), trajectory.root.trajectory.extensions
+    assert "Validation round 2 of 2" in str(text_of(marked[2]))
     # Halving finds the number in three turns: the final state scores.
     assert result["rewards"] == {"reward": 1.0}, [item.get("reward") for item in rounds]

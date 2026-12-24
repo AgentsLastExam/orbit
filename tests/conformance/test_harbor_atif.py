@@ -1,138 +1,101 @@
-"""The canonical Orbit document is accepted directly by the adjacent Harbor checkout."""
+"""The released Harbor ATIF SDK reads Orbit files without conversion."""
 
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
 
+import atif
 import pytest
-from tests.support import sibling_checkout
+from atif.v2 import Action, AtifTrajectoriesDocument, ContentPart
 
 from orbit.core.trajectory import (
-    AtifAgent,
-    AtifAudioSource,
-    AtifContentPart,
-    AtifImageSource,
-    AtifObservation,
-    AtifObservationResult,
-    AtifStep,
-    AtifSubagentTrajectoryRef,
-    AtifToolCall,
+    ORBIT,
+    ActionResult,
     AtifTrajectory,
+    TrajectoryBuilder,
+    agent_metadata,
+    media_source,
 )
+from orbit.run.recording import EpisodeRecording
+from orbit_verify import load_trajectory
 
-pytestmark = pytest.mark.integration
-
-HARBOR = sibling_checkout("harbor")
-SCHEMA_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/atif-v1.8.schema.json"
+pytestmark = [pytest.mark.unit, pytest.mark.conformance]
 
 
-def test_harbor_schema_fixture_matches_adjacent_checkout() -> None:
-    if not (HARBOR / "pyproject.toml").is_file():
-        pytest.skip("adjacent Harbor checkout is unavailable")
-    command = (
-        "import json; "
-        "from harbor.models.trajectories import Trajectory; "
-        "print(json.dumps(Trajectory.model_json_schema(), sort_keys=True))"
+def test_sdk_and_isolated_verifier_read_the_same_episode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = EpisodeRecording(tmp_path)
+    image = recording.blobs.put(b"picture", media_type="image/png")
+    audio = recording.blobs.put(b"sound", media_type="audio/wav")
+    child = TrajectoryBuilder(
+        trajectory_id="c", session_id="child", agent=agent_metadata(name="reader", version="1")
     )
-    completed = subprocess.run(
-        ["uv", "run", "--project", str(HARBOR), "python", "-c", command],
-        text=True,
-        capture_output=True,
-        timeout=180,
-        check=False,
+    child.add(source="user", content="Read this")
+    child.add(source="agent", content="42")
+    builder = TrajectoryBuilder(
+        trajectory_id="t",
+        session_id="root",
+        agent=agent_metadata(name="orbit", version="1", model_name="m"),
     )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert json.loads(completed.stdout) == json.loads(SCHEMA_FIXTURE.read_text())
-
-
-def test_harbor_accepts_tools_images_audio_subagents_and_continuation(tmp_path: Path) -> None:
-    if not (HARBOR / "pyproject.toml").is_file():
-        pytest.skip("adjacent Harbor checkout is unavailable")
-    image = tmp_path / "blobs/image/image.png"
-    image.parent.mkdir(parents=True)
-    image.write_bytes(b"\x89PNG\r\n\x1a\n")
-    audio = tmp_path / "blobs/audio/question.wav"
-    audio.parent.mkdir(parents=True)
-    audio.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
-    audio_part = AtifContentPart(
-        type="audio",
-        source=AtifAudioSource(
-            media_type="audio/wav",
-            path="blobs/audio/question.wav",
-            duration_sec=1.25,
-        ),
-    )
-    subagent = AtifTrajectory(
-        trajectory_id="subagent-1",
-        agent=AtifAgent(name="subagent", version="1"),
-        steps=[AtifStep(step_id=1, source="user", message="research")],
-    )
-    trajectory = AtifTrajectory(
-        trajectory_id="root",
-        session_id="session",
-        continued_trajectory_ref="segments/next.json",
-        agent=AtifAgent(name="orbit", version="1", model_name="model"),
-        steps=[
-            AtifStep(
-                step_id=1,
-                source="user",
-                message=[
-                    AtifContentPart(type="text", text="inspect"),
-                    AtifContentPart(
-                        type="image",
-                        source=AtifImageSource(
-                            media_type="image/png",
-                            path="blobs/image/image.png",
-                        ),
-                    ),
-                    audio_part,
+    builder.add(source="user", content=[ContentPart(type="audio", source=media_source(audio))])
+    builder.add(
+        source="agent",
+        actions=[Action(action_id="a", name="Task", arguments={"prompt": "Read this"})],
+        results=[
+            ActionResult(
+                action_id="a",
+                output=[
+                    ContentPart(type="text", text="42"),
+                    ContentPart(type="image", source=media_source(image)),
                 ],
-            ),
-            AtifStep(
-                step_id=2,
-                source="agent",
-                message=[AtifContentPart(type="text", text="delegating"), audio_part],
-                tool_calls=[
-                    AtifToolCall(
-                        tool_call_id="delegate",
-                        function_name="Task",
-                        arguments={"prompt": "research"},
-                    )
-                ],
-                observation=AtifObservation(
-                    results=[
-                        AtifObservationResult(
-                            source_call_id="delegate",
-                            content=[AtifContentPart(type="text", text="done"), audio_part],
-                            subagent_trajectory_ref=[
-                                AtifSubagentTrajectoryRef(trajectory_id="subagent-1")
-                            ],
-                        )
-                    ]
-                ),
-            ),
+                children=["c"],
+            )
         ],
-        subagent_trajectories=[subagent],
     )
-    path = tmp_path / "trajectory.json"
-    path.write_text(json.dumps(trajectory.model_dump(mode="json", exclude_none=True)))
-    command = (
-        "from harbor.utils.trajectory_validator import TrajectoryValidator; "
-        "from harbor.models.trajectories import Trajectory; "
-        f"v=TrajectoryValidator(); ok=v.validate({str(path)!r}); "
-        "assert ok, v.get_errors(); "
-        f"t=Trajectory.model_validate_json(open({str(path)!r}).read()); "
-        "assert t.schema_version == 'ATIF-v1.8'; "
-        "assert t.has_multimodal_content(); "
-        "assert t.steps[0].message[-1].source.duration_sec == 1.25"
+    builder.add(
+        source="user",
+        content="Validation round 1 of 2: score 0.500.",
+        extensions={ORBIT: {"validation_round": 1}},
     )
-    completed = subprocess.run(
-        ["uv", "run", "--project", str(HARBOR), "python", "-c", command],
-        text=True,
-        capture_output=True,
-        timeout=180,
-        check=False,
+    recording.write_trajectory(builder.build(children=[child.build()]))
+    recording.verify_blob_references()
+    path = recording.trajectory_path
+    records = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert records[0] == {
+        "type": "meta",
+        "meta": {"schema_version": "ATIF-v2.0", "document_type": "trajectories"},
+    }
+    assert [r["type"] for r in records[1:]] == [
+        "trajectory",
+        "step",
+        "step",
+        "step",
+        "trajectory",
+        "step",
+        "step",
+    ]
+    assert b"com.harborframework.v1" not in path.read_bytes()
+    doc = atif.load(path)
+    assert isinstance(doc, AtifTrajectoriesDocument)
+    assert not atif.validate_document(doc)
+    assert AtifTrajectory.from_jsonl(path.read_bytes()).to_jsonl() == path.read_bytes()
+    (root,) = doc.root_trajectories()
+    (entry,) = doc.children_of("t")
+    assert (entry.trajectory.parent_action_id, entry.trajectory.parent_step_id) == ("a", 2)
+    (action,) = root.steps[1].actions
+    assert action.canonical.subagent.trajectory_id == "c"
+    assert action.output[1].source.digest == "urn:" + image.sha256
+    assert action.output[1].source.size_bytes == image.size_bytes
+    assert root.steps[0].content[0].source.uri == audio.path
+    monkeypatch.setenv("ORBIT_TRAJECTORY_PATH", str(path))
+    loaded = load_trajectory()
+    assert loaded is not None and loaded.incomplete is None
+    assert loaded.document == doc.model_dump(
+        mode="json", exclude_none=True, exclude={"unknown_records"}
     )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
+    feedback = loaded.document["trajectories"][0]["steps"][-1]
+    assert feedback["extensions"] == {"orbit:trace": {"validation_round": 1}}
+    assert feedback == records[4]["step"]
+    assert loaded.document["trajectories"][1]["trajectory"] == records[5]["trajectory"]

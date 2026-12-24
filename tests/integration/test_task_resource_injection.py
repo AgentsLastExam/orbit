@@ -12,16 +12,16 @@ from orbit.core.harness import AgentRun, HarnessSession, TrajectoryParseContext
 from orbit.core.lock import TaskSource
 from orbit.core.sandbox import Identity, Sandbox
 from orbit.core.trajectory import (
-    AtifAgent,
-    AtifObservation,
-    AtifObservationResult,
-    AtifToolCall,
+    ORBIT,
+    ActionResult,
     AtifTrajectory,
     TrajectoryBuilder,
+    agent_metadata,
 )
 from orbit.core.verdict import Status
 from orbit.run.agent_resources import resolve_agent_resources
 from orbit.run.episode import run_episode
+from orbit.run.harnesses._actions import cli_action
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.providers.docker import DockerProvider
@@ -133,23 +133,23 @@ answer = template.replace("<nonce>", nonce).replace("<fragment>", fragment)
         payload = json.loads((context.logs_dir / "resource-probe.json").read_text())
         builder = TrajectoryBuilder(
             trajectory_id=context.trajectory_id,
-            agent=AtifAgent(
+            agent=agent_metadata(
                 name=self.name,
                 version=context.agent_version,
                 model_name=context.model or None,
             ),
         )
-        builder.add(source="user", message=context.instruction)
+        builder.add(source="user", content=context.instruction)
         builder.add(
             source="agent",
-            message=context.final_message or "",
-            tool_calls=[
-                AtifToolCall(
-                    tool_call_id="resource-probe-1",
-                    function_name="mcp__task-proof__derive_fragment",
+            content=context.final_message or "",
+            actions=[
+                cli_action(
+                    action_id="resource-probe-1",
+                    name="mcp__task-proof__derive_fragment",
                     arguments={"nonce": "A1B2C3D4"},
-                    extra={
-                        "orbit": {
+                    extensions={
+                        ORBIT: {
                             "mcp": {
                                 "server": payload["server"],
                                 "tool": payload["tool"],
@@ -158,14 +158,12 @@ answer = template.replace("<nonce>", nonce).replace("<fragment>", fragment)
                     },
                 )
             ],
-            observation=AtifObservation(
-                results=[
-                    AtifObservationResult(
-                        source_call_id="resource-probe-1",
-                        content=payload["fragment"],
-                    )
-                ]
-            ),
+            results=[
+                ActionResult(
+                    action_id="resource-probe-1",
+                    output=payload["fragment"],
+                )
+            ],
         )
         return builder.build()
 
@@ -338,11 +336,9 @@ async def test_autonomous_agent_uses_task_skill_and_mcp_to_pass(
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     assert result.verdict.rewards == {"reward": 1.0}
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
+    call = trajectory.root.steps[1].actions[0]
+    assert (call.canonical.mcp.server_name, call.canonical.mcp.tool_name) == (
+        "task-proof",
+        "derive_fragment",
     )
-    call = trajectory.steps[1].tool_calls[0]
-    assert call.extra["orbit"]["mcp"] == {
-        "server": "task-proof",
-        "tool": "derive_fragment",
-    }

@@ -11,6 +11,7 @@ from orbit.core.config import load_run_config
 from orbit.core.errors import AgentError, AgentUnsupportedError, ConfigError
 from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, TrajectoryParseContext
 from orbit.core.taskspec import StdioMcpServer, StreamableHttpMcpServer
+from orbit.core.trajectory import ORBIT, text_of
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.base import INVOCATIONS_PATH, STDOUT_PATH
 from orbit.run.harnesses.droid import DroidHarness
@@ -345,17 +346,17 @@ def test_a_launch_and_its_resume_convert_in_native_order(tmp_path: Path) -> None
     write_resumed_run(tmp_path)
     trajectory = DroidHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert trajectory.session_id == SESSION_ID
-    assert not (trajectory.extra or {}).get("orbit")
-    assert [(step.source, step.message) for step in trajectory.steps] == RESUMED_STEPS
-    for turn, step in enumerate(trajectory.steps[1::3], 1):
-        (call,) = step.tool_calls or ()
-        assert (call.tool_call_id, call.function_name) == (f"call-{turn}", "Execute")
+    assert trajectory.root.session_id == SESSION_ID
+    assert not (trajectory.root.trajectory.extensions or {}).get(ORBIT)
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == RESUMED_STEPS
+    for turn, step in enumerate(trajectory.root.steps[1::3], 1):
+        (call,) = step.actions
+        assert (call.action_id, call.name) == (f"call-{turn}", "Execute")
         assert call.arguments == {"command": f"echo {turn}"}
-        (result,) = step.observation.results  # type: ignore[union-attr]
-        assert (result.source_call_id, result.content) == (call.tool_call_id, str(turn))
-    assert trajectory.final_metrics is not None
-    assert trajectory.final_metrics.total_prompt_tokens == 30
+        (result,) = step.actions
+        assert (result.action_id, result.output[0].text) == (call.action_id, str(turn))
+    assert trajectory.root.trajectory.final_metrics is not None
+    assert trajectory.root.trajectory.final_metrics.total_input_tokens == 30
 
 
 def test_without_the_session_each_turn_comes_from_its_stream(tmp_path: Path) -> None:
@@ -365,14 +366,14 @@ def test_without_the_session_each_turn_comes_from_its_stream(tmp_path: Path) -> 
     shutil.rmtree(tmp_path / ".droid-orbit")
     trajectory = DroidHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "native_session_unavailable", "session_id": SESSION_ID}
     ]
-    assert [(step.source, step.message) for step in trajectory.steps] == RESUMED_STEPS
-    for turn, step in enumerate(trajectory.steps[1::3], 1):
-        (call,) = step.tool_calls or ()
-        assert call.tool_call_id == f"call-{turn}"
-        assert step.observation.results[0].source_call_id == call.tool_call_id  # type: ignore[union-attr]
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == RESUMED_STEPS
+    for turn, step in enumerate(trajectory.root.steps[1::3], 1):
+        (call,) = step.actions
+        assert call.action_id == f"call-{turn}"
+        assert step.actions[0].action_id == call.action_id  # type: ignore[union-attr]
 
 
 def test_notices_and_failed_turns_become_system_steps_and_mcp_is_named(tmp_path: Path) -> None:
@@ -402,15 +403,18 @@ def test_notices_and_failed_turns_become_system_steps_and_mcp_is_named(tmp_path:
     )
     trajectory = DroidHarness().parse_trajectory(recorded_context(tmp_path, session_id=SESSION_ID))
 
-    assert [step.source for step in trajectory.steps] == ["user", "agent", "system"]
-    agent = trajectory.steps[1]
-    assert agent.reasoning_content == "plan"
-    (call,) = agent.tool_calls or ()
-    assert call.extra == {"orbit": {"mcp": {"server": "task-proof", "tool": "derive"}}}
-    (result,) = agent.observation.results  # type: ignore[union-attr]
-    assert result.extra == {"orbit": {"is_error": True}} and result.content == "boom"
-    assert trajectory.steps[2].message == "Unable to reach the provider."
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert [step.source for step in trajectory.root.steps] == ["user", "agent", "system"]
+    agent = trajectory.root.steps[1]
+    assert agent.content[0].reasoning.text == "plan"
+    (call,) = agent.actions
+    assert (call.canonical.mcp.server_name, call.canonical.mcp.tool_name) == (
+        "task-proof",
+        "derive",
+    )
+    (result,) = agent.actions
+    assert result.errored and result.output[0].text == "boom"
+    assert text_of(trajectory.root.steps[2]) == "Unable to reach the provider."
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "unknown_native_event_types", "types": ["compaction_v9"]}
     ]
 
@@ -429,12 +433,12 @@ def test_a_message_droid_writes_as_the_user_is_a_notice(tmp_path: Path) -> None:
     )
     trajectory = DroidHarness().parse_trajectory(recorded_context(tmp_path, session_id=SESSION_ID))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("system", warning),
         ("user", "Go."),
         ("agent", "Done."),
     ]
-    assert not trajectory.extra
+    assert not trajectory.root.trajectory.extensions
 
 
 def test_a_failure_only_the_stream_reports_ends_its_turn(tmp_path: Path) -> None:
@@ -453,12 +457,12 @@ def test_a_failure_only_the_stream_reports_ends_its_turn(tmp_path: Path) -> None
     write_session(tmp_path, other, message("user", {"type": "text", "text": "other"}))
     trajectory = DroidHarness().parse_trajectory(recorded_context(tmp_path, session_id=SESSION_ID))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "Go."),
         ("agent", "Working"),
         ("system", "terminated"),
     ]
-    (issue,) = trajectory.extra["orbit"]["parse_issues"]  # type: ignore[index]
+    (issue,) = trajectory.root.trajectory.extensions[ORBIT]["parse_issues"]  # type: ignore[index]
     assert issue["reason"] == "unconverted_native_sessions"
     assert issue["sources"] == [f".droid-orbit/.factory/sessions/-home-agent/{other}.jsonl"]
 
@@ -510,7 +514,7 @@ def test_steps_take_the_times_droid_records(tmp_path: Path) -> None:
 
     trajectory = DroidHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert [(step.source, step.timestamp) for step in trajectory.steps] == [
+    assert [(step.source, step.start_time) for step in trajectory.root.steps] == [
         ("user", "2026-10-26T00:00:00Z"),
         ("agent", "2026-10-26T00:00:01.500Z"),
         ("agent", None),
@@ -519,8 +523,8 @@ def test_steps_take_the_times_droid_records(tmp_path: Path) -> None:
         ("agent", "2026-10-26T00:00:05.000000Z"),
         ("system", "2026-10-26T00:00:06.000000Z"),
     ]
-    assert all(step.metrics is None for step in trajectory.steps)
-    assert trajectory.steps[1].extra == {"orbit": {"native_event_ids": ["a1"]}}
+    assert all(step.metrics is None for step in trajectory.root.steps)
+    assert trajectory.root.steps[1].event_ids == ["a1"]
 
 
 def test_each_invocations_usage_counts_as_the_gateway_does(tmp_path: Path) -> None:
@@ -545,12 +549,16 @@ def test_each_invocations_usage_counts_as_the_gateway_does(tmp_path: Path) -> No
 
     trajectory = DroidHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert trajectory.final_metrics is not None
+    assert trajectory.root.trajectory.final_metrics is not None
     assert (
-        trajectory.final_metrics.total_prompt_tokens,
-        trajectory.final_metrics.total_completion_tokens,
-        trajectory.final_metrics.total_cached_tokens,
-    ) == (1307, 40, 1000)
-    assert {"reason": "invalid_token_usage", "invocation": 2} in trajectory.extra["orbit"][  # type: ignore[index]
+        trajectory.root.trajectory.final_metrics.total_input_tokens,
+        trajectory.root.trajectory.final_metrics.total_output_tokens,
+        trajectory.root.trajectory.final_metrics.total_cache_read_tokens,
+        trajectory.root.trajectory.final_metrics.total_cache_write_tokens,
+    ) == (1307, 40, 1000, 300)
+    assert {
+        "reason": "invalid_token_usage",
+        "invocation": 2,
+    } in trajectory.root.trajectory.extensions[ORBIT][  # type: ignore[index]
         "parse_issues"
     ]

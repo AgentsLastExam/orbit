@@ -17,6 +17,10 @@ from typing import ClassVar
 
 import pytest
 import zstandard
+from atif.v2 import (
+    StepMetrics,
+    TrajectoryWithSteps,
+)
 from pydantic import ValidationError
 
 from orbit.core.config import load_run_config
@@ -41,7 +45,11 @@ from orbit.core.taskspec import (
     StdioMcpServer,
     StreamableHttpMcpServer,
 )
-from orbit.core.trajectory import AtifMetrics, AtifTrajectory
+from orbit.core.trajectory import (
+    ORBIT,
+    AtifTrajectory,
+    text_of,
+)
 from orbit.run import guestd
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses._agent import agent_python, reported_version
@@ -840,14 +848,14 @@ def test_grok_parser_preserves_mcp_call_and_result(tmp_path: Path) -> None:
         )
     )
     trajectory = GrokBuildHarness().parse_trajectory(context(tmp_path, "grok"))
-    call = trajectory.steps[1].tool_calls[0]
+    call = trajectory.root.steps[1].actions[0]
 
-    assert trajectory.steps[0].message == "Use the task MCP."
-    assert call.extra["orbit"]["mcp"] == {
-        "server": "task-proof",
-        "tool": "derive_fragment",
-    }
-    assert trajectory.steps[1].observation.results[0].content == '{"fragment":"xyz"}'
+    assert text_of(trajectory.root.steps[0]) == "Use the task MCP."
+    assert (call.canonical.mcp.server_name, call.canonical.mcp.tool_name) == (
+        "task-proof",
+        "derive_fragment",
+    )
+    assert trajectory.root.steps[1].actions[0].output[0].text == '{"fragment":"xyz"}'
 
 
 def test_grok_parser_names_only_sessions_it_did_not_convert(tmp_path: Path) -> None:
@@ -868,7 +876,7 @@ def test_grok_parser_names_only_sessions_it_did_not_convert(tmp_path: Path) -> N
 
     trajectory = GrokBuildHarness().parse_trajectory(context(tmp_path, "grok"))
 
-    assert trajectory.extra["orbit"]["parse_issues"] == [
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [
         {
             "reason": "unconverted_native_sessions",
             "count": 1,
@@ -942,20 +950,21 @@ def test_grok_steps_take_their_times_and_usage_from_grok_s_log(tmp_path: Path) -
         ],
     )
 
-    assert [(step.source, step.timestamp) for step in trajectory.steps] == [
+    assert [(step.source, step.start_time) for step in trajectory.root.steps] == [
         ("user", at(1)),
         ("agent", at(4)),
         ("agent", at(6)),
     ]
-    assert trajectory.steps[1].reasoning_content == "plan"
+    assert trajectory.root.steps[1].content[0].reasoning.text == "plan"
+    assert trajectory.root.steps[1].content[0].reasoning.summarized is True
     # Prompt tokens include the cached ones; Grok records no response ID to link.
-    assert [step.metrics for step in trajectory.steps] == [
+    assert [step.metrics for step in trajectory.root.steps] == [
         None,
-        AtifMetrics(prompt_tokens=1100, completion_tokens=20, cached_tokens=1000),
-        AtifMetrics(prompt_tokens=1200, completion_tokens=5, cached_tokens=1100),
+        StepMetrics(input_tokens=1100, output_tokens=20, cache_read_tokens=1000),
+        StepMetrics(input_tokens=1200, output_tokens=5, cache_read_tokens=1100),
     ]
-    assert all(step.extra is None for step in trajectory.steps)
-    assert trajectory.extra is None
+    assert all(step.extensions is None for step in trajectory.root.steps)
+    assert trajectory.root.trajectory.extensions is None
 
 
 @pytest.mark.parametrize(
@@ -964,7 +973,7 @@ def test_grok_steps_take_their_times_and_usage_from_grok_s_log(tmp_path: Path) -
         # Grok records no cache reads: none.
         (
             {"prompt_tokens": 1200, "completion_tokens": 5},
-            AtifMetrics(prompt_tokens=1200, completion_tokens=5, cached_tokens=0),
+            StepMetrics(input_tokens=1200, output_tokens=5, cache_read_tokens=0),
         ),
         # No tokens, or no usage at all: no usage, and nothing to report.
         (grok_usage(0, 0, 0), None),
@@ -988,10 +997,10 @@ def test_grok_reads_a_call_s_usage_only_when_it_holds_its_counts(
         ],
     )
 
-    assert trajectory.steps[2].timestamp == at(6)
+    assert trajectory.root.steps[2].start_time == at(6)
     if metrics == "invalid":
-        assert trajectory.steps[2].metrics is None
-        assert trajectory.extra["orbit"]["parse_issues"] == [
+        assert trajectory.root.steps[2].metrics is None
+        assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [
             {
                 "reason": "invalid_token_usage",
                 "source": ".grok-orbit/logs/unified.jsonl",
@@ -1000,8 +1009,8 @@ def test_grok_reads_a_call_s_usage_only_when_it_holds_its_counts(
             }
         ]
     else:
-        assert trajectory.steps[2].metrics == metrics
-        assert trajectory.extra is None
+        assert trajectory.root.steps[2].metrics == metrics
+        assert trajectory.root.trajectory.extensions is None
 
 
 @pytest.mark.parametrize(
@@ -1017,8 +1026,8 @@ def test_grok_pairs_no_log_records_unless_their_counts_agree(
     log += [grok_call(second, grok_usage(1000, 0, 30)) for second in range(3, 3 + calls)]
     trajectory = grok_session(tmp_path, log)
 
-    assert all(step.timestamp is None and step.metrics is None for step in trajectory.steps)
-    assert trajectory.extra["orbit"]["parse_issues"] == [
+    assert all(step.start_time is None and step.metrics is None for step in trajectory.root.steps)
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [
         {"reason": "unpaired_log_records", "session_id": "session"}
     ]
 
@@ -1026,9 +1035,9 @@ def test_grok_pairs_no_log_records_unless_their_counts_agree(
 def test_grok_steps_have_no_times_or_usage_without_grok_s_log(tmp_path: Path) -> None:
     trajectory = grok_session(tmp_path, None)
 
-    assert len(trajectory.steps) == 3
-    assert all(step.timestamp is None and step.metrics is None for step in trajectory.steps)
-    assert trajectory.extra is None
+    assert len(trajectory.root.steps) == 3
+    assert all(step.start_time is None and step.metrics is None for step in trajectory.root.steps)
+    assert trajectory.root.trajectory.extensions is None
 
 
 def test_codex_parser_preserves_mcp_call_and_result(tmp_path: Path) -> None:
@@ -1060,9 +1069,9 @@ def test_codex_parser_preserves_mcp_call_and_result(tmp_path: Path) -> None:
     )
     trajectory = CodexCliHarness().parse_trajectory(context(tmp_path, "codex"))
 
-    assert trajectory.steps[1].tool_calls[0].extra["orbit"]["mcp"]["server"] == "task-proof"
-    assert trajectory.steps[1].observation.results[0].content[0].text == "xyz"
-    assert trajectory.final_metrics.total_prompt_tokens == 10
+    assert trajectory.root.steps[1].actions[0].canonical.mcp.server_name == "task-proof"
+    assert trajectory.root.steps[1].actions[0].output[0].text == "xyz"
+    assert trajectory.root.trajectory.final_metrics.total_input_tokens == 10
 
 
 async def test_codex_traces_its_run_where_its_evidence_is_mirrored() -> None:
@@ -1307,28 +1316,28 @@ def test_codex_parser_uses_complete_native_function_call_evidence(tmp_path: Path
         )
     )
     trajectory = CodexCliHarness().parse_trajectory(context(tmp_path, "codex"))
-    calls = [call for step in trajectory.steps for call in step.tool_calls or ()]
+    calls = [call for step in trajectory.root.steps for call in step.actions]
 
-    assert [call.function_name for call in calls] == [
+    assert [call.name for call in calls] == [
         "update_plan",
         "mcp__task-proof__derive_fragment",
         "web.run",
         "tool_search_tool",
         "apply_patch",
     ]
-    assert calls[1].extra["orbit"]["mcp"] == {
-        "server": "task-proof",
-        "tool": "derive_fragment",
-    }
-    assert trajectory.steps[1].observation.results[0].content == "Plan updated"
+    assert (calls[1].canonical.mcp.server_name, calls[1].canonical.mcp.tool_name) == (
+        "task-proof",
+        "derive_fragment",
+    )
+    assert trajectory.root.steps[1].actions[0].output[0].text == "Plan updated"
     # The rollout's result, with the image stdout serializes into text.
-    mcp_result = trajectory.steps[2].observation.results[0].content
+    mcp_result = trajectory.root.steps[2].actions[0].output
     assert [part.type for part in mcp_result] == ["text", "text", "image"]
     assert mcp_result[1].text == "xyz"
-    assert '"status": "completed"' in trajectory.steps[3].observation.results[0].content
-    assert '"tools": []' in trajectory.steps[4].observation.results[0].content
-    assert trajectory.steps[5].observation.results[0].content == "Success"
-    assert trajectory.steps[-1].message == "done"
+    assert '"status": "completed"' in trajectory.root.steps[3].actions[0].output[0].text
+    assert '"tools": []' in trajectory.root.steps[4].actions[0].output[0].text
+    assert trajectory.root.steps[5].actions[0].output[0].text == "Success"
+    assert text_of(trajectory.root.steps[-1]) == "done"
 
 
 def test_codex_function_output_images_become_atif_images(tmp_path: Path) -> None:
@@ -1369,10 +1378,10 @@ def test_codex_function_output_images_become_atif_images(tmp_path: Path) -> None
         "".join(json.dumps(event) + "\n" for event in rollout)
     )
     trajectory = CodexCliHarness().parse_trajectory(context(tmp_path, "codex"))
-    content = trajectory.steps[1].observation.results[0].content
+    content = trajectory.root.steps[1].actions[0].output
 
     assert [part.type for part in content] == ["text", "image", "text"]
-    assert (tmp_path / content[1].source.path).read_bytes() == b"\x89PNG fake"
+    assert (tmp_path / content[1].source.uri).read_bytes() == b"\x89PNG fake"
     assert "remote.png" in content[2].text
 
 
@@ -1457,26 +1466,24 @@ def test_codex_steps_keep_rollout_times_and_each_model_call_its_usage(tmp_path: 
     write_jsonl(tmp_path / f"{CODEX_DAY}/rollout-x-session.jsonl", rollout)
     trajectory = CodexCliHarness().parse_trajectory(context(tmp_path, "codex"))
 
-    assert [(step.source, step.timestamp) for step in trajectory.steps] == [
+    assert [(step.source, step.start_time) for step in trajectory.root.steps] == [
         ("user", at(1)),
         ("agent", at(2)),
-        ("agent", at(3)),
         ("agent", at(6)),
         ("agent", at(8)),
         ("agent", at(10)),
         ("agent", at(12)),
     ]
     # Each call's usage once, on the first step it produced; input includes the cached tokens.
-    assert [step.metrics for step in trajectory.steps] == [
+    assert [step.metrics for step in trajectory.root.steps] == [
         None,
-        AtifMetrics(prompt_tokens=1200, completion_tokens=40, cached_tokens=0),
+        StepMetrics(input_tokens=1200, output_tokens=40, cache_read_tokens=0),
+        StepMetrics(input_tokens=1500, output_tokens=20, cache_read_tokens=1024),
         None,
-        AtifMetrics(prompt_tokens=1500, completion_tokens=20, cached_tokens=1024),
-        None,
-        AtifMetrics(prompt_tokens=1800, completion_tokens=10, cached_tokens=1536),
+        StepMetrics(input_tokens=1800, output_tokens=10, cache_read_tokens=1536),
         None,
     ]
-    assert all(step.extra is None for step in trajectory.steps)
+    assert all(step.extensions is None for step in trajectory.root.steps)
 
 
 def codex_traced_responses(
@@ -1550,15 +1557,14 @@ def test_codex_model_steps_name_the_traced_response_that_output_them(tmp_path: P
     )
     trajectory = CodexCliHarness().parse_trajectory(context(tmp_path, "codex"))
 
-    used = AtifMetrics(prompt_tokens=11, completion_tokens=7, cached_tokens=0)
+    used = StepMetrics(input_tokens=11, output_tokens=7, cache_read_tokens=0)
     assert [
-        ((step.extra or {}).get("orbit", {}).get("native_event_ids"), step.metrics)
-        for step in trajectory.steps
+        (step.event_ids or None, step.metrics)
+        for step in trajectory.root.steps
         if step.source == "agent"
     ] == [
-        (None, AtifMetrics(prompt_tokens=500, completion_tokens=5, cached_tokens=0)),
+        (None, StepMetrics(input_tokens=500, output_tokens=5, cache_read_tokens=0)),
         (["resp-1"], used),
-        (["resp-1"], None),
         (["resp-2"], used),
         (["resp-3"], used),
     ]
@@ -1576,8 +1582,8 @@ def unreadable_count(second: int, last: object, total: int) -> dict[str, object]
     return record
 
 
-def usage(prompt: int, completion: int, cached: int = 0) -> AtifMetrics:
-    return AtifMetrics(prompt_tokens=prompt, completion_tokens=completion, cached_tokens=cached)
+def usage(prompt: int, completion: int, cached: int = 0) -> StepMetrics:
+    return StepMetrics(input_tokens=prompt, output_tokens=completion, cache_read_tokens=cached)
 
 
 @pytest.mark.parametrize(
@@ -1659,7 +1665,7 @@ def usage(prompt: int, completion: int, cached: int = 0) -> AtifMetrics:
 def test_codex_rollout_delimits_model_calls_without_a_trace(
     tmp_path: Path,
     rollout: list[dict[str, object]],
-    expected: list[AtifMetrics | None],
+    expected: list[StepMetrics | None],
     unreadable: list[str],
 ) -> None:
     write_jsonl(
@@ -1672,8 +1678,8 @@ def test_codex_rollout_delimits_model_calls_without_a_trace(
     )
     trajectory = CodexCliHarness().parse_trajectory(context(tmp_path, "codex"))
 
-    assert [step.metrics for step in trajectory.steps if step.source == "agent"] == expected
-    assert (trajectory.extra or {}).get("orbit", {}).get("parse_issues", []) == [
+    assert [step.metrics for step in trajectory.root.steps if step.source == "agent"] == expected
+    assert (trajectory.root.trajectory.extensions or {}).get(ORBIT, {}).get("parse_issues", []) == [
         {"reason": "invalid_token_usage", "session_id": "session", "timestamp": time}
         for time in unreadable
     ]
@@ -1706,11 +1712,11 @@ def test_codex_reports_trace_responses_it_cannot_read(tmp_path: Path) -> None:
     # The first response still names its item, which takes no rollout usage; the second
     # names none, so its item falls back to the rollout's.
     assert [
-        ((step.extra or {}).get("orbit", {}).get("native_event_ids"), step.metrics)
-        for step in trajectory.steps
+        (step.event_ids or None, step.metrics)
+        for step in trajectory.root.steps
         if step.source == "agent"
     ] == [(["resp-1"], None), (None, usage(200, 6))]
-    assert (trajectory.extra or {}).get("orbit", {}).get("parse_issues") == [
+    assert (trajectory.root.trajectory.extensions or {}).get(ORBIT, {}).get("parse_issues") == [
         {"reason": "invalid_token_usage", "response_id": "resp-1"},
         {"reason": "invalid_trace_response", "response_id": "resp-2"},
     ]
@@ -1751,8 +1757,8 @@ def test_codex_trace_pairs_items_only_by_an_unambiguous_identity(tmp_path: Path)
     trajectory = CodexCliHarness().parse_trajectory(context(tmp_path, "codex"))
 
     assert [
-        ((step.extra or {}).get("orbit", {}).get("native_event_ids"), step.metrics)
-        for step in trajectory.steps
+        (step.event_ids or None, step.metrics)
+        for step in trajectory.root.steps
         if step.source == "agent"
     ] == [
         (None, None),
@@ -1763,7 +1769,7 @@ def test_codex_trace_pairs_items_only_by_an_unambiguous_identity(tmp_path: Path)
         (["resp-5"], None),
     ]
     # A response that reported no usage is no parse issue.
-    assert not (trajectory.extra or {}).get("orbit", {}).get("parse_issues")
+    assert not (trajectory.root.trajectory.extensions or {}).get(ORBIT, {}).get("parse_issues")
 
 
 def test_codex_model_steps_name_no_response_without_the_trace(tmp_path: Path) -> None:
@@ -1778,9 +1784,9 @@ def test_codex_model_steps_name_no_response_without_the_trace(tmp_path: Path) ->
     )
     trajectory = CodexCliHarness().parse_trajectory(context(tmp_path, "codex"))
 
-    (agent,) = [step for step in trajectory.steps if step.source == "agent"]
-    assert agent.extra is None
-    assert agent.metrics == AtifMetrics(prompt_tokens=1200, completion_tokens=40, cached_tokens=0)
+    (agent,) = [step for step in trajectory.root.steps if step.source == "agent"]
+    assert agent.extensions is None
+    assert agent.metrics == StepMetrics(input_tokens=1200, output_tokens=40, cache_read_tokens=0)
 
 
 def test_codex_subagent_steps_keep_their_times_and_usage(tmp_path: Path) -> None:
@@ -1809,14 +1815,14 @@ def test_codex_subagent_steps_keep_their_times_and_usage(tmp_path: Path) -> None
     codex_traced_responses(
         tmp_path / CODEX_TRACE, [("resp-child-1", [{"id": "msg-child-1"}], (310, 0, 5))], "child"
     )
-    (subagent,) = CodexCliHarness().parse_trajectory(run).subagent_trajectories
+    (subagent,) = CodexCliHarness().parse_trajectory(run).trajectories[1:]
 
     assert [
-        (step.source, step.timestamp, step.metrics, (step.extra or {}).get("orbit"))
+        (step.source, step.start_time, step.metrics, step.event_ids or None)
         for step in subagent.steps
     ] == [
         ("user", at(11), None, None),
-        ("agent", at(12), usage(310, 5), {"native_event_ids": ["resp-child-1"]}),
+        ("agent", at(12), usage(310, 5), ["resp-child-1"]),
         ("user", at(13), None, None),
         ("agent", at(14), usage(320, 3, 256), None),
     ]
@@ -1841,14 +1847,14 @@ def test_codex_calls_a_script_made_take_their_trace_time_and_no_model_usage(
     write_jsonl(log, events)
     trajectory = CodexCliHarness().parse_trajectory(run)
 
-    agent = [step for step in trajectory.steps if step.source == "agent"]
-    assert [(step.llm_call_count, step.metrics) for step in agent[:2]] == [
-        (None, AtifMetrics(prompt_tokens=900, completion_tokens=30, cached_tokens=0)),
-        (0, None),
+    agent = [step for step in trajectory.root.steps if step.actions]
+    assert [(step.source, step.metrics) for step in agent[:2]] == [
+        ("agent", StepMetrics(input_tokens=900, output_tokens=30, cache_read_tokens=0)),
+        ("system", None),
     ]
     # `exec-2` and `exec-3` come from a call whose usage the rollout never recorded.
     assert all(step.metrics is None for step in agent[2:])
-    assert [step.timestamp for step in agent if step.llm_call_count == 0] == [
+    assert [step.start_time for step in agent if step.source == "system" and step.actions] == [
         "2026-10-26T07:33:21.000000Z",
         "2026-10-26T07:33:22.000000Z",
         None,
@@ -1899,10 +1905,10 @@ def test_codex_children_are_unconverted_without_the_root_rollout(tmp_path: Path)
         )
     )
     trajectory = CodexCliHarness().parse_trajectory(context(tmp_path, "codex"))
-    calls = [call for step in trajectory.steps for call in step.tool_calls or ()]
+    calls = [call for step in trajectory.root.steps for call in step.actions]
 
-    assert [call.tool_call_id for call in calls] == ["root-shell"]
-    assert trajectory.extra["orbit"]["parse_issues"] == [
+    assert [call.action_id for call in calls] == ["root-shell"]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [
         {"reason": "native_session_unavailable", "session_id": "session"},
         {
             "reason": "unconverted_native_sessions",
@@ -1967,13 +1973,15 @@ def openclaw_key(root: Path, key: str, session_id: str, spawned_by: str | None =
     connection.close()
 
 
-def subagent_refs(trajectory: AtifTrajectory) -> dict[str, list[str]]:
+def subagent_refs(trajectory: TrajectoryWithSteps) -> dict[str, list[str]]:
     """Each call's referenced subagent trajectory IDs."""
     return {
-        result.source_call_id or "": [ref.trajectory_id or "" for ref in refs]
+        action.action_id: [action.canonical.subagent.trajectory_id]
         for step in trajectory.steps
-        for result in (step.observation.results if step.observation else ())
-        if (refs := result.subagent_trajectory_ref)
+        for action in step.actions
+        if action.canonical
+        and action.canonical.subagent
+        and action.canonical.subagent.trajectory_id
     }
 
 
@@ -2135,23 +2143,23 @@ def test_subagents_are_embedded_and_referenced_from_their_spawn(
     tmp_path: Path, harness, run, untraced: list[dict[str, str]]
 ) -> None:
     trajectory = harness.parse_trajectory(run(tmp_path))
-    (subagent,) = trajectory.subagent_trajectories
+    (subagent,) = trajectory.children_of(trajectory.root.trajectory_id)
 
-    assert subagent.trajectory_id == f"{trajectory.trajectory_id}-subagent-child"
+    assert subagent.trajectory_id == f"{trajectory.root.trajectory_id}-subagent-child"
     assert subagent.session_id == "child"
-    assert subagent_refs(trajectory) == {"spawn": [subagent.trajectory_id]}
-    assert subagent.agent == trajectory.agent
+    assert subagent_refs(trajectory.root) == {"spawn": [subagent.trajectory_id]}
+    assert subagent.trajectory.agent == trajectory.root.trajectory.agent
     # Converted, the child is no longer unused evidence.
-    issues = (trajectory.extra or {}).get("orbit", {}).get("parse_issues", [])
+    issues = (trajectory.root.trajectory.extensions or {}).get(ORBIT, {}).get("parse_issues", [])
     assert issues == untraced
 
 
 def test_codex_subagent_follows_every_input_its_parent_sent(tmp_path: Path) -> None:
     trajectory = CodexCliHarness().parse_trajectory(codex_subagent_run(tmp_path))
-    (subagent,) = trajectory.subagent_trajectories
+    (subagent,) = trajectory.children_of(trajectory.root.trajectory_id)
 
     # Spawned, then messaged again; injected context stays out.
-    assert [(step.source, step.message) for step in subagent.steps] == [
+    assert [(step.source, text_of(step)) for step in subagent.steps] == [
         ("user", "Wait."),
         ("agent", "Waiting."),
         ("user", "Reply."),
@@ -2161,17 +2169,17 @@ def test_codex_subagent_follows_every_input_its_parent_sent(tmp_path: Path) -> N
 
 def test_openclaw_subagent_keeps_its_delegated_task_and_tool_calls(tmp_path: Path) -> None:
     trajectory = OpenClawCliHarness().parse_trajectory(openclaw_subagent_run(tmp_path))
-    (subagent,) = trajectory.subagent_trajectories
+    (subagent,) = trajectory.children_of(trajectory.root.trajectory_id)
     first, write, final = subagent.steps
 
-    assert (first.source, first.message) == ("user", "[Subagent Task] Write the marker.")
-    assert [call.function_name for call in write.tool_calls] == ["write"]
-    (result,) = write.observation.results
-    assert result.content[0].text == "Wrote 6 bytes."
-    assert final.message == "Wrote the marker."
-    assert subagent.final_metrics.total_prompt_tokens == 30
+    assert (first.source, text_of(first)) == ("user", "[Subagent Task] Write the marker.")
+    assert [call.name for call in write.actions] == ["write"]
+    (result,) = write.actions
+    assert result.output[0].text == "Wrote 6 bytes."
+    assert text_of(final) == "Wrote the marker."
+    assert subagent.trajectory.final_metrics.total_input_tokens == 30
     # A native usage record carries a price; Orbit reports tokens only.
-    assert "cost" not in trajectory.model_dump_json()
+    assert "cost" not in trajectory.to_jsonl().decode()
 
 
 @pytest.mark.parametrize(("harness", "run", "untraced"), SUBAGENT_RUNS)
@@ -2209,8 +2217,10 @@ def test_a_child_no_spawn_result_names_stays_reported(
 
     trajectory = harness.parse_trajectory(parse)
 
-    assert [item.session_id for item in trajectory.subagent_trajectories] == ["child"]
-    assert trajectory.extra["orbit"]["parse_issues"] == expected + untraced
+    assert [item.session_id for item in trajectory.children_of(trajectory.root.trajectory_id)] == [
+        "child"
+    ]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == expected + untraced
 
 
 @pytest.mark.parametrize(("harness", "run", "untraced"), SUBAGENT_RUNS)
@@ -2233,8 +2243,10 @@ def test_a_child_claimed_twice_is_converted_once(
 
     trajectory = harness.parse_trajectory(parse)
 
-    assert [item.session_id for item in trajectory.subagent_trajectories] == ["child"]
-    issues = (trajectory.extra or {}).get("orbit", {}).get("parse_issues", [])
+    assert [item.session_id for item in trajectory.children_of(trajectory.root.trajectory_id)] == [
+        "child"
+    ]
+    issues = (trajectory.root.trajectory.extensions or {}).get(ORBIT, {}).get("parse_issues", [])
     assert issues == expected + untraced
 
 
@@ -2283,16 +2295,16 @@ def test_codex_nested_spawn_agent_calls_nest_their_trajectories(tmp_path: Path) 
     thread("grandchild", "child", "Help child", None)
 
     trajectory = CodexCliHarness().parse_trajectory(context(tmp_path, "codex"))
-    (child,) = trajectory.subagent_trajectories
-    (grandchild,) = child.subagent_trajectories
+    (child,) = trajectory.children_of(trajectory.root.trajectory_id)
+    (grandchild,) = trajectory.children_of(child.trajectory_id)
 
-    assert subagent_refs(trajectory) == {"spawn-child": ["codex-trajectory-subagent-child"]}
+    assert subagent_refs(trajectory.root) == {"spawn-child": ["codex-trajectory-subagent-child"]}
     assert subagent_refs(child) == {
         "spawn-grandchild": ["codex-trajectory-subagent-child-subagent-grandchild"]
     }
-    assert child.steps[1].tool_calls[0].function_name == "multi_agent.spawn_agent"
-    assert [step.message for step in grandchild.steps] == ["Help child"]
-    assert "parse_issues" not in (trajectory.extra or {}).get("orbit", {})
+    assert child.steps[1].actions[0].name == "multi_agent.spawn_agent"
+    assert [text_of(step) for step in grandchild.steps] == ["Help child"]
+    assert "parse_issues" not in (trajectory.root.trajectory.extensions or {}).get(ORBIT, {})
 
 
 #: Thread ``session``'s rollout trace bundle, named `trace-<trace id>-<thread id>`.
@@ -2402,26 +2414,26 @@ def codex_code_mode_run(tmp_path: Path) -> TrajectoryParseContext:
 
 def script_steps(trajectory: AtifTrajectory) -> list[tuple[str, str, str]]:
     """Each script call with the model call before it and the call whose script made it."""
-    steps = trajectory.steps
+    steps = trajectory.root.steps
     return [
         (
-            steps[index - 1].tool_calls[0].tool_call_id,
-            call.function_name,
-            call.extra["orbit"].get("caller"),
+            steps[index - 1].actions[0].action_id,
+            call.name,
+            call.parent_action_id,
         )
         for index, step in enumerate(steps)
-        if step.llm_call_count == 0
-        for call in step.tool_calls
+        if step.source == "system" and step.actions
+        for call in step.actions
     ]
 
 
 def test_codex_code_mode_script_calls_are_steps_no_inference_chose(tmp_path: Path) -> None:
     trajectory = CodexCliHarness().parse_trajectory(codex_code_mode_run(tmp_path))
     calls = {
-        call.tool_call_id: (call, step.observation.results[0])
-        for step in trajectory.steps
-        if step.llm_call_count == 0
-        for call in step.tool_calls
+        call.action_id: (call, step.actions[0])
+        for step in trajectory.root.steps
+        if step.source == "system" and step.actions
+        for call in step.actions
     }
 
     # Each follows the model's `exec` call whose script made it, and names it.
@@ -2432,25 +2444,28 @@ def test_codex_code_mode_script_calls_are_steps_no_inference_chose(tmp_path: Pat
     ]
     command, result = calls["script-1"]
     assert command.arguments == {"cmd": "cat nonce.txt"}
-    assert json.loads(result.content) == {"exit_code": 0, "output": "N1\n"}
+    assert json.loads(result.output[0].text) == {"exit_code": 0, "output": "N1\n"}
     mcp, result = calls["script-2"]
     assert mcp.arguments == {"nonce": "N1"}
     # The trace's namespace sanitizes the server name; Codex's record of the call keeps it.
-    assert mcp.extra["orbit"]["mcp"] == {"server": "task-proof", "tool": "derive_fragment"}
-    assert result.content[0].text == "F1"
-    assert result.extra is None
+    assert (mcp.canonical.mcp.server_name, mcp.canonical.mcp.tool_name) == (
+        "task-proof",
+        "derive_fragment",
+    )
+    assert result.output[0].text == "F1"
+    assert not result.errored
     patch, result = calls["script-3"]
     assert patch.arguments == {"input": "*** Begin Patch\n*** End Patch"}
     # What the script got back, which for a patch is nothing.
-    assert result.content == "{}"
+    assert result.output[0].text == "{}"
     # Every call a model inference chose is an `exec` script.
     assert {
-        call.function_name
-        for step in trajectory.steps
-        if step.llm_call_count is None
-        for call in step.tool_calls or ()
+        call.name
+        for step in trajectory.root.steps
+        if step.source == "agent"
+        for call in step.actions
     } == {"exec"}
-    assert "parse_issues" not in (trajectory.extra or {}).get("orbit", {})
+    assert "parse_issues" not in (trajectory.root.trajectory.extensions or {}).get(ORBIT, {})
 
 
 def test_codex_script_call_after_a_later_model_call_follows_that_call(tmp_path: Path) -> None:
@@ -2470,7 +2485,7 @@ def test_codex_script_call_after_a_later_model_call_follows_that_call(tmp_path: 
     trajectory = CodexCliHarness().parse_trajectory(parse)
 
     assert script_steps(trajectory)[0] == ("exec-2", "exec_command", "exec-1")
-    assert "parse_issues" not in (trajectory.extra or {}).get("orbit", {})
+    assert "parse_issues" not in (trajectory.root.trajectory.extensions or {}).get(ORBIT, {})
 
 
 def test_codex_code_mode_failed_script_calls_are_errors(tmp_path: Path) -> None:
@@ -2483,16 +2498,16 @@ def test_codex_code_mode_failed_script_calls_are_errors(tmp_path: Path) -> None:
 
     trajectory = CodexCliHarness().parse_trajectory(parse)
     results = {
-        result.source_call_id: result
-        for step in trajectory.steps
-        if step.llm_call_count == 0
-        for result in step.observation.results
+        result.action_id: result
+        for step in trajectory.root.steps
+        if step.source == "system" and step.actions
+        for result in step.actions
     }
 
     mcp = results["script-2"]
-    assert (mcp.content[0].text, mcp.extra) == ("unknown nonce", {"orbit": {"is_error": True}})
+    assert (mcp.output[0].text, mcp.errored) == ("unknown nonce", True)
     patch = results["script-3"]
-    assert (patch.content, patch.extra) == ("patch rejected", {"orbit": {"is_error": True}})
+    assert (patch.output[0].text, patch.errored) == ("patch rejected", True)
 
 
 def test_codex_code_mode_without_its_trace_says_so(tmp_path: Path) -> None:
@@ -2502,7 +2517,7 @@ def test_codex_code_mode_without_its_trace_says_so(tmp_path: Path) -> None:
     trajectory = CodexCliHarness().parse_trajectory(parse)
 
     assert script_steps(trajectory) == []
-    assert trajectory.extra["orbit"]["parse_issues"] == [UNTRACED]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [UNTRACED]
 
 
 def test_codex_trace_reads_only_its_own_payload_files(tmp_path: Path) -> None:
@@ -2521,15 +2536,18 @@ def test_codex_trace_reads_only_its_own_payload_files(tmp_path: Path) -> None:
     trajectory = CodexCliHarness().parse_trajectory(parse)
     (step,) = [
         step
-        for step in trajectory.steps
-        if step.llm_call_count == 0 and step.tool_calls[0].tool_call_id == "script-1"
+        for step in trajectory.root.steps
+        if step.source == "system" and step.actions and step.actions[0].action_id == "script-1"
     ]
 
-    assert (step.tool_calls[0].arguments, step.observation) == ({}, None)
+    assert (step.actions[0].arguments, step.actions[0].output) == ({}, [])
     # Neither the arguments nor the result were read.
     source = f"{CODEX_TRACE}/../../../outside.json"
     unavailable = {"reason": "trace_payload_unavailable", "source": source}
-    assert trajectory.extra["orbit"]["parse_issues"] == [unavailable, unavailable]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [
+        unavailable,
+        unavailable,
+    ]
 
 
 PRUNE_TRACE = Path(prune_trace.__file__)
@@ -2615,10 +2633,12 @@ def test_codex_trace_pruning_empties_every_payload_the_parser_never_reads(
     after = CodexCliHarness().parse_trajectory(parse)
     assert after == before
     # The response the parser read named its step and gave it its usage.
-    assert after.steps[1].extra == {"orbit": {"native_event_ids": ["resp-1"]}}
-    assert after.steps[1].metrics.prompt_tokens == 1200
+    assert after.root.steps[1].event_ids == ["resp-1"]
+    assert after.root.steps[1].metrics.input_tokens == 1200
     # Nothing is amiss but the line Codex was still writing.
-    assert [issue["reason"] for issue in after.extra["orbit"]["parse_issues"]] == ["malformed_json"]
+    assert [
+        issue["reason"] for issue in after.root.trajectory.extensions[ORBIT]["parse_issues"]
+    ] == ["malformed_json"]
 
 
 def test_codex_trace_pruning_reads_each_event_once_as_codex_appends_it(tmp_path: Path) -> None:
@@ -2821,15 +2841,15 @@ def test_openclaw_nested_spawns_nest_their_trajectories(tmp_path: Path) -> None:
     openclaw_key(tmp_path, "key-grandchild", "grandchild", "key-child")
 
     trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
-    (child,) = trajectory.subagent_trajectories
-    (grandchild,) = child.subagent_trajectories
+    (child,) = trajectory.children_of(trajectory.root.trajectory_id)
+    (grandchild,) = trajectory.children_of(child.trajectory_id)
 
-    assert subagent_refs(trajectory) == {"spawn-child": ["openclaw-trajectory-subagent-child"]}
+    assert subagent_refs(trajectory.root) == {"spawn-child": ["openclaw-trajectory-subagent-child"]}
     assert subagent_refs(child) == {
         "spawn-grandchild": ["openclaw-trajectory-subagent-child-subagent-grandchild"]
     }
-    assert [step.message for step in grandchild.steps] == ["Help child"]
-    assert "parse_issues" not in (trajectory.extra or {}).get("orbit", {})
+    assert [text_of(step) for step in grandchild.steps] == ["Help child"]
+    assert "parse_issues" not in (trajectory.root.trajectory.extensions or {}).get(ORBIT, {})
 
 
 @pytest.mark.parametrize("name", ["grok", "openclaw"])
@@ -2887,16 +2907,17 @@ def test_turns_missing_from_the_native_session_come_from_stdout_with_their_failu
     )
     trajectory = harness.parse_trajectory(context(tmp_path, name))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "first"),
         ("agent", "one"),
         ("system", "late failure"),
         ("user", "second"),
         ("system", "could not resume"),
     ]
-    assert {"reason": "prompt_not_in_native_session", "invocation": 2} in trajectory.extra["orbit"][
-        "parse_issues"
-    ]
+    assert {
+        "reason": "prompt_not_in_native_session",
+        "invocation": 2,
+    } in trajectory.root.trajectory.extensions[ORBIT]["parse_issues"]
 
 
 def test_openclaw_parser_preserves_mcp_call_and_result(tmp_path: Path) -> None:
@@ -2938,15 +2959,15 @@ def test_openclaw_parser_preserves_mcp_call_and_result(tmp_path: Path) -> None:
     )
     trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
 
-    assert trajectory.steps[0].message == "Use the task MCP."
-    assert trajectory.steps[1].tool_calls[0].extra["orbit"]["mcp"]["tool"] == "derive_fragment"
-    assert trajectory.steps[1].observation.results[0].content[0].text == "xyz"
+    assert text_of(trajectory.root.steps[0]) == "Use the task MCP."
+    assert trajectory.root.steps[1].actions[0].canonical.mcp.tool_name == "derive_fragment"
+    assert trajectory.root.steps[1].actions[0].output[0].text == "xyz"
     # Native input excludes the cache; ATIF prompt tokens include reads and writes.
-    metrics = trajectory.steps[1].metrics
-    assert (metrics.prompt_tokens, metrics.cached_tokens, metrics.completion_tokens) == (45, 30, 2)
-    assert trajectory.final_metrics.total_prompt_tokens == 45
-    assert trajectory.final_metrics.total_cached_tokens == 30
-    assert "cost" not in trajectory.model_dump_json()
+    metrics = trajectory.root.steps[1].metrics
+    assert (metrics.input_tokens, metrics.cache_read_tokens, metrics.output_tokens) == (45, 30, 2)
+    assert trajectory.root.trajectory.final_metrics.total_input_tokens == 45
+    assert trajectory.root.trajectory.final_metrics.total_cache_read_tokens == 30
+    assert "cost" not in trajectory.to_jsonl().decode()
 
 
 def test_openclaw_names_the_store_s_other_sessions_but_not_its_index(tmp_path: Path) -> None:
@@ -2969,7 +2990,7 @@ def test_openclaw_names_the_store_s_other_sessions_but_not_its_index(tmp_path: P
 
     trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
 
-    assert trajectory.extra["orbit"]["parse_issues"] == [
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [
         {
             "reason": "unconverted_native_sessions",
             "count": 11,
@@ -2993,9 +3014,10 @@ def test_openclaw_reports_an_event_it_cannot_read_and_converts_the_rest(tmp_path
 
     trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
 
-    assert [step.message for step in trajectory.steps if step.source == "agent"] == ["done"]
+    assert [text_of(step) for step in trajectory.root.steps if step.source == "agent"] == ["done"]
     assert [
-        (issue["reason"], issue["seq"]) for issue in trajectory.extra["orbit"]["parse_issues"]
+        (issue["reason"], issue["seq"])
+        for issue in trajectory.root.trajectory.extensions[ORBIT]["parse_issues"]
     ] == [("malformed_json", 5), ("malformed_json", 6)]
 
 
@@ -3011,7 +3033,7 @@ def test_openclaw_reports_a_damaged_store_rather_than_the_rows_it_still_answers(
 
     trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
 
-    (unreadable, missing) = trajectory.extra["orbit"]["parse_issues"]
+    (unreadable, missing) = trajectory.root.trajectory.extensions[ORBIT]["parse_issues"]
     assert unreadable["reason"] == "native_store_unreadable"
     assert unreadable["detail"].startswith("quick_check: ")
     assert missing["reason"] == "native_session_unavailable"
@@ -3024,7 +3046,9 @@ def test_openclaw_reports_a_store_it_cannot_read(tmp_path: Path) -> None:
 
     trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
 
-    reasons = [issue["reason"] for issue in trajectory.extra["orbit"]["parse_issues"]]
+    reasons = [
+        issue["reason"] for issue in trajectory.root.trajectory.extensions[ORBIT]["parse_issues"]
+    ]
     assert reasons == ["native_store_unreadable", "native_session_unavailable"]
 
 
@@ -3071,7 +3095,7 @@ def test_openclaw_steps_keep_entry_times_and_each_call_its_usage_and_response(
 
     trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
 
-    assert [(step.source, step.timestamp) for step in trajectory.steps] == [
+    assert [(step.source, step.start_time) for step in trajectory.root.steps] == [
         ("user", at(1)),
         ("agent", at(3)),
         ("agent", at(6)),
@@ -3079,25 +3103,29 @@ def test_openclaw_steps_keep_entry_times_and_each_call_its_usage_and_response(
         ("agent", None),
     ]
     # Prompt tokens include cache reads and writes.
-    assert [step.metrics for step in trajectory.steps] == [
+    assert [step.metrics for step in trajectory.root.steps] == [
         None,
-        AtifMetrics(prompt_tokens=1003, completion_tokens=20, cached_tokens=0),
-        AtifMetrics(prompt_tokens=1007, completion_tokens=4, cached_tokens=1000),
+        StepMetrics(
+            input_tokens=1003, output_tokens=20, cache_read_tokens=0, cache_write_tokens=1000
+        ),
+        StepMetrics(
+            input_tokens=1007, output_tokens=4, cache_read_tokens=1000, cache_write_tokens=5
+        ),
         None,
         None,
     ]
-    assert [step.extra for step in trajectory.steps] == [
+    assert [step.event_ids or None for step in trajectory.root.steps] == [
         None,
-        {"orbit": {"native_event_ids": ["resp-1"]}},
-        {"orbit": {"native_event_ids": ["msg-2"]}},
+        ["resp-1"],
+        ["msg-2"],
         None,
         None,
     ]
     assert (
-        trajectory.final_metrics.total_prompt_tokens,
-        trajectory.final_metrics.total_cached_tokens,
+        trajectory.root.trajectory.final_metrics.total_input_tokens,
+        trajectory.root.trajectory.final_metrics.total_cache_read_tokens,
     ) == (2010, 1000)
-    assert trajectory.extra is None
+    assert trajectory.root.trajectory.extensions is None
 
 
 @pytest.mark.parametrize(
@@ -3106,7 +3134,7 @@ def test_openclaw_steps_keep_entry_times_and_each_call_its_usage_and_response(
         # A cache count OpenClaw leaves out or gives as null: none.
         (
             {"input": 3, "output": 20, "cacheRead": None},
-            AtifMetrics(prompt_tokens=3, completion_tokens=20, cached_tokens=0),
+            StepMetrics(input_tokens=3, output_tokens=20, cache_read_tokens=0),
         ),
         # A count that is missing or no count: reported.
         ({"input": 3, "cacheRead": 0, "cacheWrite": 0}, "invalid"),
@@ -3128,16 +3156,16 @@ def test_openclaw_reads_a_call_s_usage_only_when_it_holds_its_counts(
 
     trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
 
-    assert trajectory.steps[1].extra == {"orbit": {"native_event_ids": ["r1"]}}
+    assert trajectory.root.steps[1].event_ids == ["entry-2", "r1"]
     if metrics == "invalid":
-        assert trajectory.steps[1].metrics is None
-        assert trajectory.final_metrics is None
-        assert trajectory.extra["orbit"]["parse_issues"] == [
+        assert trajectory.root.steps[1].metrics is None
+        assert trajectory.root.trajectory.final_metrics is None
+        assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [
             {"reason": "invalid_token_usage", "session_id": "session", "entry_id": "entry-2"}
         ]
     else:
-        assert trajectory.steps[1].metrics == metrics
-        assert trajectory.extra is None
+        assert trajectory.root.steps[1].metrics == metrics
+        assert trajectory.root.trajectory.extensions is None
 
 
 def test_openclaw_subagent_steps_keep_their_times_usage_and_responses(tmp_path: Path) -> None:
@@ -3155,13 +3183,13 @@ def test_openclaw_subagent_steps_keep_their_times_usage_and_responses(tmp_path: 
         ],
     )
 
-    (subagent,) = OpenClawCliHarness().parse_trajectory(run).subagent_trajectories
+    (subagent,) = OpenClawCliHarness().parse_trajectory(run).trajectories[1:]
 
-    assert [step.timestamp for step in subagent.steps] == [at(1), at(2)]
-    assert subagent.steps[1].metrics == AtifMetrics(
-        prompt_tokens=20, completion_tokens=1, cached_tokens=0
+    assert [step.start_time for step in subagent.steps] == [at(1), at(2)]
+    assert subagent.steps[1].metrics == StepMetrics(
+        input_tokens=20, output_tokens=1, cache_read_tokens=0
     )
-    assert subagent.steps[1].extra == {"orbit": {"native_event_ids": ["resp-child"]}}
+    assert subagent.steps[1].event_ids == ["resp-child"]
 
 
 @pytest.mark.parametrize(
@@ -3464,3 +3492,92 @@ async def test_a_run_its_limit_cuts_reports_the_session_it_left() -> None:
         await ClaudeCodeHarness().launch("work", named, session(), timeout_sec=60)
     record = json.loads(named.files["/home/agent/.orbit-harness/invocations.jsonl"].splitlines()[0])
     assert cut.value.native_session_id == record["session_id"] is not None
+
+
+def test_openclaw_compaction_retains_native_entry_and_token_references(tmp_path: Path) -> None:
+    from orbit.core.context_replay import active_context
+
+    openclaw_session(
+        tmp_path,
+        "session",
+        [
+            {"id": "start", **openclaw_entry(1, "user", content="Use the task MCP.")},
+            {
+                "id": "kept",
+                **openclaw_entry(
+                    2, "assistant", content=[{"type": "text", "text": "answer"}], responseId="resp"
+                ),
+            },
+            {
+                "id": "summary",
+                "type": "compaction",
+                "firstKeptEntryId": "kept",
+                "tokensBefore": 123,
+                "summary": "summary",
+            },
+        ],
+    )
+    steps = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw")).root.steps
+    assert [s.event_ids for s in steps] == [["start"], ["kept", "resp"], ["summary"]]
+    assert steps[2].compaction.tokens_before == 123
+    assert [s.step_id for s in active_context(steps)] == [3, 2]
+
+
+def test_codex_reused_native_call_ids_preserve_separate_results(tmp_path: Path) -> None:
+    write_jsonl(
+        tmp_path / f"{CODEX_DAY}/rollout-x-session.jsonl",
+        [
+            timed(0, {"type": "session_meta", "payload": {"id": "session"}}),
+            timed(1, codex_message("user", "Use the task MCP.")),
+            codex_reasoning(2),
+            codex_shell(3, "same"),
+            codex_item(4, type="function_call_output", call_id="same", output="first"),
+            codex_token_count(4, 1200, 0, 40, total=1200),
+            codex_shell(5, "same"),
+            codex_item(6, type="function_call_output", call_id="same", output="second"),
+            codex_token_count(6, 1500, 1024, 20, total=2700),
+        ],
+    )
+    steps = CodexCliHarness().parse_trajectory(context(tmp_path, "codex")).root.steps
+    assert [a.output[0].text for s in steps for a in s.actions] == ["first", "second"]
+    assert steps[1].content[0].reasoning.summarized is True
+
+
+def test_grok_never_attaches_one_failure_to_two_uses_of_a_tool_id(tmp_path: Path) -> None:
+    session = tmp_path / ".grok-orbit/sessions/session"
+    call = {
+        "type": "assistant",
+        "tool_calls": [{"id": "same", "name": "list_dir", "arguments": "{}"}],
+    }
+    write_jsonl(
+        session / "chat_history.jsonl",
+        [
+            GROK_PROMPT,
+            call,
+            {"type": "tool_result", "tool_call_id": "same", "content": "first"},
+            call,
+            {"type": "tool_result", "tool_call_id": "same", "content": "second"},
+        ],
+    )
+    write_jsonl(
+        session / "updates.jsonl",
+        [
+            {
+                "params": {
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "same",
+                        "status": "failed",
+                    }
+                }
+            }
+        ],
+    )
+    doc = GrokBuildHarness().parse_trajectory(context(tmp_path, "grok")).root
+    assert [(a.output[0].text, a.errored) for s in doc.steps for a in s.actions] == [
+        ("first", None),
+        ("second", None),
+    ]
+    assert {"reason": "ambiguous_tool_status", "action_id": "same"} in doc.trajectory.extensions[
+        ORBIT
+    ]["parse_issues"]

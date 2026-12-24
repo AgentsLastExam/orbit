@@ -12,7 +12,12 @@ from tests.unit.test_cli_harnesses import openclaw_session
 
 from orbit.core.config import LoggingPolicy
 from orbit.core.harness import AgentRun, AutonomousHarness, HarnessSession, TrajectoryParseContext
-from orbit.core.trajectory import AtifAgent, AtifStep, AtifTrajectory
+from orbit.core.trajectory import (
+    ORBIT,
+    AtifTrajectory,
+    TrajectoryBuilder,
+    agent_metadata,
+)
 from orbit.run.harnesses.base import (
     INVOCATIONS_PATH,
     STDERR_PATH,
@@ -50,11 +55,11 @@ class EvidenceHarness(AutonomousHarness):
         content = (context.logs_dir / "evidence.log").read_text()
         if content == "broken":
             raise ValueError("broken conversion")
-        return AtifTrajectory(
-            trajectory_id=context.trajectory_id,
-            agent=AtifAgent(name=self.name, version="1"),
-            steps=[AtifStep(step_id=1, source="agent", message=content)],
+        builder = TrajectoryBuilder(
+            trajectory_id=context.trajectory_id, agent=agent_metadata(name=self.name, version="1")
         )
+        builder.add(source="agent", content=content)
+        return builder.build()
 
 
 def _context(path: Path) -> SimpleNamespace:
@@ -92,7 +97,9 @@ def _context(path: Path) -> SimpleNamespace:
 
 
 def _read(ctx: SimpleNamespace) -> dict:
-    return json.loads((ctx.run_dir / "trajectory.json").read_text())
+    return AtifTrajectory.from_jsonl(
+        (ctx.run_dir / "trajectory.jsonl").read_bytes()
+    ).root.trajectory.model_dump(exclude_none=True)
 
 
 def _finished_run(tmp_path: Path, harness: AutonomousHarness) -> tuple[SimpleNamespace, Path]:
@@ -116,7 +123,7 @@ def test_complete_conversion_drops_native_logs_under_minimal_retention(tmp_path)
     ctx.logging_policy = LoggingPolicy(native_logs="minimal")
     EpisodeProtocol(EvidenceHarness())._parse_harness_trajectory(ctx)
     assert ctx.trajectory_written
-    assert "incomplete" not in _read(ctx).get("extra", {}).get("orbit", {})
+    assert "incomplete" not in _read(ctx).get("extensions", {}).get(ORBIT, {})
     assert not (tmp_path / "logs/evidence-test").exists()
 
 
@@ -124,7 +131,7 @@ def test_parser_failure_after_an_interrupted_agent_is_still_conversion_failed(tm
     ctx = _context(tmp_path)
     (tmp_path / "logs/evidence-test/evidence.log").write_text("broken")
     trajectory = EpisodeProtocol(EvidenceHarness())._convert_harness_trajectory(ctx)
-    assert trajectory.extra["orbit"]["incomplete_reason"] == "conversion_failed"
+    assert trajectory.root.trajectory.extensions[ORBIT]["incomplete_reason"] == "conversion_failed"
 
 
 @pytest.mark.asyncio
@@ -137,7 +144,7 @@ async def test_final_collection_precedes_conversion(tmp_path):
 
         async def sync(self, *, final=False):
             assert final
-            assert not (tmp_path / "trajectory.json").exists()
+            assert not (tmp_path / "trajectory.jsonl").exists()
 
     sandbox = SimpleNamespace(gateway_url=None, sandbox_id="sandbox")
     await EpisodeProtocol(EvidenceHarness())._capture_solver_evidence(
@@ -181,7 +188,7 @@ async def test_polling_only_copies_logs_and_retries_after_a_timeout(tmp_path, mo
         with pytest.raises(asyncio.CancelledError):
             await worker
     assert calls >= 2
-    assert not (tmp_path / "trajectory.json").exists()
+    assert not (tmp_path / "trajectory.jsonl").exists()
 
 
 @pytest.mark.parametrize(
@@ -227,7 +234,7 @@ def test_minimal_retention_names_an_unconverted_session_and_drops_the_logs(
     trajectory = _read(ctx)
     assert ctx.trajectory_written
     assert "unconverted child evidence" not in json.dumps(trajectory)
-    assert trajectory["extra"]["orbit"]["parse_issues"] == [
+    assert trajectory["extensions"][ORBIT]["parse_issues"] == [
         {
             "reason": "unconverted_native_sessions",
             "count": 1,
@@ -251,7 +258,7 @@ def test_minimal_retention_names_an_unconverted_openclaw_session_and_drops_the_l
     trajectory = _read(ctx)
     assert ctx.trajectory_written
     assert "unconverted child evidence" not in json.dumps(trajectory)
-    assert trajectory["extra"]["orbit"]["parse_issues"] == [
+    assert trajectory["extensions"][ORBIT]["parse_issues"] == [
         {"reason": "unconverted_native_sessions", "count": 1, "session_ids": ["child"]}
     ]
     assert not logs.exists()

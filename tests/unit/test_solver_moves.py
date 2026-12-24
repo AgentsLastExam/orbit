@@ -33,7 +33,10 @@ from orbit.core.config import RunTimeouts, SandboxRetentionConfig
 from orbit.core.errors import AllocationEndedError, PhaseTimeoutError
 from orbit.core.harness import AgentRun, HarnessSession
 from orbit.core.sandbox import ExecResult, PreparedTaskImage, SandboxRequest, SandboxRole
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import (
+    ORBIT,
+    AtifTrajectory,
+)
 from orbit.core.verdict import Status
 from orbit.run.episode import run_episode
 from orbit.run.protocol import episode_protocol
@@ -190,12 +193,10 @@ def _solvers(provider: RoundsProvider) -> list[Any]:
 
 
 def _marked(result: Any, key: str) -> list[Any]:
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
     return [
-        ((step.extra or {}).get("orbit") or {}).get(key)
-        for step in trajectory.steps
+        ((step.extensions or {}).get(ORBIT) or {}).get(key)
+        for step in trajectory.root.steps
         if step.source == "user"
     ]
 

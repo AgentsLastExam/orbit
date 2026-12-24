@@ -156,10 +156,8 @@ async def test_traces_and_artifacts_are_written(
     task_root = write_repo(tmp_path / "repo")
     result = await run_one(task_root, tmp_path / "runs", OracleHarness())
 
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
-    assert trajectory.steps[0].source == "user"
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
+    assert trajectory.root.steps[0].source == "user"
     execution = read_jsonl(result.run_dir / "trace.execution.jsonl").records
     assert {"phase_started", "command_started", "command_finished", "phase_finished"} <= {
         record["kind"] for record in execution

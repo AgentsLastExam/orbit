@@ -14,6 +14,7 @@ from orbit.core.errors import AgentError, ConfigError, HarnessLimitError
 from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, TrajectoryParseContext
 from orbit.core.taskspec import StreamableHttpMcpServer
 from orbit.core.testkit import AutonomousHarnessConformance
+from orbit.core.trajectory import ORBIT, text_of
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.kimi_code import KimiCodeHarness
 from orbit.run.recording import BlobStore
@@ -410,35 +411,35 @@ def test_parser_follows_the_native_session_and_embeds_its_subagent(tmp_path: Pat
     AutonomousHarnessConformance.check_parser_is_pure(KimiCodeHarness(), parse)
     trajectory = KimiCodeHarness().parse_trajectory(parse)
 
-    assert trajectory.session_id == SESSION_ID
-    assert trajectory.extra is None
-    assert [(step.source, step.message) for step in trajectory.steps if not step.tool_calls] == [
+    assert trajectory.root.session_id == SESSION_ID
+    assert trajectory.root.trajectory.extensions is None
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps if not step.actions] == [
         ("user", "delegate"),
         ("agent", "PARENT-DONE"),
         ("user", "second"),
         ("agent", "SECOND-DONE"),
     ]
-    spawn = trajectory.steps[1]
-    assert [call.function_name for call in spawn.tool_calls or ()] == ["Agent"]
-    (result,) = spawn.observation.results  # type: ignore[union-attr]
-    assert result.subagent_trajectory_ref is not None
-    assert result.subagent_trajectory_ref[0].trajectory_id == "trajectory-subagent-child-1"
-    (child,) = trajectory.subagent_trajectories or ()
+    spawn = trajectory.root.steps[1]
+    assert [call.name for call in spawn.actions] == ["Agent"]
+    (result,) = spawn.actions
+    assert result.canonical.subagent is not None
+    assert result.canonical.subagent.trajectory_id == "trajectory-subagent-child-1"
+    (child,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
     assert child.trajectory_id == "trajectory-subagent-child-1"
     assert child.session_id == "child-1"
     assert [step.source for step in child.steps] == ["user", "agent"]
-    assert child.steps[0].message == "run child"
-    assert child.steps[1].observation.results[0].content == "hi"  # type: ignore[union-attr]
+    assert text_of(child.steps[0]) == "run child"
+    assert child.steps[1].actions[0].output[0].text == "hi"  # type: ignore[union-attr]
 
-    image_step = trajectory.steps[2]
-    (image_result,) = image_step.observation.results  # type: ignore[union-attr]
-    assert isinstance(image_result.content, list)
-    image = next(part for part in image_result.content if part.type == "image")
+    image_step = trajectory.root.steps[2]
+    (image_result,) = image_step.actions
+    assert isinstance(image_result.output, list)
+    image = next(part for part in image_result.output if part.type == "image")
     assert image.source is not None and image.source.media_type == "image/png"
-    assert (tmp_path / "episode" / image.source.path).is_file()
-    assert image_result.content[-1].text == "1x1 pixels"
-    assert trajectory.final_metrics is not None
-    assert trajectory.final_metrics.total_prompt_tokens == 5
+    assert (tmp_path / "episode" / image.source.uri).is_file()
+    assert image_result.output[-1].text == "1x1 pixels"
+    assert trajectory.root.trajectory.final_metrics is not None
+    assert trajectory.root.trajectory.final_metrics.total_input_tokens == 5
 
 
 def test_unlinked_subagents_and_missing_media_are_reported(tmp_path: Path) -> None:
@@ -453,8 +454,8 @@ def test_unlinked_subagents_and_missing_media_are_reported(tmp_path: Path) -> No
 
     trajectory = KimiCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert trajectory.subagent_trajectories is None
-    issues = trajectory.extra["orbit"]["parse_issues"]  # type: ignore[index]
+    assert trajectory.children_of(trajectory.root.trajectory_id) == []
+    issues = trajectory.root.trajectory.extensions[ORBIT]["parse_issues"]  # type: ignore[index]
     child = f"{SESSION_DIR}/agents/child-1/wire.jsonl"
     assert {"reason": "unlinked_subagent", "source": child} in issues
     assert any(
@@ -462,8 +463,8 @@ def test_unlinked_subagents_and_missing_media_are_reported(tmp_path: Path) -> No
         for issue in issues
     )
     assert any(issue["reason"] == "missing_blob" for issue in issues)
-    image_result = trajectory.steps[2].observation.results[0]  # type: ignore[union-attr]
-    assert "[image unavailable: blobref:image/png;" in json.dumps(image_result.content)
+    image_result = trajectory.root.steps[2].actions[0]
+    assert "[image unavailable: blobref:image/png;" in image_result.output[0].text
 
 
 def test_a_subagent_spawned_by_a_subagent_is_embedded_in_it(tmp_path: Path) -> None:
@@ -477,21 +478,21 @@ def test_a_subagent_spawned_by_a_subagent_is_embedded_in_it(tmp_path: Path) -> N
 
     trajectory = KimiCodeHarness().parse_trajectory(context(logs, tmp_path, incomplete=True))
 
-    assert "parse_issues" not in trajectory.extra["orbit"]  # type: ignore[index]
-    (helper,) = trajectory.subagent_trajectories or ()
-    (nested,) = helper.subagent_trajectories or ()
+    assert "parse_issues" not in trajectory.root.trajectory.extensions[ORBIT]  # type: ignore[index]
+    (helper,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
+    (nested,) = trajectory.children_of(helper.trajectory_id) or ()
     assert nested.trajectory_id == "trajectory-subagent-child-1-subagent-child-2"
     spawned = next(
-        step
-        for step in helper.steps
-        if [call.function_name for call in step.tool_calls or ()] == ["Agent"]
+        step for step in helper.steps if [call.name for call in step.actions] == ["Agent"]
     )
-    (result,) = spawned.observation.results  # type: ignore[union-attr]
-    assert result.subagent_trajectory_ref is not None
-    assert result.subagent_trajectory_ref[0].trajectory_id == nested.trajectory_id
+    (result,) = spawned.actions
+    assert result.canonical.subagent is not None
+    assert result.canonical.subagent.trajectory_id == nested.trajectory_id
     # An interrupted run leaves every agent in it incomplete.
     for subagent in (helper, nested):
-        assert subagent.extra == {"orbit": {"incomplete": True, "incomplete_reason": "interrupted"}}
+        assert subagent.trajectory.extensions == {
+            ORBIT: {"incomplete": True, "incomplete_reason": "interrupted"}
+        }
 
 
 def test_a_failed_turn_is_recorded_where_it_happened(tmp_path: Path) -> None:
@@ -507,8 +508,8 @@ def test_a_failed_turn_is_recorded_where_it_happened(tmp_path: Path) -> None:
 
     trajectory = KimiCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert trajectory.steps[-1].source == "system"
-    assert trajectory.steps[-1].message == "400 refused; provider.api_error"
+    assert trajectory.root.steps[-1].source == "system"
+    assert text_of(trajectory.root.steps[-1]) == "400 refused; provider.api_error"
 
 
 def test_without_the_session_each_turn_comes_from_its_prompt_and_stdout(tmp_path: Path) -> None:
@@ -517,13 +518,13 @@ def test_without_the_session_each_turn_comes_from_its_prompt_and_stdout(tmp_path
 
     trajectory = KimiCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "delegate"),
         ("agent", "PARENT-DONE"),
         ("user", "second"),
         ("agent", "SECOND-DONE"),
     ]
-    orbit = trajectory.extra["orbit"]  # type: ignore[index]
+    orbit = trajectory.root.trajectory.extensions[ORBIT]  # type: ignore[index]
     assert {"reason": "native_session_unavailable", "session_id": SESSION_ID} in orbit[
         "parse_issues"
     ]
@@ -586,11 +587,11 @@ def test_each_step_carries_its_call_time_usage_and_response(tmp_path: Path) -> N
 
     trajectory = KimiCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    *steps, rebuilt = trajectory.steps
-    assert (rebuilt.source, rebuilt.message, rebuilt.timestamp) == ("user", PROMPTS[1], None)
+    *steps, rebuilt = trajectory.root.steps
+    assert (rebuilt.source, text_of(rebuilt), rebuilt.start_time) == ("user", PROMPTS[1], None)
     # A step takes the time of its first part or call, which Kimi records once the model's
     # response has streamed; its usage and response ID come at its end.
-    assert [step.timestamp for step in steps] == [
+    assert [step.start_time for step in steps] == [
         "1970-01-01T00:00:01.000000Z",
         "1970-01-01T00:00:02.000000Z",
         "1970-01-01T00:00:04.000000Z",
@@ -599,23 +600,23 @@ def test_each_step_carries_its_call_time_usage_and_response(tmp_path: Path) -> N
         "1970-01-01T00:00:05.400000Z",
     ]
     metrics = [
-        (step.metrics.prompt_tokens, step.metrics.cached_tokens, step.metrics.completion_tokens)
+        (step.metrics.input_tokens, step.metrics.cache_read_tokens, step.metrics.output_tokens)
         if step.metrics
         else None
         for step in steps
     ]
     assert metrics == [None, (93, 40, 7), (4, 0, 1), None, None, None]
-    assert [(step.extra or {}).get("orbit") for step in steps] == [
+    assert [step.event_ids or None for step in steps] == [
         None,
-        {"native_event_ids": ["resp-first"]},
+        ["resp-first"],
         None,
-        {"native_event_ids": ["resp-last"]},
+        ["resp-last"],
         None,
         None,
     ]
-    assert trajectory.final_metrics is not None
-    assert trajectory.final_metrics.total_prompt_tokens == 97
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.root.trajectory.final_metrics is not None
+    assert trajectory.root.trajectory.final_metrics.total_input_tokens == 97
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "invalid_token_usage", "agent_id": "main", "step": "step-3"},
         {"reason": "prompt_not_in_native_session", "invocation": 2},
     ]

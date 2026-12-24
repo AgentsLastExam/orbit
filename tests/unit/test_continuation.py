@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from atif.v2 import Action
 from tests.support import MemoryProvider, edit_task_config
 from tests.unit.test_runtime_contracts import DIGEST, make_lock
 from typer.testing import CliRunner
@@ -36,13 +37,12 @@ from orbit.core.sandbox import (
 )
 from orbit.core.taskspec import NetworkPolicy, OperatingSystem, Resources
 from orbit.core.trajectory import (
-    AtifAgent,
-    AtifObservation,
-    AtifObservationResult,
-    AtifSubagentTrajectoryRef,
-    AtifToolCall,
+    ORBIT,
+    ActionResult,
     AtifTrajectory,
     TrajectoryBuilder,
+    agent_metadata,
+    text_of,
 )
 from orbit.core.verdict import Status
 from orbit.run.cli.tasks import _prepare_images
@@ -72,7 +72,7 @@ pytestmark = pytest.mark.unit
 PROVIDERS = ProviderRegistry(RunConfig())
 
 CONTINUATION = NativeContinuation(harness="claude-code", native_session_id="session")
-AGENT = AtifAgent(name="claude-code", version="2.1.170")
+AGENT = agent_metadata(name="claude-code", version="2.1.170")
 
 
 # --- the lease ---
@@ -537,24 +537,20 @@ async def test_a_cancelled_teardown_goes_on_and_what_it_raises_is_logged() -> No
 
 
 def _turn(builder: TrajectoryBuilder, prompt: str, call: str, child: str | None = None) -> None:
-    builder.add(source="user", message=prompt)
+    builder.add(source="user", content=prompt)
     builder.add(
         source="agent",
-        message="",
-        tool_calls=[AtifToolCall(tool_call_id=call, function_name="bash", arguments={})],
-        observation=AtifObservation(
-            results=[
-                AtifObservationResult(
-                    source_call_id=call,
-                    content="ok",
-                    subagent_trajectory_ref=(
-                        [AtifSubagentTrajectoryRef(trajectory_id=child)] if child else None
-                    ),
-                )
-            ]
-        ),
+        content="",
+        actions=[Action(action_id=call, name="bash", arguments={})],
+        results=[
+            ActionResult(
+                action_id=call,
+                output="ok",
+                children=([child] if child else None),
+            )
+        ],
     )
-    builder.add(source="agent", message=f"{prompt} done")
+    builder.add(source="agent", content=f"{prompt} done")
 
 
 def _session(turns: int, *, children: bool = False) -> AtifTrajectory:
@@ -562,12 +558,12 @@ def _session(turns: int, *, children: bool = False) -> AtifTrajectory:
     for index in range(turns):
         _turn(builder, f"turn {index}", f"call-{index}", f"child-{index}" if children else None)
     subagents = [_child(f"child-{index}") for index in range(turns)] if children else None
-    return builder.build(subagent_trajectories=subagents)
+    return builder.build(children=subagents)
 
 
 def _child(trajectory_id: str) -> AtifTrajectory:
     builder = TrajectoryBuilder(agent=AGENT, trajectory_id=trajectory_id)
-    builder.add(source="user", message=trajectory_id)
+    builder.add(source="user", content=trajectory_id)
     return builder.build()
 
 
@@ -577,10 +573,10 @@ def _segment_of(
     """What an earlier episode recorded: its steps of the session, renumbered."""
     steps = [
         step.model_copy(update={"step_id": index})
-        for index, step in enumerate(parsed.steps[start:stop], start=1)
+        for index, step in enumerate(parsed.root.steps[start:stop], start=1)
     ]
-    extra = None if prior is None else {"orbit": {"resumed_from": {"native_steps": prior}}}
-    return parsed.model_copy(update={"steps": steps, "trajectory_id": "earlier", "extra": extra})
+    extra = None if prior is None else {ORBIT: {"resumed_from": {"native_steps": prior}}}
+    return parsed.with_root(steps=steps, trajectory_id="earlier").with_metadata(extensions=extra)
 
 
 def _resume(trajectory: AtifTrajectory | None) -> Resume:
@@ -597,12 +593,15 @@ def test_a_continuation_keeps_only_its_own_turn_and_the_subagents_it_spawned() -
     parsed = _session(2, children=True)
     segment = _continued_segment(parsed, _resume(_segment_of(parsed, 0, 3)))
 
-    assert [step.step_id for step in segment.steps] == [1, 2, 3]
-    assert segment.steps[0].message == "turn 1"
-    assert [child.trajectory_id for child in segment.subagent_trajectories or ()] == ["child-1"]
-    assert segment.session_id == "session"
-    assert segment.final_metrics is not None and segment.final_metrics.total_steps == 3
-    assert (segment.extra or {})["orbit"]["resumed_from"] == {
+    assert [step.step_id for step in segment.root.steps] == [1, 2, 3]
+    assert text_of(segment.root.steps[0]) == "turn 1"
+    assert [child.trajectory_id for child in segment.trajectories[1:] or ()] == ["child-1"]
+    assert segment.root.session_id == "session"
+    assert (
+        segment.root.trajectory.final_metrics is not None
+        and segment.root.trajectory.final_metrics.total_steps == 3
+    )
+    assert (segment.root.trajectory.extensions or {})[ORBIT]["resumed_from"] == {
         "episode_id": "earlier",
         "trajectory_id": "earlier",
         "native_steps": 3,
@@ -613,8 +612,8 @@ def test_a_continuation_of_a_continuation_counts_every_earlier_segment() -> None
     parsed = _session(3)
     second = _segment_of(parsed, 3, 6, prior=3)
     segment = _continued_segment(parsed, _resume(second))
-    assert segment.steps[0].message == "turn 2"
-    assert (segment.extra or {})["orbit"]["resumed_from"]["native_steps"] == 6
+    assert text_of(segment.root.steps[0]) == "turn 2"
+    assert (segment.root.trajectory.extensions or {})[ORBIT]["resumed_from"]["native_steps"] == 6
 
 
 @pytest.mark.parametrize("earlier", ["missing", "mismatch", "unknown"])
@@ -623,13 +622,13 @@ def test_an_unfound_boundary_keeps_the_whole_session_and_says_so(earlier: str) -
     source = {
         "missing": None,
         "mismatch": _segment_of(parsed, 1, 2),
-        "unknown": _segment_of(parsed, 0, 3).model_copy(
-            update={"extra": {"orbit": {"resumed_from": {"episode_id": "older"}}}}
+        "unknown": _segment_of(parsed, 0, 3).with_metadata(
+            extensions={ORBIT: {"resumed_from": {"episode_id": "older"}}}
         ),
     }[earlier]
     segment = _continued_segment(parsed, _resume(source))
-    assert segment.steps == parsed.steps
-    orbit = (segment.extra or {})["orbit"]
+    assert segment.root.steps == parsed.root.steps
+    orbit = (segment.root.trajectory.extensions or {})[ORBIT]
     assert orbit["parse_issues"][0]["reason"] == "continuation_boundary_not_found"
     assert "native_steps" not in orbit["resumed_from"]
 
@@ -1286,3 +1285,28 @@ def test_a_message_file_is_read_verbatim(tmp_path: Path, monkeypatch: pytest.Mon
     missing = [*options[:2], "--message-file", str(tmp_path / "absent.txt")]
     assert CliRunner().invoke(cli.app, ["run", "task", *missing]).exit_code == 2
     assert len(given) == 1
+
+
+@pytest.mark.parametrize("boundary", ["compaction", "action"])
+def test_a_changed_native_boundary_never_drops_prior_steps(boundary: str) -> None:
+    def build(value: str, *, continued: bool) -> AtifTrajectory:
+        builder = TrajectoryBuilder(agent=AGENT, trajectory_id="session")
+        builder.add(source="user", content="prompt")
+        if boundary == "compaction":
+            builder.compact(summary=value)
+        else:
+            builder.add(
+                source="agent",
+                actions=[Action(action_id="a", name="run", arguments={"cmd": value})],
+            )
+        if continued:
+            builder.add(source="user", content="next")
+        return builder.build()
+
+    session = build("new", continued=True)
+    segment = _continued_segment(session, _resume(build("old", continued=False)))
+    assert segment.root.steps == session.root.steps
+    assert (
+        segment.root.trajectory.extensions[ORBIT]["parse_issues"][0]["reason"]
+        == "continuation_boundary_not_found"
+    )

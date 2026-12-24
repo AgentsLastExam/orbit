@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 import pytest
+from atif.v2 import StepMetrics
 from tests.unit.test_cli_harnesses import FakeSandbox, resources, session
 
 from orbit.core.config import load_run_config
@@ -18,7 +19,10 @@ from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, Traje
 from orbit.core.sandbox import ExecResult
 from orbit.core.taskspec import OperatingSystem, StreamableHttpMcpServer
 from orbit.core.testkit import AutonomousHarnessConformance
-from orbit.core.trajectory import AtifMetrics
+from orbit.core.trajectory import (
+    ORBIT,
+    text_of,
+)
 from orbit.run import guestd
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses import _install
@@ -559,32 +563,32 @@ def test_parser_follows_the_store_and_embeds_its_subagent(tmp_path: Path) -> Non
     AutonomousHarnessConformance.check_parser_is_pure(ZCodeHarness(), parse)
     trajectory = ZCodeHarness().parse_trajectory(parse)
 
-    assert trajectory.session_id == SESSION_ID
-    assert trajectory.extra is None
-    assert [(step.source, step.message) for step in trajectory.steps if not step.tool_calls] == [
+    assert trajectory.root.session_id == SESSION_ID
+    assert trajectory.root.trajectory.extensions is None
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps if not step.actions] == [
         ("user", "delegate"),
         ("agent", "PARENT-DONE"),
         ("user", "second"),
         ("agent", "SECOND-DONE"),
     ]
-    spawn = trajectory.steps[1]
-    assert [call.function_name for call in spawn.tool_calls or ()] == ["Agent"]
-    (result,) = spawn.observation.results  # type: ignore[union-attr]
-    (child,) = trajectory.subagent_trajectories or ()
-    assert result.subagent_trajectory_ref is not None
-    assert result.subagent_trajectory_ref[0].trajectory_id == child.trajectory_id
+    spawn = trajectory.root.steps[1]
+    assert [call.name for call in spawn.actions] == ["Agent"]
+    (result,) = spawn.actions
+    (child,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
+    assert result.canonical.subagent is not None
+    assert result.canonical.subagent.trajectory_id == child.trajectory_id
     assert child.trajectory_id == f"trajectory-subagent-{CHILD_ID}"
     assert [step.source for step in child.steps] == ["user", "agent"]
-    assert child.steps[0].message == "run child"
-    assert child.steps[1].observation.results[0].content == "hi"  # type: ignore[union-attr]
+    assert text_of(child.steps[0]) == "run child"
+    assert child.steps[1].actions[0].output[0].text == "hi"  # type: ignore[union-attr]
 
-    (image_result,) = trajectory.steps[2].observation.results  # type: ignore[union-attr]
-    assert isinstance(image_result.content, list)
-    image = image_result.content[1]
+    (image_result,) = trajectory.root.steps[2].actions
+    assert isinstance(image_result.output, list)
+    image = image_result.output[1]
     assert image.type == "image" and image.source is not None
-    assert (tmp_path / "episode" / image.source.path).is_file()
-    assert trajectory.final_metrics is not None
-    assert trajectory.final_metrics.total_prompt_tokens == 5
+    assert (tmp_path / "episode" / image.source.uri).is_file()
+    assert trajectory.root.trajectory.final_metrics is not None
+    assert trajectory.root.trajectory.final_metrics.total_input_tokens == 5
 
 
 def test_unlinked_subagents_and_missing_attachments_are_reported(tmp_path: Path) -> None:
@@ -594,12 +598,12 @@ def test_unlinked_subagents_and_missing_attachments_are_reported(tmp_path: Path)
 
     trajectory = ZCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert trajectory.subagent_trajectories is None
-    issues = trajectory.extra["orbit"]["parse_issues"]  # type: ignore[index]
+    assert trajectory.children_of(trajectory.root.trajectory_id) == []
+    issues = trajectory.root.trajectory.extensions[ORBIT]["parse_issues"]  # type: ignore[index]
     assert {"reason": "unlinked_subagent", "session_id": CHILD_ID} in issues
     assert any(issue["reason"] == "missing_attachment" for issue in issues)
-    image_result = trajectory.steps[2].observation.results[0]  # type: ignore[union-attr]
-    assert "[attachment unavailable: zcode-artifact://" in str(image_result.content)
+    image_result = trajectory.root.steps[2].actions[0]
+    assert "[attachment unavailable: zcode-artifact://" in str(image_result.output)
 
 
 GRANDCHILD_ID = "child-2"
@@ -629,21 +633,21 @@ def test_a_subagent_spawned_by_a_subagent_is_embedded_in_it(tmp_path: Path) -> N
 
     trajectory = ZCodeHarness().parse_trajectory(context(logs, tmp_path, incomplete=True))
 
-    assert "parse_issues" not in trajectory.extra["orbit"]  # type: ignore[index]
-    (helper,) = trajectory.subagent_trajectories or ()
-    (nested,) = helper.subagent_trajectories or ()
+    assert "parse_issues" not in trajectory.root.trajectory.extensions[ORBIT]  # type: ignore[index]
+    (helper,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
+    (nested,) = trajectory.children_of(helper.trajectory_id) or ()
     assert nested.trajectory_id == f"trajectory-subagent-{CHILD_ID}-subagent-{GRANDCHILD_ID}"
     spawned = next(
-        step
-        for step in helper.steps
-        if [call.tool_call_id for call in step.tool_calls or ()] == ["call-9"]
+        step for step in helper.steps if [call.action_id for call in step.actions] == ["call-9"]
     )
-    (result,) = spawned.observation.results  # type: ignore[union-attr]
-    assert result.subagent_trajectory_ref is not None
-    assert result.subagent_trajectory_ref[0].trajectory_id == nested.trajectory_id
+    (result,) = spawned.actions
+    assert result.canonical.subagent is not None
+    assert result.canonical.subagent.trajectory_id == nested.trajectory_id
     # An interrupted run leaves every session in it incomplete.
     for subagent in (helper, nested):
-        assert subagent.extra == {"orbit": {"incomplete": True, "incomplete_reason": "interrupted"}}
+        assert subagent.trajectory.extensions == {
+            ORBIT: {"incomplete": True, "incomplete_reason": "interrupted"}
+        }
 
 
 def test_an_unlinked_session_below_a_subagent_is_reported_on_the_root(tmp_path: Path) -> None:
@@ -652,9 +656,9 @@ def test_an_unlinked_session_below_a_subagent_is_reported_on_the_root(tmp_path: 
 
     trajectory = ZCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    (helper,) = trajectory.subagent_trajectories or ()
-    assert helper.subagent_trajectories is None
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    (helper,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
+    assert trajectory.children_of(helper.trajectory_id) == []
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "unlinked_subagent", "session_id": GRANDCHILD_ID}
     ]
 
@@ -670,7 +674,7 @@ def test_a_failed_turn_is_recorded_at_its_end(tmp_path: Path) -> None:
 
     trajectory = ZCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert (trajectory.steps[-1].source, trajectory.steps[-1].message) == (
+    assert (trajectory.root.steps[-1].source, text_of(trajectory.root.steps[-1])) == (
         "system",
         "Provider rejected the model request.",
     )
@@ -682,13 +686,13 @@ def test_without_the_store_each_turn_comes_from_its_prompt_and_stdout(tmp_path: 
 
     trajectory = ZCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "delegate"),
         ("agent", "PARENT-DONE"),
         ("user", "second"),
         ("agent", "SECOND-DONE"),
     ]
-    orbit = trajectory.extra["orbit"]  # type: ignore[index]
+    orbit = trajectory.root.trajectory.extensions[ORBIT]  # type: ignore[index]
     assert {"reason": "native_session_unavailable", "session_id": SESSION_ID} in orbit[
         "parse_issues"
     ]
@@ -748,7 +752,7 @@ def test_steps_take_the_time_their_call_finished_and_its_own_usage(tmp_path: Pat
 
     trajectory = ZCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert [(step.source, step.timestamp) for step in trajectory.steps] == [
+    assert [(step.source, step.start_time) for step in trajectory.root.steps] == [
         ("user", "2026-10-26T00:00:00.000000Z"),
         ("agent", "2026-10-26T00:00:02.000000Z"),
         ("user", "2026-10-26T00:00:03.000000Z"),
@@ -757,16 +761,22 @@ def test_steps_take_the_time_their_call_finished_and_its_own_usage(tmp_path: Pat
         ("agent", None),
         ("agent", None),
     ]
-    assert [step.metrics for step in trajectory.steps if step.source == "agent"] == [
-        AtifMetrics(prompt_tokens=1300, completion_tokens=40, cached_tokens=1000),
-        AtifMetrics(prompt_tokens=9, completion_tokens=3, cached_tokens=0),
+    assert [step.metrics for step in trajectory.root.steps if step.source == "agent"] == [
+        StepMetrics(
+            input_tokens=1300,
+            output_tokens=40,
+            cache_read_tokens=1000,
+            cache_write_tokens=298,
+            reasoning_tokens=5,
+        ),
+        StepMetrics(input_tokens=9, output_tokens=3, cache_read_tokens=0),
         None,
         None,
         None,
     ]
-    assert all(step.extra is None for step in trajectory.steps)
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert all(step.extensions is None for step in trajectory.root.steps)
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "invalid_token_usage", "session_id": SESSION_ID, "message_id": f"{SESSION_ID}-4"}
     ]
-    assert trajectory.final_metrics is not None
-    assert trajectory.final_metrics.total_prompt_tokens == 1309
+    assert trajectory.root.trajectory.final_metrics is not None
+    assert trajectory.root.trajectory.final_metrics.total_input_tokens == 1309

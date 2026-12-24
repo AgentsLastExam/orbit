@@ -10,7 +10,6 @@ import logging
 import mimetypes
 import os
 import re
-import shutil
 import threading
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
@@ -43,7 +42,7 @@ from orbit.core.trace import (
     PartialOutputRecovered,
     TransportEvent,
 )
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import ORBIT, AtifTrajectory
 
 __all__ = [
     "INLINE_TEXT_LIMIT",
@@ -61,6 +60,7 @@ __all__ = [
     "redact_files",
     "trajectory_text_blobs",
     "valid_trajectory_text",
+    "write_trajectory",
 ]
 
 INLINE_TEXT_LIMIT = 16 * 1024
@@ -112,6 +112,23 @@ def atomic_write_json(
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temporary, path)
+
+
+def write_trajectory(path: Path, trajectory: AtifTrajectory) -> None:
+    _publish_trajectory(path, trajectory.to_jsonl())
+
+
+def _publish_trajectory(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    try:
+        with temporary.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 class JsonlWriter:
@@ -237,8 +254,8 @@ class BlobStore:
 def scoring_trajectory(episode: Path, scored_round: int | None) -> Path | None:
     """The trajectory of the work being scored. Only a whole episode may lack one."""
     if scored_round is not None:
-        return episode / "validation" / str(scored_round) / "trajectory.json"
-    trajectory = episode / "trajectory.json"
+        return episode / "validation" / str(scored_round) / "trajectory.jsonl"
+    trajectory = episode / "trajectory.jsonl"
     return trajectory if trajectory.is_file() else None
 
 
@@ -253,23 +270,22 @@ def copy_trajectory(source: Path, destination: Path, *, scored_round: int | None
     if trajectory is None:
         return
     blobs = BlobStore(destination)
-    for reference in _blob_references(json.loads(trajectory.read_bytes())):
+    document = trajectory.read_bytes()
+    for reference in _blob_references(AtifTrajectory.from_jsonl(document)):
         relative = PurePosixPath(reference["path"])
-        blobs._publish(relative, (source / relative).read_bytes())
-    shutil.copy2(trajectory, destination / "trajectory.json")
+        blobs._publish(relative, _read_blob(source, reference))
+    _publish_trajectory(destination / "trajectory.jsonl", document)
 
 
-def _trajectory_text_refs(document: dict[str, Any]) -> Iterator[BlobRef]:
-    for step in document["steps"]:
-        results = (step.get("observation") or {}).get("results") or ()
-        for node in (step, *results):
-            orbit = (node.get("extra") or {}).get("orbit") or {}
-            for ref in orbit.get("attachments") or ():
-                path = ref.get("path") if isinstance(ref, dict) else None
-                if isinstance(path, str) and path.startswith("blobs/text/"):
-                    yield BlobRef.model_validate(ref)
-    for child in document.get("subagent_trajectories") or ():
-        yield from _trajectory_text_refs(child)
+def _trajectory_text_refs(document: AtifTrajectory) -> Iterator[BlobRef]:
+    for entry in document.trajectories:
+        for step in entry.steps:
+            for node in (step, *step.actions):
+                orbit = (node.extensions or {}).get(ORBIT) or {}
+                for ref in orbit.get("attachments") or ():
+                    path = ref.get("path") if isinstance(ref, dict) else None
+                    if isinstance(path, str) and path.startswith("blobs/text/"):
+                        yield BlobRef.model_validate(ref)
 
 
 def allows_utf8_charset(media_type: str) -> bool:
@@ -309,7 +325,7 @@ def trajectory_text_blobs(
     """Locate verified UTF-8 text in the episode, including nested validation records."""
     root = episode_dir.resolve()
     references: dict[str, list[BlobRef]] = defaultdict(list)
-    for ref in _trajectory_text_refs(json.loads(trajectory)):
+    for ref in _trajectory_text_refs(AtifTrajectory.from_jsonl(trajectory)):
         references[ref.path].append(ref)
 
     for path, refs in references.items():
@@ -584,7 +600,7 @@ class EpisodeRecording:
 
     @property
     def trajectory_path(self) -> Path:
-        return self.directory / "trajectory.json"
+        return self.directory / "trajectory.jsonl"
 
     @property
     def result_path(self) -> Path:
@@ -599,7 +615,7 @@ class EpisodeRecording:
         return self.directory / "lock.json"
 
     def write_trajectory(self, trajectory: AtifTrajectory) -> None:
-        atomic_write_json(self.trajectory_path, trajectory)
+        write_trajectory(self.trajectory_path, trajectory)
 
     def write_result(self, result: ResultRecord) -> None:
         atomic_write_json(self.result_path, result)
@@ -614,7 +630,7 @@ class EpisodeRecording:
         """Fail finalization if canonical records point at missing or changed payloads."""
         documents: list[Any] = []
         if self.trajectory_path.is_file():
-            documents.append(json.loads(self.trajectory_path.read_text()))
+            documents.append(AtifTrajectory.from_jsonl(self.trajectory_path.read_bytes()))
         if self.verification_path.is_file():
             documents.append(json.loads(self.verification_path.read_text()))
         for path in (self.transport.path, self.execution.path):
@@ -623,16 +639,7 @@ class EpisodeRecording:
                     documents.extend(json.loads(line) for line in handle if line.endswith("\n"))
         for document in documents:
             for reference in _blob_references(document):
-                target = self.directory / reference["path"]
-                if not target.is_file():
-                    raise ValueError(f"missing blob reference {reference['path']}")
-                data = target.read_bytes()
-                if "size_bytes" in reference and len(data) != reference["size_bytes"]:
-                    raise ValueError(f"blob size mismatch for {reference['path']}")
-                if "sha256" in reference:
-                    digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
-                    if digest != reference["sha256"]:
-                        raise ValueError(f"blob digest mismatch for {reference['path']}")
+                _read_blob(self.directory, reference)
 
     def _recover_partials(self) -> None:
         root = self.directory / "blobs" / ".partial"
@@ -692,8 +699,46 @@ def _level(value: int) -> Literal["debug", "info", "warning", "error"]:
     return "debug"
 
 
-def _blob_references(value: Any):
-    if isinstance(value, dict):
+def _read_blob(directory: Path, reference: dict[str, Any]) -> bytes:
+    path = reference["path"]
+    target = (directory / path).resolve()
+    if not target.is_relative_to(directory.resolve()):
+        raise ValueError(f"blob outside episode directory: {path}")
+    if not target.is_file():
+        raise ValueError(f"missing blob reference {path}")
+    data = target.read_bytes()
+    if "size_bytes" in reference and len(data) != reference["size_bytes"]:
+        raise ValueError(f"blob size mismatch for {path}")
+    if (
+        "sha256" in reference
+        and f"sha256:{hashlib.sha256(data).hexdigest()}" != reference["sha256"]
+    ):
+        raise ValueError(f"blob digest mismatch for {path}")
+    return data
+
+
+def _blob_references(value: Any) -> Iterator[dict[str, Any]]:
+    if isinstance(value, AtifTrajectory):
+        # Tool arguments and model output JSON are arbitrary user data.
+        for entry in value.trajectories:
+            for step in entry.steps:
+                for node in (step, *step.actions):
+                    orbit = (node.extensions or {}).get(ORBIT) or {}
+                    yield from _blob_references(orbit.get("attachments"))
+                for parts in (step.content, *(action.output for action in step.actions)):
+                    for part in parts:
+                        source = part.source
+                        if source is None:
+                            continue
+                        if not source.uri or not _BLOB_PATH.fullmatch(source.uri):
+                            raise ValueError("expected an episode-local media blob")
+                        yield BlobRef(
+                            path=source.uri,
+                            sha256=(source.digest or "").removeprefix("urn:"),
+                            media_type=source.media_type,
+                            size_bytes=source.size_bytes,
+                        ).model_dump()
+    elif isinstance(value, dict):
         path = value.get("path")
         if isinstance(path, str) and _BLOB_PATH.fullmatch(path):
             yield value

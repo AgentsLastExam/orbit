@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 
 import pytest
+from atif.v2 import StepMetrics
 
 from orbit.core.errors import (
     AgentUnsupportedError,
@@ -20,7 +21,10 @@ from orbit.core.errors import (
 )
 from orbit.core.harness import HarnessSession, TrajectoryParseContext
 from orbit.core.sandbox import ExecResult, SandboxFile
-from orbit.core.trajectory import AtifMetrics
+from orbit.core.trajectory import (
+    ORBIT,
+    text_of,
+)
 from orbit.run.harnesses.base import STDOUT_PATH
 from orbit.run.harnesses.builtin import NopHarness
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
@@ -384,22 +388,22 @@ def test_stream_json_parser_preserves_atif_tool_grouping_and_parse_issues(
     second = harness.parse_trajectory(parse_context(tmp_path))
 
     assert first == second
-    agent = first.steps[1]
-    assert [call.function_name for call in agent.tool_calls or ()] == [
+    agent = first.root.steps[1]
+    assert [call.name for call in agent.actions] == [
         "Bash",
         "mcp__docs__search",
         "mcp__cua-desktop__click",
     ]
-    assert [result.source_call_id for result in agent.observation.results] == [
+    assert [result.action_id for result in agent.actions] == [
         "tool-bash-1",
         "tool-mcp-1",
         "tool-mcp-2",
     ]
-    cua = agent.tool_calls[2]
-    assert cua.extra["orbit"]["mcp"] == {"server": "cua-desktop", "tool": "click"}
-    assert cua.extra["orbit"]["normalized_action"]["type"] == "click"
-    assert first.session_id == "session-1"
-    assert first.extra["orbit"]["parse_issues"][0]["reason"] == "malformed_json"
+    cua = agent.actions[2]
+    assert (cua.canonical.mcp.server_name, cua.canonical.mcp.tool_name) == ("cua-desktop", "click")
+    assert cua.canonical.extension.data["type"] == "click"
+    assert first.root.session_id == "session-1"
+    assert first.root.trajectory.extensions[ORBIT]["parse_issues"][0]["reason"] == "malformed_json"
 
 
 def test_stream_json_parser_keeps_missing_result_absent(tmp_path: Path) -> None:
@@ -423,8 +427,8 @@ def test_stream_json_parser_keeps_missing_result_absent(tmp_path: Path) -> None:
     )
 
     trajectory = ClaudeCodeHarness().parse_trajectory(parse_context(tmp_path))
-    assert trajectory.steps[1].tool_calls[0].tool_call_id == "missing-result"
-    assert trajectory.steps[1].observation is None
+    assert trajectory.root.steps[1].actions[0].action_id == "missing-result"
+    assert not trajectory.root.steps[1].actions[0].output
 
 
 def test_stream_json_parser_rejects_orphan_results(tmp_path: Path) -> None:
@@ -507,8 +511,8 @@ def test_stream_json_parser_externalizes_document_and_binary_results(
     )
 
     parsed = ClaudeCodeHarness().parse_trajectory(parse_context(tmp_path))
-    result = parsed.steps[1].observation.results[0]
-    refs = result.extra["orbit"]["attachments"]
+    result = parsed.root.steps[1].actions[0]
+    refs = result.extensions[ORBIT]["attachments"]
     assert [ref["media_type"] for ref in refs] == [
         "application/pdf",
         "application/octet-stream",
@@ -579,10 +583,10 @@ def test_native_root_and_linked_child_are_collected_without_duplicate_stream_mes
     trajectory = ClaudeCodeHarness().parse_trajectory(
         replace(parse_context(tmp_path), session_id="root")
     )
-    calls = [call for step in trajectory.steps for call in step.tool_calls or []]
-    assert [call.tool_call_id for call in calls] == ["delegate"]
-    assert len(trajectory.subagent_trajectories) == 1
-    assert trajectory.subagent_trajectories[0].steps[-1].message == "child done"
+    calls = [call for step in trajectory.root.steps for call in step.actions]
+    assert [call.action_id for call in calls] == ["delegate"]
+    assert len(trajectory.children_of(trajectory.root.trajectory_id)) == 1
+    assert text_of(trajectory.trajectories[1].steps[-1]) == "child done"
     assert "ignore me" not in trajectory.model_dump_json()
 
 
@@ -658,11 +662,13 @@ def test_stdout_subagent_events_belong_to_the_subagent(tmp_path: Path, native: b
     )
 
     def calls(document) -> list[str]:  # type: ignore[no-untyped-def]
-        return [call.tool_call_id for step in document.steps for call in step.tool_calls or []]
+        return [call.action_id for step in document.steps for call in step.actions]
 
-    assert calls(trajectory) == ["delegate"]
-    assert trajectory.steps[0].message == "Do the task."
-    assert [calls(child) for child in trajectory.subagent_trajectories] == [["child-call"]]
+    assert calls(trajectory.root) == ["delegate"]
+    assert text_of(trajectory.root.steps[0]) == "Do the task."
+    assert [calls(child) for child in trajectory.children_of(trajectory.root.trajectory_id)] == [
+        ["child-call"]
+    ]
 
 
 @pytest.mark.parametrize("native", [True, False])
@@ -725,8 +731,8 @@ def test_tool_result_is_what_the_model_saw(tmp_path: Path, native: bool) -> None
         replace(parse_context(tmp_path), session_id="root")
     )
 
-    [observation] = [step.observation for step in trajectory.steps if step.observation]
-    assert [item.content for item in observation.results] == [visible]
+    [observation] = [step.actions for step in trajectory.root.steps if step.actions]
+    assert [item.output[0].text for item in observation] == [visible]
 
 
 #: The native log of the one subagent of session ``parent-1``, without its suffix.
@@ -820,17 +826,17 @@ def load_child_result(
 ) -> tuple[list[str], str | None]:
     from orbit_verify import load_trajectory
 
-    path = ctx.logs_dir / "trajectory.json"
+    path = ctx.logs_dir / "trajectory.jsonl"
     parsed = ClaudeCodeHarness().parse_trajectory(ctx)
-    path.write_text(parsed.model_dump_json(exclude_none=True))
+    path.write_bytes(parsed.to_jsonl())
     monkeypatch.setenv("ORBIT_TRAJECTORY_PATH", str(path))
     loaded = load_trajectory()
     assert loaded is not None
-    [child] = loaded.document["subagent_trajectories"]
-    [result] = child["steps"][1]["observation"]["results"]
-    child_orbit = child.get("extra", {}).get("orbit", {})
+    [child] = loaded.document["trajectories"][1:]
+    [result] = child["steps"][1]["actions"]
+    child_orbit = child["trajectory"].get("extensions", {}).get(ORBIT, {})
     assert child_orbit.get("incomplete_reason") == loaded.incomplete
-    return [part["text"] for part in result["content"]], loaded.incomplete
+    return [part["text"] for part in result["output"]], loaded.incomplete
 
 
 def test_mcp_json_preserves_quoted_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -841,7 +847,7 @@ def test_mcp_json_preserves_quoted_marker(tmp_path: Path, monkeypatch: pytest.Mo
     ctx = delegated_run(tmp_path, child_tool="mcp__demo__get_report", child_output=content)
 
     texts, reason = load_child_result(ctx, monkeypatch)
-    assert f"[application/json retained at {path}]" in (tmp_path / "trajectory.json").read_text()
+    assert f"[application/json retained at {path}]" in (tmp_path / "trajectory.jsonl").read_text()
     assert texts == [report.decode(), quote]
     assert reason is None
 
@@ -877,24 +883,24 @@ def test_unsupported_mcp_text_omits_only_that_resource(
 def test_native_subagent_is_linked_through_its_meta_file(tmp_path: Path) -> None:
     """Claude Code names the spawning call in ``agent-<id>.meta.json``, not on the events."""
     trajectory = ClaudeCodeHarness().parse_trajectory(delegated_run(tmp_path))
-    (subagent,) = trajectory.subagent_trajectories
+    (subagent,) = trajectory.children_of(trajectory.root.trajectory_id)
     refs = {
-        result.source_call_id: [ref.trajectory_id for ref in result.subagent_trajectory_ref]
-        for step in trajectory.steps
-        for result in (step.observation.results if step.observation else ())
-        if result.subagent_trajectory_ref
+        result.action_id: [result.canonical.subagent.trajectory_id]
+        for step in trajectory.root.steps
+        for result in step.actions
+        if result.canonical and result.canonical.subagent
     }
 
     assert subagent.trajectory_id == "trajectory-subagent-child-1"
     assert refs == {"spawn-1": [subagent.trajectory_id]}
     first, write, final = subagent.steps
-    assert (first.source, first.message) == ("user", "Write the marker.")
-    assert [call.function_name for call in write.tool_calls] == ["Bash"]
+    assert (first.source, text_of(first)) == ("user", "Write the marker.")
+    assert [call.name for call in write.actions] == ["Bash"]
     # Only the native record has the child's reply; stdout stops at its last call.
-    assert final.message == "DONE"
-    assert "parse_issues" not in (trajectory.extra or {}).get("orbit", {})
+    assert text_of(final) == "DONE"
+    assert "parse_issues" not in (trajectory.root.trajectory.extensions or {}).get(ORBIT, {})
     # The native result reports a price; Orbit reports tokens only.
-    assert "cost" not in trajectory.model_dump_json()
+    assert "cost" not in trajectory.to_jsonl().decode()
 
 
 def test_native_subagent_without_its_meta_file_stays_reported(tmp_path: Path) -> None:
@@ -903,7 +909,7 @@ def test_native_subagent_without_its_meta_file_stays_reported(tmp_path: Path) ->
 
     trajectory = ClaudeCodeHarness().parse_trajectory(parse)
 
-    assert trajectory.extra["orbit"]["parse_issues"] == [
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [
         {"reason": "unlinked_subagent", "source": f"{CHILD_LOG}.jsonl"}
     ]
 
@@ -959,7 +965,7 @@ def test_resumed_turns_stay_in_order_without_a_repeated_final_answer(tmp_path: P
     trajectory = ClaudeCodeHarness().parse_trajectory(
         replace(parse_context(tmp_path), session_id="root")
     )
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "first"),
         ("agent", "ONE"),
         ("user", "second"),
@@ -1021,24 +1027,25 @@ def test_a_compacted_session_keeps_each_record_once(tmp_path: Path) -> None:
         replace(parse_context(tmp_path), session_id="root")
     )
 
-    assert trajectory.extra is None
+    (boundary,) = [step.compaction for step in trajectory.root.steps if step.compaction]
+    assert (boundary.boundary, boundary.step_id_start, boundary.step_id_end) == ("replace", 1, 2)
+    assert trajectory.root.trajectory.extensions is None
     assert [
-        (step.source, step.message, [call.tool_call_id for call in step.tool_calls or ()])
-        for step in trajectory.steps
+        (step.source, text_of(step), [call.action_id for call in step.actions])
+        for step in trajectory.root.steps
     ] == [
         ("user", "Do the task.", []),
         ("agent", "", ["call-1"]),
         ("agent", "", ["call-2"]),
-        ("system", "Conversation compacted", []),
-        ("user", "Summary of the work so far.", []),
+        ("system", "Summary of the work so far.", []),
         ("agent", "", ["call-3"]),
         ("agent", "Done.", []),
     ]
-    assert [
-        result.content
-        for step in trajectory.steps
-        for result in (step.observation.results if step.observation else ())
-    ] == ["out call-1", "out call-2", "out call-3"]
+    assert [result.output[0].text for step in trajectory.root.steps for result in step.actions] == [
+        "out call-1",
+        "out call-2",
+        "out call-3",
+    ]
 
 
 def test_without_a_native_session_each_turn_starts_with_its_recorded_prompt(
@@ -1054,13 +1061,13 @@ def test_without_a_native_session_each_turn_starts_with_its_recorded_prompt(
         + "\n"
     )
     trajectory = ClaudeCodeHarness().parse_trajectory(parse_context(tmp_path))
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "first"),
         ("agent", "ONE"),
         ("user", "second"),
         ("agent", "TWO"),
     ]
-    assert trajectory.extra["orbit"]["parse_issues"] == [
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [
         {"reason": "native_session_unavailable", "session_id": "root"}
     ]
 
@@ -1151,21 +1158,19 @@ def test_steps_keep_native_times_and_each_model_call_its_usage_once(
         replace(parse_context(tmp_path), session_id="root")
     )
 
-    agent = [step for step in trajectory.steps if step.source == "agent"]
+    agent = [step for step in trajectory.root.steps if step.source == "agent"]
     if not native:
-        assert [step.timestamp for step in agent] == [
+        assert [step.start_time for step in agent] == [
             "2026-10-26T00:00:01.000Z",
-            "2026-10-26T00:00:02.000Z",
         ]
         assert all(step.metrics is None for step in agent)
         return
-    assert [step.timestamp for step in trajectory.steps] == [
-        *(f"2026-10-26T00:00:{second:02d}.000Z" for second in range(5)),
+    assert [step.start_time for step in trajectory.root.steps] == [
+        *(f"2026-10-26T00:00:{second:02d}.000Z" for second in (0, 1, 3, 4)),
         None,
         None,
     ]
-    assert [step.extra["orbit"]["native_event_ids"] for step in agent] == [
-        ["msg_one"],
+    assert [step.event_ids for step in agent] == [
         ["msg_one"],
         ["msg_two"],
         ["msg_bad"],
@@ -1174,14 +1179,15 @@ def test_steps_keep_native_times_and_each_model_call_its_usage_once(
     ]
     # Input counts the cache writes and reads, as the Gateway does.
     assert [step.metrics for step in agent] == [
-        AtifMetrics(prompt_tokens=1302, completion_tokens=40, cached_tokens=1000),
-        None,
-        AtifMetrics(prompt_tokens=9, completion_tokens=3, cached_tokens=0),
+        StepMetrics(
+            input_tokens=1302, output_tokens=40, cache_read_tokens=1000, cache_write_tokens=300
+        ),
+        StepMetrics(input_tokens=9, output_tokens=3, cache_read_tokens=0),
         None,
         None,
         None,
     ]
-    assert trajectory.extra["orbit"]["parse_issues"] == [
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [
         {"reason": "invalid_token_usage", "message_id": "msg_bad"}
     ]
 
@@ -1193,10 +1199,10 @@ def test_a_subagent_step_carries_its_own_model_call_usage(tmp_path: Path) -> Non
     events[1]["message"]["usage"] = claude_usage(5, 0, 0, 7)
     child.write_text("".join(json.dumps(event) + "\n" for event in events))
 
-    (subagent,) = ClaudeCodeHarness().parse_trajectory(parse).subagent_trajectories
+    (subagent,) = ClaudeCodeHarness().parse_trajectory(parse).trajectories[1:]
 
     assert [step.metrics for step in subagent.steps] == [
         None,
-        AtifMetrics(prompt_tokens=5, completion_tokens=7, cached_tokens=0),
+        StepMetrics(input_tokens=5, output_tokens=7, cache_read_tokens=0),
         None,
     ]

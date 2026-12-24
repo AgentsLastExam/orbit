@@ -161,7 +161,7 @@ async def test_real_native_resume_keeps_exact_session_and_only_new_input(
         }
         llm_audit_evidence(
             {
-                "trajectory": trajectory.to_json_dict(),
+                "trajectory": trajectory.model_dump(mode="json", exclude_none=True),
                 "transport": transport,
                 "native_user_turns": native_turns,
                 "expected_user_requests": expected_requests,

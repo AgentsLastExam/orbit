@@ -2,10 +2,13 @@
 
 import json
 
+from atif.v2 import ContentPart
+
 from orbit.core.env import Observation
+from orbit.core.env import PolicyCall as Call
 from orbit.core.errors import AgentError
 
-from .common import Body, Decision
+from .common import Body, Decision, reasoning
 from .conversation import Conversation
 
 
@@ -43,12 +46,16 @@ class Chat(Conversation):
         message = choice["message"]
         text = message.get("content") or ""
         self.history.append({**message, "role": "assistant"})
-        calls = []
+        parts: list[ContentPart | Call] = []
+        if message.get("reasoning_content"):
+            parts.append(reasoning(message["reasoning_content"]))
+        if text:
+            parts.append(ContentPart(type="text", text=text))
         for block in message.get("tool_calls") or []:
             if block.get("type") != "function":
                 raise AgentError("expected a function call")
             func = block["function"]
-            calls.append(self.function(func["name"], block["id"], json.loads(func["arguments"])))
-        if choice.get("finish_reason") == "tool_calls" and not calls:
+            parts.append(self.function(func["name"], block["id"], json.loads(func["arguments"])))
+        if choice.get("finish_reason") == "tool_calls" and not message.get("tool_calls"):
             raise AgentError("missing tool calls")
-        return self.decide(calls, text, reply.get("id"))
+        return self.decide(parts, reply.get("id"))

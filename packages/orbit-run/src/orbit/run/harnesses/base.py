@@ -23,6 +23,7 @@ from itertools import accumulate
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, ClassVar, final
 
+from atif.v2 import StepMetrics
 from pydantic import BaseModel, ValidationError
 
 from orbit.core.errors import (
@@ -45,7 +46,6 @@ from orbit.core.harness import (
 )
 from orbit.core.sandbox import Identity, Sandbox
 from orbit.core.taskspec import OperatingSystem, SseMcpServer
-from orbit.core.trajectory import AtifMetrics
 from orbit.run.harnesses import _install
 from orbit.run.harnesses._agent import agent_home, agent_path, agent_python, bash_command
 from orbit.run.harnesses._diagnostics import failure_detail
@@ -697,13 +697,26 @@ def token_count(value: object, *, optional: bool = False) -> int:
     return value
 
 
-def call_metrics(prompt: int, completion: int, cached: int) -> AtifMetrics | None:
+def call_metrics(
+    prompt: int,
+    completion: int,
+    cached: int,
+    *,
+    written: int | None = None,
+    reasoning: int | None = None,
+) -> StepMetrics | None:
     """One model call's usage as a step's metrics, counted as the Gateway counts it: the
     prompt includes the cache reads and writes, the completion the reasoning. Usage that
     reports no tokens is none."""
     if not (prompt or completion):
         return None
-    return AtifMetrics(prompt_tokens=prompt, completion_tokens=completion, cached_tokens=cached)
+    return StepMetrics(
+        input_tokens=prompt,
+        output_tokens=completion,
+        cache_read_tokens=cached,
+        cache_write_tokens=written,
+        reasoning_tokens=reasoning,
+    )
 
 
 _STORE_QUERY = (

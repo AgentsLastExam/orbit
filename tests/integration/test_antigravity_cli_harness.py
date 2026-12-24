@@ -27,6 +27,7 @@ from orbit.core.harness import (
 from orbit.core.sandbox import Identity
 from orbit.core.taskspec import OperatingSystem, StdioMcpServer
 from orbit.core.trace import read_jsonl
+from orbit.core.trajectory import ORBIT, text_of
 from orbit.run.gateway.server import Gateway
 from orbit.run.gateway.session import GatewaySession
 from orbit.run.harnesses.antigravity_cli import AntigravityCliHarness
@@ -366,26 +367,30 @@ async def test_agy_runs_through_the_gateway_with_resources_and_resumes(
     trajectory = harness.parse_trajectory(context)
     assert harness.parse_trajectory(context) == trajectory
     # Every native file is converted or a copy of what the converted records hold.
-    assert "parse_issues" not in (trajectory.extra or {}).get("orbit", {})
+    assert "parse_issues" not in (trajectory.root.trajectory.extensions or {}).get(ORBIT, {})
     check_steps_against_gateway(trajectory, transport, upstream.loop)
-    assert [step.message for step in trajectory.steps if step.source == "user"] == [
+    assert [text_of(step) for step in trajectory.root.steps if step.source == "user"] == [
         first_prompt,
         "second",
         CONTINUE_PROMPT,
     ]
     results = {
-        call.function_name: (call, result)
-        for step in trajectory.steps
-        for call in step.tool_calls or ()
-        for result in (step.observation.results if step.observation else ())
-        if result.source_call_id == call.tool_call_id
+        call.name: call
+        for step in trajectory.root.steps
+        for call in step.actions
+        if call.output or call.errored is not None
     }
-    assert "shell-proof" in json.dumps(results["run_command"][1].content)
-    mcp_call, mcp_result = results["mcp__proof__echo"]
-    assert (mcp_call.extra or {})["orbit"]["mcp"] == {"server": "proof", "tool": "echo"}
-    assert "echo:mcp-proof" in json.dumps(mcp_result.content)
-    assert "denied by pre-tool hook" in json.dumps(results["search_web"][1].content)
-    assert [step.message for step in trajectory.steps if step.source == "agent"][-3:] == [
+    shell = results["run_command"]
+    assert shell.canonical and shell.canonical.type == "shell_command"
+    assert "shell-proof" in str(shell.output)
+    mcp_call = results["mcp__proof__echo"]
+    assert (mcp_call.canonical.mcp.server_name, mcp_call.canonical.mcp.tool_name) == (
+        "proof",
+        "echo",
+    )
+    assert "echo:mcp-proof" in str(mcp_call.output)
+    assert "denied by pre-tool hook" in str(results["search_web"].output)
+    assert [text_of(step) for step in trajectory.root.steps if step.source == "agent"][-3:] == [
         "FIRST-DONE",
         "SECOND-DONE",
         "THIRD-DONE",

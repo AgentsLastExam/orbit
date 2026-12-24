@@ -32,18 +32,18 @@ def test_real_claude_uses_task_skill_and_task_mcp(tmp_path) -> None:
     calls = [
         value
         for value in trajectory_mcp_calls(steps).values()
-        if value["mcp"] == {"server": "lockers", "tool": "find_locker"}
+        if value["canonical"]["mcp"] == {"server_name": "lockers", "tool_name": "find_locker"}
     ]
     assert len(calls) == 1
-    call = calls[0]["call"]
-    result = calls[0]["result"]
+    call = calls[0]
+    result = call.get("output")
     assert result is not None
     ticket = call["arguments"]["ticket"]
     assert len(ticket) == 4 and ticket.isdigit()
 
     pairs = native_mcp_pairs(native)
-    assert pairs[call["tool_call_id"]]["use"]["input"] == call["arguments"]
-    assert "result" in pairs[call["tool_call_id"]]
+    assert pairs[call["action_id"]]["use"]["input"] == call["arguments"]
+    assert "result" in pairs[call["action_id"]]
     # Only the stream-json output reports what the session loaded.
     stream = jsonl(episode / "logs/claude-code" / STDOUT_PATH)
     init = next(event for event in stream if event.get("subtype") == "init")

@@ -6,6 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from atif.v2 import (
+    ContentPart,
+    Step,
+)
 
 from orbit.core.config import LoggingPolicy, RunConfig, SandboxRetentionConfig
 from orbit.core.harness import AgentRun
@@ -18,7 +22,7 @@ from orbit.core.sandbox import (
     SandboxRequest,
 )
 from orbit.core.taskspec import NetworkPolicy, Resources
-from orbit.core.trajectory import AtifContentPart, AtifImageSource, AtifStep, AtifTrajectory
+from orbit.core.trajectory import ORBIT, AtifTrajectory, media_source
 from orbit.core.verdict import Status
 from orbit.run.cli.tasks import _reverify
 from orbit.run.episode import _Lease, run_episode
@@ -30,7 +34,7 @@ from orbit.run.providers.docker import (
     DockerProvider,
     DockerSandbox,
 )
-from orbit.run.recording import BlobStore, EpisodeRecording, atomic_write_json
+from orbit.run.recording import BlobStore, EpisodeRecording, write_trajectory
 from orbit.run.scaffold import scaffold_task
 from orbit.run.tasksets.manifest import load_tasks
 from tests.support import edit_task_config, nop_config, provider_registry
@@ -158,7 +162,7 @@ def test_minimal_deletes_successful_native_logs(tmp_path: Path) -> None:
     root = tmp_path / "minimal"
     ctx = context(root, LoggingPolicy(), AgentRun(exit_code=0, final_message="done"))
     EpisodeProtocol(ClaudeCodeHarness())._parse_harness_trajectory(ctx)  # type: ignore[arg-type]
-    assert (root / "trajectory.json").is_file()
+    assert (root / "trajectory.jsonl").is_file()
     assert not (root / "logs/claude-code").exists()
 
 
@@ -178,8 +182,8 @@ def test_debug_and_interruption_keep_native_logs(tmp_path: Path) -> None:
         interrupted_ctx
     )
     assert (interrupted / "logs/claude-code/.orbit-harness/stdout.log").is_file()
-    trajectory = json.loads((interrupted / "trajectory.json").read_text())
-    assert trajectory["extra"]["orbit"]["incomplete"] is True
+    trajectory = AtifTrajectory.from_jsonl((interrupted / "trajectory.jsonl").read_bytes()).root
+    assert trajectory.trajectory.extensions[ORBIT]["incomplete"] is True
 
 
 @pytest.mark.needs_docker
@@ -215,35 +219,33 @@ async def test_retained_episode_is_reverified_without_rerunning_agent(
     assert retained.roles == (("solver", "verifier") if mode == "shared" else ("solver",))
     assert task.prepared_image is not None
     # The agent's history carries a payload of its own, as a screenshot would.
-    trajectory_path = first.run_dir / "trajectory.json"
-    trajectory = AtifTrajectory.model_validate_json(trajectory_path.read_text())
+    trajectory_path = first.run_dir / "trajectory.jsonl"
+    trajectory = AtifTrajectory.from_jsonl(trajectory_path.read_bytes())
     blobs = BlobStore(first.run_dir)
     screenshot = blobs.put(b"\x89PNG\r\n\x1a\n", media_type="image/png")
     log = blobs.put(b"measured\n" * 2048, media_type="text/plain; charset=utf-8")
-    shown = AtifStep(
-        step_id=len(trajectory.steps) + 1,
+    shown = Step(
+        step_id=len(trajectory.root.steps) + 1,
         source="user",
-        message=[
-            AtifContentPart(
+        content=[
+            ContentPart(
                 type="image",
-                source=AtifImageSource(media_type="image/png", path=screenshot.path),
+                source=media_source(screenshot),
             ),
-            AtifContentPart(type="text", text=f"[large text retained at {log.path}]"),
+            ContentPart(type="text", text=f"[large text retained at {log.path}]"),
         ],
-        extra={"orbit": {"attachments": [log.model_dump()]}},
+        extensions={ORBIT: {"attachments": [log.model_dump()]}},
     )
-    atomic_write_json(
-        trajectory_path, trajectory.model_copy(update={"steps": [*trajectory.steps, shown]})
-    )
+    write_trajectory(trajectory_path, trajectory.with_root(steps=[*trajectory.root.steps, shown]))
 
     stale.unlink()
     (task_path / "tests/verify.py").write_text(
         "from orbit_verify import checks, load_trajectory, write\n"
         "v = {}\n"
-        "trajectory = load_trajectory().document\n"
-        "log = trajectory['steps'][-1]['message'][1]['text']\n"
+        "trajectory = load_trajectory().document['trajectories'][0]\n"
+        "log = trajectory['steps'][-1]['content'][1]['text']\n"
         "v['source_log'] = float(log == 'measured\\n' * 2048)\n"
-        "v['source_trajectory'] = float(trajectory['agent']['name'] == 'oracle')\n"
+        "v['source_trajectory'] = float(trajectory['trajectory']['agent']['name'] == 'oracle')\n"
         "v['reverified'] = checks.text_equals('/home/user/output/result.tx"
         "t', 'hello\\n')['score']\n"
         "v['stale_removed'] = checks.file_missing('/opt/orbit/tests/stale.txt')['score']\n"
@@ -297,9 +299,9 @@ def test_conversion_failure_keeps_native_logs(tmp_path: Path) -> None:
     EpisodeProtocol(ClaudeCodeHarness())._parse_harness_trajectory(ctx)  # type: ignore[arg-type]
 
     assert transcript.is_file()
-    trajectory = json.loads((root / "trajectory.json").read_text())
-    assert trajectory["extra"]["orbit"]["incomplete_reason"] == "conversion_failed"
-    (issue,) = trajectory["extra"]["orbit"]["parse_issues"]
+    trajectory = AtifTrajectory.from_jsonl((root / "trajectory.jsonl").read_bytes()).root
+    assert trajectory.trajectory.extensions[ORBIT]["incomplete_reason"] == "conversion_failed"
+    (issue,) = trajectory.trajectory.extensions[ORBIT]["parse_issues"]
     assert issue["detail"].startswith("TrajectoryReferenceError:")
 
 

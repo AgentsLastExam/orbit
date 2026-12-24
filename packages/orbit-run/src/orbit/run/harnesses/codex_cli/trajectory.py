@@ -9,20 +9,24 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from atif.v2 import (
+    Action,
+    AgentMetadata,
+    ContentPart,
+    FinalMetrics,
+    StepMetrics,
+)
+
 from orbit.core.harness import TrajectoryParseContext
 from orbit.core.trajectory import (
-    AtifAgent,
-    AtifContentPart,
-    AtifFinalMetrics,
-    AtifImageSource,
-    AtifMetrics,
-    AtifObservation,
-    AtifObservationResult,
-    AtifSubagentTrajectoryRef,
-    AtifToolCall,
+    ORBIT,
+    ActionResult,
     AtifTrajectory,
     TrajectoryBuilder,
+    agent_metadata,
+    media_source,
 )
+from orbit.run.harnesses._actions import cli_action
 from orbit.run.harnesses._diagnostics import error_text
 from orbit.run.harnesses.base import (
     NativeResult,
@@ -54,7 +58,7 @@ _SPAWN_TOOL = "multi_agent_v1__spawn_agent"
 _DATA_URL = re.compile(r"data:(image/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)")
 #: A thread's script calls as steps' calls, results and start times, keyed by the model call
 #: each followed.
-_ScriptSteps = dict[str, list[tuple[AtifToolCall, AtifObservation | None, str | None]]]
+_ScriptSteps = dict[str, list[tuple[Action, list[ActionResult] | None, str | None]]]
 #: The rollout events that end a turn's open model call: one without a ``token_count`` was
 #: cut short.
 _TURN_EDGES = frozenset(("task_started", "turn_aborted"))
@@ -86,7 +90,7 @@ class _Response:
 
     inference: str
     response_id: str
-    usage: AtifMetrics | None
+    usage: StepMetrics | None
 
 
 @dataclass
@@ -166,6 +170,11 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
     charged: set[_Call] = set()
     for index, event in enumerate(rollout):
         payload = event.get("payload") or {}
+        if event.get("type") == "compacted":
+            builder.compact(
+                summary=payload.get("message") or None, start_time=iso_time(event.get("timestamp"))
+            )
+            continue
         if event.get("type") != "response_item":
             continue
         kind = payload.get("type")
@@ -175,8 +184,8 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
                     _errors(builder, turns[native_turns - 1])
                 builder.add(
                     source="user",
-                    message=recorded[native_turns].prompt,
-                    timestamp=iso_time(event.get("timestamp")),
+                    content=recorded[native_turns].prompt,
+                    start_time=iso_time(event.get("timestamp")),
                 )
                 native_turns += 1
             continue
@@ -185,15 +194,15 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
         if not native_turns:
             # The conversation began without the prompt Orbit sent; keep it and say so.
             issues.append({"reason": "prompt_not_in_native_session", "invocation": 1})
-            builder.add(source="user", message=recorded[0].prompt)
+            builder.add(source="user", content=recorded[0].prompt)
             native_turns = 1
         call = calls.get(index)
         if (
             _agent_item(
                 builder,
                 payload,
-                outputs,
-                spawned,
+                outputs.get(index),
+                spawned.get(index),
                 scripts,
                 transcript_mcp,
                 used_mcp,
@@ -201,6 +210,7 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
                 timestamp=iso_time(event.get("timestamp")),
                 metrics=None if call is None or call in charged else call_usage.get(call),
                 response_id=responses.get(call) if call is not None else None,
+                same_response=call in charged and (call in responses or call in call_usage),
             )
             and call is not None
         ):
@@ -211,28 +221,29 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
     if rollout and native_turns < len(recorded):
         issues.append({"reason": "prompt_not_in_native_session", "invocation": native_turns + 1})
     for item, turn in zip(recorded[native_turns:], turns[native_turns:], strict=True):
-        builder.add(source="user", message=item.prompt)
+        builder.add(source="user", content=item.prompt)
         _stream_steps(builder, turn, context)
     if not any(step.source == "agent" for step in builder.steps) and context.final_message:
-        builder.add(source="agent", message=context.final_message)
+        builder.add(source="agent", content=context.final_message)
     usage: dict[str, int] = {}
     for event in stream:
         if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
             usage = {key: value for key, value in event["usage"].items() if isinstance(value, int)}
     cached = usage.get("cached_input_tokens") or usage.get("input_tokens_details_cached_tokens")
     final_metrics = (
-        AtifFinalMetrics(
-            total_prompt_tokens=usage.get("input_tokens"),
-            total_completion_tokens=usage.get("output_tokens"),
-            total_cached_tokens=cached,
+        FinalMetrics(
+            total_input_tokens=usage.get("input_tokens"),
+            total_output_tokens=usage.get("output_tokens"),
+            total_cache_read_tokens=cached,
+            total_reasoning_tokens=usage.get("reasoning_output_tokens"),
             total_steps=len(builder.steps),
         )
         if usage
         else None
     )
-    trajectory = builder.build(final_metrics=final_metrics, subagent_trajectories=subagents or None)
+    trajectory = builder.build(final_metrics=final_metrics, children=subagents or None)
     extra = _extra(context, issues)
-    return trajectory.model_copy(update={"extra": extra}) if extra else trajectory
+    return trajectory.with_metadata(extensions=extra) if extra else trajectory
 
 
 def _subagents(
@@ -243,7 +254,7 @@ def _subagents(
     traced: _Traces,
     issues: list[dict[str, Any]],
     consumed: set[Path],
-) -> tuple[list[AtifTrajectory], dict[str, list[AtifSubagentTrajectoryRef]]]:
+) -> tuple[list[AtifTrajectory], dict[int, list[str]]]:
     """The threads ``thread_id`` spawned, converted, with references keyed by spawning call.
 
     A child names its parent in its first record, and the call that spawned it names the
@@ -258,13 +269,13 @@ def _subagents(
         and meta.get("id") != thread_id
     }
     embedded: list[AtifTrajectory] = []
-    refs: dict[str, list[AtifSubagentTrajectoryRef]] = {}
-    for call_id, result in _spawn_results(rollout):
+    refs: dict[int, list[str]] = {}
+    for index, result in _spawn_results(rollout):
         for path, events in list(children.items()):
             child_id = str(_session_meta(events).get("id") or "")
             if not child_id or child_id not in result:
                 continue
-            if any(item.session_id == child_id for item in embedded):
+            if any(item.root.session_id == child_id for item in embedded):
                 # A second rollout claiming the same thread is left unconverted.
                 continue
             del children[path]
@@ -287,9 +298,7 @@ def _subagents(
                 continue
             issues.extend(threads[path][1])
             embedded.append(child)
-            refs.setdefault(call_id, []).append(
-                AtifSubagentTrajectoryRef(trajectory_id=child.trajectory_id, session_id=child_id)
-            )
+            refs.setdefault(index, []).append(child.root.trajectory_id)
     issues.extend(
         {"reason": "unlinked_subagent", "source": path.relative_to(context.logs_dir).as_posix()}
         for path in sorted(children)
@@ -317,7 +326,7 @@ def _thread_trajectory(
         trajectory_id=context.trajectory_id,
         session_id=context.session_id,
         agent=_agent(context),
-        extra=_extra(context, []),
+        extensions=_extra(context, []),
     )
     outputs = _outputs(rollout)
     scripts = _scripts(traced, context.session_id, rollout, issues)
@@ -327,11 +336,16 @@ def _thread_trajectory(
     charged: set[_Call] = set()
     for index, event in enumerate(rollout):
         payload = event.get("payload") or {}
+        if event.get("type") == "compacted":
+            builder.compact(
+                summary=payload.get("message") or None, start_time=iso_time(event.get("timestamp"))
+            )
+            continue
         if event.get("type") == "event_msg" and payload.get("type") == "user_message":
             builder.add(
                 source="user",
-                message=str(payload.get("message") or ""),
-                timestamp=iso_time(event.get("timestamp")),
+                content=str(payload.get("message") or ""),
+                start_time=iso_time(event.get("timestamp")),
             )
         elif event.get("type") == "response_item":
             # Only stdout carries the real server name of a model's MCP call, and only the
@@ -341,8 +355,8 @@ def _thread_trajectory(
                 _agent_item(
                     builder,
                     payload,
-                    outputs,
-                    spawned,
+                    outputs.get(index),
+                    spawned.get(index),
                     scripts,
                     [],
                     set(),
@@ -350,6 +364,7 @@ def _thread_trajectory(
                     timestamp=iso_time(event.get("timestamp")),
                     metrics=None if call is None or call in charged else usage.get(call),
                     response_id=responses.get(call) if call is not None else None,
+                    same_response=call in charged and (call in responses or call in usage),
                 )
                 and call is not None
             ):
@@ -357,14 +372,14 @@ def _thread_trajectory(
     _unplaced(scripts, context.session_id, issues)
     if not builder.steps:
         return None
-    return builder.build(subagent_trajectories=subagents or None)
+    return builder.build(children=subagents or None)
 
 
-def _spawn_results(rollout: list[dict[str, Any]]) -> list[tuple[str, str]]:
+def _spawn_results(rollout: list[dict[str, Any]]) -> list[tuple[int, str]]:
     """Each call that can spawn a thread, in order, with its result as text."""
     outputs = _outputs(rollout)
     found = []
-    for event in rollout:
+    for index, event in enumerate(rollout):
         payload = event.get("payload") or {}
         if event.get("type") != "response_item":
             continue
@@ -377,29 +392,29 @@ def _spawn_results(rollout: list[dict[str, Any]]) -> list[tuple[str, str]]:
             spawns = payload.get("type") == "custom_tool_call" and _SPAWN_TOOL in str(
                 payload.get("input") or ""
             )
-        call_id = str(payload.get("call_id") or "")
-        if spawns and call_id in outputs:
+        if spawns and index in outputs:
             # A thread ID needs no JSON escaping, so it appears verbatim in the dump.
-            result = json.dumps(outputs[call_id].get("output"), ensure_ascii=False, default=str)
-            found.append((call_id, result))
+            result = json.dumps(outputs[index].get("output"), ensure_ascii=False, default=str)
+            found.append((index, result))
     return found
 
 
 def _agent_item(
     builder: TrajectoryBuilder,
     payload: dict[str, Any],
-    outputs: dict[str, dict[str, Any]],
-    spawned: dict[str, list[AtifSubagentTrajectoryRef]],
+    output: dict[str, Any] | None,
+    refs: list[str] | None,
     scripts: _ScriptSteps,
     transcript_mcp: list[dict[str, Any]],
     used_mcp: set[int],
     context: TrajectoryParseContext,
     *,
     timestamp: str | None,
-    metrics: AtifMetrics | None,
+    metrics: StepMetrics | None,
     response_id: str | None,
+    same_response: bool,
 ) -> bool:
-    """An agent message, reasoning summary, or call from a rollout, as one step.
+    """An agent message, reasoning summary, or call from a rollout, in response order.
 
     The step takes the time Codex recorded the item, the response ID of the model call that
     produced it and, when given, that call's usage. A call is followed by the calls
@@ -407,49 +422,54 @@ def _agent_item(
     step.
     """
     kind = payload.get("type")
-    extra = {"orbit": {"native_event_ids": [response_id]}} if response_id else None
+    ids = [response_id] if response_id else []
     if kind == "message":
         if payload.get("role") == "assistant" and (text := _text(payload)):
             builder.add(
-                source="agent", message=text, timestamp=timestamp, metrics=metrics, extra=extra
+                source="agent",
+                content=text,
+                start_time=timestamp,
+                metrics=metrics,
+                same_response=same_response,
+                event_ids=ids,
             )
             return True
     elif kind == "reasoning":
         if summary := _summary(payload):
             builder.add(
                 source="agent",
-                message="",
-                reasoning_content=summary,
-                timestamp=timestamp,
+                content="",
+                reasoning=summary,
+                reasoning_summarized=True,
+                start_time=timestamp,
                 metrics=metrics,
-                extra=extra,
+                same_response=same_response,
+                event_ids=ids,
             )
             return True
     elif kind in _CALL_TYPES:
-        call, observation = _native_call(payload, outputs, transcript_mcp, used_mcp, context)
-        if observation is not None and (refs := spawned.get(call.tool_call_id)):
-            (result,) = observation.results
-            observation = AtifObservation(
-                results=[result.model_copy(update={"subagent_trajectory_ref": refs})]
-            )
+        call, observation = _native_call(payload, output, transcript_mcp, used_mcp, context)
+        if observation is not None and refs:
+            (result,) = observation
+            observation = [result.model_copy(update={"children": refs})]
         builder.add(
             source="agent",
-            message="",
-            tool_calls=[call],
-            observation=observation,
-            timestamp=timestamp,
+            content=[ContentPart(type="action", action_id=call.action_id)],
+            actions=[call],
+            results=observation,
+            start_time=timestamp,
             metrics=metrics,
-            extra=extra,
+            same_response=same_response,
+            event_ids=ids,
         )
-        for scripted_call, result, started in scripts.pop(call.tool_call_id, ()):
-            # A script, not a model inference, chose this call: ATIF's zero-LLM dispatch step.
+        for scripted_call, result, started in scripts.pop(call.action_id, ()):
+            # Script dispatch has no inference of its own.
             builder.add(
-                source="agent",
-                message="",
-                tool_calls=[scripted_call],
-                observation=result,
-                timestamp=started,
-                llm_call_count=0,
+                source="system",
+                content="",
+                actions=[scripted_call],
+                results=result,
+                start_time=started,
             )
         return True
     return False
@@ -460,7 +480,7 @@ def _errors(builder: TrajectoryBuilder, events: list[dict[str, Any]]) -> None:
     for event in events:
         if event.get("type") in {"error", "turn.failed"}:
             detail = error_text(event.get("error") or event.get("message")) or str(event)
-            builder.add(source="system", message=detail)
+            builder.add(source="system", content=detail)
 
 
 def _stream_steps(
@@ -471,7 +491,7 @@ def _stream_steps(
         kind = event.get("type")
         if kind in {"error", "turn.failed"}:
             detail = error_text(event.get("error") or event.get("message")) or str(event)
-            builder.add(source="system", message=detail)
+            builder.add(source="system", content=detail)
             continue
         if kind != "item.completed":
             continue
@@ -479,21 +499,21 @@ def _stream_steps(
         item_type = item.get("type")
         item_id = str(item.get("id") or "")
         if item_type == "agent_message":
-            builder.add(source="agent", message=str(item.get("text") or ""))
+            builder.add(source="agent", content=str(item.get("text") or ""))
         elif item_type == "reasoning":
-            builder.add(source="agent", message="", reasoning_content=str(item.get("text") or ""))
+            builder.add(source="agent", content="", reasoning=str(item.get("text") or ""))
         elif item_type == "command_execution":
             builder.add(
                 source="agent",
-                message="",
-                tool_calls=[
-                    AtifToolCall(
-                        tool_call_id=item_id,
-                        function_name="shell",
+                content="",
+                actions=[
+                    cli_action(
+                        action_id=item_id,
+                        name="shell",
                         arguments={"command": str(item.get("command") or "")},
                     )
                 ],
-                observation=_observation(
+                results=_observation(
                     item_id,
                     str(item.get("aggregated_output") or ""),
                     error=int(item.get("exit_code") or 0) != 0,
@@ -505,16 +525,16 @@ def _stream_steps(
             result, error = item.get("result"), item.get("error")
             builder.add(
                 source="agent",
-                message="",
-                tool_calls=[
-                    AtifToolCall(
-                        tool_call_id=item_id,
-                        function_name=f"mcp__{server}__{tool}",
+                content="",
+                actions=[
+                    cli_action(
+                        action_id=item_id,
+                        name=f"mcp__{server}__{tool}",
                         arguments=_dict(item.get("arguments")),
-                        extra={"orbit": {"mcp": {"server": server, "tool": tool}}},
+                        extensions={ORBIT: {"mcp": {"server": server, "tool": tool}}},
                     )
                 ],
-                observation=(
+                results=(
                     _observation(
                         item_id,
                         _result_content(result or error or "", context),
@@ -527,28 +547,28 @@ def _stream_steps(
         elif item_type == "file_change":
             builder.add(
                 source="agent",
-                message="",
-                tool_calls=[
-                    AtifToolCall(
-                        tool_call_id=item_id,
-                        function_name="apply_patch",
+                content="",
+                actions=[
+                    cli_action(
+                        action_id=item_id,
+                        name="apply_patch",
                         arguments={"changes": item.get("changes") or []},
                     )
                 ],
-                observation=_observation(item_id, str(item.get("status") or "completed")),
+                results=_observation(item_id, str(item.get("status") or "completed")),
             )
         elif item_type == "web_search":
             builder.add(
                 source="agent",
-                message="",
-                tool_calls=[
-                    AtifToolCall(
-                        tool_call_id=item_id,
-                        function_name="web.run",
+                content="",
+                actions=[
+                    cli_action(
+                        action_id=item_id,
+                        name="web.run",
                         arguments={"query": str(item.get("query") or "")},
                     )
                 ],
-                observation=_observation(
+                results=_observation(
                     item_id,
                     json.dumps(
                         {"status": item.get("status") or "completed", "action": item.get("action")},
@@ -561,18 +581,18 @@ def _stream_steps(
 
 def _native_call(
     payload: dict[str, Any],
-    outputs: dict[str, dict[str, Any]],
+    output: dict[str, Any] | None,
     transcript_mcp: list[dict[str, Any]],
     used_mcp: set[int],
     context: TrajectoryParseContext,
-) -> tuple[AtifToolCall, AtifObservation | None]:
+) -> tuple[Action, list[ActionResult] | None]:
     kind = payload.get("type")
     if kind == "web_search_call":
         call_id = str(payload.get("id") or "")
         return (
-            AtifToolCall(
-                tool_call_id=call_id,
-                function_name="web.run",
+            cli_action(
+                action_id=call_id,
+                name="web.run",
                 arguments=_dict(payload.get("action")),
             ),
             _observation(
@@ -588,24 +608,23 @@ def _native_call(
             ),
         )
     call_id = str(payload.get("call_id") or payload.get("id") or "")
-    output = outputs.get(call_id)
     if kind == "tool_search_call":
         value = (
             {"status": output.get("status"), "tools": output.get("tools") or []} if output else None
         )
         return (
-            AtifToolCall(
-                tool_call_id=call_id,
-                function_name="tool_search_tool",
+            cli_action(
+                action_id=call_id,
+                name="tool_search_tool",
                 arguments=_dict(payload.get("arguments")),
             ),
             _observation(call_id, _session_result_content(value, context)) if output else None,
         )
     if kind == "custom_tool_call":
         return (
-            AtifToolCall(
-                tool_call_id=call_id,
-                function_name=str(payload.get("name") or "custom_tool"),
+            cli_action(
+                action_id=call_id,
+                name=str(payload.get("name") or "custom_tool"),
                 arguments={"input": payload.get("input")},
             ),
             _observation(call_id, _session_result_content(output.get("output"), context))
@@ -643,13 +662,11 @@ def _native_call(
             if value is None:
                 value = item.get("result") if item.get("result") is not None else error
         function_name = f"mcp__{server}__{name}"
-        extra = {"orbit": {"mcp": {"server": server, "tool": name}}}
+        extra = {ORBIT: {"mcp": {"server": server, "tool": name}}}
     else:
         function_name = _function_name(namespace, name)
     return (
-        AtifToolCall(
-            tool_call_id=call_id, function_name=function_name, arguments=arguments, extra=extra
-        ),
+        cli_action(action_id=call_id, name=function_name, arguments=arguments, extensions=extra),
         _observation(call_id, _session_result_content(value, context), error=error is not None)
         if value is not None
         else None,
@@ -790,7 +807,7 @@ def _script_call(
     bundle: Path,
     call: _TracedCall,
     issues: list[dict[str, Any]],
-) -> tuple[AtifToolCall, AtifObservation | None]:
+) -> tuple[Action, list[ActionResult] | None]:
     """A script's call and what the script got back, named as the model would call it."""
     call_id = str(call.started.get("tool_call_id") or "")
     request = _trace_payload(context, bundle, call.started.get("invocation_payload"), issues)
@@ -801,7 +818,7 @@ def _script_call(
         arguments = {"input": body.get("input")}
     else:
         arguments = _dict(body.get("arguments") or {})
-    extra: dict[str, Any] = {"caller": call.caller} if call.caller else {}
+    extra: dict[str, Any] = {}
     if namespace.startswith("mcp__"):
         # The namespace sanitizes the server name; Codex's record of the run keeps it.
         runtime = _trace_payload(context, bundle, call.runtime.get("runtime_payload"), issues)
@@ -812,11 +829,12 @@ def _script_call(
         extra["mcp"] = {"server": server, "tool": name}
     else:
         function_name = _function_name(namespace, name)
-    tool_call = AtifToolCall(
-        tool_call_id=call_id,
-        function_name=function_name,
+    tool_call = cli_action(
+        action_id=call_id,
+        name=function_name or "unknown",
+        parent_action_id=call.caller or None,
         arguments=arguments,
-        extra={"orbit": extra} if extra else None,
+        extensions={ORBIT: extra} if extra else None,
     )
     result = _trace_payload(context, bundle, call.ended.get("result_payload"), issues)
     if result.get("type") == "code_mode_response":
@@ -855,17 +873,15 @@ def _trace_payload(
 
 
 def _observation(
-    call_id: str, content: str | list[AtifContentPart], *, error: bool = False
-) -> AtifObservation:
-    return AtifObservation(
-        results=[
-            AtifObservationResult(
-                source_call_id=call_id,
-                content=content,
-                extra={"orbit": {"is_error": True}} if error else None,
-            )
-        ]
-    )
+    call_id: str, content: str | list[ContentPart], *, error: bool = False
+) -> list[ActionResult]:
+    return [
+        ActionResult(
+            action_id=call_id,
+            output=content,
+            errored=bool(error),
+        )
+    ]
 
 
 def _sanitized(server: str) -> str:
@@ -936,13 +952,21 @@ def _session_meta(events: list[dict[str, Any]]) -> dict[str, Any]:
     return {}
 
 
-def _outputs(rollout: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    return {
-        str(payload.get("call_id") or ""): payload
-        for event in rollout
-        if event.get("type") == "response_item"
-        and (payload := event.get("payload") or {}).get("type") in _OUTPUT_TYPES
-    }
+def _outputs(rollout: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Key a result and its spawned threads by the actual rollout item."""
+    pending: dict[str, int] = {}
+    outputs = {}
+    for index, event in enumerate(rollout):
+        if event.get("type") != "response_item":
+            continue
+        payload = event.get("payload") or {}
+        kind = payload.get("type")
+        key = str(payload.get("call_id") or payload.get("id") or "")
+        if kind in _CALL_TYPES:
+            pending[key] = index
+        elif kind in _OUTPUT_TYPES and key in pending:
+            outputs[pending.pop(key)] = payload
+    return outputs
 
 
 def _model_calls(
@@ -950,7 +974,7 @@ def _model_calls(
     traced: dict[str, _Response | None],
     thread_id: str | None,
     issues: list[dict[str, Any]],
-) -> tuple[dict[int, _Call], dict[_Call, AtifMetrics], dict[_Call, str]]:
+) -> tuple[dict[int, _Call], dict[_Call, StepMetrics], dict[_Call, str]]:
     """The model call each item the model output belongs to, by rollout index, and each
     call's usage and response ID.
 
@@ -964,7 +988,7 @@ def _model_calls(
     the rollout's usage.
     """
     calls: dict[int, _Call] = {}
-    usage: dict[_Call, AtifMetrics] = {}
+    usage: dict[_Call, StepMetrics] = {}
     ids: dict[_Call, str] = {}
     paired: set[int] = set()
     call, total, open_call = 0, None, False
@@ -1022,7 +1046,7 @@ def _model_output(payload: dict[str, Any]) -> bool:
     return kind in _CALL_TYPES or kind == "reasoning" or payload.get("role") == "assistant"
 
 
-def _metrics(usage: object) -> AtifMetrics | None:
+def _metrics(usage: object) -> StepMetrics | None:
     """A call's usage as the rollout's ``last_token_usage`` or the trace's ``token_usage``
     records it: its ``input_tokens`` already include the cached ones, and its
     ``output_tokens`` the reasoning ones. ``None`` for usage with no tokens; raises
@@ -1032,11 +1056,12 @@ def _metrics(usage: object) -> AtifMetrics | None:
         token_count(counts.get("input_tokens")),
         token_count(counts.get("output_tokens")),
         token_count(counts.get("cached_input_tokens"), optional=True),
+        reasoning=token_count(counts.get("reasoning_output_tokens"), optional=True) or None,
     )
 
 
-def _agent(context: TrajectoryParseContext) -> AtifAgent:
-    return AtifAgent(
+def _agent(context: TrajectoryParseContext) -> AgentMetadata:
+    return agent_metadata(
         name="codex-cli", version=context.agent_version, model_name=context.model or None
     )
 
@@ -1062,53 +1087,51 @@ def _dict(value: Any) -> dict[str, Any]:
     return {"value": value}
 
 
-def _result_content(value: Any, context: TrajectoryParseContext) -> str | list[AtifContentPart]:
+def _result_content(value: Any, context: TrajectoryParseContext) -> str | list[ContentPart]:
     if not isinstance(value, dict):
         return str(value)
-    parts: list[AtifContentPart] = []
+    parts: list[ContentPart] = []
     for block in value.get("content") or ():
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text":
-            parts.append(AtifContentPart(type="text", text=str(block.get("text") or "")))
+            parts.append(ContentPart(type="text", text=str(block.get("text") or "")))
         elif block.get("type") == "image" and isinstance(block.get("data"), str):
             media_type = str(block.get("mimeType") or "image/png")
             blob = context.blobs.put(base64.b64decode(block["data"]), media_type=media_type)
             parts.append(
-                AtifContentPart(
+                ContentPart(
                     type="image",
-                    source=AtifImageSource(media_type=media_type, path=blob.path),
+                    source=media_source(blob),
                 )
             )
     return parts or json.dumps(value, ensure_ascii=False, default=str)
 
 
-def _session_result_content(
-    value: Any, context: TrajectoryParseContext
-) -> str | list[AtifContentPart]:
+def _session_result_content(value: Any, context: TrajectoryParseContext) -> str | list[ContentPart]:
     if not isinstance(value, list):
         return _result_content(value, context)
-    parts: list[AtifContentPart] = []
+    parts: list[ContentPart] = []
     for block in value:
         if not isinstance(block, dict):
             continue
         kind = block.get("type")
         if kind in {"input_text", "output_text", "text"}:
-            parts.append(AtifContentPart(type="text", text=str(block.get("text") or "")))
+            parts.append(ContentPart(type="text", text=str(block.get("text") or "")))
         elif kind == "input_image":
             if match := _DATA_URL.fullmatch(str(block.get("image_url") or "")):
                 media_type = match.group(1)
                 blob = context.blobs.put(base64.b64decode(match.group(2)), media_type=media_type)
                 parts.append(
-                    AtifContentPart(
+                    ContentPart(
                         type="image",
-                        source=AtifImageSource(media_type=media_type, path=blob.path),
+                        source=media_source(blob),
                     )
                 )
             else:
                 # An image Orbit cannot store stays visible as the record it was.
                 text = json.dumps(block, ensure_ascii=False, default=str)
-                parts.append(AtifContentPart(type="text", text=text))
+                parts.append(ContentPart(type="text", text=text))
     return parts or json.dumps(value, ensure_ascii=False, default=str)
 
 
@@ -1119,4 +1142,4 @@ def _extra(context: TrajectoryParseContext, issues: list[dict[str, Any]]) -> dic
     if context.incomplete:
         data["incomplete"] = True
         data["incomplete_reason"] = context.incomplete_reason or "interrupted"
-    return {"orbit": data} if data else None
+    return {ORBIT: data} if data else None

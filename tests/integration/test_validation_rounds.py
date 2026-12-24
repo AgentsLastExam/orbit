@@ -13,7 +13,7 @@ import pytest
 
 from orbit.core.config import RunTimeouts
 from orbit.core.sandbox import Provider
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import ORBIT, AtifTrajectory, text_of
 from orbit.core.verdict import Status
 from orbit.run.episode import run_episode
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
@@ -56,7 +56,7 @@ turns = {
     for name in ("shown", "written", "mounted")
 }
 trajectory = load_trajectory()
-prompts = sum(step["source"] == "user" for step in trajectory.document["steps"])
+prompts = sum(step["source"] == "user" for step in trajectory.document["trajectories"][0]["steps"])
 reward = min(1.0, len(lines) / 3)
 result = {
     "reward": reward,
@@ -156,16 +156,14 @@ def _check(result: Any, rounds: int = 2, *, shown: bool = False) -> None:
     for index in range(1, rounds + 1):
         scored = json.loads((result.run_dir / f"validation/{index}/verification.json").read_text())
         assert scored["prompts"] == index
-        kept = AtifTrajectory.model_validate_json(
-            (result.run_dir / f"validation/{index}/trajectory.json").read_text()
+        kept = AtifTrajectory.from_jsonl(
+            (result.run_dir / f"validation/{index}/trajectory.jsonl").read_bytes()
         )
-        assert sum(step.source == "user" for step in kept.steps) == index
+        assert sum(step.source == "user" for step in kept.root.steps) == index
     assert verification["prompts"] == rounds + 1
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
-    users = [step for step in trajectory.steps if step.source == "user"]
-    assert [(step.extra or {}).get("orbit", {}).get("validation_round") for step in users] == [
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
+    users = [step for step in trajectory.root.steps if step.source == "user"]
+    assert [(step.extensions or {}).get(ORBIT, {}).get("validation_round") for step in users] == [
         None,
         *range(1, rounds + 1),
     ]
@@ -272,10 +270,8 @@ async def test_a_turn_the_agents_time_cuts_scores_its_last_submission_in_docker(
     # The trajectory up to the submission holds the instruction alone; the episode's has the
     # cut turn's prompt too.
     assert verification["prompts"] == 1
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
-    assert sum(step.source == "user" for step in trajectory.steps) == 2
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
+    assert sum(step.source == "user" for step in trajectory.root.steps) == 2
 
 
 @pytest.mark.asyncio
@@ -290,7 +286,7 @@ async def test_an_agent_improves_over_rounds_tests_scores_without_validation_in_
     _check(result)
     assert sorted(path.name for path in (result.run_dir / "validation/1").iterdir()) == [
         "feedback.md",
-        "trajectory.json",
+        "trajectory.jsonl",
         "verification.json",
     ]
 
@@ -329,10 +325,8 @@ async def test_a_credential_each_turn_prints_leaves_every_turn_its_own_output_in
         run_dir=tmp_path / "runs",
     )
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
-    answers = [step.message for step in trajectory.steps if step.source == "agent"]
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
+    answers = [text_of(step) for step in trajectory.root.steps if step.source == "agent"]
     assert answers == ["turn 1", "turn 2"]
     assert not any(
         secret.encode() in path.read_bytes()

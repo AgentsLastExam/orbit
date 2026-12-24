@@ -58,12 +58,5 @@ key. These tests load the checkout's `.env` before importing test modules (`ORBI
 points every worktree at one file) and resolve keys and endpoints exactly as `orbit` does.
 `ORBIT_LIVE_ANTHROPIC_MODEL` and `ORBIT_LIVE_OPENAI_MODEL` choose the models.
 
-`tests/conformance/test_harbor_atif.py` checks the ATIF model against Harbor's schema in
-`tests/fixtures/atif-v1.8.schema.json`. After reviewing a Harbor version change, regenerate
-it from the repository root, with `HARBOR` naming a Harbor checkout, and commit it with the
-matching model changes:
-
-```bash
-uv run --project "$HARBOR" python -c \
-  'import json; from pathlib import Path; from harbor.models.trajectories import Trajectory; Path("tests/fixtures/atif-v1.8.schema.json").write_text(json.dumps(Trajectory.model_json_schema(), indent=2, sort_keys=True) + "\n")'
-```
+`tests/conformance/test_harbor_atif.py` validates the serialized episode against the
+official ATIF v2 SDK pinned in `orbit-core` and the verifier shipped to Tasks.

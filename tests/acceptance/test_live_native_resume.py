@@ -9,6 +9,7 @@ from orbit.core.harness import EffectiveAgentResources, HarnessSession, Trajecto
 from orbit.core.sandbox import SandboxRequest
 from orbit.core.taskspec import NetworkPolicy, Resources
 from orbit.core.trace import read_jsonl
+from orbit.core.trajectory import text_of
 from orbit.run.gateway.server import Gateway
 from orbit.run.gateway.session import GatewaySession
 from orbit.run.harnesses.base import STDOUT_PATH
@@ -141,12 +142,12 @@ async def test_real_claude_launch_and_two_resumes_share_one_native_session(tmp_p
                 session_id=first.continuation.native_session_id,
             )
         )
-        assert trajectory.session_id in session_ids
+        assert trajectory.root.session_id in session_ids
         # Each turn appears once, in order: its prompt, then its answer.
         conversation = [
-            step.message
-            for step in trajectory.steps
-            if step.source in {"user", "agent"} and isinstance(step.message, str) and step.message
+            text_of(step)
+            for step in trajectory.root.steps
+            if step.source in {"user", "agent"} and text_of(step)
         ]
         assert conversation == [
             prompts[0],
