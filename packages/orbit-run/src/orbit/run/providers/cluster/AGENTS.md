@@ -30,9 +30,13 @@ runroot and shared one lock among every Podman of the account
 **Decision.** The login node downloads the static build the Podman Provider runs
 (`static_podman.py`) into the cache with the engine, and every job runs it with Orbit's own
 configuration of it, which the job's directory holds (`podman.json`): a node then needs only
-the ID mappers and the account's subordinate IDs, which no download gives, and every
-node runs the one Podman Orbit is tested with. A site that must run its own names it
+the ID mappers and the account's subordinate IDs, which no download gives, and each
+node runs a pinned Podman build. A site that must run its own names it
 (`podman`), and a Kubernetes Pod runs the one its worker image carries and configures.
+- Podman 6 dropped cgroup v1. Slurm stages both builds because a login node can
+  differ from its compute nodes, which may be offline. Select by the memory
+  controller inside each worker. Podman 5 looks for policy.json under HOME, so
+  scope its private home to Podman commands and preserve Docker registry lookup.
 - Static Podman looks up an account in `/etc/passwd`, which can omit SSSD accounts.
   Where only the numeric UID names both subordinate ranges, the worker gives Podman
   that UID as `USER` for Podman alone. Each node still expands `$USER` in storage paths
@@ -198,6 +202,13 @@ through cleanup, so concurrent jobs of one account end independently. A guest se
 on another node is unbuffered, as `srun` otherwise passes output on at newlines, which a
 binary protocol's frames need not hold.
 
+On v1, verify the exact Slurm step and its effective and local RAM limits.
+The combined memory and swap limit cannot prohibit swapping, so require zero
+host swap. Private symlinks in the store give runsc live access to
+`memory.usage_in_bytes`, `memory.stat` and `memory.limit_in_bytes` under its
+existing names. Slurm still owns the cgroup. Read `oom_kill` from
+`memory.oom_control`, since a charge failure alone does not imply a kill.
+
 ## A job's store outlives it
 
 **Problem.** Jobs' stores on a node's own disk outlived them, 88 on two nodes: Podman sets
@@ -293,7 +304,9 @@ container engine's storage is a plain directory of the disk, as an inner engine 
 named another process's pid in the Sandbox booted from it. And Podman sees none of the files
 gVisor's overlays hold, so `podman commit` alone saves nothing the Sandbox wrote.
 
-**Decision.** A save ends the Sandbox's processes as a shutdown does. Paused, gVisor writes
+**Decision.** A save ends the Sandbox's processes as a shutdown does. Rootless
+Podman rejects pause on v1, so there the worker calls runsc pause and resume in
+Podman's namespace. Paused, gVisor writes
 out the upper layer of each overlay: the root's into a never-started container of the image,
 which is committed, so the snapshot is image layers that cost the Sentry nothing; each
 volume's as a new layer of the store over its stack. A stack that would pass `MAX_LAYERS`,

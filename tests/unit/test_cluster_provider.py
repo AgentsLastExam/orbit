@@ -934,6 +934,125 @@ def test_a_stores_runtime_state_stays_in_it_by_a_short_name_made_again_when_gone
     assert not os.path.lexists(link)
 
 
+@pytest.mark.parametrize(
+    ("membership", "version"),
+    [
+        ("0::/slurm/job_4/step_1", "6.2.1"),
+        ("4:memory:/slurm/uid_1000/job_4/step_1", "5.8.11"),
+        ("0::/user.slice\n4:memory:/slurm/uid_1000/job_4/step_1", "5.8.11"),
+    ],
+)
+def test_slurm_workers_choose_podman_on_the_compute_node(
+    tmp_path, monkeypatch, membership, version
+):
+    config = SlurmProviderConfig(shared_fs_dir=str(tmp_path))
+    job = tmp_path / "job"
+    job_module.stage(config, job, name="recipe.json")
+    original = Path.read_text
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda path: membership if path == Path("/proc/self/cgroup") else original(path),
+    )
+    env = os.environ.copy()
+    monkeypatch.setattr(worker.os, "environ", env)
+    worker.configure_podman(job)
+    program = Path(worker.podman_program())
+    assert (
+        program == tmp_path / "podman" / version / "x86_64/podman-linux-amd64/usr/local/bin/podman"
+    )
+    assert str(program.parent) in Path(env["CONTAINERS_CONF"]).read_text()
+    if version.startswith("5."):
+        home = Path(env["ORBIT_PODMAN_HOME"])
+        assert (home / ".config/containers/policy.json").is_file()
+        assert f"HOME={home}" in worker.podman(str(job))
+    else:
+        assert "ORBIT_PODMAN_HOME" not in env
+    site = tmp_path / "site"
+    job_module.stage(config.model_copy(update={"podman": "/opt/site/podman"}), site, name="spec")
+    worker.configure_podman(site)
+    assert worker.podman_program() == "/opt/site/podman"
+    assert "ORBIT_PODMAN_HOME" not in env
+
+
+def test_slurm_v2_uses_the_nearest_limited_parent(tmp_path, monkeypatch):
+    step = tmp_path / "job_4/step_1"
+    task = step / "user/task_0"
+    task.mkdir(parents=True)
+    (task / "memory.max").write_text("max")
+    (step / "memory.max").write_text("1073741824")
+    (step / "memory.events").write_text("oom_kill 0")
+    monkeypatch.setattr(worker, "memory_group", lambda: (task, False))
+    assert worker.limit_cgroup() == (step, False)
+    assert worker.memory_events(step) == "oom_kill 0"
+
+
+def test_slurm_v1_rejects_a_job_limit_without_a_step(tmp_path, monkeypatch):
+    monkeypatch.setenv("SLURM_JOB_ID", "4")
+    monkeypatch.setenv("SLURM_STEP_ID", "1")
+    monkeypatch.setattr(worker, "memory_group", lambda: (tmp_path / "job_4", True))
+    with pytest.raises(RuntimeError, match="private"):
+        worker.limit_cgroup()
+    monkeypatch.setattr(worker, "memory_group", lambda pid: (tmp_path, True))
+    with pytest.raises(RuntimeError, match="job_4"):
+        worker.job_cgroup()
+
+
+def test_slurm_v1_keeps_the_live_step_counters_and_rejects_weaker_limits(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "CGROUP_ROOT", tmp_path)
+    step = tmp_path / "memory/slurm_node/uid_1000/job_4/step_1"
+    step.mkdir(parents=True)
+    monkeypatch.setenv("SLURM_JOB_ID", "4")
+    monkeypatch.setenv("SLURM_STEP_ID", "1")
+    monkeypatch.setattr(
+        worker, "memory_group", lambda pid="self": (step if pid == "self" else step.parent, True)
+    )
+    assert worker.limit_cgroup() == (step, True)
+    assert worker.job_cgroup() == step.parent
+    with pytest.raises(RuntimeError, match="left"):
+        worker.within(23, step)
+    monkeypatch.setenv("SLURM_STEP_ID", "2")
+    with pytest.raises(RuntimeError, match="private"):
+        worker.limit_cgroup()
+    (step / "memory.oom_control").write_text("oom_kill_disable 0\nunder_oom 0\noom_kill 1\n")
+    (step / "memory.limit_in_bytes").write_text(str(1024 << 20))
+    (step / "memory.usage_in_bytes").write_text("32768")
+    stats = "active_file 1024\nhierarchical_memory_limit 1073741824\n"
+    (step / "memory.stat").write_text(stats)
+    assert "oom_kill 1" in worker.memory_events(step)
+    meminfo = "SwapTotal: 0 kB\n"
+    original = Path.read_text
+    monkeypatch.setattr(
+        Path, "read_text", lambda path: meminfo if path == Path("/proc/meminfo") else original(path)
+    )
+    monitor = worker.legacy_monitor(step, 1024, str(tmp_path))
+    assert (monitor / "memory.max").read_text() == str(1024 << 20)
+    assert (monitor / "memory.stat").read_text() == stats
+    assert (monitor / "memory.current").read_text() == "32768"
+    (step / "memory.usage_in_bytes").write_text("65536")
+    assert (monitor / "memory.current").read_text() == "65536"
+    with pytest.raises(RuntimeError, match="512 MiB"):
+        worker.legacy_monitor(step, 512, str(tmp_path))
+    (step / "memory.stat").write_text("hierarchical_memory_limit 536870912")
+    with pytest.raises(RuntimeError, match="1024 MiB"):
+        worker.legacy_monitor(step, 1024, str(tmp_path))
+    (step / "memory.stat").write_text(stats)
+    meminfo = "SwapTotal: 2048 kB\n"
+    (step / "memory.memsw.limit_in_bytes").write_text(str(1024 << 20))
+    with pytest.raises(RuntimeError, match="swap-free"):
+        worker.legacy_monitor(step, 1024, str(tmp_path))
+
+
+def test_a_cached_v2_build_still_works_if_the_legacy_download_fails(tmp_path, monkeypatch, caplog):
+    def build(root, arch, version):
+        if version == "5.8.11":
+            raise ProviderStartError("offline")
+
+    monkeypatch.setattr(job_module.static_podman, "build", build)
+    job_module.fetch_podman(SlurmProviderConfig(shared_fs_dir=str(tmp_path)))
+    assert "5.8.11" in caplog.text and "offline" in caplog.text
+
+
 def test_a_job_runs_orbits_static_podman_unless_the_site_names_its_own(tmp_path, monkeypatch):
     """Every Podman command of the job reads Orbit's configuration, never the site's; a
     site's override of it, which the job's environment may name, is dropped. A Pod runs its
@@ -1111,17 +1230,22 @@ async def test_the_login_node_puts_orbits_podman_in_the_cache_with_the_engine(
     monkeypatch.setattr(engine_module, "linux_python", lambda arch: python)
     monkeypatch.setattr(engine_module, "_install", install)
     monkeypatch.setattr(
-        job_module.static_podman, "build", lambda root, arch: built.append((root, arch))
+        job_module.static_podman,
+        "build",
+        lambda root, arch, version: built.append((root, arch, version)),
     )
     config = SlurmProviderConfig(shared_fs_dir=str(tmp_path / "cache"))
     await engine_module.engine(config)
-    assert built == [(tmp_path / "cache" / "podman", config.architecture)]
+    assert built == [
+        (tmp_path / "cache" / "podman", config.architecture, version)
+        for version in ("6.2.1", "5.8.11")
+    ]
     await engine_module.engine(config.model_copy(update={"podman": "/opt/site/bin/podman"}))
     pod = KubernetesProviderConfig(
         namespace="orbit", shared_claim="orbit-shared", shared_fs_dir=str(tmp_path / "cache")
     )
     await engine_module.engine(pod)
-    assert len(built) == 1
+    assert len(built) == 2
 
 
 @pytest.mark.parametrize("first", ["failed to reexec: Permission denied", ""])
@@ -1729,7 +1853,7 @@ def test_a_sandbox_step_spans_the_first_nodes_of_the_allocation(monkeypatch, tmp
     assert "--kill-on-bad-exit=1" in argv and "--gres=gpu:8" in argv
 
 
-def _save(monkeypatch, tmp_path, *, stops=(0,), keep=None):
+def _save(monkeypatch, tmp_path, *, stops=(0,), keep=None, legacy=False):
     """Save a node of a Sandbox with Podman's commands recorded, the ``stops`` codes the
     stops return, and ``keep`` raising as gVisor's archive is applied, if it is given: the
     commands, what the node recorded, and what the save raised."""
@@ -1737,7 +1861,11 @@ def _save(monkeypatch, tmp_path, *, stops=(0,), keep=None):
     codes = list(stops)
 
     def run(argv, *, check=False, stdout=None, stderr=None):
-        ran.append(argv[1])
+        if argv[1] == "unshare":
+            assert argv[2:5] == ["/runsc", "--root", "/state"] and argv[-1] == "sha256:abc"
+            ran.append(argv[-2])
+        else:
+            ran.append(argv[1])
         code = codes.pop(0) if argv[1] == "stop" else 0
         if check and code:
             raise subprocess.CalledProcessError(code, argv)
@@ -1771,7 +1899,7 @@ def _save(monkeypatch, tmp_path, *, stops=(0,), keep=None):
             ["podman"], stored, "sandbox-1", ["--env=A=1"], "image",
             tag=f"{worker.SNAPSHOT_REPOSITORY}:1", max_layers=200,
             python="/opt/orbit-python/bin/python3",
-            end_processes=gvisor.END_PROCESSES, disk="1.0",
+            end_processes=gvisor.END_PROCESSES, disk="1.0", legacy=legacy,
             mounts=[
                 dict(path="/out", number=0, kind="candidate", layers=["o"], fill=True),
                 dict(path="/var/lib/docker", number=1, kind="engine"),
@@ -1801,6 +1929,12 @@ def test_a_save_applies_gvisors_overlay_to_a_container_of_its_image_and_commits_
     ran, saved, raised = _save(monkeypatch, tmp_path, keep=RuntimeError("no disk"))
     assert ran == ["create", "inspect", "inspect", "kill", "exec", "pause", "keep", "unpause", "rm"]
     assert saved is None and str(raised) == "no disk"
+
+
+def test_a_v1_snapshot_resumes_runsc_even_if_export_fails(monkeypatch, tmp_path):
+    ran, saved, raised = _save(monkeypatch, tmp_path, legacy=True, keep=RuntimeError("disk"))
+    assert ran[-4:] == ["pause", "keep", "resume", "rm"]
+    assert saved is None and str(raised) == "disk"
 
 
 def test_a_save_stops_the_container_again_where_podman_lost_a_session_s_end(monkeypatch, tmp_path):
@@ -2319,7 +2453,7 @@ async def test_a_job_runs_its_command_in_its_directory_as_the_account_and_queue_
     )
     plain.stage()
     assert sorted(path.name for path in plain.directory.iterdir()) == [
-        "containers", "podman.json", "stop", "worker.py",
+        "containers", "podman.json", "stop", "v1", "worker.py",
     ]  # fmt: skip
     submitted.clear()
     await plain.submit(cpus=2, memory_mb=1024, gpus=0, minutes=10, argv=argv)
