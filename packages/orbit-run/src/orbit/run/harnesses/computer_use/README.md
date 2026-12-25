@@ -113,7 +113,8 @@ including any crop or resize, before transport encoding.
 - `compaction=orbit` forces the same model through the Gateway to summarize the
   complete batch when the preceding response's reported token count reaches the
   threshold. The next decision gets the original instruction, the summary and up to
-  `compact_keep_turns` most recent complete batches (positive, default 1). Each
+  `compact_keep_turns` most recent complete batches (default 1). Zero keeps only the
+  instruction and summary, so the next decision has no screenshot. Each
   batch retains its calls and results, including any screenshot still in the image
   window. Evicted frames stay evicted. This option applies only to Orbit summaries.
   A summary with tool calls or an incomplete response stops the rollout. Summaries
@@ -123,7 +124,7 @@ including any crop or resize, before transport encoding.
 
 ## Decision context
 
-Keep `trajectory.json` and its episode-relative `blobs/` together. Keep `lock.json`
+Keep `trajectory.jsonl` and its episode-relative `blobs/` together. Keep `lock.json`
 for settings and `trace.transport.jsonl` for Gateway accounting. The default logging
 policy suffices. Debug payloads can repeat sensitive text and Base64 images.
 
@@ -136,8 +137,15 @@ for sample in computer_use_samples(Path(episode_dir)):
 ```
 
 The iterator returns the prior ATIF steps in context and the next assistant text and
-tool calls, before their results. Tool schemas live in `agent.tool_definitions` once.
-Image parts retain their PNG paths. A missing or corrupt image or an opaque replacement
+tool calls, before their results. Tool schemas live in `trajectory.agent.tools`.
+The initial screenshot is a system image. A later screenshot belongs to the action
+whose result carried it. Each image uses an episode-relative PNG `source.uri`.
+The iterator checks its digest and byte count. A retained batch keeps its original
+step ID and is a training target only once. For example, after replacing steps 1–2
+with summary 4, the next input contains steps 4 and 3, in that order. An image
+eviction removes only the relevant image parts from subsequent inputs.
+
+A missing or corrupt image or an opaque replacement
 needed for the next decision raises `IncompleteTrainingDataError`. The projection
 does not reproduce private provider state, wire encodings or tokenization. See
 [Trace](../../../../../../../docs/specs/trace.md#atif-trajectory) for boundary semantics.

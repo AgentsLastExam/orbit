@@ -20,8 +20,8 @@ Settings: `reasoning_effort`, `web_search` (default on), and `context_window` an
   even then: Codex sends its searches to a `/alpha/search` route the Gateway does not serve.
 - Code mode runs the other tools from the JavaScript of one `exec` tool. Orbit records
   Codex's rollout trace (`CODEX_ROLLOUT_TRACE_ROOT`) to recover those calls: each becomes a
-  step with `llm_call_count: 0` whose tool call names its `exec` call in
-  `extra.orbit.caller`. The trace also stores each model call's whole request, so it would
+  system step whose action links to the enclosing `exec` by `parent_action_id`.
+  The trace also stores each model call's whole request, so it would
   grow with the square of the calls: a script beside Codex empties every payload file but
   the responses and those script calls, all the parser reads, within a second of Codex
   naming it.

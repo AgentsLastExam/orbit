@@ -10,19 +10,23 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from atif.v2 import (
+    Action,
+    ContentPart,
+    StepMetrics,
+)
+
 from orbit.core.harness import TrajectoryParseContext
 from orbit.core.trajectory import (
-    AtifAgent,
-    AtifContentPart,
-    AtifImageSource,
-    AtifMetrics,
-    AtifObservation,
-    AtifObservationResult,
-    AtifSubagentTrajectoryRef,
-    AtifToolCall,
+    ORBIT,
+    ActionResult,
     AtifTrajectory,
     TrajectoryBuilder,
+    agent_metadata,
+    media_source,
+    text_of,
 )
+from orbit.run.harnesses._actions import cli_action
 from orbit.run.harnesses._diagnostics import error_text
 from orbit.run.harnesses.base import (
     Invocation,
@@ -107,7 +111,7 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
         parse.convert(builder, expected or "", root, turns)
     parse.rebuild(builder, turns, len(recorded))
     if not any(step.source == "agent" for step in builder.steps) and context.final_message:
-        builder.add(source="agent", message=context.final_message)
+        builder.add(source="agent", content=context.final_message)
     issues.extend(
         {"reason": "unlinked_subagent", "session_id": session_id}
         for session_id in sorted(set(exported) - parse.claimed - {expected})
@@ -117,9 +121,9 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
         for kind, count in sorted(parse.unknown.items())
     )
     issues.extend(unconverted(context, _other_sessions(context, expected)))
-    trajectory = builder.build(subagent_trajectories=parse.children or None)
+    trajectory = builder.build(children=parse.children or None)
     extra = _extra(context, issues, native=root is not None)
-    return trajectory.model_copy(update={"extra": extra}) if extra else trajectory
+    return trajectory.with_metadata(extensions=extra) if extra else trajectory
 
 
 @dataclass
@@ -191,34 +195,36 @@ class _Parse:
                         self.rebuild(builder, turns, matched)
                         turns.pending = matched + 1
                     turns.current = matched
-                builder.add(source="user", message=text, timestamp=timestamp)
+                builder.add(source="user", content=text, start_time=timestamp)
             elif kind == "assistant":
                 self._assistant(builder, session_id, message, time, spawned)
             elif kind in {"synthetic", "system", "skill"}:
                 builder.add(
-                    source="system", message=str(message.get("text") or ""), timestamp=timestamp
+                    source="system", content=str(message.get("text") or ""), start_time=timestamp
                 )
             elif kind == "shell":
                 output = message.get("output")
                 text = output if isinstance(output, str) else json.dumps(output, sort_keys=True)
                 builder.add(
                     source="system",
-                    message=f"$ {message.get('command') or ''}\n{text if output else ''}".rstrip(),
-                    timestamp=timestamp,
+                    content=f"$ {message.get('command') or ''}\n{text if output else ''}".rstrip(),
+                    start_time=timestamp,
                 )
             elif kind == "compaction":
                 summary = message.get("summary")
                 if not isinstance(summary, str):
                     summary = f"compaction failed: {error_text(message.get('error'))}"
-                builder.add(source="system", message=summary, timestamp=timestamp)
+                    builder.add(source="system", content=summary, start_time=timestamp)
+                else:
+                    builder.compact(summary=summary, start_time=timestamp)
             elif kind == "idle":
                 if message.get("outcome") not in (None, "succeeded"):
                     recorded_failure = True
                     failure = error_text(message.get("error")) or f"turn {message.get('outcome')}"
                     # A turn that ends on its last step's error repeats it.
-                    last = builder.steps[-1] if builder.steps else None
-                    if last is None or (last.source, last.message) != ("system", failure):
-                        builder.add(source="system", message=failure, timestamp=timestamp)
+                    last = builder.last_step
+                    if last is None or (last.source, text_of(last)) != ("system", failure):
+                        builder.add(source="system", content=failure, start_time=timestamp)
             elif kind not in _BOOKKEEPING:
                 self.unknown[kind] = self.unknown.get(kind, 0) + 1
         if turns is not None:
@@ -236,10 +242,10 @@ class _Parse:
                 )
             events, problems = json_lines(item.stdout)
             self.issues.extend({"invocation": index + 1, **problem} for problem in problems)
-            builder.add(source="user", message=item.prompt)
+            builder.add(source="user", content=item.prompt)
             self.stdout_turn(builder, events)
             if failure := turns.failures[index]:
-                builder.add(source="system", message=failure)
+                builder.add(source="system", content=failure)
         turns.pending = max(turns.pending, until)
 
     def _assistant(
@@ -259,8 +265,8 @@ class _Parse:
         ended = epoch_time(time.get("completed"), 1000)
         texts: list[str] = []
         thoughts: list[str] = []
-        calls: list[AtifToolCall] = []
-        observed: list[AtifObservationResult] = []
+        calls: list[Action] = []
+        observed: list[ActionResult] = []
         content = message.get("content")
         for part in content if isinstance(content, list) else ():
             if not isinstance(part, dict):
@@ -271,18 +277,18 @@ class _Parse:
                 thoughts.append(part["text"])
             elif part.get("type") == "tool":
                 call_id, name = str(part.get("id") or ""), str(part.get("name") or "")
-                if any(call.tool_call_id == call_id for call in calls):
+                if any(call.action_id == call_id for call in calls):
                     self.issues.append(
                         {"reason": "duplicate_tool_call", "session_id": session_id, "id": call_id}
                     )
                     continue
                 state = part.get("state") if isinstance(part.get("state"), dict) else {}
                 calls.append(
-                    AtifToolCall(
-                        tool_call_id=call_id,
-                        function_name=name,
+                    cli_action(
+                        action_id=call_id,
+                        name=name,
                         arguments=_arguments(state.get("input")),
-                        extra=self._mcp(name),
+                        extensions=self._mcp(name),
                     )
                 )
                 if state.get("status") in ("completed", "error"):
@@ -292,16 +298,16 @@ class _Parse:
         model = message.get("model") if isinstance(message.get("model"), dict) else {}
         builder.add(
             source="agent",
-            message="\n\n".join(text for text in texts if text),
-            timestamp=epoch_time(time.get("streamed"), 1000) or ended,
+            content="\n\n".join(text for text in texts if text),
+            start_time=epoch_time(time.get("streamed"), 1000) or ended,
             model_name=model.get("id") if isinstance(model.get("id"), str) else None,
-            reasoning_content="\n\n".join(thoughts) or None,
-            tool_calls=calls or None,
-            observation=AtifObservation(results=observed) if observed else None,
+            reasoning="\n\n".join(thoughts) or None,
+            actions=calls or None,
+            results=observed,
             metrics=self._usage(message.get("id"), message.get("tokens")),
         )
         if failure := error_text(message.get("error")):
-            builder.add(source="system", message=failure, timestamp=ended)
+            builder.add(source="system", content=failure, start_time=ended)
 
     def _result(
         self,
@@ -311,28 +317,28 @@ class _Parse:
         name: str,
         state: dict[str, Any],
         spawned: list[AtifTrajectory],
-    ) -> AtifObservationResult:
+    ) -> ActionResult:
         parts = self._content(state.get("content"))
         failure = error_text(state.get("error")) if state.get("status") == "error" else ""
         if failure:
-            parts.insert(0, AtifContentPart(type="text", text=failure))
-        refs: list[AtifSubagentTrajectoryRef] = []
+            parts.insert(0, ContentPart(type="text", text=failure))
+        refs: list[str] = []
         metadata = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
         child_id = metadata.get("sessionID") if name == "subagent" else None
         if isinstance(child_id, str) and (
             child := self._child(builder.trajectory_id, session_id, child_id, spawned)
         ):
-            refs.append(AtifSubagentTrajectoryRef(trajectory_id=child, session_id=child_id))
-        content: str | list[AtifContentPart] = (
+            refs.append(child)
+        content: str | list[ContentPart] = (
             "\n".join(part.text or "" for part in parts)
             if all(part.type == "text" for part in parts)
             else parts
         )
-        return AtifObservationResult(
-            source_call_id=call_id,
-            content=content,
-            subagent_trajectory_ref=refs or None,
-            extra={"orbit": {"is_error": True}} if state.get("status") == "error" else None,
+        return ActionResult(
+            action_id=call_id,
+            output=content,
+            children=refs or None,
+            errored=bool(state.get("status") == "error"),
         )
 
     def _child(
@@ -355,22 +361,22 @@ class _Parse:
         nested: list[AtifTrajectory] = []
         self.convert(builder, child_id, data or {}, children=nested)
         if not builder.steps:
-            builder.add(source="user", message=str(info.get("title") or ""))
-        spawned.append(builder.build(subagent_trajectories=nested or None))
+            builder.add(source="user", content=str(info.get("title") or ""))
+        spawned.append(builder.build(children=nested or None))
         return trajectory_id
 
-    def _content(self, value: Any) -> list[AtifContentPart]:
-        parts: list[AtifContentPart] = []
+    def _content(self, value: Any) -> list[ContentPart]:
+        parts: list[ContentPart] = []
         for item in value if isinstance(value, list) else ():
             if not isinstance(item, dict):
                 continue
             if item.get("type") == "text":
-                parts.append(AtifContentPart(type="text", text=str(item.get("text") or "")))
+                parts.append(ContentPart(type="text", text=str(item.get("text") or "")))
             elif item.get("type") == "file":
                 parts.append(self._file(item))
         return parts
 
-    def _file(self, item: dict[str, Any]) -> AtifContentPart:
+    def _file(self, item: dict[str, Any]) -> ContentPart:
         uri, mime = str(item.get("uri") or ""), str(item.get("mime") or "")
         match = _DATA_URI.fullmatch(uri)
         media = _IMAGES.get(match.group(1)) if match else None
@@ -378,18 +384,16 @@ class _Parse:
             try:
                 data = base64.b64decode(match.group(2), validate=True)
             except (binascii.Error, ValueError):
-                return AtifContentPart(type="text", text=f"[image {mime} with invalid base64]")
+                return ContentPart(type="text", text=f"[image {mime} with invalid base64]")
             blob = self.context.blobs.put(data, media_type=media)
-            return AtifContentPart(
+            return ContentPart(
                 type="image",
-                source=AtifImageSource(media_type=media, path=blob.path),  # type: ignore[arg-type]
+                source=media_source(blob),
             )
         # Any other file, an image ATIF has no type for included, is named, not embedded.
         shown = f"data:{match.group(1)}" if match else uri
         named = (str(item.get("name") or ""), mime, shown)
-        return AtifContentPart(
-            type="text", text=f"[file {' '.join(part for part in named if part)}]"
-        )
+        return ContentPart(type="text", text=f"[file {' '.join(part for part in named if part)}]")
 
     def stdout_turn(self, builder: TrajectoryBuilder, events: list[dict[str, Any]]) -> None:
         """One turn from its JSON events alone: each model step's text and tool calls."""
@@ -412,34 +416,34 @@ class _Parse:
                 name = str(part.get("tool") or "")
                 state = part.get("state") if isinstance(part.get("state"), dict) else {}
                 calls.append(
-                    AtifToolCall(
-                        tool_call_id=call_id,
-                        function_name=name,
+                    cli_action(
+                        action_id=call_id,
+                        name=name,
                         arguments=_arguments(state.get("input")),
-                        extra=self._mcp(name),
+                        extensions=self._mcp(name),
                     )
                 )
                 if state.get("status") not in ("completed", "error"):
                     continue
                 failed = state.get("status") == "error"
                 observed.append(
-                    AtifObservationResult(
-                        source_call_id=call_id,
-                        content=error_text(state.get("error"))
+                    ActionResult(
+                        action_id=call_id,
+                        output=error_text(state.get("error"))
                         if failed
                         else str(state.get("output") or ""),
-                        extra={"orbit": {"is_error": True}} if failed else None,
+                        errored=bool(failed),
                     )
                 )
             builder.add(
                 source="agent",
-                message="\n\n".join(text for text in step["texts"].values() if text),
-                tool_calls=calls or None,
-                observation=AtifObservation(results=observed) if observed else None,
+                content="\n\n".join(text for text in step["texts"].values() if text),
+                actions=calls or None,
+                results=observed,
                 metrics=self._usage(message_id, step["tokens"]),
             )
 
-    def _usage(self, message_id: Any, tokens: Any) -> AtifMetrics | None:
+    def _usage(self, message_id: Any, tokens: Any) -> StepMetrics | None:
         """A model call's ``tokens``, if it recorded any; usage that cannot be read is an
         issue."""
         if tokens is None:
@@ -456,7 +460,7 @@ class _Parse:
             prefix = f"{normalized}_"
             if name.startswith(prefix) and len(name) > len(prefix):
                 tool = name[len(prefix) :]
-                return {"orbit": {"mcp": {"server": self.servers[normalized], "tool": tool}}}
+                return {ORBIT: {"mcp": {"server": self.servers[normalized], "tool": tool}}}
         return None
 
 
@@ -466,7 +470,7 @@ def _builder(
     return TrajectoryBuilder(
         trajectory_id=trajectory_id,
         session_id=session_id,
-        agent=AtifAgent(
+        agent=agent_metadata(
             name="opencode", version=context.agent_version, model_name=context.model or None
         ),
     )
@@ -475,7 +479,7 @@ def _builder(
 def _turn_failure(builder: TrajectoryBuilder, turns: _Turns, recorded: bool) -> None:
     """How the current turn ended when only its stdout says so, after the turn's own steps."""
     if not recorded and turns.current is not None and (failure := turns.failures[turns.current]):
-        builder.add(source="system", message=failure)
+        builder.add(source="system", content=failure)
 
 
 def _texts(events: list[dict[str, Any]]) -> list[str]:
@@ -562,7 +566,7 @@ def normalized_name(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]", "_", name)
 
 
-def _metrics(tokens: Any) -> AtifMetrics | None:
+def _metrics(tokens: Any) -> StepMetrics | None:
     """A model call's ``tokens``; raises ``ValueError`` when they cannot be read.
 
     OpenCode counts cached input and reasoning apart. As the Gateway counts them, the prompt
@@ -580,6 +584,8 @@ def _metrics(tokens: Any) -> AtifMetrics | None:
         token_count(tokens.get("input")) + read + written,
         token_count(tokens.get("output")) + thought,
         read,
+        written=written or None,
+        reasoning=thought or None,
     )
 
 
@@ -609,4 +615,4 @@ def _extra(
     if context.incomplete:
         data["incomplete"] = True
         data["incomplete_reason"] = context.incomplete_reason or "interrupted"
-    return {"orbit": data} if data else None
+    return {ORBIT: data} if data else None

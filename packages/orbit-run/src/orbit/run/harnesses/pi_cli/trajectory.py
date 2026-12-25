@@ -8,18 +8,22 @@ import json
 from pathlib import PurePosixPath
 from typing import Any
 
+from atif.v2 import (
+    Action,
+    ContentPart,
+    StepMetrics,
+)
+
 from orbit.core.harness import TrajectoryParseContext
 from orbit.core.trajectory import (
-    AtifAgent,
-    AtifContentPart,
-    AtifImageSource,
-    AtifMetrics,
-    AtifObservation,
-    AtifObservationResult,
-    AtifToolCall,
+    ORBIT,
+    ActionResult,
     AtifTrajectory,
     TrajectoryBuilder,
+    agent_metadata,
+    media_source,
 )
+from orbit.run.harnesses._actions import ToolResults, cli_action
 from orbit.run.harnesses.base import (
     NativeResult,
     call_metrics,
@@ -105,7 +109,7 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
     builder = TrajectoryBuilder(
         trajectory_id=context.trajectory_id,
         session_id=expected,
-        agent=AtifAgent(
+        agent=agent_metadata(
             name="pi-cli", version=context.agent_version, model_name=context.model or None
         ),
     )
@@ -124,7 +128,7 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
             if event.get("type") == "message_end" and isinstance(event.get("message"), dict)
         ]
         if not any(message.get("role") == "user" for message in messages):
-            builder.add(source="user", message=item.prompt)
+            builder.add(source="user", content=item.prompt)
         _convert(
             builder,
             [
@@ -141,12 +145,12 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
             issues,
         )
     if not recorded and not builder.steps:
-        builder.add(source="user", message=context.instruction)
+        builder.add(source="user", content=context.instruction)
     if not any(step.source == "agent" for step in builder.steps) and context.final_message:
-        builder.add(source="agent", message=context.final_message)
+        builder.add(source="agent", content=context.final_message)
     trajectory = builder.build()
     extra = _extra(context, issues, native=bool(native))
-    return trajectory.model_copy(update={"extra": extra}) if extra else trajectory
+    return trajectory.with_metadata(extensions=extra) if extra else trajectory
 
 
 def _active_branch(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -180,33 +184,33 @@ def _convert(
     Each assistant message is one model call: its step lists the call's response ID after
     the entry's and carries the call's usage.
     """
-    results: dict[str, AtifObservationResult] = {}
-    servers: dict[str, dict[str, Any]] = {}
+    results = ToolResults[dict[str, Any]]()
     for entry in entries:
         message = entry.get("message") if entry.get("type") == "message" else None
-        if isinstance(message, dict) and message.get("role") == "toolResult":
-            call_id = str(message.get("toolCallId") or "")
-            details = message.get("details")
-            if isinstance(details, dict) and {"server", "tool"} <= details.keys():
-                # A direct MCP call names its logical server and tool.
-                servers[call_id] = {
-                    "orbit": {
-                        "mcp": {"server": str(details["server"]), "tool": str(details["tool"])}
-                    }
-                }
-            results[call_id] = AtifObservationResult(
-                source_call_id=call_id,
-                content=_content(message.get("content"), context),
-                extra={"orbit": {"is_error": True}} if message.get("isError") else None,
-            )
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "assistant":
+            for block in message.get("content") or ():
+                if isinstance(block, dict) and block.get("type") == "toolCall":
+                    results.call(str(block.get("id") or ""))
+        elif message.get("role") == "toolResult":
+            results.result(str(message.get("toolCallId") or ""), message)
     prompts = 0
     for entry in entries:
         kind = entry.get("type")
         timestamp = iso_time(entry.get("timestamp"))
         ids = [entry["id"]] if isinstance(entry.get("id"), str) else []
-        extra = {"orbit": {"native_event_ids": ids}} if ids else None
         if kind in {"compaction", "branch_summary"} and isinstance(entry.get("summary"), str):
-            builder.add(source="system", message=entry["summary"], timestamp=timestamp, extra=extra)
+            kept = entry.get("firstKeptEntryId")
+            first = next((s.step_id for s in builder.steps if kept in s.event_ids), None)
+            builder.compact(
+                summary=entry["summary"],
+                start_time=timestamp,
+                event_ids=ids,
+                append=kind == "branch_summary",
+                first_kept=first,
+                tokens_before=entry.get("tokensBefore"),
+            )
             continue
         message = entry.get("message") if kind == "message" else None
         if not isinstance(message, dict):
@@ -216,14 +220,15 @@ def _convert(
             prompts += 1
             builder.add(
                 source="user",
-                message=_content(message.get("content"), context),
-                timestamp=timestamp,
-                extra=extra,
+                content=_content(message.get("content"), context),
+                start_time=timestamp,
+                event_ids=ids,
             )
         elif role == "assistant":
             text: list[str] = []
             reasoning: list[str] = []
-            calls: list[AtifToolCall] = []
+            calls: list[Action] = []
+            observed: list[ActionResult] = []
             for block in message.get("content") or ():
                 if not isinstance(block, dict):
                     continue
@@ -234,21 +239,37 @@ def _convert(
                 elif block.get("type") == "toolCall":
                     call_id = str(block.get("id") or "")
                     name = str(block.get("name") or "")
+                    extra = _mcp_extra(name)
+                    if result := results.take(call_id):
+                        details = result.get("details")
+                        if isinstance(details, dict) and {"server", "tool"} <= details.keys():
+                            extra = {
+                                ORBIT: {
+                                    "mcp": {
+                                        "server": str(details["server"]),
+                                        "tool": str(details["tool"]),
+                                    }
+                                }
+                            }
+                        observed.append(
+                            ActionResult(
+                                action_id=call_id,
+                                output=_content(result.get("content"), context),
+                                errored=bool(result.get("isError")),
+                            )
+                        )
                     calls.append(
-                        AtifToolCall(
-                            tool_call_id=call_id,
-                            function_name=name,
+                        cli_action(
+                            action_id=call_id,
+                            name=name,
                             arguments=_arguments(block.get("arguments")),
-                            extra=servers.get(call_id) or _mcp_extra(name),
+                            extensions=extra,
                         )
                     )
-            observed = [
-                results[call.tool_call_id] for call in calls if call.tool_call_id in results
-            ]
             response_id = message.get("responseId")
             response_id = response_id if isinstance(response_id, str) and response_id else None
             if response_id:
-                extra = {"orbit": {"native_event_ids": [*ids, response_id]}}
+                ids.append(response_id)
             if "".join(text) or reasoning or calls:
                 metrics = None
                 if message.get("usage") is not None:
@@ -264,25 +285,32 @@ def _convert(
                         )
                 builder.add(
                     source="agent",
-                    message="".join(text),
-                    timestamp=timestamp,
+                    content="".join(text),
+                    start_time=timestamp,
                     model_name=message.get("model")
                     if isinstance(message.get("model"), str)
                     else None,
-                    reasoning_content="".join(reasoning) or None,
-                    tool_calls=calls or None,
-                    observation=AtifObservation(results=observed) if observed else None,
+                    reasoning="".join(reasoning) or None,
+                    actions=calls or None,
+                    results=observed,
                     metrics=metrics,
-                    extra=extra,
+                    event_ids=ids,
                 )
             if failure := _failure(message):
-                builder.add(source="system", message=failure, timestamp=timestamp)
-        elif role in {"compactionSummary", "branchSummary", "custom"}:
+                builder.add(source="system", content=failure, start_time=timestamp)
+        elif role in {"compactionSummary", "branchSummary"}:
+            builder.compact(
+                summary=_text(message.get("content") or message.get("summary")),
+                start_time=timestamp,
+                event_ids=ids,
+                append=role == "branchSummary",
+            )
+        elif role == "custom":
             builder.add(
                 source="system",
-                message=_content(message.get("content") or message.get("summary") or "", context),
-                timestamp=timestamp,
-                extra=extra,
+                content=_content(message.get("content") or message.get("summary") or "", context),
+                start_time=timestamp,
+                event_ids=ids,
             )
     return prompts
 
@@ -299,7 +327,7 @@ def _failure(message: dict[str, Any]) -> str | None:
     )
 
 
-def _metrics(usage: Any) -> AtifMetrics | None:
+def _metrics(usage: Any) -> StepMetrics | None:
     """An assistant message's ``usage``; raises ``ValueError`` when it cannot be read.
 
     Pi's ``input`` leaves out the cache reads and writes, which the prompt adds back, and
@@ -310,30 +338,30 @@ def _metrics(usage: Any) -> AtifMetrics | None:
     cached = token_count(usage.get("cacheRead"), optional=True)
     written = token_count(usage.get("cacheWrite"), optional=True)
     prompt = token_count(usage.get("input")) + cached + written
-    return call_metrics(prompt, token_count(usage.get("output")), cached)
+    return call_metrics(prompt, token_count(usage.get("output")), cached, written=written or None)
 
 
-def _content(value: Any, context: TrajectoryParseContext) -> str | list[AtifContentPart]:
+def _content(value: Any, context: TrajectoryParseContext) -> str | list[ContentPart]:
     if isinstance(value, str):
         return value
-    parts: list[AtifContentPart] = []
+    parts: list[ContentPart] = []
     for block in value if isinstance(value, list) else ():
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text":
-            parts.append(AtifContentPart(type="text", text=str(block.get("text") or "")))
+            parts.append(ContentPart(type="text", text=str(block.get("text") or "")))
         elif block.get("type") == "image" and isinstance(block.get("data"), str):
             media_type = str(block.get("mimeType") or "image/png")
             try:
                 data = base64.b64decode(block["data"], validate=True)
             except (binascii.Error, ValueError):
-                parts.append(AtifContentPart(type="text", text="[image with invalid base64]"))
+                parts.append(ContentPart(type="text", text="[image with invalid base64]"))
                 continue
             blob = context.blobs.put(data, media_type=media_type)
             parts.append(
-                AtifContentPart(
+                ContentPart(
                     type="image",
-                    source=AtifImageSource(media_type=media_type, path=blob.path),  # type: ignore[arg-type]
+                    source=media_source(blob),
                 )
             )
     if all(part.type == "text" for part in parts):
@@ -369,7 +397,7 @@ def _mcp_extra(name: str) -> dict[str, Any] | None:
     )
     if not server or not tool:
         return None
-    return {"orbit": {"mcp": {"server": server, "tool": tool}}}
+    return {ORBIT: {"mcp": {"server": server, "tool": tool}}}
 
 
 def _extra(
@@ -385,4 +413,4 @@ def _extra(
     if context.incomplete:
         data["incomplete"] = True
         data["incomplete_reason"] = context.incomplete_reason or "interrupted"
-    return {"orbit": data} if data else None
+    return {ORBIT: data} if data else None

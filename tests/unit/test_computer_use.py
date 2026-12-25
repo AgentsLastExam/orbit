@@ -80,7 +80,7 @@ async def test_concurrent_rollouts_keep_their_own_conversation(
             return Observation(step=0, instruction=self.instruction)
 
         async def step(self, actions: Sequence[DesktopAction], **kwargs):
-            assert kwargs["message"] == "finished"
+            assert kwargs["message"][0].text == "finished"
             return StepResult(observation=Observation(step=1), terminated=not actions)
 
     monkeypatch.setattr("orbit.run.harnesses.computer_use.ask", reply)
@@ -292,7 +292,7 @@ async def test_responses_drives_the_desktop_and_links_each_turn(monkeypatch, nat
 
         async def step(self, batch, *, message, response_id, screenshot, calls):
             assert screenshot
-            actions.append((list(batch), message, response_id))
+            actions.append((list(batch), "".join(p.text or "" for p in message), response_id))
             return StepResult(
                 observation=Observation(step=len(actions), screenshot_png=PNG + b"next"),
                 terminated=not batch,
@@ -495,7 +495,7 @@ def chat_policy(**settings):
         {"extra_tools": ["unknown"]},
         {"extra_tools": ["shell", "shell"]},
         {"compact_threshold": 0},
-        {"compact_keep_turns": 0},
+        {"compact_keep_turns": -1},
         {"compact_keep_turns": True},
         {"native_cua": "true"},
     ],
@@ -683,7 +683,6 @@ async def test_orbit_compaction_keeps_task_and_current_frame_without_dispatching
                 {
                     "retained": [1],
                     "response_id": "summary",
-                    "prompt_version": "desktop-v1",
                 },
             )
         ]
@@ -941,7 +940,7 @@ def test_native_cua_is_scoped_to_model_and_api(model, dialect, expected):
         assert h.conversation().native is (expected and value)
 
 
-@pytest.mark.parametrize(("keep", "window"), [(1, None), (2, 1), (2, 2), (3, None)])
+@pytest.mark.parametrize(("keep", "window"), [(0, 1), (1, None), (2, 1), (2, 2), (3, None)])
 def test_keep_complete_batches_without_resurrecting_evicted_images(keep, window):
     chat = chat_policy(compact_keep_turns=keep, image_window=window).conversation()
     chat.request(Observation(step=0, instruction="goal", screenshot_png=PNG))
@@ -1030,12 +1029,15 @@ def test_orbit_cua_functions_only_offer_dispatchable_actions():
         chat.parse(completion(function("drag", "5", **dict(args, button="unknown"))))
 
 
-@pytest.mark.parametrize("compact", [True, False])
-async def test_visible_context_can_be_read_with_only_atif_and_blobs(tmp_path, monkeypatch, compact):
+@pytest.mark.parametrize("keep", [None, 0, 1, 3, 10])
+@pytest.mark.parametrize("window", [None, 2])
+async def test_visible_context_can_be_read_with_only_atif_and_blobs(
+    tmp_path, monkeypatch, keep, window
+):
     import base64
 
     from orbit.core.errors import IncompleteTrainingDataError
-    from orbit.core.trajectory import AtifAgent, TrajectoryBuilder
+    from orbit.core.trajectory import TrajectoryBuilder, agent_metadata, text_of
     from orbit.run.envs import SandboxEnv
     from orbit.run.exporters import computer_use_samples
     from orbit.run.recording import BlobStore
@@ -1052,10 +1054,14 @@ async def test_visible_context_can_be_read_with_only_atif_and_blobs(tmp_path, mo
             return len(actions)
 
     expected = []
+    headers = []
+    calls = []
 
     async def endpoint(http, session, path, payload):
         if payload.get("tool_choice") == "none":
             return completion(text=f"note {len(expected)}")
+        headers.append(payload["messages"][0]["content"][0]["text"])
+        calls.append([m["tool_call_id"] for m in payload["messages"] if m["role"] == "tool"])
         images = [
             base64.b64decode(part["image_url"]["url"].split(",")[1])
             for m in payload["messages"]
@@ -1066,40 +1072,55 @@ async def test_visible_context_can_be_read_with_only_atif_and_blobs(tmp_path, mo
         expected.append(images)
         if len(expected) == 5:
             return completion(text="done")
-        return completion(function("click", str(len(expected)), x=10, y=20))
+        # Some endpoints reuse the call ID in a later response.
+        response = completion(function("click", "same-id", x=10, y=20))
+        response["choices"][0]["message"]["reasoning_content"] = f"turn {len(expected)}"
+        return response
 
     monkeypatch.setattr("orbit.run.harnesses.computer_use.ask", endpoint)
     harness = chat_policy(
-        image_window=2,
-        image_overlap=1,
-        compact_keep_turns=3,
-        compact_threshold=100 if compact else None,
+        image_window=window,
+        image_overlap=1 if window else 0,
+        compact_keep_turns=keep if keep is not None else 1,
+        compact_threshold=100 if keep is not None else None,
     )
     builder = TrajectoryBuilder(
-        agent=AtifAgent(name=harness.name, version=harness.version()), trajectory_id="root"
+        agent=agent_metadata(name=harness.name, version=harness.version()), trajectory_id="root"
     )
-    builder.add(source="user", message="goal")
+    builder.add(source="user", content="goal")
     env = SandboxEnv(Sandbox(), instruction="goal", trajectory=builder, blobs=BlobStore(tmp_path))
     session = HarnessSession(episode_id="e", model="vision", gateway_url="http://gw", token="t")
     await harness.rollout(env, session)
     record = builder.build()
-    raw = record.model_dump_json(exclude_none=True)
-    assert "model_input" not in raw and "base64" not in raw
-    (tmp_path / "trajectory.json").write_text(raw)
+
+    raw = record.to_jsonl()
+    assert b"model_input" not in raw and b"base64" not in raw
+    (tmp_path / "trajectory.jsonl").write_bytes(raw)
     samples = list(computer_use_samples(tmp_path))
     assert len(samples) == len(expected) == 5
+    assert len({a.action_id for step in record.root.steps for a in step.actions}) == 4
+    assert sum(len(step.actions) for step in record.root.steps) == 4
     assert len(list((tmp_path / "blobs/image").iterdir())) == 4
-    for sample, images in zip(samples, expected, strict=True):
-        assert not sample.target.observation
-        assert not sample.target.extra
+    for turn, (sample, images, header, ids) in enumerate(
+        zip(samples, expected, headers, calls, strict=True), 1
+    ):
+        assert not sample.target.extensions and not sample.target.metrics
+        assert all(not a.output and a.errored is None for a in sample.target.actions)
+        if sample.target.actions:
+            thought, marker = sample.target.content
+            assert thought.reasoning.text == f"turn {turn}"
+            assert marker.action_id == sample.target.actions[0].action_id == "same-id"
+        assert text_of(sample.context[0]) == header
+        assert [a.action_id for s in sample.context for a in s.actions] == ids
         assert [
-            (tmp_path / part.source.path).read_bytes()
+            (tmp_path / part.source.uri).read_bytes()
             for step in sample.context
-            for result in (step.observation.results if step.observation else [])
-            for part in (result.content if isinstance(result.content, list) else [])
+            for parts in (step.content, *(a.output for a in step.actions))
+            for part in parts
             if part.type == "image"
         ] == images
-    assert expected[-1][0] == expected[-1][1]
+    if keep is None or keep >= 2:
+        assert expected[-1][-2] == expected[-1][-1]
     next((tmp_path / "blobs/image").iterdir()).write_bytes(b"changed")
     with pytest.raises(IncompleteTrainingDataError, match="corrupt"):
         list(computer_use_samples(tmp_path))
@@ -1110,7 +1131,7 @@ async def test_native_boundary_follows_the_decision_and_preserves_call_groups(
     tmp_path, monkeypatch, opaque
 ):
     from orbit.core.errors import IncompleteTrainingDataError
-    from orbit.core.trajectory import AtifAgent, TrajectoryBuilder
+    from orbit.core.trajectory import TrajectoryBuilder, agent_metadata
     from orbit.run.envs import SandboxEnv
     from orbit.run.exporters import computer_use_samples
     from orbit.run.recording import BlobStore
@@ -1137,36 +1158,43 @@ async def test_native_boundary_follows_the_decision_and_preserves_call_groups(
     monkeypatch.setattr("orbit.run.harnesses.computer_use.ask", endpoint)
     harness = ComputerUseHarness("claude-sonnet-5", settings={"compact_threshold": 50000})
     builder = TrajectoryBuilder(
-        agent=AtifAgent(name=harness.name, version=harness.version()), trajectory_id="root"
+        agent=agent_metadata(name=harness.name, version=harness.version()), trajectory_id="root"
     )
-    builder.add(source="user", message="goal")
+    builder.add(source="user", content="goal")
     env = SandboxEnv(Sandbox(), instruction="goal", trajectory=builder, blobs=BlobStore(tmp_path))
     session = HarnessSession(
         episode_id="e", model=harness.model, gateway_url="http://gw", token="t"
     )
     await harness.rollout(env, session)
     record = builder.build()
-    (tmp_path / "trajectory.json").write_text(record.model_dump_json(exclude_none=True))
-    prompt, first, decision, change, copy, final = record.steps
-    assert change.source == "system" and change.llm_call_count == 0
-    assert len(decision.tool_calls[0].extra["orbit"]["normalized_actions"]) == 2
-    assert copy.is_copied_context and not copy.metrics and not copy.extra
-    assert copy.tool_calls[1].extra["orbit"]["accepted"] is False
+    (tmp_path / "trajectory.jsonl").write_bytes(record.to_jsonl())
+    prompt, first, decision, change, final = record.root.steps
+    assert change.source == "system" and not change.metrics
+    assert change.compaction.boundary == "replace"
+    assert (change.compaction.step_id_start, change.compaction.step_id_end) == (1, 2)
+    assert [a.extension.data["type"] for a in decision.actions[0].canonical.multi.actions] == [
+        "key",
+        "key",
+    ]
+    assert decision.actions[1].errored is True
+    assert [tool.name for tool in record.root.trajectory.agent.tools] == [
+        "computer_toolset_20260801"
+    ]
     samples = computer_use_samples(tmp_path)
     sample = next(samples)
     assert sample.context == (prompt, first)
-    assert [c.tool_call_id for c in sample.target.tool_calls] == ["tool-1", "b"]
-    assert sample.target.tool_calls[0].arguments == {"text": "Tab", "repeat": 2}
-    assert all(c.extra is None for c in sample.target.tool_calls)
+    assert [c.action_id for c in sample.target.actions] == ["tool-1", "b"]
+    assert sample.target.actions[0].arguments == {"text": "Tab", "repeat": 2}
+    assert all(not c.output and not c.extensions for c in sample.target.actions)
     if opaque:
-        assert change.observation is None
+        assert change.compaction.summary is None
         with pytest.raises(IncompleteTrainingDataError, match="opaque"):
             next(samples)
     else:
-        assert change.observation.results[0].content == "replacement"
+        assert change.compaction.summary == "replacement"
         (last,) = samples
-        assert last.context == (change, copy)
-        assert last.target.message == final.message
+        assert last.context == (change, decision)
+        assert last.target.content == final.content
 
 
 def test_desktop_functions_hold_inputs_and_validate_requests():
@@ -1244,7 +1272,7 @@ async def test_zoom_crops_fresh_pixels_and_keeps_full_display_coordinates(tmp_pa
 
     from PIL import Image
 
-    from orbit.core.trajectory import AtifAgent, TrajectoryBuilder
+    from orbit.core.trajectory import TrajectoryBuilder, agent_metadata
     from orbit.run.envs import SandboxEnv
     from orbit.run.recording import BlobStore
 
@@ -1261,7 +1289,9 @@ async def test_zoom_crops_fresh_pixels_and_keeps_full_display_coordinates(tmp_pa
 
     harness = ComputerUseHarness(settings={"native_cua": native, "image_window": 1})
     chat = harness.conversation()
-    builder = TrajectoryBuilder(agent=AtifAgent(name="test", version="1"), trajectory_id="zoom")
+    builder = TrajectoryBuilder(
+        agent=agent_metadata(name="test", version="1"), trajectory_id="zoom"
+    )
     env = SandboxEnv(
         Sandbox(),
         instruction="goal",
@@ -1285,8 +1315,8 @@ async def test_zoom_crops_fresh_pixels_and_keeps_full_display_coordinates(tmp_pa
         tool = request["messages"][-1]["content"][0]
         assert tool["tool_use_id"] == f"z{n}"
         data = base64.b64decode(tool["content"][-1]["source"]["data"])
-        recorded = builder.steps[-1].observation.results[0].content[-1].source
-        assert data == (tmp_path / recorded.path).read_bytes()
+        recorded = builder.steps[-1].actions[0].output[-1].source
+        assert data == (tmp_path / recorded.uri).read_bytes()
         with Image.open(BytesIO(data)) as image:
             assert image.size == (320, 480)
             assert image.getpixel((0, 0)) == (n + 1, 120, 30)
@@ -1385,3 +1415,92 @@ def test_general_termination_reports_status_without_dispatch_or_verifier_overrid
         chat.parse(completion(function("click", "a", x=1, y=2), end))
     with pytest.raises(AgentError, match="termination status"):
         chat.function("terminate", "bad", {"status": "unknown"})
+
+
+@pytest.mark.parametrize("dialect", ["openai-responses", "gemini"])
+async def test_native_actions_keep_signatures_and_do_not_invent_provider_ids(tmp_path, dialect):
+    from orbit.core.trajectory import ORBIT, TrajectoryBuilder, agent_metadata
+    from orbit.run.envs import SandboxEnv
+    from orbit.run.exporters import computer_use_samples
+    from orbit.run.recording import BlobStore
+
+    class Sandbox:
+        async def screenshot(self):
+            return PNG
+
+        async def inject_input(self, actions):
+            return len(actions)
+
+    gemini = dialect == "gemini"
+    model = "gemini-3.5-flash" if gemini else "gpt-5.4"
+    harness = ComputerUseHarness(model, dialect=dialect, settings={"extra_tools": ["read_file"]})
+    chat = harness.conversation()
+    builder = TrajectoryBuilder(
+        agent=agent_metadata(name=harness.name, version=harness.version()), trajectory_id="root"
+    )
+    builder.add(source="user", content="goal")
+    env = SandboxEnv(Sandbox(), instruction="goal", trajectory=builder, blobs=BlobStore(tmp_path))
+    request = chat.request(await env.reset(screenshot=True))
+    env.record_prompt(chat.prompt, chat.definitions(request["tools"]))
+    native, extra = builder.agent.tools
+    assert extra.name == "read_file" and "path" in extra.input_schema["properties"]
+    if gemini:
+        assert native.name == "computerUse"
+        assert native.extensions[ORBIT]["environment"] == "ENVIRONMENT_DESKTOP"
+        decision = chat.parse(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {
+                                    "thoughtSignature": "signed",
+                                    "functionCall": {
+                                        "name": "type",
+                                        "args": {"text": "abc", "press_enter": True},
+                                    },
+                                },
+                                {"text": "sent"},
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+    else:
+        assert native.name == "computer" and extra.extensions[ORBIT]["strict"]
+        decision = chat.parse(
+            {
+                "output": [
+                    {"type": "reasoning", "encrypted_content": "signed"},
+                    {
+                        "type": "computer_call",
+                        "call_id": "a",
+                        "actions": [
+                            {"type": "type", "text": "abc"},
+                            {"type": "keypress", "keys": ["Return"]},
+                        ],
+                    },
+                    {"type": "message", "content": [{"type": "output_text", "text": "sent"}]},
+                ]
+            }
+        )
+    result = await env.step(
+        decision.actions, calls=decision.calls, message=decision.content, screenshot=True
+    )
+    request = chat.request(result.observation)
+    if gemini:
+        assert "id" not in request["contents"][-1]["parts"][0]["functionResponse"]
+    await env.step([], message="done")
+    (tmp_path / "trajectory.jsonl").write_bytes(builder.build().to_jsonl())
+    first, final = computer_use_samples(tmp_path)
+    prior = final.context[-1]
+    thought, marker, text = prior.content
+    assert thought.reasoning.signature == "signed" and text.text == "sent"
+    assert first.target.content == prior.content
+    (action,) = prior.actions
+    assert marker.action_id == action.action_id
+    assert [a.extension.data["type"] for a in action.canonical.multi.actions] == ["type", "key"]
+    assert [p.type for p in action.output] == (["text", "image"] if gemini else ["image"])
+    assert not first.target.actions[0].output

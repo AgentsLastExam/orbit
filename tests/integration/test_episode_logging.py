@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from atif.v2 import (
+    Action,
+    ContentPart,
+)
 
 from orbit.core.capability import CapabilityProfile, SandboxNeeds
 from orbit.core.episode import EpisodeContext
@@ -39,14 +42,11 @@ from orbit.core.trace import (
     read_jsonl,
 )
 from orbit.core.trajectory import (
-    AtifAgent,
-    AtifContentPart,
-    AtifImageSource,
-    AtifObservation,
-    AtifObservationResult,
-    AtifStep,
-    AtifToolCall,
+    ORBIT,
     AtifTrajectory,
+    TrajectoryBuilder,
+    agent_metadata,
+    media_source,
 )
 from orbit.core.verdict import Verdict
 from orbit.run.episode import run_episode
@@ -165,44 +165,29 @@ class LoggedProtocol:
                 disposition="forwarded",
             )
         )
-        trajectory = AtifTrajectory(
+        builder = TrajectoryBuilder(
             trajectory_id=ctx.trajectory_id,
             session_id=ctx.episode_id,
-            agent=AtifAgent(name="fake-autonomous", version="1", model_name="model"),
-            steps=[
-                AtifStep(step_id=1, source="user", message=task.spec.instruction),
-                AtifStep(
-                    step_id=2,
-                    source="agent",
-                    message="used the task tool",
-                    tool_calls=[
-                        AtifToolCall(
-                            tool_call_id="tool-1",
-                            function_name="mcp__task-proof__inspect",
-                            arguments={"path": "/workspace/input"},
-                        )
-                    ],
-                    observation=AtifObservation(
-                        results=[
-                            AtifObservationResult(
-                                source_call_id="tool-1",
-                                content=[
-                                    AtifContentPart(type="text", text="visible"),
-                                    AtifContentPart(
-                                        type="image",
-                                        source=AtifImageSource(
-                                            media_type="image/png",
-                                            path=image.path,
-                                        ),
-                                    ),
-                                ],
-                            )
-                        ]
-                    ),
-                    extra={"orbit": {"transport_call_ids": [call_id]}},
-                ),
-            ],
+            agent=agent_metadata(name="fake-autonomous", version="1", model_name="model"),
         )
+        builder.add(source="user", content=task.spec.instruction)
+        builder.add(
+            source="agent",
+            content="used the task tool",
+            actions=[
+                Action(
+                    action_id="tool-1",
+                    name="mcp__task-proof__inspect",
+                    arguments={"path": "/workspace/input"},
+                    output=[
+                        ContentPart(type="text", text="visible"),
+                        ContentPart(type="image", source=media_source(image)),
+                    ],
+                )
+            ],
+            extensions={ORBIT: {"transport_call_ids": [call_id]}},
+        )
+        trajectory = builder.build()
         ctx.trajectory.write_trajectory(trajectory)
         ctx.transport.append(
             TrajectoryLink(
@@ -269,7 +254,7 @@ async def test_complete_episode_has_one_authoritative_home_per_fact(
 
     assert episode.record.status.value == "completed", episode.verdict.failure
     expected = {
-        "trajectory.json",
+        "trajectory.jsonl",
         "trace.transport.jsonl",
         "trace.execution.jsonl",
         "result.json",
@@ -281,16 +266,16 @@ async def test_complete_episode_has_one_authoritative_home_per_fact(
     assert not (episode.run_dir / "trace.semantic.jsonl").exists()
     assert not list(episode.run_dir.glob("agent-output-*"))
 
-    trajectory = json.loads((episode.run_dir / "trajectory.json").read_text())
+    trajectory = AtifTrajectory.from_jsonl((episode.run_dir / "trajectory.jsonl").read_bytes()).root
     result = ResultRecord.model_validate_json((episode.run_dir / "result.json").read_text())
     transport = read_jsonl(episode.run_dir / "trace.transport.jsonl").records
     execution = read_jsonl(episode.run_dir / "trace.execution.jsonl").records
-    image_path = trajectory["steps"][1]["observation"]["results"][0]["content"][1]["source"]["path"]
+    image_path = trajectory.steps[1].actions[0].output[1].source.uri
     assert (episode.run_dir / image_path).is_file()
     assert result.rewards == {"correctness": 1.0, "format": 1.0}
     assert all("rewards" not in record for record in transport + execution)
     assert all("messages" not in record for record in transport)
-    assert "base64" not in json.dumps(trajectory).lower()
+    assert "base64" not in trajectory.model_dump_json().lower()
 
     ledger = Ledger(tmp_path)
     ledger.open_run("run", DIGEST)

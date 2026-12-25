@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from atif.v2 import ContentPart
+
 from orbit.core.env import Observation
 from orbit.core.env import PolicyCall as Call
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 
 from .actions import zoom
-from .common import GRID, Body, Decision, chord, point, wait
+from .common import GRID, Body, Decision, chord, point, reasoning, wait
 from .conversation import Conversation
 
 
@@ -220,16 +222,21 @@ class Messages(Conversation):
                 content = content[index:]
                 break
         self.history.append({"role": "assistant", "content": content})
-        text = "".join(b["text"] for b in content if b["type"] == "text")
-        calls = []
+        parts: list[ContentPart | Call] = []
         for block in content:
+            if block["type"] == "text":
+                parts.append(ContentPart(type="text", text=block["text"]))
+            elif block["type"] == "thinking":
+                parts.append(reasoning(block.get("thinking"), block.get("signature")))
+            elif block["type"] == "redacted_thinking":
+                parts.append(reasoning(None, block.get("data")))
             if block["type"] != "tool_use":
                 continue
             name = block["name"]
             if block.get("toolset_name"):
                 if not self.native or block["toolset_name"] != "computer":
                     raise AgentError("computer-use received an unexpected toolset")
-                calls.append(
+                parts.append(
                     Call(
                         name,
                         block.get("id"),
@@ -238,5 +245,5 @@ class Messages(Conversation):
                     )
                 )
             else:
-                calls.append(self.function(name, block.get("id"), block["input"]))
-        return self.decide(calls, text, reply.get("id"))
+                parts.append(self.function(name, block.get("id"), block["input"]))
+        return self.decide(parts, reply.get("id"))

@@ -21,6 +21,7 @@ import pytest
 from orbit.core.config import RunConfig
 from orbit.core.lock import RunLock, TaskSource
 from orbit.core.trace import read_jsonl
+from orbit.core.trajectory import AtifTrajectory, text_of
 from orbit.core.verdict import Status
 from orbit.run.episode import EpisodeResult, run_episode
 from orbit.run.harnesses.builtin import OracleHarness
@@ -279,22 +280,22 @@ class _ObservingCli(ScriptedCliHarness):
         return replace(command, script=_observe("agent") + "\n" + command.script)
 
     def parse_trajectory(self, context):  # type: ignore[no-untyped-def]
-        from orbit.core.trajectory import AtifAgent, TrajectoryBuilder
+        from orbit.core.trajectory import TrajectoryBuilder, agent_metadata
         from orbit.run.harnesses.base import invocations
 
         builder = TrajectoryBuilder(
             trajectory_id=context.trajectory_id,
             session_id=context.session_id,
-            agent=AtifAgent(name=self.name, version=context.agent_version),
+            agent=agent_metadata(name=self.name, version=context.agent_version),
         )
         runs = invocations(context)
         for invocation in runs:
-            builder.add(source="user", message=invocation.prompt)
+            builder.add(source="user", content=invocation.prompt)
         # Each turn's line from the whole log: its turns' offsets count the bytes before the
         # log was redacted.
         for line in "".join(invocation.stdout for invocation in runs).splitlines():
             if line.startswith("ORBIT-ENV "):
-                builder.add(source="agent", message=line)
+                builder.add(source="agent", content=line)
         return builder.build()
 
 
@@ -337,8 +338,8 @@ async def test_agent_env_reaches_each_turn_and_no_verifier_unrecorded(
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
 
     # What each turn printed is in the trajectory, the verifiers' in the execution trace.
-    trajectory = json.loads((result.run_dir / "trajectory.json").read_text())
-    lines = [step["message"] for step in trajectory["steps"] if step["source"] == "agent"]
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes()).root
+    lines = [text_of(step) for step in trajectory.steps if step.source == "agent"]
     for record in read_jsonl(result.run_dir / "trace.execution.jsonl").records:
         if record.get("kind") == "command_finished" and record.get("component") == "task-stage":
             lines.extend((record["stdout"].get("inline") or "").splitlines())

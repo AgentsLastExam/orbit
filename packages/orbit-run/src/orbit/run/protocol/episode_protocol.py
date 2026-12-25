@@ -31,6 +31,12 @@ from functools import partial
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Literal, cast
 
+from atif.v2 import (
+    FinalMetrics,
+    Step,
+    StepMetrics,
+)
+
 from orbit.core.config import RunTimeouts
 from orbit.core.env import PolicyCommand
 from orbit.core.episode import (
@@ -111,12 +117,11 @@ from orbit.core.trace import (
     read_jsonl,
 )
 from orbit.core.trajectory import (
-    AtifAgent,
-    AtifFinalMetrics,
-    AtifMetrics,
-    AtifStep,
+    ORBIT,
     AtifTrajectory,
     TrajectoryBuilder,
+    agent_metadata,
+    text_of,
 )
 from orbit.core.verdict import Status, Verdict
 from orbit.run import artifact_files, guestd
@@ -151,6 +156,7 @@ from orbit.run.recording import (
     redact_files,
     scoring_trajectory,
     trajectory_text_blobs,
+    write_trajectory,
 )
 from orbit.run.verification import (
     install_agent_judge,
@@ -277,6 +283,11 @@ NODES_NOTE = (
 class _StageLayout:
     root: PurePath
 
+    @property
+    def verification(self) -> PurePath:
+        """Per-invocation data, separate from the Task's staged files and reward output."""
+        return self.root / "verification"
+
     def path(self, *parts: str) -> PurePath:
         return self.root.joinpath(*parts)
 
@@ -316,12 +327,12 @@ rm -rf -- "$verifier"
 mkdir -m 0700 -- "$verifier"
 """
 
-#: Gives ``[verifier].user`` its stage and the verifier directory, and lets it through the
-#: framework's root, below which everything else stays the framework's alone.
+#: Keep the verification data private before letting the verifier traverse the root.
 _VERIFIER_USER_GRANT = """set -eu
-user="$1" framework="$2" stage="$3" verifier="$4"
+user="$1" framework="$2" stage="$3" verification="$4" verifier="$5"
+chmod -- 0700 "$verification"
+chown -R -- "$user" "$stage" "$verification" "$verifier"
 chmod -- o+x "$framework"
-chown -R -- "$user" "$stage" "$verifier"
 """
 
 #: Runs a command as ``[verifier].user``, by name or uid, as Harbor runs its verifier: the
@@ -1572,7 +1583,7 @@ class EpisodeProtocol:
         index = cursor.round
         assert index is not None and saved is not None
         directory = ctx.run_dir / "validation" / str(index)
-        trajectory = directory / "trajectory.json"
+        trajectory = directory / "trajectory.jsonl"
         artifacts = None
         if ctx.spec.validation_spec.environment_mode is VerificationMode.SEPARATE:
             artifacts = ctx.artifacts.for_validation(directory)
@@ -2088,8 +2099,8 @@ class EpisodeProtocol:
         incomplete where the turn's logs were not all ``copied``."""
         trajectory = self._convert_harness_trajectory(ctx, collection_failed=not copied)
         linked, _ = self._linked_trajectory(ctx, trajectory)
-        path = directory / "trajectory.json"
-        atomic_write_json(path, linked)
+        path = directory / "trajectory.jsonl"
+        write_trajectory(path, linked)
         return path
 
     async def _validate(
@@ -2325,14 +2336,14 @@ class EpisodeProtocol:
         builder = TrajectoryBuilder(
             trajectory_id=ctx.trajectory_id,
             session_id=ctx.episode_id,
-            agent=AtifAgent(
+            agent=agent_metadata(
                 name=harness.name,
                 version=ctx.agent_version or harness.version(),
                 model_name=ctx.session.model or None,
             ),
         )
         instruction = self._given(ctx.spec.instruction)
-        builder.add(source="user", message=instruction)
+        builder.add(source="user", content=instruction)
 
         async def execute(action: PolicyCommand) -> ExecResult:
             if action.name not in harness.extra_tools:
@@ -2374,7 +2385,7 @@ class EpisodeProtocol:
                 ctx.trajectory_written = True
                 raise
         if closing:
-            builder.add(source="agent", message=closing)
+            builder.add(source="agent", content=closing)
         self._persist_trajectory(ctx, builder.build())
         ctx.trajectory_written = True
 
@@ -2523,10 +2534,10 @@ class EpisodeProtocol:
             document = trajectory.read_bytes()
             blobs = trajectory_text_blobs(document, ctx.run_dir, secrets=ctx.secrets)
             for relative, source in blobs:
-                await sandbox.upload_file(str(source), str(root / relative))
-            await sandbox.write_file(str(layout.path(stage, "trajectory.json")), document)
+                await sandbox.upload_file(str(source), str(layout.verification / relative))
+            await sandbox.write_file(str(layout.verification / "trajectory.jsonl"), document)
         await sandbox.write_file(
-            str(layout.path(stage, "instruction.md")), ctx.spec.instruction.encode("utf-8")
+            str(layout.verification / "instruction.md"), ctx.spec.instruction.encode("utf-8")
         )
         placed = ctx.spec.validation_spec if phase is Phase.VALIDATE else ctx.spec.verify
         # The verifier's own network, applied before its Judge's program is placed, which a
@@ -2536,7 +2547,6 @@ class EpisodeProtocol:
         await self._stage_verification_config(
             ctx,
             sandbox,
-            stage,
             stage_dir,
             fetch=sandbox.fetches_files and placed.network.mode is NetworkMode.OPEN,
         )
@@ -2565,6 +2575,7 @@ class EpisodeProtocol:
                     user,
                     str(layout.root),
                     str(root),
+                    str(layout.verification),
                     str(_verifier_dir(ctx.spec.os)),
                 ]
             )
@@ -2600,7 +2611,7 @@ class EpisodeProtocol:
                 # refuses [verifier].user.
                 await sandbox.exec(["chmod", "--", "o-x", str(layout.root)])
             # Keep Judge evidence even if the task exits, raises or times out.
-            invocations = await self._collect_judge_logs(ctx, sandbox, stage, records)
+            invocations = await self._collect_judge_logs(ctx, sandbox, records)
             if phase is Phase.VERIFY:
                 ctx.judge_invocations = invocations
             else:
@@ -2677,7 +2688,6 @@ class EpisodeProtocol:
         self,
         ctx: EpisodeContext,
         sandbox: Sandbox,
-        stage: Stage,
         stage_dir: Path,
         *,
         fetch: bool,
@@ -2689,6 +2699,7 @@ class EpisodeProtocol:
         that calls the Agent Judge, which has a session, also gets its program, which the
         verifier downloads itself with ``fetch``.
         """
+        verification = _layout(ctx.spec.os).verification
         payload, command_env = verifier_judge_config(
             ctx.verification_config, ctx.judge_tokens, sandbox.gateway_url
         )
@@ -2699,7 +2710,7 @@ class EpisodeProtocol:
                     sandbox,
                     agent["adapter"],
                     agent["version"],
-                    _layout(ctx.spec.os).path("judge").as_posix(),
+                    (verification / "judge").as_posix(),
                     fetch=fetch,
                 )
             except (AgentError, AgentUnsupportedError) as error:
@@ -2708,21 +2719,21 @@ class EpisodeProtocol:
                     f"{agent['version']}: {error}"
                 ) from error
         await sandbox.write_file(
-            str(_layout(ctx.spec.os).path(stage, "config.json")),
+            str(verification / "config.json"),
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
         )
         ctx.verification_command_env = command_env
         ctx.verification_secrets = tuple(command_env.values())
 
     async def _collect_judge_logs(
-        self, ctx: EpisodeContext, sandbox: Sandbox, stage: Stage, records: Path
+        self, ctx: EpisodeContext, sandbox: Sandbox, records: Path
     ) -> tuple[JudgeInvocation, ...]:
         """Copy a verifier stage's Judge logs into ``records`` and return what they invoked."""
         redactor = Redactor(ctx.secrets)
         invocations = []
         for name in ("llm-judge.jsonl", "agent-judge.jsonl"):
             try:
-                raw = await sandbox.read_file(str(_layout(ctx.spec.os).path(stage, name)))
+                raw = await sandbox.read_file(str(_layout(ctx.spec.os).verification / name))
             except Exception:
                 continue
             text = redactor(raw.decode("utf-8", errors="replace"))
@@ -3090,7 +3101,9 @@ class EpisodeProtocol:
             return True
         # A retained solver may be handed to another agent, so no stage or result of this
         # Task stays behind, only the agent's own state.
-        result = await self._clear_stages(ctx, sandbox, (Stage.SETUP, Stage.TESTS))
+        result = await self._clear_stages(
+            ctx, sandbox, (Stage.SETUP, Stage.TESTS, Stage.VALIDATION)
+        )
         if result.ok:
             result = await self._remove_paths(
                 ctx,
@@ -3124,16 +3137,18 @@ class EpisodeProtocol:
         sandbox: Sandbox,
         names: Sequence[str],
     ) -> ExecResult:
-        """Empty the framework's stage directories.
+        """Clear verification data and the named stages before scoring or retention.
 
-        A Windows base creates each one with its own ACL under the protected Orbit root, so
-        there only its contents go.
+        Preserve the ACLs on stage directories created by the Windows base.
         """
-        paths = [str(_layout(ctx.spec.os).path(name)) for name in names]
+        layout = _layout(ctx.spec.os)
+        paths = [str(layout.path(name)) for name in names]
         if ctx.spec.os is not OperatingSystem.WINDOWS:
-            return await self._remove_paths(ctx, sandbox, paths)
+            return await self._remove_paths(ctx, sandbox, [*paths, str(layout.verification)])
         return await sandbox.exec(
             _powershell(
+                _WINDOWS_VERIFIER_ENTRIES
+                + f"Remove-Entry {_powershell_literal(str(layout.verification))}\n"
                 f"foreach ($stage in {_powershell_list(paths)}) {{ "
                 "if (Test-Path -LiteralPath $stage) { "
                 "Get-ChildItem -LiteralPath $stage -Force -ErrorAction Stop | "
@@ -3166,7 +3181,7 @@ class EpisodeProtocol:
         trajectory = self._convert_harness_trajectory(ctx, collection_failed=collection_failed)
         self._persist_trajectory(ctx, trajectory)
         ctx.trajectory_written = True
-        orbit = (trajectory.extra or {}).get("orbit") or {}
+        orbit = (trajectory.root.trajectory.extensions or {}).get(ORBIT) or {}
         if (
             ctx.agent_run is not None
             and not orbit.get("incomplete")
@@ -3235,59 +3250,121 @@ class EpisodeProtocol:
     def _persist_trajectory(self, ctx: EpisodeContext, trajectory: AtifTrajectory) -> None:
         """Correlate only observed provider/native IDs, then persist before links."""
         assert ctx.trajectory is not None
-        trajectory, links = self._linked_trajectory(ctx, trajectory)
+        consumed: list[Path] = []
+        trajectory, links = self._linked_trajectory(ctx, trajectory, token_files=consumed)
         ctx.trajectory.write_trajectory(trajectory)
         if ctx.transport is not None:
-            for call_id, step_id in links:
+            for call_id, trajectory_id, step_id in links:
                 ctx.transport.append(
                     TrajectoryLink(
                         episode_id=ctx.episode_id,
                         call_id=call_id,
-                        trajectory_id=ctx.trajectory_id,
+                        trajectory_id=trajectory_id,
                         step_id=step_id,
                     ),
                     durable=True,
                 )
 
+        # A validation snapshot, failed conversion or failed write must leave every
+        # original token file available for final publication or diagnosis.
+        for path in consumed:
+            path.unlink(missing_ok=True)
+        if consumed:
+            directory = consumed[0].parent
+            for folder in (directory, directory.parent):
+                with contextlib.suppress(OSError):
+                    folder.rmdir()
+
     def _linked_trajectory(
-        self, ctx: EpisodeContext, trajectory: AtifTrajectory
-    ) -> tuple[AtifTrajectory, list[tuple[str, int]]]:
-        """``trajectory`` redacted, its steps linked to the model calls the transport trace
-        observed them make, and those links by call."""
-        calls = {
-            record["provider_response_id"]: record["call_id"]
-            for record in read_jsonl(ctx.run_dir / "trace.transport.jsonl").records
-            if record.get("kind") == "call"
-            and record.get("purpose", "agent") == "agent"
-            and record.get("provider_response_id")
-            and record.get("call_id")
-        }
-        links: list[tuple[str, int]] = []
-        steps = []
-        for step in trajectory.steps:
-            extra = dict(step.extra or {})
-            orbit = dict(extra.get("orbit") or {})
-            call_ids = [
-                calls[native_id]
-                for native_id in orbit.get("native_event_ids", ())
-                if native_id in calls
-            ]
-            if call_ids:
-                orbit["transport_call_ids"] = call_ids
-                extra["orbit"] = orbit
-                updates: dict[str, object] = {"extra": extra}
-                if len(call_ids) == 1 and step.source == "agent":
-                    exact = _exact_token_metrics(ctx.run_dir, call_ids[0])
-                    if exact is not None:
-                        updates["metrics"] = _merge_metrics(step.metrics, exact)
-                step = step.model_copy(update=updates)
-                links.extend((call_id, step.step_id) for call_id in call_ids)
-            steps.append(step)
+        self,
+        ctx: EpisodeContext,
+        trajectory: AtifTrajectory,
+        *,
+        token_files: list[Path] | None = None,
+    ) -> tuple[AtifTrajectory, list[tuple[str, str, int]]]:
+        """Redact and link observed calls. Only the publisher consumes token files."""
+        receipts = {}
+        ambiguous: set[str] = set()
+        for record in read_jsonl(ctx.run_dir / "trace.transport.jsonl").records:
+            key = record.get("provider_response_id")
+            if (
+                record.get("kind") != "call"
+                or record.get("purpose", "agent") != "agent"
+                or record.get("disposition") != "forwarded"
+                or not isinstance(key, str)
+                or not key
+                or not record.get("call_id")
+            ):
+                continue
+            if key in receipts and receipts[key]["call_id"] != record["call_id"]:
+                ambiguous.add(key)
+            receipts[key] = record
+        for key in ambiguous:
+            del receipts[key]
+        unresolved: set[str] = set()
+        calls = {key: record["call_id"] for key, record in receipts.items()}
+        links: list[tuple[str, str, int]] = []
+        entries = []
+        linked: set[str] = set()
+        for entry in trajectory.trajectories:
+            steps = []
+            for step in entry.steps:
+                if step.original_trajectory_id or (step.source != "agent" and not step.compaction):
+                    steps.append(step)
+                    continue
+                extensions = dict(step.extensions or {})
+                orbit = dict(extensions.get(ORBIT) or {})
+                ids = list(step.event_ids)
+                if step.metrics and step.metrics.response_id:
+                    ids.append(step.metrics.response_id)
+                unresolved.update(ambiguous.intersection(ids))
+                call_ids = list(
+                    dict.fromkeys(
+                        calls[key] for key in ids if key in calls and calls[key] not in linked
+                    )
+                )
+                if call_ids:
+                    linked.update(call_ids)
+                    orbit["transport_call_ids"] = call_ids
+                    extensions[ORBIT] = orbit
+                    updates: dict[str, object] = {"extensions": extensions}
+                    if len(call_ids) == 1:
+                        provider_id = next(key for key in ids if calls.get(key) == call_ids[0])
+                        if Path(call_ids[0]).name != call_ids[0]:
+                            raise TrajectoryConversionError("invalid transport call ID")
+                        path = ctx.run_dir / "logs/gateway/tokens" / f"{call_ids[0]}.json"
+                        exact = _exact_token_metrics(path)
+                        metrics = step.metrics or StepMetrics()
+                        if entry.trajectory.agent.name == "computer-use":
+                            receipt = receipts[provider_id]
+                            metrics = _merge_metrics(
+                                metrics,
+                                StepMetrics(
+                                    input_tokens=receipt.get("input_tokens"),
+                                    output_tokens=receipt.get("output_tokens"),
+                                    cache_read_tokens=receipt.get("cache_read_tokens"),
+                                    cache_write_tokens=receipt.get("cache_write_tokens"),
+                                ),
+                            )
+                        if exact is not None:
+                            metrics = _merge_metrics(metrics, exact)
+                            if token_files is not None:
+                                token_files.append(path)
+                        updates["metrics"] = metrics.model_copy(update={"response_id": provider_id})
+                    step = step.model_copy(update=updates)
+                    links.extend(
+                        (call_id, entry.trajectory_id, step.step_id) for call_id in call_ids
+                    )
+                steps.append(step)
+            entries.append(entry.model_copy(update={"steps": steps}))
+        trajectory = trajectory.model_copy(update={"trajectories": entries})
+        for key in sorted(unresolved):
+            trajectory = _with_parse_issue(
+                trajectory, {"reason": "ambiguous_provider_response_id", "response_id": key}
+            )
         trajectory = AtifTrajectory.model_validate(
             Redactor(ctx.secrets, patterns=False).json(
-                trajectory.model_copy(update={"steps": steps}).model_dump(
-                    mode="json", exclude_none=True
-                )
+                trajectory.model_dump(mode="json", exclude_none=True)
             )
         )
         return trajectory, links
@@ -3324,18 +3401,18 @@ class EpisodeProtocol:
             env.update(
                 {
                     "ORBIT_EPISODE_ID": ctx.episode_id,
-                    "ORBIT_LLM_JUDGE_LOG_PATH": str(layout.path(stage, "llm-judge.jsonl")),
+                    "ORBIT_LLM_JUDGE_LOG_PATH": str(layout.verification / "llm-judge.jsonl"),
                     "ORBIT_REWARD_DECIMALS": str(ctx.spec.reward_decimals),
-                    "ORBIT_VERIFY_CONFIG_PATH": str(layout.path(stage, "config.json")),
-                    "ORBIT_TASK_INSTRUCTION_PATH": str(layout.path(stage, "instruction.md")),
-                    "ORBIT_AGENT_JUDGE_LOG_PATH": str(layout.path(stage, "agent-judge.jsonl")),
+                    "ORBIT_VERIFY_CONFIG_PATH": str(layout.verification / "config.json"),
+                    "ORBIT_TASK_INSTRUCTION_PATH": str(layout.verification / "instruction.md"),
+                    "ORBIT_AGENT_JUDGE_LOG_PATH": str(layout.verification / "agent-judge.jsonl"),
                     **ctx.verification_command_env,
                 }
             )
             if verify_python is not None:
                 env["ORBIT_VERIFY_PYTHON"] = verify_python
             if trajectory:
-                env["ORBIT_TRAJECTORY_PATH"] = str(layout.path(stage, "trajectory.json"))
+                env["ORBIT_TRAJECTORY_PATH"] = str(layout.verification / "trajectory.jsonl")
             # Judges retry provider failures until this budget runs out, so a verdict is
             # recorded as failed before the phase deadline kills the verifier.
             if ctx.phase_deadline is not None:
@@ -3912,21 +3989,21 @@ def _with_marked_prompts(
     is a parse issue."""
     if not prompts:
         return trajectory
-    steps = list(trajectory.steps)
+    steps = list(trajectory.root.steps)
     found: set[int] = set()
     # In order, as they were given: two may read the same.
     position = 0
     for index, prompt in sorted(prompts.items()):
         for at in range(position, len(steps)):
             step = steps[at]
-            if step.source == "user" and _text(step).strip() == prompt.strip():
-                extra = dict(step.extra or {})
-                extra["orbit"] = {**(extra.get("orbit") or {}), key: index}
-                steps[at] = step.model_copy(update={"extra": extra})
+            if step.source == "user" and text_of(step).strip() == prompt.strip():
+                extra = dict(step.extensions or {})
+                extra[ORBIT] = {**(extra.get(ORBIT) or {}), key: index}
+                steps[at] = step.model_copy(update={"extensions": extra})
                 found.add(index)
                 position = at + 1
                 break
-    trajectory = trajectory.model_copy(update={"steps": steps})
+    trajectory = trajectory.with_root(steps=steps)
     for index in sorted(set(prompts) - found):
         issue = {
             "reason": f"{key}_not_found",
@@ -3934,12 +4011,6 @@ def _with_marked_prompts(
         }
         trajectory = _with_parse_issue(trajectory, issue)
     return trajectory
-
-
-def _text(step: AtifStep) -> str:
-    if isinstance(step.message, str):
-        return step.message
-    return "".join(part.text or "" for part in step.message if part.type == "text")
 
 
 def _continued_segment(trajectory: AtifTrajectory, resume: Resume) -> AtifTrajectory:
@@ -3952,17 +4023,17 @@ def _continued_segment(trajectory: AtifTrajectory, resume: Resume) -> AtifTrajec
     source = resume.trajectory
     link: dict[str, object] = {
         "episode_id": resume.source.episode_id,
-        "trajectory_id": source.trajectory_id if source is not None else None,
+        "trajectory_id": source.root.trajectory_id if source is not None else None,
     }
     before: int | None = None
     if source is not None:
         # A first episode began the session; a continuation says where its own part
         # began, unless it could not tell.
-        earlier = ((source.extra or {}).get("orbit") or {}).get("resumed_from")
+        earlier = ((source.root.trajectory.extensions or {}).get(ORBIT) or {}).get("resumed_from")
         prior = 0 if earlier is None else earlier.get("native_steps")
-        if prior is not None and len(trajectory.steps) > prior + len(source.steps):
-            end = prior + len(source.steps)
-            if _same_step(trajectory.steps[end - 1], source.steps[-1]):
+        if prior is not None and len(trajectory.root.steps) > prior + len(source.root.steps):
+            end = prior + len(source.root.steps)
+            if _same_step(trajectory.root.steps[end - 1], source.root.steps[-1]):
                 before = end
     if before is None:
         issue = {
@@ -3971,64 +4042,94 @@ def _continued_segment(trajectory: AtifTrajectory, resume: Resume) -> AtifTrajec
         }
         return _with_orbit(_with_parse_issue(trajectory, issue), resumed_from=link)
 
-    steps = [
-        step.model_copy(update={"step_id": index})
-        for index, step in enumerate(trajectory.steps[before:], start=1)
-    ]
-    referenced = {
-        ref.trajectory_id
-        for step in steps
-        for result in (step.observation.results if step.observation else ())
-        for ref in result.subagent_trajectory_ref or ()
-    }
-    subagents = [
-        child
-        for child in trajectory.subagent_trajectories or ()
-        if child.trajectory_id in referenced
-    ]
-    segment = trajectory.model_copy(
-        update={
-            "steps": steps,
-            "subagent_trajectories": subagents or None,
-            "final_metrics": _segment_metrics(steps),
-        }
+    steps = []
+    for index, step in enumerate(trajectory.root.steps[before:], start=1):
+        compaction = step.compaction
+        if compaction and compaction.step_id_start and compaction.step_id_end:
+            # A range crossing the session cut needs the earlier episode for replay.
+            start = compaction.step_id_start - before
+            end = compaction.step_id_end - before
+            compaction = compaction.model_copy(
+                update={
+                    "step_id_start": start if start > 0 else None,
+                    "step_id_end": end if start > 0 else None,
+                }
+            )
+        steps.append(step.model_copy(update={"step_id": index, "compaction": compaction}))
+    root_id = trajectory.root.trajectory_id
+    children = []
+    kept = set()
+    for entry in trajectory.trajectories[1:]:
+        meta = entry.trajectory
+        if meta.parent_trajectory_id == root_id:
+            if meta.parent_step_id is None or meta.parent_step_id <= before:
+                continue
+            meta = meta.model_copy(update={"parent_step_id": meta.parent_step_id - before})
+            entry = entry.model_copy(update={"trajectory": meta})
+        elif meta.parent_trajectory_id not in kept:
+            continue
+        children.append(entry)
+        kept.add(entry.trajectory_id)
+    segment = trajectory.with_root(steps=steps).with_metadata(
+        child_trajectory_ids=[
+            key for key in trajectory.root.trajectory.child_trajectory_ids if key in kept
+        ],
+        final_metrics=_segment_metrics(steps),
     )
+    segment = segment.model_copy(update={"trajectories": [segment.root, *children]})
     return _with_orbit(segment, resumed_from={**link, "native_steps": before})
 
 
-def _same_step(parsed: AtifStep, recorded: AtifStep) -> bool:
-    def calls(step: AtifStep) -> list[str]:
-        return [call.tool_call_id for call in step.tool_calls or ()]
+def _same_step(parsed: Step, recorded: Step) -> bool:
+    # Local step numbers can differ across continuations. Neither a blank
+    # compaction step nor a reused action ID identifies the prior session cut.
+    if parsed.source != recorded.source or parsed.content != recorded.content:
+        return False
+    if parsed.compaction or recorded.compaction:
+        if not parsed.compaction or not recorded.compaction:
+            return False
+        if (parsed.compaction.boundary, parsed.compaction.summary) != (
+            recorded.compaction.boundary,
+            recorded.compaction.summary,
+        ):
+            return False
+        if not parsed.compaction.summary and not set(parsed.event_ids).intersection(
+            recorded.event_ids
+        ):
+            return False
+    return [(a.action_id, a.name, a.arguments) for a in parsed.actions] == [
+        (a.action_id, a.name, a.arguments) for a in recorded.actions
+    ]
 
-    return (parsed.source, parsed.message, calls(parsed)) == (
-        recorded.source,
-        recorded.message,
-        calls(recorded),
-    )
 
-
-def _segment_metrics(steps: list[AtifStep]) -> AtifFinalMetrics:
+def _segment_metrics(steps: list[Step]) -> FinalMetrics:
     """Token totals only when every model-backed step reported its usage."""
-    agent = [step for step in steps if step.source == "agent" and step.llm_call_count != 0]
+    agent = [
+        step
+        for step in steps
+        if step.source == "agent" or (step.compaction and step.metrics is not None)
+    ]
     if not agent or any(step.metrics is None for step in agent):
-        return AtifFinalMetrics(total_steps=len(steps))
+        return FinalMetrics(total_steps=len(steps))
 
     def total(name: str) -> int | None:
         values = [getattr(step.metrics, name) for step in agent]
         return None if any(value is None for value in values) else sum(values)
 
-    return AtifFinalMetrics(
-        total_prompt_tokens=total("prompt_tokens"),
-        total_completion_tokens=total("completion_tokens"),
-        total_cached_tokens=total("cached_tokens"),
+    return FinalMetrics(
+        total_input_tokens=total("input_tokens"),
+        total_output_tokens=total("output_tokens"),
+        total_cache_read_tokens=total("cache_read_tokens"),
+        total_cache_write_tokens=total("cache_write_tokens"),
+        total_reasoning_tokens=total("reasoning_tokens"),
         total_steps=len(steps),
     )
 
 
 def _with_orbit(trajectory: AtifTrajectory, **fields: object) -> AtifTrajectory:
-    extra = dict(trajectory.extra or {})
-    extra["orbit"] = {**(extra.get("orbit") or {}), **fields}
-    return trajectory.model_copy(update={"extra": extra})
+    extra = dict(trajectory.root.trajectory.extensions or {})
+    extra[ORBIT] = {**(extra.get(ORBIT) or {}), **fields}
+    return trajectory.with_metadata(extensions=extra)
 
 
 @contextlib.contextmanager
@@ -4069,23 +4170,22 @@ def _program_failed(error: Exception) -> bool:
 
 
 def _with_parse_issue(trajectory: AtifTrajectory, issue: dict[str, object]) -> AtifTrajectory:
-    extra = dict(trajectory.extra or {})
-    orbit = dict(extra.get("orbit") or {})
+    extra = dict(trajectory.root.trajectory.extensions or {})
+    orbit = dict(extra.get(ORBIT) or {})
     orbit["parse_issues"] = [*orbit.get("parse_issues", ()), issue]
-    extra["orbit"] = orbit
-    return trajectory.model_copy(update={"extra": extra})
+    extra[ORBIT] = orbit
+    return trajectory.with_metadata(extensions=extra)
 
 
 def _mark_incomplete(trajectory: AtifTrajectory, reason: str) -> AtifTrajectory:
-    extra = dict(trajectory.extra or {})
-    orbit = dict(extra.get("orbit") or {})
+    extra = dict(trajectory.root.trajectory.extensions or {})
+    orbit = dict(extra.get(ORBIT) or {})
     orbit.update(incomplete=True, incomplete_reason=reason)
-    extra["orbit"] = orbit
-    return trajectory.model_copy(update={"extra": extra})
+    extra[ORBIT] = orbit
+    return trajectory.with_metadata(extensions=extra)
 
 
-def _exact_token_metrics(run_dir: Path, call_id: str) -> AtifMetrics | None:
-    path = run_dir / "logs" / "gateway" / "tokens" / f"{call_id}.json"
+def _exact_token_metrics(path: Path) -> StepMetrics | None:
     if not path.is_file():
         return None
     try:
@@ -4111,36 +4211,31 @@ def _exact_token_metrics(run_dir: Path, call_id: str) -> AtifMetrics | None:
                 "logprobs",
             }
         }
-        metrics = AtifMetrics(
+        metrics = StepMetrics(
             **known,
-            extra={"orbit": extra} if extra else None,
+            extensions={ORBIT: extra} if extra else None,
         )
     except (OSError, TypeError, ValueError) as exc:
         raise TrajectoryConversionError(
-            f"invalid exact token evidence for {call_id}: {exc}"
+            f"invalid exact token evidence for {path.stem}: {exc}"
         ) from exc
-    path.unlink()
-    for directory in (path.parent, path.parent.parent):
-        with contextlib.suppress(OSError):
-            directory.rmdir()
     return metrics
 
 
 def _merge_metrics(
-    current: AtifMetrics | None,
-    exact: AtifMetrics,
-) -> AtifMetrics:
+    current: StepMetrics | None,
+    exact: StepMetrics,
+) -> StepMetrics:
     if current is None:
         return exact
     values = current.model_dump(exclude_none=True)
     exact_values = exact.model_dump(exclude_none=True)
-    if "extra" in exact_values:
-        values["extra"] = {
-            **(values.get("extra") or {}),
-            **exact_values.pop("extra"),
-        }
+    if "extensions" in exact_values:
+        extensions = values.setdefault("extensions", {})
+        for namespace, fields in exact_values.pop("extensions").items():
+            extensions[namespace] = {**extensions.get(namespace, {}), **fields}
     values.update(exact_values)
-    return AtifMetrics.model_validate(values)
+    return StepMetrics.model_validate(values)
 
 
 class _RecordedSandbox:

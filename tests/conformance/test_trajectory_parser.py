@@ -9,6 +9,7 @@ import pytest
 
 from orbit.core.errors import TrajectoryReferenceError
 from orbit.core.harness import TrajectoryParseContext
+from orbit.core.trajectory import ORBIT, text_of
 from orbit.run.harnesses.base import STDOUT_PATH
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.recording import BlobStore
@@ -95,21 +96,21 @@ def test_system_instruction_native_order_tool_grouping_and_subagent_refs(
         ],
     )
 
-    assert [step.source for step in trajectory.steps[:3]] == [
+    assert [step.source for step in trajectory.root.steps[:3]] == [
         "system",
         "user",
         "agent",
     ]
-    assert trajectory.steps[1].message == "Complete instruction."
-    root = trajectory.steps[2]
-    assert root.tool_calls[0].tool_call_id == "delegate-1"
-    assert root.observation.results[0].content == "delegated"
-    (ref,) = root.observation.results[0].subagent_trajectory_ref
+    assert text_of(trajectory.root.steps[1]) == "Complete instruction."
+    root = trajectory.root.steps[2]
+    assert root.actions[0].action_id == "delegate-1"
+    assert root.actions[0].output[0].text == "delegated"
+    ref = root.actions[0].canonical.subagent
     assert ref.trajectory_id == "trajectory-subagent-researcher"
-    (subagent,) = trajectory.subagent_trajectories
+    (subagent,) = trajectory.children_of(trajectory.root.trajectory_id)
     assert subagent.trajectory_id == ref.trajectory_id
     assert subagent.session_id == "sub-session"
-    assert [step.message for step in subagent.steps] == ["Investigate", "found"]
+    assert [text_of(step) for step in subagent.steps] == ["Investigate", "found"]
 
 
 def test_missing_result_stays_absent_and_partial_prefix_is_valid(tmp_path: Path) -> None:
@@ -132,9 +133,12 @@ def test_missing_result_stays_absent_and_partial_prefix_is_valid(tmp_path: Path)
         ],
         incomplete=True,
     )
-    assert trajectory.steps[1].observation is None
-    assert trajectory.extra["orbit"]["incomplete"] is True
-    assert trajectory.extra["orbit"]["parse_issues"][0]["reason"] == "malformed_json"
+    assert not trajectory.root.steps[1].actions[0].output
+    assert trajectory.root.trajectory.extensions[ORBIT]["incomplete"] is True
+    assert (
+        trajectory.root.trajectory.extensions[ORBIT]["parse_issues"][0]["reason"]
+        == "malformed_json"
+    )
 
 
 def test_orphan_result_is_rejected(tmp_path: Path) -> None:
@@ -166,9 +170,9 @@ def test_same_sandbox_resume_remains_one_logical_trajectory(tmp_path: Path) -> N
             {"type": "result", "session_id": "native-session", "result": "segment two"},
         ],
     )
-    assert trajectory.session_id == "native-session"
-    assert trajectory.continued_trajectory_ref is None
-    assert [step.message for step in trajectory.steps[1:]] == [
+    assert trajectory.root.session_id == "native-session"
+    assert trajectory.root.trajectory.parent_trajectory_id is None
+    assert [text_of(step) for step in trajectory.root.steps[1:]] == [
         "segment one",
         "segment two",
     ]

@@ -16,6 +16,7 @@ from orbit.core.harness import HarnessSession, ResumeSupport, TrajectoryParseCon
 from orbit.core.sandbox import ExecResult
 from orbit.core.taskspec import OperatingSystem
 from orbit.core.testkit import AutonomousHarnessConformance
+from orbit.core.trajectory import ORBIT, text_of
 from orbit.run.harnesses._install import NODE, release_identity
 from orbit.run.harnesses.base import LOG_ROOT, PROMPT_PATH, STDOUT_PATH, CliHarness, NativeResult
 from orbit.run.recording import BlobStore
@@ -178,7 +179,7 @@ def test_parser_is_pure_and_starts_with_the_prompt_it_was_sent(
     parse = context(tmp_path, incomplete=reason is not None, incomplete_reason=reason)
     AutonomousHarnessConformance.check_parser_is_pure(harness, parse)
     trajectory = harness.parse_trajectory(parse)
-    assert trajectory.steps[0].source == "user"
-    assert trajectory.steps[0].message == "Do the task."
+    assert trajectory.root.steps[0].source == "user"
+    assert text_of(trajectory.root.steps[0]) == "Do the task."
     if reason is not None:
-        assert trajectory.extra["orbit"]["incomplete_reason"] == reason
+        assert trajectory.root.trajectory.extensions[ORBIT]["incomplete_reason"] == reason

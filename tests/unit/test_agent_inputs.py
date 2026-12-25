@@ -33,7 +33,10 @@ from orbit.core.harness import AgentRun, EffectiveAgentResources, HarnessSession
 from orbit.core.lock import AgentVariableProvenance, RunLock
 from orbit.core.sandbox import ExecResult, PreparedTaskImage
 from orbit.core.taskspec import McpSource, NetworkMode, NetworkPolicy
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import (
+    AtifTrajectory,
+    text_of,
+)
 from orbit.core.verdict import Status
 from orbit.run.agent_resources import declared_mcp_headers, resolve_agent_resources
 from orbit.run.episode import run_episode
@@ -127,10 +130,8 @@ async def test_the_prefix_and_suffix_wrap_the_instruction_in_the_first_prompt_al
     assert wrapped.prompts[1:] == plain.prompts[1:]
     assert not any("ablation" in prompt or "Biases" in prompt for prompt in wrapped.prompts[1:])
     # The trajectory records the first prompt as it was sent.
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
-    users = [step.message for step in trajectory.steps if step.source == "user"]
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
+    users = [text_of(step) for step in trajectory.root.steps if step.source == "user"]
     assert users == wrapped.prompts
 
 
@@ -502,7 +503,7 @@ async def test_the_run_s_mcp_headers_reach_the_agent_s_client_and_no_record(
         if path.is_file() and TOKEN.encode() in path.read_bytes()
     ]
     assert holding == []
-    assert "sent Bearer [REDACTED]" in (result.run_dir / "trajectory.json").read_text()
+    assert "sent Bearer [REDACTED]" in (result.run_dir / "trajectory.jsonl").read_text()
     native = result.run_dir / "logs" / harness.name / ".turns" / "mcp.json"
     assert json.loads(native.read_text())["catalog"]["Authorization"] == "Bearer [REDACTED]"
     # The lock names each header and where its value came from.
@@ -582,7 +583,7 @@ async def test_agent_env_reaches_every_agent_turn_and_no_other_command_unrecorde
     assert holding == []
     trace = (result.run_dir / "trace.execution.jsonl").read_text()
     assert trace.count("[REDACTED]") >= 2
-    trajectory = (result.run_dir / "trajectory.json").read_text()
+    trajectory = (result.run_dir / "trajectory.jsonl").read_text()
     assert "saw [REDACTED]" in trajectory
 
 

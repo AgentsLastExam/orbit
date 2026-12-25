@@ -34,7 +34,12 @@ from orbit.core.errors import AgentUnsupportedError
 from orbit.core.sandbox import Sandbox
 from orbit.core.taskspec import McpServer, OperatingSystem
 from orbit.core.trace import DesktopAction
-from orbit.core.trajectory import AtifAgent, AtifTrajectory, TrajectoryBuilder
+from orbit.core.trajectory import (
+    ORBIT,
+    AtifTrajectory,
+    TrajectoryBuilder,
+    agent_metadata,
+)
 
 __all__ = [
     "AgentRun",
@@ -289,14 +294,14 @@ class Harness(ABC):
         builder = TrajectoryBuilder(
             trajectory_id=context.trajectory_id,
             session_id=context.session_id,
-            agent=AtifAgent(
+            agent=agent_metadata(
                 name=self.name,
                 version=context.agent_version,
                 model_name=context.model or None,
             ),
-            extra=(
+            extensions=(
                 {
-                    "orbit": {
+                    ORBIT: {
                         "incomplete": True,
                         "incomplete_reason": context.incomplete_reason or "interrupted",
                     }
@@ -305,9 +310,9 @@ class Harness(ABC):
                 else None
             ),
         )
-        builder.add(source="user", message=context.instruction)
+        builder.add(source="user", content=context.instruction)
         if context.final_message is not None:
-            builder.add(source="agent", message=context.final_message)
+            builder.add(source="agent", content=context.final_message)
         return builder.build()
 
 

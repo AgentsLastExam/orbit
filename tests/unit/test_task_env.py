@@ -16,7 +16,12 @@ import pytest
 from orbit.core.env import Observation, StepResult
 from orbit.core.harness import HarnessSession, StepwisePolicy
 from orbit.core.trace import DesktopAction
-from orbit.core.trajectory import AtifAgent, TrajectoryBuilder
+from orbit.core.trajectory import (
+    ORBIT,
+    TrajectoryBuilder,
+    agent_metadata,
+    text_of,
+)
 from orbit.run.envs import SandboxEnv
 from orbit.run.recording import BlobStore
 
@@ -56,7 +61,7 @@ def make_env(tmp_path: Path, sandbox: FakeSandbox, **kwargs: object) -> SandboxE
         sandbox,
         instruction="do the thing",
         trajectory=TrajectoryBuilder(
-            agent=AtifAgent(name="test-policy", version="1"),
+            agent=agent_metadata(name="test-policy", version="1"),
             trajectory_id="trajectory-e",
         ),
         blobs=BlobStore(tmp_path),
@@ -155,8 +160,8 @@ class TestGuards:
         for _ in range(2):
             await env.reset()
             assert (await env.step(CLICK_AND_LOOK)).truncated
-        calls = [call for step in env.trajectory_steps for call in step.tool_calls or ()]
-        assert len({call.tool_call_id for call in calls}) == 4
+        calls = [call for step in env.trajectory_steps for call in step.actions]
+        assert len({call.action_id for call in calls}) == 4
 
     @pytest.mark.asyncio
     async def test_the_step_ceiling_truncates(self, tmp_path: Path) -> None:
@@ -268,14 +273,12 @@ class TestWitnessing:
         assert (await env.step([], message="Submitted", response_id="r2")).terminated
         assert delays == []
         initial, decision, final = env.trajectory_steps
-        assert initial.llm_call_count == 0
-        assert decision.message == "Submit"
-        assert decision.extra["orbit"]["native_event_ids"] == ["r1"]
-        for step in (initial, decision):
-            capture = step.tool_calls[-1].extra["orbit"]
-            assert capture["automatic"] and capture["accepted"]
-            assert "rejection" not in capture
-        assert final.message == "Submitted" and final.extra["orbit"]["native_event_ids"] == ["r2"]
+        assert initial.source == "system" and not initial.actions
+        assert initial.content[0].type == "image"
+        assert text_of(decision) == "Submit" and decision.event_ids == ["r1"]
+        capture = decision.actions[-1]
+        assert capture.extensions[ORBIT]["automatic"] and capture.errored is False
+        assert text_of(final) == "Submitted" and final.event_ids == ["r2"]
 
     async def test_capture_failure_keeps_the_dispatched_action(self, tmp_path: Path) -> None:
         class Unavailable(FakeSandbox):
@@ -286,10 +289,10 @@ class TestWitnessing:
         await env.reset()
         with pytest.raises(TimeoutError):
             await env.step(CLICK, screenshot=True)
-        click, capture = env.trajectory_steps[0].tool_calls
-        assert click.extra["orbit"]["accepted"]
-        assert not capture.extra["orbit"]["accepted"]
-        assert capture.extra["orbit"]["rejection"] == "capture interrupted"
+        click, capture = env.trajectory_steps[0].actions
+        assert click.errored is False
+        assert capture.errored is True
+        assert capture.output[0].text == "capture interrupted"
 
     @pytest.mark.asyncio
     async def test_every_observation_and_action_reaches_the_trace(self, tmp_path: Path) -> None:
@@ -301,19 +304,16 @@ class TestWitnessing:
         )
 
         steps = env.trajectory_steps
-        calls = [call for step in steps for call in step.tool_calls or ()]
-        results = [
-            result
-            for step in steps
-            for result in (step.observation.results if step.observation else ())
-        ]
+        calls = [call for step in steps for call in step.actions]
 
         assert len(steps) == 2
-        assert len(calls) == len(results) == 4
-        assert all(
-            result.source_call_id == call.tool_call_id
-            for call, result in zip(calls, results, strict=True)
-        )
+        assert [a.name for a in calls] == [
+            "orbit__desktop__click",
+            "orbit__desktop__screenshot",
+            "orbit__desktop__type",
+            "orbit__desktop__key",
+        ]
+        assert all(a.output and a.errored is False for a in calls)
 
     @pytest.mark.asyncio
     async def test_screenshots_are_files_not_inlined(self, tmp_path: Path) -> None:
@@ -322,10 +322,10 @@ class TestWitnessing:
         await env.reset()
         await env.step([SHOOT])
 
-        (result,) = env.trajectory_steps[0].observation.results
-        assert isinstance(result.content, list)
-        assert result.content[0].source is not None
-        path = result.content[0].source.path
+        (result,) = env.trajectory_steps[0].actions
+        assert isinstance(result.output, list)
+        assert result.output[0].source is not None
+        path = result.output[0].source.uri
         assert path.startswith("blobs/image/")
         assert (tmp_path / path).is_file()
 
@@ -336,10 +336,9 @@ class TestWitnessing:
         await env.reset()
         await env.step([DesktopAction(type="click", coordinate=(1, 2)), DesktopAction(type="wait")])
 
-        calls = env.trajectory_steps[0].tool_calls
-        assert calls is not None
-        assert [call.extra["orbit"]["accepted"] for call in calls] == [True, False]
-        assert calls[1].extra["orbit"]["rejection"]
+        calls = env.trajectory_steps[0].actions
+        assert [call.errored for call in calls] == [False, True]
+        assert calls[1].output[0].text == "not dispatched by the guest"
 
 
 class TestStepwisePolicy:
@@ -403,7 +402,7 @@ async def test_command_is_an_ordering_barrier_and_failure_skips_the_tail(tmp_pat
     assert "test error" in result.observation.results[1].text
     assert "skipped" in result.observation.results[2].text
     assert result.observation.screenshot_png == b"frame-1"
-    assert [c.extra["orbit"]["accepted"] for c in env.trajectory_steps[-1].tool_calls] == [
+    assert [not c.errored for c in env.trajectory_steps[-1].actions] == [
         True,
         False,
         False,
@@ -424,7 +423,7 @@ async def test_cursor_query_uses_the_model_frame_and_is_recorded_before_the_next
             [*CLICK, DesktopAction(type="cursor_position", cursor_size=(3840, 2160)), *CLICK]
         )
         assert step.observation.results[1].text == "[193, 729]"
-        assert env.trajectory_steps[-1].observation.results[1].content == "[193, 729]"
+        assert env.trajectory_steps[-1].actions[1].output[0].text == "[193, 729]"
         assert desktop.dispatched == [CLICK, CLICK]
         await env.step([DesktopAction(type="key_down", keys=("shift",))])
         await env.reset()
@@ -442,8 +441,8 @@ async def test_skipped_zoom_retains_the_full_screen_and_reports_failure(tmp_path
     assert step.observation.screenshot_png == b"frame-1"
     assert len(step.observation.results) == 1 and not step.observation.results[0].ok
     turn = env.trajectory_steps[-1]
-    assert turn.tool_calls[-1].extra["orbit"]["accepted"] is False
-    assert turn.observation.results[-1].content[-1].type == "image"
+    assert turn.actions[-1].errored is True
+    assert turn.actions[-1].output[-1].type == "image"
 
 
 async def test_interrupted_zoom_never_claims_it_was_captured(tmp_path):
@@ -458,5 +457,5 @@ async def test_interrupted_zoom_never_claims_it_was_captured(tmp_path):
     with pytest.raises(TimeoutError):
         await env.step([zoom], calls=[PolicyCall("zoom", "a", [zoom], {})])
     turn = env.trajectory_steps[-1]
-    assert turn.tool_calls[0].extra["orbit"]["accepted"] is False
-    assert turn.observation.results[0].content == "capture interrupted"
+    assert turn.actions[0].errored is True
+    assert turn.actions[0].output[0].text == "capture interrupted"

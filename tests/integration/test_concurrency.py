@@ -71,7 +71,7 @@ async def test_four_episodes_at_once_each_score_and_stay_separate(
     for result in results:
         # Each wrote its own trace; a shared directory would leave three of these missing
         # or hold one file with four episodes interleaved in it.
-        assert (result.run_dir / "trajectory.json").is_file()
+        assert (result.run_dir / "trajectory.jsonl").is_file()
         assert (result.run_dir / "trace.execution.jsonl").is_file()
 
 

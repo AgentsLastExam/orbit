@@ -59,7 +59,13 @@ from orbit.core.sandbox import (
 )
 from orbit.core.task import ResolvedVariables, Stage
 from orbit.core.taskspec import NetworkMode, NetworkPolicy, OperatingSystem, Resources, TaskConfig
-from orbit.core.trajectory import AtifAgent, AtifTrajectory, TrajectoryBuilder
+from orbit.core.trajectory import (
+    ORBIT,
+    AtifTrajectory,
+    TrajectoryBuilder,
+    agent_metadata,
+    text_of,
+)
 from orbit.core.verdict import Status
 from orbit.run.episode import check_retention, run_episode
 from orbit.run.gateway.server import Gateway
@@ -252,12 +258,10 @@ async def test_the_prompts_state_the_terms_and_show_validation_never_tests(
     assert not any("hidden test detail" in prompt for prompt in harness.prompts)
 
     # One trajectory of the native session across turns, each round's prompt marked.
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
-    users = [step for step in trajectory.steps if step.source == "user"]
-    assert [step.message for step in users] == harness.prompts
-    assert [(step.extra or {}).get("orbit", {}).get("validation_round") for step in users] == [
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
+    users = [step for step in trajectory.root.steps if step.source == "user"]
+    assert [text_of(step) for step in users] == harness.prompts
+    assert [(step.extensions or {}).get(ORBIT, {}).get("validation_round") for step in users] == [
         None,
         1,
         2,
@@ -416,10 +420,8 @@ async def test_the_first_prompt_states_the_machine_its_solver_was_given(
     first, second = harness.prompts
     assert first.endswith(f"is at that moment.\n{machine}\n")
     assert machine not in second
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
-    assert next(step.message for step in trajectory.steps if step.source == "user") == first
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
+    assert next(text_of(step) for step in trajectory.root.steps if step.source == "user") == first
 
 
 @pytest.mark.asyncio
@@ -494,11 +496,13 @@ async def test_a_turn_that_did_not_end_by_itself_is_the_last_and_its_last_submis
     solvers = {sandbox.sandbox_id: sandbox for sandbox in provider.sandboxes}
     cut = solvers[harness.sandboxes[-1]]
     assert solvers[scored].request.snapshot == cut.request.snapshot is not None
-    given = solvers[scored].files["/opt/orbit/tests/trajectory.json"]
-    assert given == (result.run_dir / "validation/1/trajectory.json").read_bytes()
+    given = solvers[scored].files["/opt/orbit/verification/trajectory.jsonl"]
+    assert given == (result.run_dir / "validation/1/trajectory.jsonl").read_bytes()
     # The episode's trajectory still has the cut turn.
-    episode = AtifTrajectory.model_validate_json((result.run_dir / "trajectory.json").read_text())
-    assert [step.message for step in episode.steps if step.source == "user"] == harness.prompts
+    episode = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
+    assert [
+        text_of(step) for step in episode.root.steps if step.source == "user"
+    ] == harness.prompts
     assert any(
         record.get("message", "").startswith("the agent's last turn did not end by itself")
         for record in _trace(result)
@@ -886,15 +890,15 @@ async def test_reverification_scores_only_the_trajectory_of_the_retained_submiss
     protocol = source.protocol(task, RunConfig(), registry, "")
     again = await run_episode(task, protocol, registry, run_dir=tmp_path / "reverify")
     assert again.record.status is Status.COMPLETED, again.record.failure
-    submitted = result.run_dir / "validation/1/trajectory.json"
-    assert (again.run_dir / "trajectory.json").read_bytes() == submitted.read_bytes()
-    assert (result.run_dir / "trajectory.json").read_bytes() != submitted.read_bytes()
+    submitted = result.run_dir / "validation/1/trajectory.jsonl"
+    assert (again.run_dir / "trajectory.jsonl").read_bytes() == submitted.read_bytes()
+    assert (result.run_dir / "trajectory.jsonl").read_bytes() != submitted.read_bytes()
 
     submitted.unlink()
     missing = await run_episode(task, protocol, registry, run_dir=tmp_path / "missing")
     assert missing.record.rewards is None
     assert missing.record.failure is not None
-    assert "trajectory.json" in missing.record.failure.message
+    assert "trajectory.jsonl" in missing.record.failure.message
 
 
 @pytest.mark.asyncio
@@ -912,8 +916,8 @@ async def test_separate_reverification_reads_the_retained_solver_snapshot(
     again = await run_episode(task, protocol, registry, run_dir=tmp_path / "reverify")
     assert again.record.status is Status.COMPLETED, again.record.failure
     assert again.record.rewards == result.record.rewards
-    assert (again.run_dir / "trajectory.json").read_bytes() == (
-        result.run_dir / "trajectory.json"
+    assert (again.run_dir / "trajectory.jsonl").read_bytes() == (
+        result.run_dir / "trajectory.jsonl"
     ).read_bytes()
     assert source.solver.handle in provider.snapshots
 
@@ -1696,8 +1700,8 @@ async def test_a_later_turn_that_cannot_start_in_what_the_agent_left_is_its_stop
     assert result.verdict.status is Status.AGENT_ERROR
     assert len(harness.prompts) == 1
     # The agent was never given round 1's prompt, so its session lacks none.
-    trajectory = json.loads((result.run_dir / "trajectory.json").read_text())
-    assert not (trajectory.get("extra") or {}).get("orbit", {}).get("parse_issues")
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes()).root
+    assert not (trajectory.trajectory.extensions or {}).get(ORBIT, {}).get("parse_issues")
     assert [item.index for item in result.record.validation_rounds] == [1]
     assert result.verdict.rewards == {"reward": 0.333}
     assert verifiers.runs[-1][0] == "/opt/orbit/tests"
@@ -1926,19 +1930,21 @@ def test_a_rounds_prompt_the_session_lacks_is_a_parse_issue() -> None:
     from orbit.run.protocol.episode_protocol import _with_marked_prompts
 
     builder = TrajectoryBuilder(
-        trajectory_id="t", session_id="s", agent=AtifAgent(name="turns", version="1")
+        trajectory_id="t", session_id="s", agent=agent_metadata(name="turns", version="1")
     )
     for message in ("the instruction", "round one", "answer"):
-        builder.add(source="user" if message != "answer" else "agent", message=message)
+        builder.add(source="user" if message != "answer" else "agent", content=message)
     marked = _with_marked_prompts(
         builder.build(),
         {1: "round one", 2: "round two"},
         key="validation_round",
         what="validation round",
     )
-    rounds = [(step.extra or {}).get("orbit", {}).get("validation_round") for step in marked.steps]
+    rounds = [
+        (step.extensions or {}).get(ORBIT, {}).get("validation_round") for step in marked.root.steps
+    ]
     assert rounds == [None, 1, None]
-    issues = (marked.extra or {})["orbit"]["parse_issues"]
+    issues = (marked.root.trajectory.extensions or {})[ORBIT]["parse_issues"]
     assert [issue["reason"] for issue in issues] == ["validation_round_not_found"]
 
 
@@ -1954,6 +1960,7 @@ async def test_each_round_gets_the_trajectory_of_the_turns_so_far_and_records_it
 
     from tests.unit.test_verification_recording import invocation
 
+    path = "/opt/orbit/verification/trajectory.jsonl"
     staged: list[tuple[bool, list[str], str | None]] = []
     judged = json.dumps({"invocation": dataclasses.asdict(invocation())}) + "\n"
     exec_ = MemorySandbox.exec
@@ -1961,11 +1968,11 @@ async def test_each_round_gets_the_trajectory_of_the_turns_so_far_and_records_it
     async def exec(self: MemorySandbox, argv: Any, **options: Any) -> ExecResult:
         if list(argv) == ["bash", "test.sh"] and options.get("cwd") == f"/opt/orbit/{stage}":
             round_ = self.request.role is SandboxRole.VERIFIER
-            data = json.loads(self.files[f"/opt/orbit/{stage}/trajectory.json"])
-            said = [step["message"] for step in data["steps"] if step["source"] == "agent"]
+            data = AtifTrajectory.from_jsonl(self.files[path]).root
+            said = [text_of(step) for step in data.steps if step.source == "agent"]
             staged.append((round_, said, (options.get("env") or {}).get("ORBIT_TRAJECTORY_PATH")))
             if round_:
-                self.files[f"/opt/orbit/{stage}/llm-judge.jsonl"] = judged.encode()
+                self.files["/opt/orbit/verification/llm-judge.jsonl"] = judged.encode()
         return await exec_(self, argv, **options)
 
     monkeypatch.setattr(MemorySandbox, "exec", exec)
@@ -1973,18 +1980,17 @@ async def test_each_round_gets_the_trajectory_of_the_turns_so_far_and_records_it
     task = _task(tmp_path, rounds=2, validation_dir=stage == "validation")
     result = await _run(tmp_path, RoundsProvider(), task, harness)
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    path = f"/opt/orbit/{stage}/trajectory.json"
     rounds = [(True, ["turn 1"], path), (True, ["turn 1", "turn 2"], path)]
-    final = [(False, ["turn 1", "turn 2", "turn 3"], "/opt/orbit/tests/trajectory.json")]
+    final = [(False, ["turn 1", "turn 2", "turn 3"], path)]
     assert staged == (rounds if stage == "validation" else rounds + final)
     # The round's own copy, complete, its earlier round's prompt marked as the final one is.
-    kept = AtifTrajectory.model_validate_json(
-        (result.run_dir / "validation" / "2" / "trajectory.json").read_text()
+    kept = AtifTrajectory.from_jsonl(
+        (result.run_dir / "validation" / "2" / "trajectory.jsonl").read_bytes()
     )
-    users = [step for step in kept.steps if step.source == "user"]
-    assert [step.message for step in users] == harness.prompts[:2]
-    assert (users[1].extra or {})["orbit"]["validation_round"] == 1
-    assert not (kept.extra or {}).get("orbit", {}).get("incomplete")
+    users = [step for step in kept.root.steps if step.source == "user"]
+    assert [text_of(step) for step in users] == harness.prompts[:2]
+    assert (users[1].extensions or {})[ORBIT]["validation_round"] == 1
+    assert not (kept.root.trajectory.extensions or {}).get(ORBIT, {}).get("incomplete")
     assert result.lock is not None
     assert [judge.placement for judge in result.lock.judges] == ["validate", "validate"]
 
@@ -2024,11 +2030,14 @@ async def test_each_verifier_receives_redacted_large_claude_text(
 
     files = {box.sandbox_id: box.files for box in provider.sandboxes}
     assert len(verifiers.runs) == 3
-    for root, sandbox_id in verifiers.runs:
+    root = "/opt/orbit/verification"
+    for stage, sandbox_id in verifiers.runs:
         staged = files[sandbox_id]
-        step = json.loads(staged[f"{root}/trajectory.json"])["steps"][-1]
-        [message] = step["extra"]["orbit"]["attachments"]
-        [tool] = step["observation"]["results"][0]["extra"]["orbit"]["attachments"]
+        assert f"{stage}/trajectory.jsonl" not in staged
+        assert not any(path.startswith(f"{stage}/blobs/") for path in staged)
+        step = AtifTrajectory.from_jsonl(staged[f"{root}/trajectory.jsonl"]).root.steps[-1]
+        [message] = step.extensions[ORBIT]["attachments"]
+        [tool] = step.actions[0].extensions[ORBIT]["attachments"]
         assert staged[f"{root}/{message['path']}"] == assistant.encode()
         assert staged[f"{root}/{tool['path']}"] == expected
         assert tool["sha256"] == f"sha256:{hashlib.sha256(expected).hexdigest()}"
@@ -2055,11 +2064,13 @@ async def test_a_round_whose_logs_were_not_all_copied_gets_a_trajectory_marked_i
     task = _task(tmp_path, rounds=1)
     result = await _run(tmp_path, RoundsProvider(), task, TurnsHarness())
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    kept = json.loads((result.run_dir / "validation" / "1" / "trajectory.json").read_text())
-    assert kept["extra"]["orbit"]["incomplete_reason"] == "collection_failed"
+    kept = AtifTrajectory.from_jsonl(
+        (result.run_dir / "validation" / "1" / "trajectory.jsonl").read_bytes()
+    ).root
+    assert kept.trajectory.extensions[ORBIT]["incomplete_reason"] == "collection_failed"
     # The final copy retried, so the episode's own trajectory is complete.
-    final = json.loads((result.run_dir / "trajectory.json").read_text())
-    assert not (final.get("extra") or {}).get("orbit", {}).get("incomplete")
+    final = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes()).root
+    assert not (final.trajectory.extensions or {}).get(ORBIT, {}).get("incomplete")
 
 
 @pytest.mark.asyncio

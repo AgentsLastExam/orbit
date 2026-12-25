@@ -14,6 +14,7 @@ from orbit.core.config import AgentConfig
 from orbit.core.harness import HarnessSession, TrajectoryParseContext
 from orbit.core.sandbox import Identity
 from orbit.core.trace import read_jsonl
+from orbit.core.trajectory import ORBIT
 from orbit.run.gateway.server import Gateway
 from orbit.run.gateway.session import GatewaySession, Limits
 from orbit.run.harnesses.antigravity_cli import AntigravityCliHarness
@@ -141,12 +142,11 @@ async def test_native_oauth_resources_and_resume(tmp_path: Path) -> None:
     )
     trajectory = harness.parse_trajectory(context)
     assert harness.parse_trajectory(context) == trajectory
-    assert "parse_issues" not in (trajectory.extra or {}).get("orbit", {})
-    tool_calls = [call for step in trajectory.steps for call in step.tool_calls or ()]
+    assert "parse_issues" not in (trajectory.root.trajectory.extensions or {}).get(ORBIT, {})
+    tool_calls = [call for step in trajectory.root.steps for call in step.actions]
     assert any(
-        call.function_name == "mcp__proof__echo" and call.arguments == {"text": proof}
-        for call in tool_calls
+        call.name == "mcp__proof__echo" and call.arguments == {"text": proof} for call in tool_calls
     )
-    assert any(call.function_name == "run_command" for call in tool_calls)
+    assert any(call.name == "run_command" for call in tool_calls)
     assert SKILL in json.dumps([call.arguments for call in tool_calls])
-    assert len([step for step in trajectory.steps if step.source == "user"]) == 2
+    assert len([step for step in trajectory.root.steps if step.source == "user"]) == 2

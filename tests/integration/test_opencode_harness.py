@@ -48,13 +48,12 @@ async def test_opencode_searches_files_with_the_network_sealed(tmp_path: Path) -
         )
 
     results = {
-        call.function_name: result
-        for step in trajectory.steps
-        for call in step.tool_calls or ()
-        for result in (step.observation.results if step.observation else ())
-        if result.source_call_id == call.tool_call_id
+        call.name: call
+        for step in trajectory.root.steps
+        for call in step.actions
+        if call.output or call.errored is not None
     }
     assert set(results) == {"grep", "glob"}
     for result in results.values():
-        assert not result.extra, result
-        assert "notes.txt" in str(result.content)
+        assert not result.extensions, result
+        assert "notes.txt" in str(result.output)

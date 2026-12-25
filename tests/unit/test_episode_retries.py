@@ -299,7 +299,15 @@ async def test_runtime_records_and_cleans_up_once_on_failure(
             raise asyncio.CancelledError
         if failure == "blob":
             missing = "blobs/text/sha256-" + "a" * 64
-            atomic_write_json(ctx.run_dir / "trajectory.json", {"path": missing})
+            from orbit.core.trajectory import ORBIT, TrajectoryBuilder, agent_metadata
+
+            builder = TrajectoryBuilder(
+                trajectory_id="t", agent=agent_metadata(name="x", version="1")
+            )
+            builder.add(
+                source="user", content="x", extensions={ORBIT: {"attachments": [{"path": missing}]}}
+            )
+            ctx.trajectory.write_trajectory(builder.build())
         return Verdict.completed({"quality": 1.0})
 
     def fail_lock(*args, **kwargs):  # type: ignore[no-untyped-def]

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
@@ -10,6 +9,7 @@ from orbit.core.config import LoggingPolicy, load_run_config
 from orbit.core.harness import AgentRun, AutonomousHarness, HarnessSession
 from orbit.core.sandbox import Sandbox
 from orbit.core.taskspec import OperatingSystem
+from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import Status
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.episode import run_episode
@@ -93,8 +93,10 @@ async def test_windows_native_harness_completes_a_file_task(
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     assert result.verdict.rewards == {"reward": 1.0}
-    trajectory = json.loads((result.run_dir / "trajectory.json").read_text())
-    assert any(step.get("tool_calls") for step in trajectory["steps"])
+    trajectory = AtifTrajectory.from_jsonl(
+        (result.run_dir / "trajectory.jsonl").read_bytes()
+    ).root.model_dump(mode="json", exclude_none=True)
+    assert any(step.get("actions") for step in trajectory["steps"])
     assert (result.run_dir / "logs" / name / STDOUT_PATH).stat().st_size > 0
     native = native_session_file(result.run_dir / "logs" / name, name, trajectory["session_id"])
     assert native.stat().st_size > 0

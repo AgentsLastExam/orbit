@@ -12,7 +12,6 @@ creates and destroys its own VM.
 
 from __future__ import annotations
 
-import json
 import os
 import shlex
 from pathlib import Path
@@ -22,6 +21,7 @@ import pytest
 from orbit.core.config import LoggingPolicy, load_run_config
 from orbit.core.harness import EffectiveAgentResources
 from orbit.core.taskspec import OperatingSystem
+from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import Status
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.episode import run_episode
@@ -129,33 +129,33 @@ async def test_macos_harness_completes_task_and_records_tools(tmp_path: Path, na
         await gateway.stop()
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     assert result.verdict.rewards == {"reward": 1.0}
-    trajectory = json.loads((result.run_dir / "trajectory.json").read_text())
+    trajectory = AtifTrajectory.from_jsonl(
+        (result.run_dir / "trajectory.jsonl").read_bytes()
+    ).root.model_dump(mode="json", exclude_none=True)
     steps = trajectory["steps"]
     if policy:
-        assert {"screenshot", "type", "key"} <= desktop_action_types(steps)
+        kinds = desktop_action_types(steps)
+        assert {"screenshot", "type", "key"} <= kinds
     else:
         screenshots = [
             call
             for call in trajectory_mcp_calls(steps).values()
-            if call["mcp"] == {"server": "cua-desktop", "tool": "screenshot"}
+            if call["canonical"]["mcp"] == {"server_name": "cua-desktop", "tool_name": "screenshot"}
         ]
-        assert any(
-            shot["result"] is not None
-            and not shot["result"].get("extra", {}).get("orbit", {}).get("is_error")
-            for shot in screenshots
-        ), "no successful desktop screenshot call"
+        assert any(shot.get("output") and not shot.get("errored") for shot in screenshots), (
+            "no successful desktop screenshot call"
+        )
         if name == "openclaw-cli":
             images = [
                 item
                 for step in steps
-                for observation in (step.get("observation") or {}).get("results", [])
-                if isinstance(observation["content"], list)
-                for item in observation["content"]
+                for observation in step.get("actions", [])
+                for item in observation.get("output", [])
                 if item["type"] == "image"
             ]
             assert images, "no desktop image retained in native tool results"
             assert images[0]["source"]["media_type"] in {"image/png", "image/jpeg"}
-            assert (result.run_dir / images[0]["source"]["path"]).is_file()
+            assert (result.run_dir / images[0]["source"]["uri"]).is_file()
         logs = result.run_dir / "logs" / name
         assert (logs / STDOUT_PATH).stat().st_size > 0
         assert native_session_file(logs, name, trajectory["session_id"]).stat().st_size > 0

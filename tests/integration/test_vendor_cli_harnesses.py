@@ -29,6 +29,7 @@ from orbit.core.harness import (
 from orbit.core.sandbox import ExecResult, Identity, Sandbox
 from orbit.core.taskspec import OperatingSystem, StdioMcpServer, StreamableHttpMcpServer
 from orbit.core.trace import read_jsonl
+from orbit.core.trajectory import ORBIT, text_of
 from orbit.run.gateway.server import Gateway
 from orbit.run.gateway.session import GatewaySession
 from orbit.run.harnesses.base import CONTINUE_PROMPT, CliHarness
@@ -869,31 +870,35 @@ async def test_cli_runs_through_the_gateway_with_resources_and_resumes(
         )
         == trajectory
     )
-    assert "parse_issues" not in (trajectory.extra or {}).get("orbit", {})
+    assert "parse_issues" not in (trajectory.root.trajectory.extensions or {}).get(ORBIT, {})
     check_steps_against_gateway(
         trajectory,
         transport,
         upstream.loop,
         linked=f"{harness.name}-{case.dialect}" not in UNLINKED,
     )
-    assert [step.message for step in trajectory.steps if step.source == "user"] == [
+    assert [text_of(step) for step in trajectory.root.steps if step.source == "user"] == [
         first_prompt,
         "second",
         CONTINUE_PROMPT,
     ]
     calls = {
-        call.function_name: (call, result)
-        for step in trajectory.steps
-        for call in step.tool_calls or ()
-        for result in (step.observation.results if step.observation else ())
-        if result.source_call_id == call.tool_call_id
+        call.name: call
+        for step in trajectory.root.steps
+        for call in step.actions
+        if call.output or call.errored is not None
     }
-    assert "shell-proof" in json.dumps(calls[case.shell[0]][1].content)
-    mcp_call, mcp_result = calls[case.mcp_tool]
-    assert (mcp_call.extra or {})["orbit"]["mcp"] == {"server": "proof", "tool": "echo"}
+    shell = calls[case.shell[0]]
+    assert shell.canonical and shell.canonical.type == "shell_command"
+    assert "shell-proof" in str(shell.output)
+    mcp_call = calls[case.mcp_tool]
+    assert (mcp_call.canonical.mcp.server_name, mcp_call.canonical.mcp.tool_name) == (
+        "proof",
+        "echo",
+    )
     proof = "".join(f"|{value}" for value in case.task_env.values())
-    assert f"echo:mcp-proof{proof}" in json.dumps(mcp_result.content)
-    assert [step.message for step in trajectory.steps if step.source == "agent"][-3:] == [
+    assert f"echo:mcp-proof{proof}" in str(mcp_call.output)
+    assert [text_of(step) for step in trajectory.root.steps if step.source == "agent"][-3:] == [
         "FIRST-DONE",
         "SECOND-DONE",
         "THIRD-DONE",

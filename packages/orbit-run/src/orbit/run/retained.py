@@ -187,12 +187,12 @@ def load_continued_episode(
     if len(tasks) != 1 or settings.episodes != 1:
         raise ConfigError("--continue-from continues one episode of one Task")
     episode_dir = episode_dir.expanduser().resolve()
-    trajectory_path = episode_dir / "trajectory.json"
+    trajectory_path = episode_dir / "trajectory.jsonl"
     try:
         result = ResultRecord.model_validate_json((episode_dir / "result.json").read_text())
         lock = RunLock.model_validate_json((episode_dir / "lock.json").read_text())
         trajectory = (
-            AtifTrajectory.model_validate_json(trajectory_path.read_text())
+            AtifTrajectory.from_jsonl(trajectory_path.read_bytes())
             if trajectory_path.is_file()
             else None
         )

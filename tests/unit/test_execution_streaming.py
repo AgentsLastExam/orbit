@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
@@ -210,6 +210,41 @@ async def test_verifier_learns_how_much_of_its_phase_is_left(tmp_path: Path) -> 
         ctx, sandbox, Path("/opt/orbit/tests"), Phase.VERIFY, stage=Stage.TESTS
     )  # type: ignore[arg-type]
     assert 98 <= int(sandbox.env["ORBIT_VERIFY_DEADLINE_SECONDS"]) <= 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("os", "root"),
+    [
+        (OperatingSystem.LINUX, PurePosixPath("/opt/orbit")),
+        (OperatingSystem.MACOS, PurePosixPath("/opt/orbit")),
+        (OperatingSystem.WINDOWS, PureWindowsPath("C:/ProgramData/Orbit")),
+    ],
+)
+async def test_verification_files_are_separate_from_task_code(
+    tmp_path: Path, os: OperatingSystem, root: PurePath
+) -> None:
+    ctx = context(tmp_path)
+    ctx.spec.os = os
+    sandbox = StageSandbox(ExecResult(exit_code=0))
+    protocol = EpisodeProtocol(NopHarness())
+    paths = {
+        "ORBIT_LLM_JUDGE_LOG_PATH": "llm-judge.jsonl",
+        "ORBIT_AGENT_JUDGE_LOG_PATH": "agent-judge.jsonl",
+        "ORBIT_TASK_INSTRUCTION_PATH": "instruction.md",
+        "ORBIT_VERIFY_CONFIG_PATH": "config.json",
+        "ORBIT_TRAJECTORY_PATH": "trajectory.jsonl",
+    }
+    await protocol._run_stage(ctx, sandbox, root / "setup", Phase.SETUP, stage=Stage.SETUP)  # type: ignore[arg-type]
+    assert paths.keys().isdisjoint(sandbox.env)
+    await protocol._run_stage(ctx, sandbox, root / "tests", Phase.VERIFY, stage=Stage.TESTS)  # type: ignore[arg-type]
+    assert "ORBIT_TRAJECTORY_PATH" not in sandbox.env
+    await protocol._run_stage(
+        ctx, sandbox, root / "tests", Phase.VERIFY, stage=Stage.TESTS, trajectory=True
+    )  # type: ignore[arg-type]
+    assert sandbox.env["ORBIT_STAGE_DIR"] == str(root / "tests")
+    for key, filename in paths.items():
+        assert sandbox.env[key] == str(root / "verification" / filename)
 
 
 @pytest.mark.asyncio

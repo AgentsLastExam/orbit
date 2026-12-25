@@ -146,8 +146,9 @@ limits it only to the request size its dialect's provider accepts.
 `load_trajectory()` returns the agent's [trajectory](trace.md#atif-trajectory) as a
 `Trajectory`, or `None` where the episode recorded none. A validation round receives it up
 to the turn that ended, `tests/` all of it (or up to the agent's last submission where it
-scores that one), and `orbit reverify` that same trajectory. An oracle's holds the
-instruction and its final message. A `Trajectory` holds the ATIF `document` and
+scores that one), and `orbit reverify` that same trajectory. An oracle's trajectory
+holds the instruction and any final message the solution produced.
+A `Trajectory` holds the ATIF `document` and
 `incomplete`, which names why it is incomplete and is otherwise `None`, so a trajectory cut
 short is not taken for an agent that did little. Task code gives a Judge what it makes of
 the document as any other input.
@@ -159,21 +160,29 @@ from pathlib import Path
 from orbit_verify import judge, load_trajectory
 
 trajectory = load_trajectory()
-steps = [s for s in trajectory.document["steps"] if s["source"] == "agent"]
+root = trajectory.document["trajectories"][0]
+steps = [s for s in root["steps"] if s["source"] == "agent"]
 review = judge("llm", "process", prompt="Rate the agent's checks:\n" + json.dumps(steps))
 
 Path("/tmp/process.json").write_text(json.dumps(steps, indent=1))
 audit = judge("agent", "audit", prompt="Audit the process.", files=["/tmp/process.json"])
 ```
 
-The verifier receives `trajectory.json` with its referenced UTF-8 text blobs at their
+`load_trajectory()` locates the file through `ORBIT_TRAJECTORY_PATH`. On a root user
+step, `step.get("extensions", {}).get("orbit:trace", {}).get("validation_round")`
+identifies the round whose feedback the Host delivered in that step.
+See [Orbit metadata](trace.md#atif-trajectory).
+
+The verifier receives `trajectory.jsonl`. The helper assembles its v2 records into
+`document["trajectories"]`, one entry per agent with `trajectory` metadata and `steps`.
+Tool results are in each action's `output`. Referenced UTF-8 text blobs are staged at their
 `blobs/text/*` paths beside it. The Host redacts configured credentials before storing
 trajectory text blobs. The Host withholds text attachments with a non-UTF-8 charset,
 invalid UTF-8 bytes or a credential known to the current run, including when reverifying
 older episodes.
 
-`load_trajectory()` expands retained messages and tool results, including in embedded
-subagents. Omitted or missing text and ambiguous markers report `unresolved_text_blob`
+`load_trajectory()` expands retained messages and tool results, including in child
+trajectories. Omitted or missing text and ambiguous markers report `unresolved_text_blob`
 unless the trajectory already has an incomplete reason. The helper preserves each marker
 it cannot resolve. Images and audio stay in the episode's `blobs/` on the Host for Tasks
 that need them.
@@ -214,6 +223,12 @@ scan finds, but a stage gets the Agent Judge's program only where the scan sees 
 an Agent Judge call the scan cannot see fails in the verifier.
 
 ## Runtime
+
+`ORBIT_STAGE_DIR` holds the Task's own `tests/` or `validation/` files. Orbit puts the
+instruction, trajectory and text blobs, Judge configuration, programs, private homes
+and logs in a separate `verification/` directory under the framework root. This keeps
+Task assets with the same names intact and verifier fingerprints independent of the
+episode. The [result directory](#result) remains dedicated to verifier output.
 
 The framework stages `orbit_verify` and its pinned JSON Schema dependency in the verifier's
 Python, selected as `ORBIT_VERIFY_PYTHON` ([Task authoring](task-authoring.md#tests)), and
