@@ -17,7 +17,7 @@ Only the submitter submits jobs. An episode may need successive jobs.
 | Who chooses the pool? | Slurm picks among fitting partitions with common QoS and constraint | First fitting queue | First fitting queue | Scheduler picks a node satisfying one complete eligible label set |
 | What does the scheduler reserve? | Per node, the largest CPU, memory and GPU counts across stages plus management resources | Largest stage plus management, subject to select chunk rules | Largest stage plus management, subject to queue minima | Active Worker size plus Orbit. GPU goes only to Worker |
 | CPU isolation | Step cpuset | Delegated CPU quota or assigned CPUs | As on PBS | Container quota, no Orbit core pinning |
-| RAM isolation | Step cgroup | Per-Sandbox cgroup if delegated, else shared job limit | As on PBS | Dedicated Worker cgroup |
+| RAM isolation | Step cgroup (v2 or swap-free v1) | Per-Sandbox cgroup if delegated, else shared job limit | As on PBS | Dedicated Worker cgroup |
 | Management budget | 1 CPU and 2048 MiB for Orbit, 512 MiB for the worker | Same as Slurm | Same as Slurm | 1 CPU and 2048 MiB for Orbit. Worker helpers fit inside the Task limit |
 | Changes between stages | Reuse allocation, resize step | Reuse job, resize Sandbox where supported | As on PBS | Reuse matching Worker sequentially, transfer snapshot or output to a new Pod on CPU, RAM or GPU count change |
 | Nodes per Sandbox | Up to `max_nodes` | One | One | One |
@@ -168,12 +168,16 @@ All hits require no builder. Episodes start after image preparation and prefligh
   gVisor build `docker:gvisor` runs from GHCR into the cache. Cluster and local Podman
   Workers pull the native tag `<version>-<build>-<arch>` and verify its build label.
   A queued Run can still fill a cold cache after the version tag advances.
-- **Podman** is the static build the [Podman](../podman/README.md#podman) Provider downloads, which the login
-  node puts in the cache with the engine and every job runs with Orbit's own configuration
-  of it, so a compute node needs no Podman of its own and none of the site's configuration
-  of Podman reaches a job. A site whose jobs must run its own Podman names its absolute
-  path (`podman`), with pasta and catatonit beside it; a Kubernetes Pod runs the Podman its
-  worker image carries.
+- **Podman.** The submitter caches two checksum-pinned static builds for Slurm.
+  Each compute node selects Podman 6 for cgroup v2 or Podman 5 for a v1 memory
+  controller. This covers image builds and episodes, even when the login node
+  uses a different version of cgroups. Leave `podman` unset for automatic selection.
+  An explicit absolute path always wins and needs its own compatible helpers.
+- **On cgroup v1**, use a node without swap. Slurm must bind the requested CPUs and
+  enforce the exact RAM limit in a private `job_<id>/step_<id>` under
+  `/sys/fs/cgroup/memory`. A job-wide limit alone cannot protect the process running
+  the episode. Orbit refuses the step if it cannot verify these conditions. The
+  [local Podman Provider](../podman/README.md) still requires cgroup v2.
 - **Network.** The login node needs `uv` and the internet to install the engine; compute
   nodes need neither, but must reach the agent's model and every Judge's endpoint,
   directly or through the proxy their environment names. Blocking drops packets on the
@@ -527,10 +531,11 @@ to the mounted Run TOML. Prepare the base image from the submitter first.
 Every compute node needs, for the account that runs Orbit: Python 3.9 or newer;
 `newuidmap` and `newgidmap` (setuid root or with file capabilities), with a range of
 subordinate uids and gids of the account's own;
-iproute2; the kernel's WireGuard module for a Sandbox of several nodes; and Slurm's cgroup
-v2 task plugin holding each step to its CPUs
-(`ConstrainCores`), its memory (`ConstrainRAMSpace`) and no swap (`ConstrainSwapSpace`,
-`AllowedSwapSpace=0`). GPU nodes need the NVIDIA Container Toolkit's CDI specification and a
+iproute2; the kernel's WireGuard module for a Sandbox of several nodes; and Slurm's
+`task/cgroup` plugin holding each step to its CPUs (`ConstrainCores`) and memory
+(`ConstrainRAMSpace`). On v2 each step also needs `memory.swap.max=0`
+(`ConstrainSwapSpace`, `AllowedSwapSpace=0`). On v1 the node must have no swap
+(`SwapTotal: 0 kB` in `/proc/meminfo`). GPU nodes need the NVIDIA Container Toolkit's CDI specification and a
 driver the gVisor build supports (`runsc nvproxy list-supported-drivers`). Podman comes
 with Orbit ([Clusters](#clusters)). A site administrator installs the packages and the uid
 range once:

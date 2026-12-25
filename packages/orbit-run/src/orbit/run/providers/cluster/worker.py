@@ -242,10 +242,16 @@ def podman(directory: str) -> list[str]:
     os.environ["TMPDIR"] = directory
     # Leave USER alone for srun: another node may expand $USER in its store path.
     command = [podman_program(), *store_options(directory)]
+    overrides = []
+    if home := os.environ.get("ORBIT_PODMAN_HOME"):
+        # Podman 5 reads ~/.config/containers/policy.json even with XDG_CONFIG_HOME set.
+        overrides.append(f"HOME={home}")
+        if "DOCKER_CONFIG" not in os.environ:
+            overrides.append(f"DOCKER_CONFIG={Path.home() / '.docker'}")
     uid = str(os.getuid())
     if os.environ.get("USER") != uid and numeric_subids(os.environ.get("USER", ""), uid):
-        return ["env", f"USER={uid}", *command]
-    return command
+        overrides.append(f"USER={uid}")
+    return ["env", *overrides, *command] if overrides else command
 
 
 def numeric_subids(name: str, uid: str) -> bool:
@@ -1451,13 +1457,38 @@ def group(config: dict[str, object]) -> None:
     run(*router, "ip", "rule", "add", "iif", TUNNEL, "lookup", "101", "pref", "101")
 
 
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+
+def memory_group(pid: int | str = "self") -> tuple[Path, bool]:
+    """The memory controller can be on v1 even when a hybrid host lists 0::."""
+    unified = None
+    for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+        number, controllers, relative = line.split(":", 2)
+        if "memory" in controllers.split(","):
+            return CGROUP_ROOT / "memory" / relative.lstrip("/"), True
+        if number == "0":
+            unified = CGROUP_ROOT / relative.lstrip("/")
+    if unified is None:
+        raise RuntimeError(f"no memory cgroup for process {pid}")
+    return unified, False
+
+
 def own_cgroup(pid: int | str = "self") -> Path:
-    relative = next(
-        line[3:]
-        for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines()
-        if line.startswith("0::")
-    )
-    return Path("/sys/fs/cgroup") / relative.lstrip("/")
+    return memory_group(pid)[0]
+
+
+def configure_podman(directory: Path) -> None:
+    """Choose before the first store operation, including on builders and control steps."""
+    legacy = directory / "v1" / ".config" / "podman.json"
+    given = directory / "podman.json"
+    os.environ.pop("ORBIT_PODMAN_HOME", None)
+    if legacy.is_file() and memory_group()[1]:
+        given = legacy
+        os.environ["ORBIT_PODMAN_HOME"] = str(legacy.parent.parent)
+        os.environ["PODMAN_IGNORE_CGROUPSV1_WARNING"] = "1"
+    if given.is_file():
+        use_podman(json.loads(given.read_text()))
 
 
 def within(pid: int, limit: Path) -> None:
@@ -1468,22 +1499,58 @@ def within(pid: int, limit: Path) -> None:
 
 def job_cgroup() -> Path:
     path = own_cgroup()
-    return next(
-        parent
-        for parent in (path, *path.parents)
-        if parent.name == "job_" + os.environ["SLURM_JOB_ID"]
-    )
+    job = "job_" + os.environ["SLURM_JOB_ID"]
+    for parent in (path, *path.parents):
+        if parent.name == job:
+            return parent
+    raise RuntimeError(f"Slurm did not place this process in a {job} memory cgroup: {path}")
 
 
-def limit_cgroup() -> Path:
-    """The nearest cgroup above this process that limits its memory: Slurm limits each step
-    of a job on its own, below the job's limit, at a level of its hierarchy that varies."""
-    path = own_cgroup()
+def limit_cgroup() -> tuple[Path, bool]:
+    """Slurm limits each step separately. A v1 job limit alone cannot isolate a step."""
+    path, legacy = memory_group()
+    if legacy:
+        step = "step_" + os.environ["SLURM_STEP_ID"]
+        job = "job_" + os.environ["SLURM_JOB_ID"]
+        if path.name != step or path.parent.name != job:
+            raise RuntimeError(f"expected a private Slurm memory cgroup {job}/{step}, got {path}")
+        return path, True
     for parent in (path, *path.parents):
         limit = parent / "memory.max"
         if limit.is_file() and limit.read_text().strip() != "max":
-            return parent
+            return parent, False
     raise RuntimeError("Slurm placed this step in no cgroup that limits its memory")
+
+
+def legacy_monitor(limit: Path, memory_mb: int, directory: str) -> Path:
+    """Give runsc live kernel counters under the names its enclosing-cgroup reader uses."""
+    expected = memory_mb << 20
+    stats = dict(line.split() for line in (limit / "memory.stat").read_text().splitlines())
+    if (
+        int((limit / "memory.limit_in_bytes").read_text()) != expected
+        or int(stats.get("hierarchical_memory_limit", "-1")) != expected
+    ):
+        raise RuntimeError(f"{limit}: Slurm did not enforce the requested {memory_mb} MiB")
+    # The v1 memsw limit caps RAM plus swap. Even equality with RAM permits swapping.
+    if not any(
+        line.startswith("SwapTotal:") and int(line.split()[1]) == 0
+        for line in Path("/proc/meminfo").read_text().splitlines()
+    ):
+        raise RuntimeError(f"{limit}: Orbit needs a swap-free node for cgroup v1 Slurm steps")
+    monitor = Path(tempfile.mkdtemp(dir=directory, prefix="memory-"))
+    for name, source in (
+        ("memory.max", "memory.limit_in_bytes"),
+        ("memory.current", "memory.usage_in_bytes"),
+        ("memory.stat", "memory.stat"),
+    ):
+        (monitor / name).symlink_to(limit / source)
+    return monitor
+
+
+def memory_events(group: Path) -> str:
+    """Both controllers report actual kills as oom_kill. A v1 failcnt is not a kill."""
+    name = "memory.oom_control" if (group / "memory.oom_control").is_file() else "memory.events"
+    return (group / name).read_text()
 
 
 def alive(pid: int) -> bool:
@@ -2165,10 +2232,14 @@ def supervise() -> None:
             write("release", "1")
         # The batch step outlives each Sandbox's step, including an OOM that kills every
         # process there. Keep the job's counters before the allocation goes away.
-        if delegated is None:
-            Path("memory").write_text((job_cgroup() / "memory.events").read_text())
-        elif delegated.allocation is not None:
-            Path("memory").write_text((delegated.allocation.group / "memory.events").read_text())
+        try:
+            if delegated is None:
+                Path("memory").write_text(memory_events(job_cgroup()))
+            elif delegated.allocation is not None:
+                Path("memory").write_text(memory_events(delegated.allocation.group))
+        except Exception as exc:
+            # A missing accounting file must not leave the job's store or mounts behind.
+            step_error = step_error or exc
         try:
             clean(command, directory)
             if step_error is not None:
@@ -2346,27 +2417,25 @@ def start(index: str) -> None:
         # Every control step finds a node's part of the Sandbox by the node's place in the job.
         raise RuntimeError(f"node {rank} of Sandbox {index} runs on {this_node()}")
     stored = node_store()
-    limit = delegated.join() if delegated is not None else limit_cgroup()
+    directory = stored["directory"]
+    limit, legacy = (delegated.join(), False) if delegated is not None else limit_cgroup()
+    job_cgroups = delegated is not None and delegated.sandboxes_in_job_cgroup
     # A delegated job that pins no CPUs holds each Sandbox to its CPU quota alone.
     pinned = delegated is None or bool(os.environ["ORBIT_BATCH_CPUS"])
-    if delegated is not None and delegated.sandboxes_in_job_cgroup:
-        # No cgroup of its own: its CPUs are pinned, and the job's limit alone holds its memory.
-        if pinned and len(os.sched_getaffinity(0)) != spec["cpus"]:
-            raise RuntimeError(
-                f"the Sandbox is not pinned to its {spec['cpus']} CPUs on {this_node()}"
-            )
-    elif (
+    if pinned and len(os.sched_getaffinity(0)) != spec["cpus"]:
+        raise RuntimeError(f"the Sandbox is not pinned to its {spec['cpus']} CPUs on {this_node()}")
+    monitor = limit
+    if legacy:
+        monitor = legacy_monitor(limit, spec["memory_mb"], directory)
+    elif not job_cgroups and (
         int((limit / "memory.max").read_text()) != spec["memory_mb"] << 20
         or (limit / "memory.swap.max").read_text().strip() != "0"
-        or (pinned and len(os.sched_getaffinity(0)) != spec["cpus"])
     ):
         raise RuntimeError(
-            f"The scheduler did not enforce the requested CPU, memory and zero-swap allocation on "
+            f"The scheduler did not enforce the requested memory and zero-swap allocation on "
             f"{this_node()}"
         )
-    directory = stored["directory"]
     command = base_command = podman(directory)
-    job_cgroups = delegated is not None and delegated.sandboxes_in_job_cgroup
     if job_cgroups or deviceless:
         lock = step_lock(directory, index)
         lock.touch()
@@ -2391,7 +2460,7 @@ def start(index: str) -> None:
         environment=environment,
         shm_mb=int(spec["shm_mb"]),
         runtime_args=list(spec["runtime_args"]),
-        limit=limit,
+        limit=monitor,
         size_mb=int(node["disk"]["disk_mb"]) if deviceless else None,
     )
     if deviceless:
@@ -2440,11 +2509,10 @@ def start(index: str) -> None:
             initial=True,
         )
         conmon = int(output(*command, "inspect", "--format", "{{.State.ConmonPid}}", name))
-        if delegated is not None:
-            delegated.verify_process(conmon, limit)
-            delegated.verify_process(
-                int(output(*command, "inspect", "--format", "{{.State.Pid}}", name)), limit
-            )
+        if legacy or delegated is not None:
+            verify = within if legacy else delegated.verify_process
+            verify(conmon, limit)
+            verify(int(output(*command, "inspect", "--format", "{{.State.Pid}}", name)), limit)
         write(
             own / "ready",
             dict(
@@ -2478,6 +2546,7 @@ def start(index: str) -> None:
                     end_processes=str(spec["end_processes"]),
                     runtime_flags=runtime_flags,
                     disk=disk,
+                    legacy=legacy,
                     mounts=mounts,
                 )
                 write(own / "saved", saved)
@@ -2490,7 +2559,7 @@ def start(index: str) -> None:
     finally:
         if delegated is None or not delegated.sandboxes_in_job_cgroup:
             # Only a private step cgroup can report a host OOM for this Sandbox.
-            (own / "memory").write_text((limit / "memory.events").read_text())
+            (own / "memory").write_text(memory_events(limit))
         if job_cgroups or deviceless:
             remove(command, directory, name, disk, check_lookup=True)
         else:
@@ -2520,6 +2589,7 @@ def save(
     max_layers: int,
     python: str,
     end_processes: str,
+    legacy: bool = False,
     runtime_flags: list[str] = (),  # type: ignore[assignment]
     disk: str,
     mounts: list[dict[str, object]] = (),  # type: ignore[assignment]
@@ -2556,7 +2626,12 @@ def save(
             stdout=subprocess.DEVNULL,
         )  # fmt: skip
         # Paused, so that what it holds is one moment's.
-        subprocess.run([*command, "pause", name], check=True, stdout=subprocess.DEVNULL)
+        pause, resume = [*command, "pause", name], [*command, "unpause", name]
+        if legacy:
+            # Rootless Podman refuses pause on v1. runsc stops the guest itself.
+            runtime = [*command, "unshare", stored["runsc"], "--root", root]
+            pause, resume = [*runtime, "pause", sandbox], [*runtime, "resume", sandbox]
+        subprocess.run(pause, check=True, stdout=subprocess.DEVNULL)
         exports = [
             [each["path"], layer_id(disk, each["number"])]
             for each in mounts
@@ -2569,7 +2644,7 @@ def save(
             )  # fmt: skip
         finally:
             subprocess.run(
-                [*command, "unpause", name],
+                resume,
                 check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -2957,9 +3032,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    given = Path(__file__).with_name("podman.json")
-    if given.is_file():
-        use_podman(json.loads(given.read_text()))
+    configure_podman(Path(__file__).parent)
     settings = Path(__file__).with_name("delegated.json")
     if settings.is_file():
         helper = runpy.run_path(str(settings.with_name("delegated_worker.py")))
