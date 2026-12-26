@@ -202,7 +202,10 @@ through cleanup, so concurrent jobs of one account end independently. A guest se
 on another node is unbuffered, as `srun` otherwise passes output on at newlines, which a
 binary protocol's frames need not hold.
 
-On v1, verify the exact Slurm step and its effective and local RAM limits.
+On v1, verify the exact Slurm step's local RAM limit and the task's effective
+limit. With a child task cgroup, require hierarchical accounting. Read usage
+across the step but reclaimable file cache from the task, since v1 reports
+`active_file` and `inactive_file` locally and we launch one task per node.
 The combined memory and swap limit cannot prohibit swapping, so require zero
 host swap. Private symlinks in the store give runsc live access to
 `memory.usage_in_bytes`, `memory.stat` and `memory.limit_in_bytes` under its

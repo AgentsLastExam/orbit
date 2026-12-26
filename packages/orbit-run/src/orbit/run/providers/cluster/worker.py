@@ -1512,9 +1512,11 @@ def limit_cgroup() -> tuple[Path, bool]:
     if legacy:
         step = "step_" + os.environ["SLURM_STEP_ID"]
         job = "job_" + os.environ["SLURM_JOB_ID"]
-        if path.name != step or path.parent.name != job:
+        # Slurm may put the one task per node under the step that owns its limit.
+        group = path.parent if path.name.startswith("task_") and path.name[5:].isdecimal() else path
+        if group.name != step or group.parent.name != job:
             raise RuntimeError(f"expected a private Slurm memory cgroup {job}/{step}, got {path}")
-        return path, True
+        return group, True
     for parent in (path, *path.parents):
         limit = parent / "memory.max"
         if limit.is_file() and limit.read_text().strip() != "max":
@@ -1525,10 +1527,12 @@ def limit_cgroup() -> tuple[Path, bool]:
 def legacy_monitor(limit: Path, memory_mb: int, directory: str) -> Path:
     """Give runsc live kernel counters under the names its enclosing-cgroup reader uses."""
     expected = memory_mb << 20
-    stats = dict(line.split() for line in (limit / "memory.stat").read_text().splitlines())
+    task = own_cgroup()
+    stats = dict(line.split() for line in (task / "memory.stat").read_text().splitlines())
     if (
         int((limit / "memory.limit_in_bytes").read_text()) != expected
         or int(stats.get("hierarchical_memory_limit", "-1")) != expected
+        or (task != limit and (limit / "memory.use_hierarchy").read_text().strip() != "1")
     ):
         raise RuntimeError(f"{limit}: Slurm did not enforce the requested {memory_mb} MiB")
     # The v1 memsw limit caps RAM plus swap. Even equality with RAM permits swapping.
@@ -1538,12 +1542,10 @@ def legacy_monitor(limit: Path, memory_mb: int, directory: str) -> Path:
     ):
         raise RuntimeError(f"{limit}: Orbit needs a swap-free node for cgroup v1 Slurm steps")
     monitor = Path(tempfile.mkdtemp(dir=directory, prefix="memory-"))
-    for name, source in (
-        ("memory.max", "memory.limit_in_bytes"),
-        ("memory.current", "memory.usage_in_bytes"),
-        ("memory.stat", "memory.stat"),
-    ):
-        (monitor / name).symlink_to(limit / source)
+    (monitor / "memory.max").symlink_to(limit / "memory.limit_in_bytes")
+    (monitor / "memory.current").symlink_to(limit / "memory.usage_in_bytes")
+    # v1 active_file and inactive_file count only the local reclaimable cache.
+    (monitor / "memory.stat").symlink_to(task / "memory.stat")
     return monitor
 
 

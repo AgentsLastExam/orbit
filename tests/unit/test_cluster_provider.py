@@ -998,14 +998,21 @@ def test_slurm_v1_rejects_a_job_limit_without_a_step(tmp_path, monkeypatch):
         worker.job_cgroup()
 
 
-def test_slurm_v1_keeps_the_live_step_counters_and_rejects_weaker_limits(tmp_path, monkeypatch):
+@pytest.mark.parametrize("nested", [False, True])
+def test_slurm_v1_keeps_the_live_step_counters_and_rejects_weaker_limits(
+    tmp_path, monkeypatch, nested
+):
     monkeypatch.setattr(worker, "CGROUP_ROOT", tmp_path)
     step = tmp_path / "memory/slurm_node/uid_1000/job_4/step_1"
-    step.mkdir(parents=True)
+    task = step / "task_0" if nested else step
+    task.mkdir(parents=True)
+    if nested:
+        (task / "memory.limit_in_bytes").write_text("9223372036854771712")
+        (step / "memory.use_hierarchy").write_text("1")
     monkeypatch.setenv("SLURM_JOB_ID", "4")
     monkeypatch.setenv("SLURM_STEP_ID", "1")
     monkeypatch.setattr(
-        worker, "memory_group", lambda pid="self": (step if pid == "self" else step.parent, True)
+        worker, "memory_group", lambda pid="self": (task if pid == "self" else step.parent, True)
     )
     assert worker.limit_cgroup() == (step, True)
     assert worker.job_cgroup() == step.parent
@@ -1018,7 +1025,7 @@ def test_slurm_v1_keeps_the_live_step_counters_and_rejects_weaker_limits(tmp_pat
     (step / "memory.limit_in_bytes").write_text(str(1024 << 20))
     (step / "memory.usage_in_bytes").write_text("32768")
     stats = "active_file 1024\nhierarchical_memory_limit 1073741824\n"
-    (step / "memory.stat").write_text(stats)
+    (task / "memory.stat").write_text(stats)
     assert "oom_kill 1" in worker.memory_events(step)
     meminfo = "SwapTotal: 0 kB\n"
     original = Path.read_text
@@ -1033,10 +1040,15 @@ def test_slurm_v1_keeps_the_live_step_counters_and_rejects_weaker_limits(tmp_pat
     assert (monitor / "memory.current").read_text() == "65536"
     with pytest.raises(RuntimeError, match="512 MiB"):
         worker.legacy_monitor(step, 512, str(tmp_path))
-    (step / "memory.stat").write_text("hierarchical_memory_limit 536870912")
+    (task / "memory.stat").write_text("hierarchical_memory_limit 536870912")
     with pytest.raises(RuntimeError, match="1024 MiB"):
         worker.legacy_monitor(step, 1024, str(tmp_path))
-    (step / "memory.stat").write_text(stats)
+    (task / "memory.stat").write_text(stats)
+    if nested:
+        (step / "memory.use_hierarchy").write_text("0")
+        with pytest.raises(RuntimeError, match="1024 MiB"):
+            worker.legacy_monitor(step, 1024, str(tmp_path))
+        (step / "memory.use_hierarchy").write_text("1")
     meminfo = "SwapTotal: 2048 kB\n"
     (step / "memory.memsw.limit_in_bytes").write_text(str(1024 << 20))
     with pytest.raises(RuntimeError, match="swap-free"):

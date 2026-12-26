@@ -175,8 +175,10 @@ All hits require no builder. Episodes start after image preparation and prefligh
   An explicit absolute path always wins and needs its own compatible helpers.
 - **On cgroup v1**, use a node without swap. Slurm must bind the requested CPUs and
   enforce the exact RAM limit in a private `job_<id>/step_<id>` under
-  `/sys/fs/cgroup/memory`. A job-wide limit alone cannot protect the process running
-  the episode. Orbit refuses the step if it cannot verify these conditions. The
+  `/sys/fs/cgroup/memory`. An optional `task_<id>` below the step may inherit
+  its limit when hierarchical accounting is enabled. A job-wide limit alone
+  cannot protect the process running the episode. Orbit refuses the step if it
+  cannot verify these conditions. The
   [local Podman Provider](../podman/README.md) still requires cgroup v2.
 - **Network.** The login node needs `uv` and the internet to install the engine; compute
   nodes need neither, but must reach the agent's model and every Judge's endpoint,
