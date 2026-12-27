@@ -58,6 +58,7 @@ def inspect(pattern: str, exclude: Sequence[str] = ()) -> dict:
                         "source": str(path),
                         "kind": "directory" if directory else "file",
                         "mode": stat.S_IMODE(info.st_mode),
+                        "mtime_ns": None if directory else info.st_mtime_ns,
                     }
                 )
             if not directory:
@@ -104,6 +105,21 @@ def read(path: str) -> None:
             raise ValueError("artifact is no longer a regular file")
         while block := source.read(1024 * 1024):
             sys.stdout.buffer.write(block)
+
+
+def set_mtime(path: Path, mtime_ns: int) -> None:
+    os.utime(path, ns=(path.lstat().st_atime_ns, mtime_ns), follow_symlinks=False)
+
+
+def restore_metadata(path: Path, mode: int, mtime_ns: int | None) -> None:
+    if (link := _link_on(path)) is not None:
+        raise ValueError(f"{link} is a link")
+    if mtime_ns is not None:
+        set_mtime(path, mtime_ns)
+        if path.lstat().st_mtime_ns != mtime_ns:
+            raise ValueError(f"{path}: cannot represent original modification time")
+    if os.name != "nt":
+        path.chmod(mode)
 
 
 def prune(root: str, exclude: Sequence[str] = ()) -> None:
@@ -179,5 +195,7 @@ if __name__ == "__main__":
         print(json.dumps(inspect(sys.argv[2], sys.argv[3:])))
     elif sys.argv[1] == "prune":
         prune(sys.argv[2], sys.argv[3:])
+    elif sys.argv[1] == "metadata":
+        restore_metadata(Path(sys.argv[2]), int(sys.argv[3]), json.loads(sys.argv[4]))
     else:
         read(sys.argv[2])

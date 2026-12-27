@@ -843,7 +843,8 @@ class MemorySandbox(Sandbox):
         if argv[:2] == [guestd.PYTHON["linux"], "-c"] and argv[3:4] == ["inspect"]:
             # The artifact copier: the declared file, when the Sandbox holds it.
             found = argv[4] in self.files
-            entries = [{"source": argv[4], "kind": "file", "mode": 0o644}] if found else []
+            entry = {"source": argv[4], "kind": "file", "mode": 0o644, "mtime_ns": 0}
+            entries = [entry] if found else []
             report = {"entries": entries, "skipped": [], "truncated": False}
             return ExecResult(exit_code=0, stdout=json.dumps(report))
         if argv[:2] == [guestd.PYTHON["linux"], "-c"] and argv[3:4] == ["read"]:

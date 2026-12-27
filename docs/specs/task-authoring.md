@@ -193,6 +193,11 @@ matched as `tar --exclude` matches them, and `destination`, a relative path belo
 episode's `artifacts/` where the Host keeps the copy. A verifier receives every copy at its
 source path.
 
+Copies preserve regular files' modification times so a verifier choosing the latest save
+sees the solver's order, including ties. The artifact inventory records those times in
+nanoseconds because the Host filesystem may round them. If a separate verifier cannot
+restore the recorded metadata, the Episode fails as a Task error.
+
 Orbit copies each match by its actual type and skips links, missing paths and copy
 failures, leaving the score to the verifier. It follows no link anywhere on an artifact's
 path, since one the agent made could point at a file only the framework may read. An
