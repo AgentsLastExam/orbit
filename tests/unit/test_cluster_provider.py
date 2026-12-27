@@ -1050,8 +1050,55 @@ def test_slurm_v1_keeps_the_live_step_counters_and_rejects_weaker_limits(
             worker.legacy_monitor(step, 1024, str(tmp_path))
         (step / "memory.use_hierarchy").write_text("1")
     meminfo = "SwapTotal: 2048 kB\n"
-    (step / "memory.memsw.limit_in_bytes").write_text(str(1024 << 20))
-    with pytest.raises(RuntimeError, match="swap-free"):
+    combined = step / "memory.memsw.limit_in_bytes"
+    usage = step / "memory.memsw.usage_in_bytes"
+    with pytest.raises(RuntimeError, match=r"RAM \+ swap accounting"):
+        worker.legacy_monitor(step, 1024, str(tmp_path))
+    combined.write_text(str(1024 << 20))
+    (task / "memory.stat").write_text(stats + "hierarchical_memsw_limit 1073741824\n")
+    with pytest.raises(RuntimeError, match=r"RAM \+ swap accounting"):
+        worker.legacy_monitor(step, 1024, str(tmp_path))
+    for invalid in ("-1", "unavailable"):
+        usage.write_text(invalid)
+        with pytest.raises(RuntimeError, match=r"RAM \+ swap accounting"):
+            worker.legacy_monitor(step, 1024, str(tmp_path))
+    usage.write_text("131072")
+    monitor = worker.legacy_monitor(step, 1024, str(tmp_path))
+    assert (monitor / "memory.max").resolve() == combined
+    assert (monitor / "memory.current").read_text() == "131072"
+    # Pages move from RAM to swap. The total charge stays unchanged.
+    (step / "memory.usage_in_bytes").write_text("16384")
+    assert (monitor / "memory.current").read_text() == "131072"
+    usage.write_text("196608")
+    assert (monitor / "memory.current").read_text() == "196608"
+
+
+@pytest.mark.parametrize(
+    ("local", "effective"),
+    [(2048, 1024), (1024, 512), (1024, None), (1024, 2048)],
+)
+def test_slurm_v1_requires_both_combined_limits_on_swap_hosts(
+    tmp_path, monkeypatch, local, effective
+):
+    step = tmp_path / "step_1"
+    task = step / "task_0"
+    task.mkdir(parents=True)
+    monkeypatch.setattr(worker, "own_cgroup", lambda: task)
+    (step / "memory.limit_in_bytes").write_text(str(1024 << 20))
+    (step / "memory.use_hierarchy").write_text("1")
+    (step / "memory.memsw.limit_in_bytes").write_text(str(local << 20))
+    (step / "memory.memsw.usage_in_bytes").write_text("0")
+    stats = "hierarchical_memory_limit 1073741824\n"
+    if effective is not None:
+        stats += f"hierarchical_memsw_limit {effective << 20}\n"
+    (task / "memory.stat").write_text(stats)
+    original = Path.read_text
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda path: "SwapTotal: 4096 kB" if path == Path("/proc/meminfo") else original(path),
+    )
+    with pytest.raises(RuntimeError, match=r"limit RAM \+ swap to 1024 MiB"):
         worker.legacy_monitor(step, 1024, str(tmp_path))
 
 
