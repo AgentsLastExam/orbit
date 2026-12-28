@@ -74,7 +74,7 @@ class TestEpisodeIdentity:
         from dataclasses import replace
 
         first = TaskAssetObservation("demo", "tasks/demo", "a", False, "tree")
-        same = replace(first, commit="b")
+        same = replace(first, commit="b", shared_commits={"shared/input": "b"})
         assert identity(spec(), assets=first) == identity(spec(), assets=same)
         for changed in (
             replace(same, digest="changed"),

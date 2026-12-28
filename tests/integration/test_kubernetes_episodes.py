@@ -79,17 +79,38 @@ def _run(config: Path, task: Path) -> ResultRecord:
 def test_a_solver_and_its_snapshot_verifier_run_in_one_job(cluster) -> None:
     config, shared = cluster
     gpus = int(os.environ.get("ORBIT_TEST_BATCH_GPUS", "0"))
+    for name, data in (("train", "solved"), ("answers", "secret")):
+        root = shared / "shared" / name
+        root.mkdir(parents=True)
+        (root / "input").write_text(data)
     task = write_task(
-        shared / "snapshot",
+        shared / "task",
         name="orbit/kubernetes-snapshot",
         dockerfile=_IMAGE,
         config={
-            "environment": {"cpus": 2, "memory_mb": 2048, "gpus": gpus},
+            "environment": {
+                "cpus": 2,
+                "memory_mb": 2048,
+                "gpus": gpus,
+                "mounts": [{"source": "shared/train", "target": "/data/train"}],
+            },
             "agent": {"user": "researcher"},
-            "verifier": {"environment_mode": "snapshot", "environment": {"gpus": 0}},
+            "verifier": {
+                "environment_mode": "snapshot",
+                "environment": {
+                    "gpus": 0,
+                    "mounts": [{"source": "shared/answers", "target": "/data/answers"}],
+                },
+            },
         },
-        solve="#!/bin/sh\nset -eu\n" + (_GPU if gpus else "") + 'echo solved > "$HOME/answer"\n',
-        test="#!/bin/sh\nset -eu\n" + _VERIFY,
+        solve="#!/bin/sh\nset -eu\n"
+        + (_GPU if gpus else "")
+        + "test ! -e /data/answers/input\n"
+        + 'grep " /data/train " /proc/self/mountinfo | grep " ro[, ]"\n'
+        + 'cat /data/train/input > "$HOME/answer"\n',
+        test="#!/bin/sh\nset -eu\ngrep -qx secret /data/answers/input\n"
+        + 'grep " /data/answers " /proc/self/mountinfo | grep " ro[, ]"\n'
+        + _VERIFY,
     )
     result = _run(config, task)
     allocation = result.segments[0].allocation

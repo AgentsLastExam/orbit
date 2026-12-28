@@ -1289,6 +1289,44 @@ async def test_mounts_require_a_provider_with_access_to_the_task(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("manager", ["slurm", "pbs", "lsf", "kubernetes"])
+@pytest.mark.parametrize("mode", ["separate", "snapshot"])
+async def test_cluster_mounts_local_and_shared_inputs(
+    tmp_path: Path, manager: str, mode: str
+) -> None:
+    # Batch sites can have several shared filesystems. A Pod sees only its claim.
+    site = (
+        _kubernetes(tmp_path)
+        if manager == "kubernetes"
+        else {
+            "shared_fs_dir": str(tmp_path / "orbit"),
+            "partitions": [{"name": "cpu", "max_cpus": 8, "max_memory_mb": 16384}],
+        }
+    )
+    registry = ProviderRegistry(_settings(manager, **{manager: site}))
+    task = _task(
+        tmp_path / "mounted",
+        {
+            "environment": {"mounts": [{"source": "assets/train", "target": "/data/train"}]},
+            "verifier": {
+                "environment_mode": mode,
+                "environment": {
+                    "mounts": [{"source": "shared/answers", "target": "/data/answers"}]
+                },
+            },
+        },
+    )
+    (tmp_path / "mounted/environment/assets/train").mkdir(parents=True)
+    answers = tmp_path / "shared/answers"
+    answers.mkdir(parents=True)
+    (answers / "key").write_text("reference")
+    await registry.select([task])
+    assert task.provider == task.verifier_provider == manager
+    assert task.shared_inputs == {"shared/answers": answers}
+    await registry.select([task], solvers=False)
+
+
+@pytest.mark.asyncio
 async def test_kubernetes_rejects_inputs_outside_its_claim_before_queueing(tmp_path: Path) -> None:
     claim = tmp_path / "volume"
     claim.mkdir()
@@ -1299,4 +1337,29 @@ async def test_kubernetes_rejects_inputs_outside_its_claim_before_queueing(tmp_p
     )
     (tmp_path / "volume-other/environment/assets/train").mkdir(parents=True)
     with pytest.raises(ProviderCapabilityError, match=r"volume-other.*shared_fs_dir"):
+        await registry.select([task])
+
+    # A package at the root of the claim can have its sibling cache outside it.
+    task = _task(
+        claim / "task",
+        {
+            "verifier": {
+                "environment_mode": "snapshot",
+                "environment": {"mounts": [{"source": "shared/hidden", "target": "/data/hidden"}]},
+            }
+        },
+    )
+    key = "a" * 64
+    (tmp_path / ".orbit-cache/shared" / key).mkdir(parents=True)
+    (claim / ".orbit-cache").mkdir()
+    (claim / ".orbit-cache/assets.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "repository": "example",
+                "tasks": {"task": {"shared": {"shared/hidden": key}}},
+            }
+        )
+    )
+    with pytest.raises(ProviderCapabilityError, match=r"orbit-cache.*shared_fs_dir"):
         await registry.select([task])

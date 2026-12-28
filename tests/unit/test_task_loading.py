@@ -884,6 +884,7 @@ def test_a_name_in_harbor_s_characters_is_read_as_written(tmp_path: Path) -> Non
         ("../tests/assets", "/data"),
         ("assets/../setup", "/data"),
         ("assets/*", "/data"),
+        ("shared/../input", "/data"),
         ("/etc", "/data"),
         ("assets", "/"),
         ("assets", "/data/../opt"),

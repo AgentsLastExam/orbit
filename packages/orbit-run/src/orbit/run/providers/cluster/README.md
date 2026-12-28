@@ -9,7 +9,7 @@ submits episodes and collects results. Sandboxes run only on compute nodes.
 
 Slurm, PBS Professional, Spectrum LSF and Kubernetes use the same
 [read-only mounts](../../../../../../../docs/specs/task-assets.md#runtime-inputs).
-Keep the Task in place through verification.
+Keep the Task and its adjacent `.orbit-cache/` together through verification.
 On a batch cluster, use storage visible at the same absolute path on every assigned
 node. On Kubernetes, download inside `shared_fs_dir` on the existing shared claim.
 Orbit checks that path before submitting a Job or Pod.

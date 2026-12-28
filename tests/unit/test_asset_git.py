@@ -547,7 +547,7 @@ def test_committed_entries_are_read_from_the_commit_s_tree(
     assert {
         path
         for path, entry in committed_tree(
-            "agents-last-exam/tasks-example", commit, ["tasks/one"]
+            "agents-last-exam/tasks-example", commit, ["tasks/one"], []
         ).items()
         if entry.startswith("100755 ")
     } == {"tasks/one/environment/assets/run.sh"}
@@ -779,3 +779,46 @@ def test_refresh_changes_only_consumers(
     assert old.digest and old.digest == new.digest
     assert old.commit != new.commit
     assert unchanged.stat().st_ino == inode
+
+
+def test_shared_cache_tracks_contents(
+    write_task_repo, asset_remote: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:  # type: ignore[no-untyped-def]
+    repo = write_task_repo(
+        tasks=("one", "two"),
+        config={"environment": {"mounts": [{"source": "shared/train", "target": "/data"}]}},
+    )
+    train = repo / "shared/train"
+    train.mkdir(parents=True)
+    (train / "sample").write_text("original")
+    _serve_pulls(asset_remote, monkeypatch)
+    push_assets([repo])
+    (repo / "shared").rename(repo / "backup")
+    pull_assets([repo], force=True)
+    before = asset_status([repo])
+    assert len(before) == 2 and all(a.digest and not a.dirty for a in before)
+    cache = repo / ".orbit-cache/shared"
+    (file,) = cache.glob("*/sample")
+    assert file.read_text() == "original"
+    other = repo.parent / "other" / repo.name
+    other.mkdir(parents=True)
+    git(other, "init", "-q")
+    shutil.copytree(repo / "tasks", other / "tasks")
+    pull_assets([other])
+    (repo / "backup").rename(repo / "shared")
+    (train / "sample").write_text("different")
+    push_assets([repo])
+    (repo / "shared").rename(repo / "backup")
+    pull_assets([repo], force=True)
+    assert all(a.digest != b.digest for a, b in zip(asset_status([repo]), before, strict=True))
+    (new,) = set(cache.glob("*/sample")) - {file}
+    assert new.read_text() == "different"
+    shutil.copytree(repo / "backup", other / "shared")
+    (other / "shared/train/sample").write_text("stale edit")
+    with pytest.raises(AssetError, match="Pull shared/train"):
+        push_assets([other])
+    assert _lfs_object(asset_remote, "main", "shared/train/sample").read_text() == "different"
+    new.write_text("corrupt")
+    assert all(a.dirty for a in asset_status([repo]))
+    with pytest.raises(AssetError, match="cache modified"):
+        pull_assets([repo], force=True)

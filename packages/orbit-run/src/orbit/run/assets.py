@@ -6,6 +6,7 @@ import fcntl
 import gzip
 import json
 import os
+import re
 import shutil
 import tarfile
 import tempfile
@@ -58,6 +59,7 @@ __all__ = [
 @dataclass(frozen=True)
 class AssetLocation:
     folder: TaskFolder
+    shared: tuple[str, ...] = ()
 
     @property
     def source(self) -> TaskSourceContext:
@@ -108,9 +110,67 @@ def _task_path(task: AssetLocation) -> str:
     return task.source.task_relative_path
 
 
+def shared_names(task: Task | AssetLocation) -> tuple[str, ...]:
+    return task.shared if isinstance(task, AssetLocation) else task.spec.shared_assets
+
+
+def _shared_dirs(
+    root: Path, names: Sequence[str], marker: dict, *, standalone: bool = False
+) -> dict[str, Path]:
+    result = {}
+    for name in names:
+        local = root / name
+        key = marker.get("shared", {}).get(name)
+        if not local.exists() and key is not None:
+            if not re.fullmatch("[0-9a-f]{64}", key):
+                raise AssetError("Invalid shared asset cache key")
+            local = (root.parent if standalone else root) / ".orbit-cache/shared" / key
+        if local.resolve() != local or not local.is_dir():
+            raise AssetError(
+                f"Missing shared input {name}. Download the Task assets or supply {root / name}."
+            )
+        result[name] = local
+    return result
+
+
+def _shared_inventory(dirs: dict[str, Path]) -> list[dict[str, int | str]]:
+    return [
+        {
+            "path": name + "/" + path.relative_to(root).as_posix(),
+            "size": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+            "executable": stat.st_mode & 0o111,
+        }
+        for name, root in sorted(dirs.items())
+        for path in _regular_files(root)
+        if (stat := path.stat())
+    ]
+
+
+def _check_shared_cache(name: str, target: Path) -> bool:
+    if not target.exists():
+        return False
+    stamp = target.with_suffix(".json")
+    if not stamp.exists() or json.loads(stamp.read_text()) != _shared_inventory({name: target}):
+        raise AssetError(f"Shared cache modified. Move {target} aside and retry.")
+    return True
+
+
+def _install_shared(name: str, source: Path, target: Path) -> None:
+    target.with_suffix(".json").write_text(json.dumps(_shared_inventory({name: source})))
+    source.rename(target)
+
+
+def _tree_key(tree: dict[str, str], root: str) -> str:
+    entries = {p: oid for p, oid in tree.items() if p.startswith(root + "/")}
+    if not entries:
+        raise AssetError(f"No files at {root} in the asset dataset")
+    return content_hash(entries).removeprefix("sha256:")
+
+
 def _task_digest(tree: dict[str, str], task: AssetLocation) -> str | None:
-    prefix = _task_path(task) + "/"
-    entries = {path: oid for path, oid in tree.items() if path.startswith(prefix)}
+    prefixes = tuple(name + "/" for name in (_task_path(task), *task.shared))
+    entries = {path: oid for path, oid in tree.items() if path.startswith(prefixes)}
     return content_hash(entries) if entries else None
 
 
@@ -119,15 +179,33 @@ def observe_task_assets(task: Task | AssetLocation) -> TaskAssetObservation | No
         return None
     roots = _asset_roots(task)
     source = task.source
-    if not source.repository_root or not source.repository_name or not source.task_relative_path:
-        return TaskAssetObservation("", str(task.folder.root), None, True) if roots else None
-    with _repository_lock(source.repository_root, exclusive=True):
-        state = _read_state(source.repository_root, source.repository_name)
+    names = shared_names(task)
+    # A standalone download can carry the same local cache metadata beside task/.
+    parent = task.folder.root.parent
+    standalone = bool(
+        names
+        and task.folder.root.name == "task"
+        and (_state_path(parent).is_file() or (parent / "shared").is_dir())
+        and parent != source.repository_root
+    )
+    root = parent if standalone else source.repository_root
+    if not root:
+        if isinstance(task, Task):
+            task.shared_inputs = _shared_dirs(parent, names, {})
+        return (
+            TaskAssetObservation("", str(task.folder.root), None, True) if roots or names else None
+        )
+    with _repository_lock(root, exclusive=True):
+        state = _read_state(root, None if standalone else source.repository_name)
         markers = state["tasks"]
         assert isinstance(markers, dict)
-        marker = markers.get(source.task_relative_path)
-        if not roots and not isinstance(marker, dict):
+        key = "task" if standalone else source.task_relative_path
+        marker = markers.get(key)
+        if not roots and not names and not isinstance(marker, dict):
             return None
+        dirs = _shared_dirs(root, names, marker or {}, standalone=standalone)
+        if isinstance(task, Task):
+            task.shared_inputs = dirs
         inventory = _asset_inventory(task)
         # The commit may hold a case's assets that were not placed because the Task had no
         # such case then; once it has, they are missing.
@@ -138,16 +216,19 @@ def observe_task_assets(task: Task | AssetLocation) -> TaskAssetObservation | No
         )
         dirty = not isinstance(marker, dict) or marker.get("inventory") != inventory or missing
         commit = marker.get("commit") if isinstance(marker, dict) else None
+        if marker and marker.get("shared_inventory", []) != _shared_inventory(dirs):
+            dirty = True
         observation = TaskAssetObservation(
-            source.repository_name,
-            source.task_relative_path,
+            str(state["repository"]),
+            str((marker or {}).get("task_path", key)),
             commit if isinstance(commit, str) else None,
             dirty,
             (marker or {}).get("digest"),
+            (marker or {}).get("shared_commits", {}),
         )
         if isinstance(marker, dict) and marker.get("dirty") != dirty:
             marker["dirty"] = dirty
-            _write_state(source.repository_root, state)
+            _write_state(root, state)
         return observation
 
 
@@ -166,7 +247,7 @@ def select_asset_repositories(paths: Sequence[Path]) -> tuple[AssetRepositorySel
     tasks_by_root: dict[Path, AssetLocation] = {}
     for path in paths:
         for task in load_tasks(path.expanduser().resolve()):
-            tasks_by_root[task.folder.root] = AssetLocation(task.folder)
+            tasks_by_root[task.folder.root] = AssetLocation(task.folder, task.spec.shared_assets)
 
     repositories: dict[Path, list[AssetLocation]] = {}
     names: dict[str, Path] = {}
@@ -288,6 +369,33 @@ def pull_assets(
         with tempfile.TemporaryDirectory(dir=cache, prefix="pull-") as temporary:
             downloaded = Path(temporary)
             try:
+                names = sorted({n for task in selection.tasks for n in task.shared})
+                tree = committed_tree(
+                    remote_repo_id, commit, [_task_path(task) for task in selection.tasks], names
+                )
+                executables = {path for path, entry in tree.items() if entry.startswith("100755 ")}
+                for name in names:
+                    if (selection.repository_root / name).exists():
+                        raise AssetError(f"Move local {name} aside before pulling shared assets")
+                    target = cache / "shared" / _tree_key(tree, name)
+                    with _repository_lock(target.parent / ".locks" / target.name, exclusive=True):
+                        if _check_shared_cache(name, target):
+                            continue
+                        snapshot_download(
+                            repo_id=remote_repo_id,
+                            token=hf_token(),
+                            repo_type="dataset",
+                            revision=commit,
+                            allow_patterns=[name + "/**"],
+                            local_dir=downloaded,
+                        )
+                        _restore_executable_bits(downloaded, [name], executables)
+                        source = downloaded / name
+                        if {str(p.relative_to(downloaded)) for p in _regular_files(source)} != {
+                            p for p in tree if p.startswith(name + "/")
+                        }:
+                            raise AssetError(f"Incomplete download of {name}")
+                        _install_shared(name, source, target)
                 snapshot_download(
                     repo_id=remote_repo_id,
                     token=hf_token(),
@@ -306,11 +414,9 @@ def pull_assets(
                     ],
                     local_dir=downloaded,
                 )
-                tree = committed_tree(
-                    remote_repo_id, commit, [_task_path(task) for task in selection.tasks]
+                _restore_executable_bits(
+                    downloaded, [_task_path(task) for task in selection.tasks], executables
                 )
-                executables = {path for path, entry in tree.items() if entry.startswith("100755 ")}
-                _restore_executable_bits(downloaded, selection.tasks, executables)
                 for task in selection.tasks:
                     unpack_assets(downloaded / _task_path(task))
                 with _repository_lock(selection.repository_root, exclusive=True):
@@ -334,13 +440,11 @@ def pull_assets(
     return tuple(results)
 
 
-def _restore_executable_bits(
-    downloaded: Path, tasks: Sequence[AssetLocation], executables: set[str]
-) -> None:
+def _restore_executable_bits(downloaded: Path, roots: Sequence[str], executables: set[str]) -> None:
     """Give each downloaded asset file the executable bits of its commit, which a download
     does not carry: as on a Git checkout, executable wherever readable, or not at all."""
-    for task in tasks:
-        for path in _regular_files(downloaded / _task_path(task)):
+    for root in roots:
+        for path in _regular_files(downloaded / root):
             mode = path.stat().st_mode & 0o7777
             if path.relative_to(downloaded).as_posix() in executables:
                 path.chmod(mode | ((mode & 0o444) >> 2))
@@ -524,10 +628,19 @@ def _mark_clean(
     for task in selection.tasks:
         task_path = _task_path(task)
         held = _held_roots(task.folder.root) if roots is None else roots[task_path]
-        if _asset_roots(task) or held:
+        if _asset_roots(task) or held or task.shared:
             digest = _task_digest(tree or {}, task)
+            shared = {name: _tree_key(tree or {}, name) for name in task.shared}
+            marker = {"shared": shared}
+            dirs = _shared_dirs(selection.repository_root, task.shared, marker)
+            if roots is not None and any(
+                path == selection.repository_root / name for name, path in dirs.items()
+            ):
+                raise AssetError("Local shared inputs appeared during synchronization")
             markers[task_path] = {
                 "digest": digest,
+                "shared": shared,
+                "shared_inventory": _shared_inventory(dirs),
                 "commit": commit,
                 "dirty": False,
                 "held": held,
@@ -569,11 +682,18 @@ def _asset_inventory(task: Task | AssetLocation) -> list[dict[str, int | str]]:
     return inventory
 
 
-def mounted_assets(task_root: Path, mounts: Sequence[AssetMount]) -> tuple[ShownDirectory, ...]:
-    """Resolve only Task-local directories, never a link to a Host path."""
+def mounted_assets(
+    task_root: Path, mounts: Sequence[AssetMount], shared: dict[str, Path] | None = None
+) -> tuple[ShownDirectory, ...]:
+    """Resolve the input directory without following links to other Host paths."""
     result = []
     for mount in mounts:
-        path = task_root.resolve() / "environment" / mount.source
+        if mount.source.startswith("shared/"):
+            if not shared or mount.source not in shared:
+                raise AssetError(f"Missing shared input {mount.source}")
+            path = shared[mount.source]
+        else:
+            path = task_root.resolve() / "environment" / mount.source
         if path.resolve() != path or not path.is_dir():
             raise AssetError(
                 f"environment.mounts requires a real directory at {path}. "
@@ -599,6 +719,8 @@ def _regular_files(root: Path) -> Iterator[Path]:
     if not root.is_dir():
         return
     for path in sorted(root.rglob("*")):
+        if path.name.casefold() == ".git":
+            raise AssetError(f"Assets cannot contain a Git repository: {path}")
         if path.is_symlink() or (path.exists() and not path.is_file() and not path.is_dir()):
             raise AssetError(f"Task assets support only regular files and directories: {path}")
         if path.is_file():
@@ -609,7 +731,7 @@ def _state_path(repository_root: Path) -> Path:
     return repository_root / ".orbit-cache" / "assets.json"
 
 
-def _read_state(repository_root: Path, repository: str) -> dict[str, object]:
+def _read_state(repository_root: Path, repository: str | None) -> dict[str, object]:
     path = _state_path(repository_root)
     if not path.is_file():
         return {"schema_version": 1, "repository": repository, "tasks": {}}
@@ -617,7 +739,9 @@ def _read_state(repository_root: Path, repository: str) -> dict[str, object]:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise AssetError(f"invalid asset state {path}: {exc}") from exc
-    if value.get("schema_version") != 1 or value.get("repository") != repository:
+    if value.get("schema_version") != 1 or (
+        repository is not None and value.get("repository") != repository
+    ):
         raise AssetError(f"incompatible asset state {path}")
     if not isinstance(value.setdefault("tasks", {}), dict):
         raise AssetError(f"invalid asset state {path}: tasks must be an object")

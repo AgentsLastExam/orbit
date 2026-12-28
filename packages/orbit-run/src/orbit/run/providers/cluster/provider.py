@@ -658,12 +658,12 @@ class ClusterProvider(Provider):
         if not isinstance(self.config, KubernetesProviderConfig) or task.folder is None:
             return
         root = cache(self.config)
-        path = task.folder.root
-        if not path.resolve().is_relative_to(root):
-            raise ProviderCapabilityError(
-                f"{task.spec.name}: Kubernetes cannot see {path}. Download the Task "
-                f"under shared_fs_dir ({root}) on the shared volume."
-            )
+        for path in (task.folder.root, *task.shared_inputs.values()):
+            if not path.resolve().is_relative_to(root):
+                raise ProviderCapabilityError(
+                    f"{task.spec.name}: Kubernetes cannot see {path}. Download the Task and "
+                    f"its adjacent cache under shared_fs_dir ({root}) on the shared volume."
+                )
 
     def select_images(self, tasks: Sequence[Task]) -> None:
         """Standalone preparation targets this cluster's native container architecture.

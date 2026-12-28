@@ -486,7 +486,8 @@ source = "assets/training"
 target = "/data"
 ```
 
-The agent reads `/data` from startup. Write checkpoints and caches elsewhere. Keep the
+For a dataset used by several Tasks, set `source = "shared/training"` to use the
+repository's `shared/training/` directory. The agent reads `/data` from startup. Write checkpoints and caches elsewhere. Keep the
 ordinary asset workflow, including when running on a cluster. See [runtime inputs](task-assets.md#runtime-inputs)
 for placement and visibility. A BuildKit mount lasts only for its Dockerfile instruction.
 

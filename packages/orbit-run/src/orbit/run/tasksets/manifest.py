@@ -611,6 +611,8 @@ def _verification(
     account = None if verifier.user is None else str(verifier.user)
     network = config.network_of(verifier)
     if mode is VerificationMode.SHARED:
+        if verifier.environment and verifier.environment.mounts:
+            raise TaskDefinitionError("verifier mounts require separate or snapshot verification")
         return VerifySpec(workdir=workdir, user=account, network=network)
     operating_system = config.environment.os
     if dockerfile is not None and operating_system is not OperatingSystem.LINUX:
@@ -668,6 +670,7 @@ def _verification(
     )
     return VerifySpec(
         environment_mode=mode,
+        mounts=owner.environment.mounts if owner and owner.environment else (),
         image=image,
         resources=resources,
         workdir=workdir,

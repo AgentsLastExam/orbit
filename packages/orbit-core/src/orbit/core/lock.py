@@ -304,6 +304,7 @@ class AssetProvenance(BaseModel):
     commit: str | None = None
     dirty: bool
     digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    shared_commits: dict[str, str] = Field(default_factory=dict, exclude_if=lambda value: not value)
 
 
 class VerificationProvenance(BaseModel):

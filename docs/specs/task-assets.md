@@ -25,15 +25,43 @@ asset roots out. Orbit tracks asset contents separately.
 ## Runtime inputs
 
 A Linux container Task can [mount](task-authoring.md) a directory instead of putting a
-second copy in the image. The source is `assets` or a directory below it relative to
-`environment/`. The target is `/data` or a directory below it. Use literal path components
-with ASCII letters, digits, dots, underscores and hyphens. Targets must be disjoint from
-one another and from artifact volumes.
+second copy in the image. Use `assets` or a subdirectory under `environment/assets/`
+for one Task. To share a dataset across Tasks put the directory at `shared/<name>` in
+the repository root, beside `tasks/`. Ignore `/shared/` in source Git. For example,
+two Tasks can both declare the same training data and keep an answer key for scoring.
 
-The solver and any Sandbox booting from its snapshot see the same read-only inputs.
-A separate verifier gets its own stage assets. Keep the Task in place and unchanged
-while using it or its snapshots. The files must be readable by the Sandbox account on
-each execution host. A [Provider](../../packages/orbit-run/src/orbit/run/providers/README.md#runtime-inputs)
+```toml
+[[environment.mounts]]
+source = "shared/training"
+target = "/data/train"
+
+[verifier]
+environment_mode = "snapshot"
+
+[[verifier.environment.mounts]]
+source = "shared/answers"
+target = "/data/answers"
+```
+
+The solver sees only its own mounts. A snapshot verifier keeps those and adds its
+own. A separate verifier sees only its own mounts. Verifier-only mounts require
+`snapshot` or `separate` and a shared source. Use `[[verifier.validation.environment.mounts]]`
+for a distinct validation environment. When validation uses the final verifier it
+inherits that verifier's inputs. Mounts control what the agent can see inside the
+container. People with access to the dataset can read the files.
+
+Name one shared directory per source. Use literal letters, digits, dots, underscores
+and hyphens with no leading dot. Targets at or below `/data` must be disjoint from
+other mounts and artifact volumes in that container. All mounts are read-only. Write
+to a work directory or use an ordinary image COPY for a writable Task-local input.
+
+Push the Task as usual to publish any declared local shared directories. To reuse
+published inputs, pull the Task without a local copy under `shared/`. By default each
+pull resolves the latest dataset once. Orbit caches identical shared inputs once per
+checkout. Pull again to refresh. A change under a shared name affects all consumers
+on their next pull. Keep the checkout and its `.orbit-cache/` together on storage
+readable at the same path on every execution node, including Slurm. Avoid editing
+inputs during a run. A [Provider](../../packages/orbit-run/src/orbit/run/providers/README.md#runtime-inputs)
 that cannot mount them is ineligible.
 
 ## Offline software
@@ -133,7 +161,7 @@ never replaces newer assets; pull it again first. `pull` refuses an existing ass
 unless `--force` replaces it, resolves a revision to an immutable SHA first, and restores
 the executable bits the commit records. Recovery, verification and export from a recorded
 version use that SHA or the saved checkpoint, never a moving branch. The run records the commit for provenance. Reuse and reverification compare
-the Task's asset paths, modes and Git blob IDs (including LFS pointers).
-Changing another Task alone preserves reuse. A
+the Task's asset paths, modes and Git blob IDs (including LFS pointers), plus those of
+its declared shared directories. Changing another Task alone preserves reuse. A
 repacked archive with different bytes counts as a change. Dirty assets disable reuse.
 Older records without a digest still depend on their original commit.

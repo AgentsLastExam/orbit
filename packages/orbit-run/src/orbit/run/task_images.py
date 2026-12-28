@@ -895,7 +895,10 @@ async def _prepare_local(
 
 
 def _solver_exclusions(task: Task) -> tuple[str, ...]:
-    return (SETUP_DIR, *(mount.source for mount in task.spec.mounts))
+    return (
+        SETUP_DIR,
+        *(mount.source for mount in task.spec.mounts if mount.source.startswith("assets")),
+    )
 
 
 def _context_identity(context: Path, *, exclude: tuple[str, ...] = ()) -> str:

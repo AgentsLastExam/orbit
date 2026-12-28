@@ -16,7 +16,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from orbit.core.errors import AssetError
+from orbit.core.errors import AssetError, TaskDefinitionError
 from orbit.core.task import CALIBRATION_DIR, TaskAssetObservation
 from orbit.run.assets import (
     ASSET_BUNDLE,
@@ -25,10 +25,16 @@ from orbit.run.assets import (
     AssetLocation,
     AssetRepositorySelection,
     _asset_inventory,
+    _check_shared_cache,
+    _install_shared,
     _mark_clean,
+    _read_state,
     _regular_files,
     _replace_selected_assets,
     _repository_lock,
+    _shared_dirs,
+    _shared_inventory,
+    _tree_key,
     asset_repo_id,
     asset_roots,
     ensure_asset_repository,
@@ -38,7 +44,7 @@ from orbit.run.assets import (
     validate_asset_paths,
 )
 from orbit.run.secrets import hf_token
-from orbit.run.tasksets.manifest import TaskFolder
+from orbit.run.tasksets.manifest import TaskFolder, load_tasks
 
 
 class AssetCheckpoint(BaseModel):
@@ -48,11 +54,23 @@ class AssetCheckpoint(BaseModel):
     repo_id: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
     collection_slug: str | None = None
     task_path: str
+    shared: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     workspace: Path
     commit: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     base_commit: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
 
     # --- validation ---
+    @field_validator("shared")
+    @classmethod
+    def _shared_names(cls, names: tuple[str, ...]) -> tuple[str, ...]:
+        from orbit.core.taskspec import AssetMount
+
+        for name in names:
+            if not name.startswith("shared/"):
+                raise ValueError("Expected shared/<name>")
+            AssetMount(source=name, target="/data")
+        return names
+
     @field_validator("task_path")
     @classmethod
     def _relative_task(cls, value: str) -> str:
@@ -114,7 +132,12 @@ def _git(root: Path, *args: str) -> str:
 
 def _selection(task: Path) -> AssetRepositorySelection:
     validate_asset_paths(task)
-    location = AssetLocation(TaskFolder(task))
+    # Checkpoints also save partial Tasks while their manifest is being edited.
+    try:
+        tasks = load_tasks(task) if (task / "task.toml").is_file() else []
+    except TaskDefinitionError:
+        tasks = []
+    location = AssetLocation(TaskFolder(task), tasks[0].spec.shared_assets if tasks else ())
     source = location.source
     if not source.repository_root or not source.repository_name:
         raise AssetError("asset checkpoint operations require a Task path inside a Git repository")
@@ -138,7 +161,9 @@ def _dataset_url(repo_id: str) -> str:
     return f"https://huggingface.co/datasets/{repo_id}"
 
 
-def _tree(root: Path, commit: str, task_paths: Sequence[str]) -> dict[str, str]:
+def _tree(
+    root: Path, commit: str, task_paths: Sequence[str], shared: Sequence[str]
+) -> dict[str, str]:
     """Path to mode and blob id, including LFS pointer blobs. No payload reads."""
     entries = _git(
         root,
@@ -147,6 +172,7 @@ def _tree(root: Path, commit: str, task_paths: Sequence[str]) -> dict[str, str]:
         commit,
         "--",
         *(path for task in task_paths for path in _paths(task)),
+        *shared,
     )
     return {
         path: info
@@ -156,7 +182,9 @@ def _tree(root: Path, commit: str, task_paths: Sequence[str]) -> dict[str, str]:
     }
 
 
-def committed_tree(repo_id: str, commit: str, task_paths: Sequence[str]) -> dict[str, str]:
+def committed_tree(
+    repo_id: str, commit: str, task_paths: Sequence[str], shared: Sequence[str]
+) -> dict[str, str]:
     """The Hub reports no executable mode. Fetch only Git trees once per selection."""
     with tempfile.TemporaryDirectory(prefix="orbit-assets-tree-") as directory:
         root = Path(directory)
@@ -170,7 +198,7 @@ def committed_tree(repo_id: str, commit: str, task_paths: Sequence[str]) -> dict
             _dataset_url(repo_id),
             commit,
         )
-        return _tree(root, commit, task_paths)
+        return _tree(root, commit, task_paths, shared)
 
 
 def _metadata(workspace: Path) -> Path:
@@ -182,17 +210,27 @@ def _require_committed(workspace: Path) -> None:
         raise AssetError("asset workspace contains uncommitted changes")
 
 
-def _changed(workspace: Path, before: str | None, after: str, task_path: str) -> bool:
+def _changed(
+    workspace: Path, before: str | None, after: str, task_path: str, shared: Sequence[str] = ()
+) -> bool:
     """Whether the Task's assets differ between two commits; ``None`` is a commit without any."""
     if before is None:
         return bool(
-            _git(workspace, "ls-tree", "-r", "--name-only", after, "--", *_paths(task_path))
+            _git(
+                workspace, "ls-tree", "-r", "--name-only", after, "--", *_paths(task_path), *shared
+            )
         )
-    return bool(_git(workspace, "diff", "--name-only", before, after, "--", *_paths(task_path)))
+    return bool(
+        _git(workspace, "diff", "--name-only", before, after, "--", *_paths(task_path), *shared)
+    )
 
 
 def _changed_since_main(
-    workspace: Path, task_path: str, observation: TaskAssetObservation | None, main: str
+    workspace: Path,
+    task_path: str,
+    observation: TaskAssetObservation | None,
+    main: str,
+    shared: Sequence[str] = (),
 ) -> bool:
     """Whether the Task has asset changes ``main`` lacks: local edits, or a recorded commit
     that ``main`` does not hold.
@@ -210,7 +248,7 @@ def _changed_since_main(
             _git(workspace, "fetch", "--quiet", "origin", recorded)
         base = _git(workspace, "merge-base", recorded, main)
     changed = bool(observation and observation.dirty) or (
-        recorded is not None and _changed(workspace, base, recorded, task_path)
+        recorded is not None and _changed(workspace, base, recorded, task_path, shared)
     )
     if changed and _changed(workspace, base, main, task_path):
         raise AssetError(
@@ -306,10 +344,23 @@ def checkpoint_assets(
     workspace = workspace.expanduser().resolve()
     if workspace.is_relative_to(task):
         raise AssetError("the asset worktree must be outside the Task folder")
-    inventory = _asset_inventory(selection.tasks[0])
+    location = selection.tasks[0]
+    markers = _read_state(selection.repository_root, selection.repository_name)["tasks"]
+    assert isinstance(markers, dict)
+    dirs = _shared_dirs(
+        selection.repository_root,
+        location.shared,
+        markers.get(location.source.task_relative_path, {}),
+    )
+    for name, folder in dirs.items():
+        if folder != selection.repository_root / name:
+            _check_shared_cache(name, folder)
+    shared_inventory = _shared_inventory(dirs)
+    inventory = _asset_inventory(location)
     observation = observe_task_assets(selection.tasks[0])
     if (
-        not any(item["type"] == "file" for item in inventory)
+        not dirs
+        and not any(item["type"] == "file" for item in inventory)
         and not workspace.exists()
         and (observation is None or observation.commit is None)
     ):
@@ -319,18 +370,26 @@ def checkpoint_assets(
             workspace=workspace,
         )
     checkpoint = _initialize(selection, workspace, branch, collection, onto_main=onto_main)
+    checkpoint = checkpoint.model_copy(update={"shared": location.shared})
     with _repository_lock(workspace, exclusive=True):
         _require_committed(workspace)
         observation = observe_task_assets(selection.tasks[0])
         head = _git(workspace, "rev-parse", "HEAD")
         if onto_main:
-            if not _changed_since_main(workspace, checkpoint.task_path, observation, head):
+            if not _changed_since_main(
+                workspace,
+                checkpoint.task_path,
+                observation,
+                head,
+                location.shared,
+            ):
                 recorded = observation.commit if observation else None
                 return checkpoint.model_copy(update={"commit": recorded, "base_commit": recorded})
         elif observation and not observation.dirty and observation.commit == head:
             return checkpoint.model_copy(update={"commit": head})
         destination = workspace / checkpoint.task_path
         validate_asset_paths(destination)
+        destination.mkdir(parents=True, exist_ok=True)
         bundle = destination / ASSET_BUNDLE
         bundle.unlink(missing_ok=True)
         packed = sum(item["type"] == "file" for item in inventory) > MAX_LOOSE_FILES
@@ -345,17 +404,58 @@ def checkpoint_assets(
         if packed:
             destination.mkdir(parents=True, exist_ok=True)
             pack_assets(task, bundle)
+        changed_shared = []
+        for name, folder in dirs.items():
+            if folder != selection.repository_root / name:
+                continue
+            if not any(_regular_files(folder)):
+                raise AssetError(f"Empty shared input {name}")
+            dest = workspace / name
+            if dest.resolve() != dest:
+                raise AssetError(f"Invalid shared directory {name}")
+            shutil.rmtree(dest, ignore_errors=True)
+            shutil.copytree(folder, dest)
+            changed_shared.append(name)
         attributes = workspace / ".gitattributes"
         existing = attributes.read_text() if attributes.exists() else ""
         rule = "**/assets/** filter=lfs diff=lfs merge=lfs -text"
         if rule not in existing.splitlines():
             existing = existing.rstrip("\n") + "\n" + rule + "\n"
+        shared_rule = "shared/** filter=lfs diff=lfs merge=lfs -text"
+        if changed_shared and shared_rule not in existing.splitlines():
+            existing += shared_rule + "\n"
         bundle_rule = f"{ASSET_BUNDLE} filter=lfs diff=lfs merge=lfs -text"
         if packed and bundle_rule not in existing.splitlines():
             existing += bundle_rule + "\n"
         attributes.write_text(existing)
         # Forced, so that no ignore rule, such as a .gitignore among the assets, drops a file.
-        _git(workspace, "add", "-A", "--force", "--", ".gitattributes", checkpoint.task_path)
+        _git(
+            workspace,
+            "add",
+            "-A",
+            "--force",
+            "--",
+            ".gitattributes",
+            checkpoint.task_path,
+            *changed_shared,
+        )
+        if onto_main and changed_shared:
+            # Another Task in the same push may have published identical shared data.
+            # Refuse only a replacement that would lose a change since our last pull.
+            recorded = observation.commit if observation else None
+            base = _git(workspace, "merge-base", recorded, head) if recorded else None
+            for name in changed_shared:
+                if not _git(workspace, "diff", "--cached", "--name-only", "--", name):
+                    continue
+                newer = (
+                    _git(workspace, "diff", "--name-only", base, head, "--", name)
+                    if base
+                    else _git(workspace, "ls-tree", "-d", head, "--", name)
+                )
+                if newer:
+                    # This private staging worktree was clean before we copied any files.
+                    _git(workspace, "reset", "--hard", head)
+                    raise AssetError(f"Pull {name} before replacing its published contents")
         if _git(workspace, "diff", "--cached", "--name-only"):
             _git(
                 workspace,
@@ -376,14 +476,22 @@ def checkpoint_assets(
             commit,
             "--",
             *_paths(checkpoint.task_path),
+            *checkpoint.shared,
         ):
             commit = checkpoint.base_commit
-        if _asset_inventory(selection.tasks[0]) != inventory:
+        tree = _tree(workspace, commit, [checkpoint.task_path], checkpoint.shared)
+        for name, folder in dirs.items():
+            if folder != selection.repository_root / name and folder.name != _tree_key(tree, name):
+                raise AssetError(f"Refresh {name} before committing this Task")
+        if (
+            _asset_inventory(selection.tasks[0]) != inventory
+            or _shared_inventory(dirs) != shared_inventory
+        ):
             raise AssetError(
                 "Task assets changed while saving their checkpoint; retry after editing stops"
             )
         with _repository_lock(selection.repository_root, exclusive=True):
-            _mark_clean(selection, commit, tree=_tree(workspace, commit, [checkpoint.task_path]))
+            _mark_clean(selection, commit, tree=tree)
         result = checkpoint.model_copy(update={"commit": commit})
         write_record(_metadata(workspace), result)
         return result
@@ -415,6 +523,7 @@ def check_assets(task: Path, checkpoint: AssetCheckpoint) -> None:
             checkpoint.commit,
             "--",
             *_paths(checkpoint.task_path),
+            *checkpoint.shared,
         )
     ):
         raise AssetError("Task assets are missing from the working copy")
@@ -430,7 +539,7 @@ def _materialized(checkpoint: AssetCheckpoint) -> Iterator[Path]:
             return
         _git(checkpoint.workspace, "worktree", "add", "--detach", str(root), checkpoint.commit)
         try:
-            paths = _paths(checkpoint.task_path)
+            paths = [*_paths(checkpoint.task_path), *checkpoint.shared]
             _git(root, "lfs", "checkout", *paths)
             include = ",".join(
                 path if path.endswith("/" + ASSET_BUNDLE) else path + "/**" for path in paths
@@ -457,6 +566,8 @@ def materialize_assets(checkpoint: AssetCheckpoint, output: Path) -> None:
     output.mkdir(parents=True, exist_ok=True)
     with _materialized(checkpoint) as root:
         validate_asset_paths(root / checkpoint.task_path)
+        for name in checkpoint.shared:
+            shutil.copytree(root / name, output / name)
         for relative in asset_roots(root / checkpoint.task_path):
             source = root / checkpoint.task_path / relative
             if source.exists():
@@ -477,7 +588,22 @@ def restore_assets(task: Path, checkpoint: AssetCheckpoint) -> None:
         _materialized(checkpoint) as root,
         _repository_lock(selection.repository_root, exclusive=True),
     ):
-        tree = _tree(root, "HEAD", [checkpoint.task_path]) if checkpoint.commit else {}
+        tree = (
+            _tree(root, "HEAD", [checkpoint.task_path], checkpoint.shared)
+            if checkpoint.commit
+            else {}
+        )
+        for name in selection.tasks[0].shared:
+            path = selection.repository_root / name
+            if path.exists():
+                raise AssetError(f"Move local {name} aside before restoring shared assets")
+            cache = selection.repository_root / ".orbit-cache/shared" / _tree_key(tree, name)
+            with _repository_lock(cache.parent / ".locks" / cache.name, exclusive=True):
+                if not _check_shared_cache(name, cache):
+                    with tempfile.TemporaryDirectory(dir=cache.parent) as tmp:
+                        source = Path(tmp) / "data"
+                        shutil.move(root / name, source)
+                        _install_shared(name, source, cache)
         _replace_selected_assets(selection, root, checkpoint.commit or "", tree)
 
 
@@ -485,6 +611,13 @@ def _file_signatures(checkpoint: AssetCheckpoint) -> dict[str, tuple[bytes, bool
     with _materialized(checkpoint) as root:
         task = root / checkpoint.task_path
         files = {}
+        for name in checkpoint.shared:
+            for path in _regular_files(root / name):
+                with path.open("rb") as stream:
+                    files[path.relative_to(root).as_posix()] = (
+                        hashlib.file_digest(stream, "sha256").digest(),
+                        bool(path.stat().st_mode & 0o100),
+                    )
         for relative in asset_roots(task):
             for path in _regular_files(task / relative):
                 with path.open("rb") as stream:
@@ -511,6 +644,7 @@ def diff_assets(before: AssetCheckpoint, after: AssetCheckpoint) -> list[str]:
             checkpoint.commit or "HEAD",
             "--",
             *_paths(checkpoint.task_path),
+            *checkpoint.shared,
         )
     else:
         paths = _git(
@@ -522,6 +656,7 @@ def diff_assets(before: AssetCheckpoint, after: AssetCheckpoint) -> list[str]:
             after.commit,
             "--",
             *_paths(checkpoint.task_path),
+            *checkpoint.shared,
         )
     if f"{checkpoint.task_path}/{ASSET_BUNDLE}" in paths.split("\0"):
         old, new = _file_signatures(before), _file_signatures(after)
@@ -561,6 +696,7 @@ def publish_assets(
         checkpoint.commit,
         "--",
         *_paths(checkpoint.task_path),
+        *checkpoint.shared,
     ):
         result["status"] = "unchanged"
         write_record(output, result)

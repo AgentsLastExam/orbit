@@ -1256,6 +1256,7 @@ async def run_episode(
     ctx = EpisodeContext(
         episode_id=episode_id,
         spec=task.spec,
+        shared_inputs=task.shared_inputs,
         task_dir=task.folder.root if task.folder is not None else run_dir,
         validation_stage=task.validation_stage,
         shown_stage=(
@@ -1697,6 +1698,7 @@ def _write_lock(
             commit=observed_asset.commit,
             dirty=observed_asset.dirty,
             digest=observed_asset.digest,
+            shared_commits=observed_asset.shared_commits,
         )
         if observed_asset is not None
         else None

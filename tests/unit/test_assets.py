@@ -146,7 +146,7 @@ class _Dataset:
         monkeypatch.setattr("huggingface_hub.snapshot_download", self.download)
         monkeypatch.setattr(
             "orbit.run.asset_git.committed_tree",
-            lambda repo_id, commit, task_paths: {
+            lambda repo_id, commit, task_paths, shared: {
                 path: ("100755 " if path in self.executables else "100644 ") + text
                 for path, text in self.files.items()
             },
