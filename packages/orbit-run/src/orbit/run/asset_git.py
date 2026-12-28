@@ -472,8 +472,7 @@ def restore_assets(task: Path, checkpoint: AssetCheckpoint) -> None:
         _materialized(checkpoint) as root,
         _repository_lock(selection.repository_root, exclusive=True),
     ):
-        _replace_selected_assets(selection.tasks, root)
-        _mark_clean(selection, checkpoint.commit or "", root)
+        _replace_selected_assets(selection, root, checkpoint.commit or "")
 
 
 def _file_signatures(checkpoint: AssetCheckpoint) -> dict[str, tuple[bytes, bool]]:

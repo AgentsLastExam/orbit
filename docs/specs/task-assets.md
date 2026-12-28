@@ -71,6 +71,10 @@ Dockerfiles. For a model downloaded directly from its publisher at build time, s
 [gated models](../guides/development.md#gated-models). Pulling needs Git, and checkpoints
 and uploads Git LFS too.
 
+Pull stages downloads in the repository's `.orbit-cache/` so installing a directory
+on the same filesystem only moves it. Allow space for the compressed archive during
+unpacking and for the previous version until replacement succeeds.
+
 ## Local versions
 
 Each Job's asset changes are committed locally, in a Git LFS worktree of its own, so

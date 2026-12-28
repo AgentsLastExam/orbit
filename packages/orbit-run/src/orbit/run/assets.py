@@ -270,7 +270,11 @@ def pull_assets(
         commit = info.sha
         if not commit:
             raise AssetError(f"dataset {remote_repo_id} has no resolved commit")
-        with tempfile.TemporaryDirectory(prefix="orbit-assets-pull-") as temporary:
+        # The submitter's system temp directory may be small or memory-backed.
+        # Stage beside the checkout so installing a whole dataset is normally a rename.
+        cache = selection.repository_root / ".orbit-cache"
+        cache.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache, prefix="pull-") as temporary:
             downloaded = Path(temporary)
             try:
                 snapshot_download(
@@ -300,8 +304,7 @@ def pull_assets(
                 with _repository_lock(selection.repository_root, exclusive=True):
                     if not force:
                         _require_absent_assets(selection.tasks)
-                    _replace_selected_assets(selection.tasks, downloaded)
-                    observations = _mark_clean(selection, commit, downloaded)
+                    observations = _replace_selected_assets(selection, downloaded, commit)
             except AssetError:
                 raise
             except Exception as exc:
@@ -430,14 +433,17 @@ def ensure_asset_repository(repository_name: str, collection: str | None = None)
     return repo_id, slug
 
 
-def _replace_selected_assets(tasks: Sequence[AssetLocation], downloaded: Path) -> None:
-    """Replace each Task's asset roots with ``downloaded``'s; a calibration case's only
-    when the Task has that case's directory."""
+def _replace_selected_assets(
+    selection: AssetRepositorySelection, downloaded: Path, commit: str
+) -> tuple[TaskAssetObservation, ...]:
+    """Install a temporary tree and record its roots, including uninstalled calibration cases."""
     entries: list[tuple[Path, Path, Path]] = []
-    for task in tasks:
+    held = {}
+    for task in selection.tasks:
         task_path = _task_path(task)
         validate_asset_paths(task.folder.root)
         validate_asset_paths(downloaded / task_path)
+        held[task_path] = _held_roots(downloaded / task_path)
         for root in asset_roots(task.folder.root):
             source = downloaded / task_path / root
             destination = task.folder.root / root
@@ -448,30 +454,33 @@ def _replace_selected_assets(tasks: Sequence[AssetLocation], downloaded: Path) -
 
     for _, _, backup in entries:
         shutil.rmtree(backup, ignore_errors=True)
+    replaced = []
     try:
-        for _, destination, backup in entries:
+        for source, destination, backup in entries:
             if destination.exists():
                 destination.rename(backup)
-        for source, destination, _ in entries:
+            replaced.append((destination, backup))
             if source.is_dir():
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(source, destination)
+                shutil.move(source, destination)
+        observations = _mark_clean(selection, commit, held)
     except Exception:
-        for _, destination, backup in entries:
+        for destination, backup in reversed(replaced):
             shutil.rmtree(destination, ignore_errors=True)
             if backup.exists():
                 backup.rename(destination)
         raise
     for _, _, backup in entries:
         shutil.rmtree(backup, ignore_errors=True)
+    return observations
 
 
 def _mark_clean(
-    selection: AssetRepositorySelection, commit: str, tree: Path | None = None
+    selection: AssetRepositorySelection, commit: str, roots: dict[str, list[str]] | None = None
 ) -> tuple[TaskAssetObservation, ...]:
     """Record each Task's assets as the clean state of ``commit``.
 
-    ``tree`` holds the commit's files at their dataset paths; without it, the commit holds
+    ``roots`` lists the commit's asset roots by Task path. Without it the commit holds
     what each Task now has. A marker records the roots the commit holds, so a case's assets
     left out for want of its directory count as missing once the case is there.
     """
@@ -481,7 +490,7 @@ def _mark_clean(
     observations: list[TaskAssetObservation] = []
     for task in selection.tasks:
         task_path = _task_path(task)
-        held = _held_roots(task.folder.root if tree is None else tree / task_path)
+        held = _held_roots(task.folder.root) if roots is None else roots[task_path]
         if _asset_roots(task) or held:
             markers[task_path] = {
                 "commit": commit,
