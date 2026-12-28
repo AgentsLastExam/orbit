@@ -303,6 +303,7 @@ class AssetProvenance(BaseModel):
     task_path: str
     commit: str | None = None
     dirty: bool
+    digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class VerificationProvenance(BaseModel):

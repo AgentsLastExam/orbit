@@ -67,6 +67,7 @@ class TaskAssetObservation:
     task_path: str
     commit: str | None
     dirty: bool
+    digest: str | None = None
 
 
 #: The directory of a Task folder holding one directory per further calibration case, each

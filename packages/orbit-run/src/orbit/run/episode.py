@@ -1696,6 +1696,7 @@ def _write_lock(
             task_path=observed_asset.task_path,
             commit=observed_asset.commit,
             dirty=observed_asset.dirty,
+            digest=observed_asset.digest,
         )
         if observed_asset is not None
         else None

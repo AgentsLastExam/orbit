@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from orbit.core.config import resolve_asset_collection
 from orbit.core.errors import AssetError
+from orbit.core.ids import content_hash
 from orbit.core.task import CALIBRATION_DIR, Task, TaskAssetObservation, TaskSourceContext
 from orbit.run.secrets import hf_token
 
@@ -104,6 +105,12 @@ def _task_path(task: AssetLocation) -> str:
     return task.source.task_relative_path
 
 
+def _task_digest(tree: dict[str, str], task: AssetLocation) -> str | None:
+    prefix = _task_path(task) + "/"
+    entries = {path: oid for path, oid in tree.items() if path.startswith(prefix)}
+    return content_hash(entries) if entries else None
+
+
 def observe_task_assets(task: Task | AssetLocation) -> TaskAssetObservation | None:
     if task.folder is None:
         return None
@@ -133,6 +140,7 @@ def observe_task_assets(task: Task | AssetLocation) -> TaskAssetObservation | No
             source.task_relative_path,
             commit if isinstance(commit, str) else None,
             dirty,
+            (marker or {}).get("digest"),
         )
         if isinstance(marker, dict) and marker.get("dirty") != dirty:
             marker["dirty"] = dirty
@@ -253,7 +261,7 @@ def pull_assets(
     from huggingface_hub import HfApi, snapshot_download
     from huggingface_hub.errors import HfHubHTTPError
 
-    from orbit.run.asset_git import committed_executables
+    from orbit.run.asset_git import committed_tree
 
     selections = select_asset_repositories(paths)
     if not force:
@@ -295,16 +303,17 @@ def pull_assets(
                     ],
                     local_dir=downloaded,
                 )
-                executables = committed_executables(
+                tree = committed_tree(
                     remote_repo_id, commit, [_task_path(task) for task in selection.tasks]
                 )
+                executables = {path for path, entry in tree.items() if entry.startswith("100755 ")}
                 _restore_executable_bits(downloaded, selection.tasks, executables)
                 for task in selection.tasks:
                     unpack_assets(downloaded / _task_path(task))
                 with _repository_lock(selection.repository_root, exclusive=True):
                     if not force:
                         _require_absent_assets(selection.tasks)
-                    observations = _replace_selected_assets(selection, downloaded, commit)
+                    observations = _replace_selected_assets(selection, downloaded, commit, tree)
             except AssetError:
                 raise
             except Exception as exc:
@@ -434,16 +443,33 @@ def ensure_asset_repository(repository_name: str, collection: str | None = None)
 
 
 def _replace_selected_assets(
-    selection: AssetRepositorySelection, downloaded: Path, commit: str
+    selection: AssetRepositorySelection, downloaded: Path, commit: str, tree: dict[str, str]
 ) -> tuple[TaskAssetObservation, ...]:
     """Install a temporary tree and record its roots, including uninstalled calibration cases."""
     entries: list[tuple[Path, Path, Path]] = []
     held = {}
+    markers = _read_state(selection.repository_root, selection.repository_name)["tasks"]
+    assert isinstance(markers, dict)
     for task in selection.tasks:
         task_path = _task_path(task)
         validate_asset_paths(task.folder.root)
         validate_asset_paths(downloaded / task_path)
         held[task_path] = _held_roots(downloaded / task_path)
+        # Keep existing inodes and build-context timestamps across unrelated updates.
+        previous = markers.get(task_path)
+        digest = _task_digest(tree, task)
+        if (
+            digest
+            and previous
+            and previous.get("digest") == digest
+            and previous.get("inventory") == _asset_inventory(task)
+            and all(
+                (task.folder.root / name).is_dir()
+                for name in held[task_path]
+                if name in asset_roots(task.folder.root)
+            )
+        ):
+            continue
         for root in asset_roots(task.folder.root):
             source = downloaded / task_path / root
             destination = task.folder.root / root
@@ -463,7 +489,7 @@ def _replace_selected_assets(
             if source.is_dir():
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(source, destination)
-        observations = _mark_clean(selection, commit, held)
+        observations = _mark_clean(selection, commit, held, tree=tree)
     except Exception:
         for destination, backup in reversed(replaced):
             shutil.rmtree(destination, ignore_errors=True)
@@ -476,7 +502,11 @@ def _replace_selected_assets(
 
 
 def _mark_clean(
-    selection: AssetRepositorySelection, commit: str, roots: dict[str, list[str]] | None = None
+    selection: AssetRepositorySelection,
+    commit: str,
+    roots: dict[str, list[str]] | None = None,
+    *,
+    tree: dict[str, str] | None = None,
 ) -> tuple[TaskAssetObservation, ...]:
     """Record each Task's assets as the clean state of ``commit``.
 
@@ -492,14 +522,16 @@ def _mark_clean(
         task_path = _task_path(task)
         held = _held_roots(task.folder.root) if roots is None else roots[task_path]
         if _asset_roots(task) or held:
+            digest = _task_digest(tree or {}, task)
             markers[task_path] = {
+                "digest": digest,
                 "commit": commit,
                 "dirty": False,
                 "held": held,
                 "inventory": _asset_inventory(task),
             }
             observations.append(
-                TaskAssetObservation(selection.repository_name, task_path, commit, False)
+                TaskAssetObservation(selection.repository_name, task_path, commit, False, digest)
             )
         else:
             markers.pop(task_path, None)

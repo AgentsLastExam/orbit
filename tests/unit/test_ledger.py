@@ -70,6 +70,19 @@ class TestEpisodeIdentity:
         assert identity(spec(), assets=first) != identity(spec(), assets=second)
         assert identity(spec(), assets=first) != identity(spec())
 
+    def test_clean_assets_follow_consumed_content(self) -> None:
+        from dataclasses import replace
+
+        first = TaskAssetObservation("demo", "tasks/demo", "a", False, "tree")
+        same = replace(first, commit="b")
+        assert identity(spec(), assets=first) == identity(spec(), assets=same)
+        for changed in (
+            replace(same, digest="changed"),
+            replace(same, dirty=True),
+            replace(same, commit=None),
+        ):
+            assert identity(spec(), assets=first) != identity(spec(), assets=changed)
+
     def test_the_same_work_has_the_same_identity(self) -> None:
         assert identity(spec()) == identity(spec())
 

@@ -20,7 +20,7 @@ from orbit.run.asset_git import (
     check_assets,
     checkpoint_assets,
     comment_asset_pr,
-    committed_executables,
+    committed_tree,
     diff_assets,
     materialize_assets,
     publish_assets,
@@ -534,7 +534,7 @@ def test_a_push_keeps_a_task_worktree_with_uncommitted_changes(
     assert git(asset_remote, "rev-parse", "main") == pushed.commit
 
 
-def test_committed_executables_are_read_from_the_commit_s_tree(
+def test_committed_entries_are_read_from_the_commit_s_tree(
     write_task_repo, asset_remote: Path
 ) -> None:  # type: ignore[no-untyped-def]
     repository = write_task_repo(tasks=("one", "two"), asset_roots=("environment/assets",))
@@ -544,9 +544,13 @@ def test_committed_executables_are_read_from_the_commit_s_tree(
         wrapper.chmod(0o755)
     push_assets([repository / "tasks"])
     commit = git(asset_remote, "rev-parse", "main")
-    assert committed_executables("agents-last-exam/tasks-example", commit, ["tasks/one"]) == {
-        "tasks/one/environment/assets/run.sh"
-    }
+    assert {
+        path
+        for path, entry in committed_tree(
+            "agents-last-exam/tasks-example", commit, ["tasks/one"]
+        ).items()
+        if entry.startswith("100755 ")
+    } == {"tasks/one/environment/assets/run.sh"}
 
 
 def test_checkpoint_rejects_unsafe_task_path(tmp_path: Path) -> None:
@@ -755,3 +759,23 @@ def test_an_exported_git_dir_is_left_untouched(
     )
     assert result.returncode == 0, result.stdout
     assert snapshot() == before
+
+
+def test_refresh_changes_only_consumers(
+    write_task_repo, asset_remote: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:  # type: ignore[no-untyped-def]
+    repo = write_task_repo(tasks=("one", "two"), asset_roots=("tests/assets",))
+    one, two = [repo / "tasks" / name for name in ("one", "two")]
+    _serve_pulls(asset_remote, monkeypatch)
+    push_assets([one, two])
+    pull_assets([repo], force=True)
+    old = asset_status([two])[0]
+    unchanged = two / "tests/assets/fixture.txt"
+    inode = unchanged.stat().st_ino
+    (one / "tests/assets/fixture.txt").write_text("changed")
+    push_assets([one])
+    pull_assets([repo], force=True)
+    new = asset_status([two])[0]
+    assert old.digest and old.digest == new.digest
+    assert old.commit != new.commit
+    assert unchanged.stat().st_ino == inode

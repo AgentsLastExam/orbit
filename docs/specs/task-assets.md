@@ -20,7 +20,7 @@ tests, validation and calibration assets are absent while the agent works, unles
 makes the stage that validates visible. Setup has no
 asset root: large data it needs is built into the image, at a root-only location when the
 agent must not read it. Running a Task never downloads assets. Source digests leave the
-asset roots out, since assets have their own commit identity.
+asset roots out. Orbit tracks asset contents separately.
 
 ## Offline software
 
@@ -118,5 +118,8 @@ whose assets changed on `main` since it was pulled or pushed is refused, so an o
 never replaces newer assets; pull it again first. `pull` refuses an existing asset root
 unless `--force` replaces it, resolves a revision to an immutable SHA first, and restores
 the executable bits the commit records. Recovery, verification and export from a recorded
-version use that SHA or the saved checkpoint, never a moving branch. The asset commit is
-part of completed-episode reuse, and dirty assets cannot reuse an episode.
+version use that SHA or the saved checkpoint, never a moving branch. The run records the commit for provenance. Reuse and reverification compare
+the Task's asset paths, modes and Git blob IDs (including LFS pointers).
+Changing another Task alone preserves reuse. A
+repacked archive with different bytes counts as a change. Dirty assets disable reuse.
+Older records without a digest still depend on their original commit.

@@ -164,7 +164,7 @@ reuses an episode's completed result only when its Task, assets, image, agent an
 `concurrency`, `episode_retries` and `resume`, and the credential choices
 `agent.authentication` and `verification.agent.authentication`, which the RunLock records.
 A resumed Run with a larger count, or that switches between a subscription and an API key,
-runs only the missing episodes. Dirty assets disable reuse. A reused result must pass
+runs only the missing episodes. Clean [assets](task-assets.md) match by the contents used by this Task across dataset commits. Dirty assets disable reuse. A reused result must pass
 the same `--require-reportable` check as a new one.
 
 `episode_retries` (`--episode-retries N`) sets additional attempts for an incomplete

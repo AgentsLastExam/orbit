@@ -138,12 +138,26 @@ def _dataset_url(repo_id: str) -> str:
     return f"https://huggingface.co/datasets/{repo_id}"
 
 
-def committed_executables(repo_id: str, commit: str, task_paths: Sequence[str]) -> set[str]:
-    """The dataset paths of the Tasks' asset files that ``commit`` records as executable.
+def _tree(root: Path, commit: str, task_paths: Sequence[str]) -> dict[str, str]:
+    """Path to mode and blob id, including LFS pointer blobs. No payload reads."""
+    entries = _git(
+        root,
+        "ls-tree",
+        "-rz",
+        commit,
+        "--",
+        *(path for task in task_paths for path in _paths(task)),
+    )
+    return {
+        path: info
+        for entry in entries.split("\0")
+        if entry
+        for info, path in [entry.split("\t", 1)]
+    }
 
-    The Hub's file API reports no mode, so this reads the commit's Git tree, fetching only
-    its trees.
-    """
+
+def committed_tree(repo_id: str, commit: str, task_paths: Sequence[str]) -> dict[str, str]:
+    """The Hub reports no executable mode. Fetch only Git trees once per selection."""
     with tempfile.TemporaryDirectory(prefix="orbit-assets-tree-") as directory:
         root = Path(directory)
         _git(root, "init", "--quiet", "--bare")
@@ -156,16 +170,7 @@ def committed_executables(repo_id: str, commit: str, task_paths: Sequence[str]) 
             _dataset_url(repo_id),
             commit,
         )
-        tree = _git(
-            root,
-            "ls-tree",
-            "-r",
-            "-z",
-            commit,
-            "--",
-            *(path for task in task_paths for path in _paths(task)),
-        )
-    return {entry.split("\t", 1)[1] for entry in tree.split("\0") if entry.startswith("100755 ")}
+        return _tree(root, commit, task_paths)
 
 
 def _metadata(workspace: Path) -> Path:
@@ -378,7 +383,7 @@ def checkpoint_assets(
                 "Task assets changed while saving their checkpoint; retry after editing stops"
             )
         with _repository_lock(selection.repository_root, exclusive=True):
-            _mark_clean(selection, commit)
+            _mark_clean(selection, commit, tree=_tree(workspace, commit, [checkpoint.task_path]))
         result = checkpoint.model_copy(update={"commit": commit})
         write_record(_metadata(workspace), result)
         return result
@@ -472,7 +477,8 @@ def restore_assets(task: Path, checkpoint: AssetCheckpoint) -> None:
         _materialized(checkpoint) as root,
         _repository_lock(selection.repository_root, exclusive=True),
     ):
-        _replace_selected_assets(selection, root, checkpoint.commit or "")
+        tree = _tree(root, "HEAD", [checkpoint.task_path]) if checkpoint.commit else {}
+        _replace_selected_assets(selection, root, checkpoint.commit or "", tree)
 
 
 def _file_signatures(checkpoint: AssetCheckpoint) -> dict[str, tuple[bytes, bool]]:

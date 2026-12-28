@@ -178,8 +178,8 @@ class TaskFolder:
         retained solver reverifiable, unless ``tests/`` validated its agent's rounds, which
         reverification checks itself. ``validation/`` stays in, since the agent receives its
         results, and so does ``tests/`` where the agent has a copy of it in place of a
-        ``validation/``. Asset bytes are left to their own commit identity rather than hashed
-        on every load; reverification compares that commit separately.
+        ``validation/``. Reverification compares asset contents separately through their
+        recorded Git identities without hashing large files on every load.
         """
         own = config.verifier.validation
         shown = own is not None and own.visibility and self.stage_dir(Stage.VALIDATION) is None
