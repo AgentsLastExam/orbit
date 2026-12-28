@@ -454,6 +454,7 @@ def _spec(config: TaskConfig, folder: TaskFolder, name: TaskId) -> TaskSpec:
         name=name,
         os=config.environment.os,
         image=_solver_image(config, folder),
+        mounts=config.environment.mounts,
         instruction=(folder.root / INSTRUCTION).read_text(encoding="utf-8"),
         resources={
             "cpus": config.environment.cpus,

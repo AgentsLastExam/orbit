@@ -18,7 +18,9 @@ from typing import TYPE_CHECKING
 from orbit.core.config import resolve_asset_collection
 from orbit.core.errors import AssetError
 from orbit.core.ids import content_hash
+from orbit.core.sandbox import ShownDirectory
 from orbit.core.task import CALIBRATION_DIR, Task, TaskAssetObservation, TaskSourceContext
+from orbit.core.taskspec import AssetMount
 from orbit.run.secrets import hf_token
 
 if TYPE_CHECKING:
@@ -45,6 +47,7 @@ __all__ = [
     "AssetSyncResult",
     "asset_roots",
     "asset_status",
+    "mounted_assets",
     "observe_task_assets",
     "pull_assets",
     "push_assets",
@@ -564,6 +567,20 @@ def _asset_inventory(task: Task | AssetLocation) -> list[dict[str, int | str]]:
                 }
             )
     return inventory
+
+
+def mounted_assets(task_root: Path, mounts: Sequence[AssetMount]) -> tuple[ShownDirectory, ...]:
+    """Resolve only Task-local directories, never a link to a Host path."""
+    result = []
+    for mount in mounts:
+        path = task_root.resolve() / "environment" / mount.source
+        if path.resolve() != path or not path.is_dir():
+            raise AssetError(
+                f"environment.mounts requires a real directory at {path}. "
+                "Restore the Task assets before running."
+            )
+        result.append(ShownDirectory(source=str(path), target=mount.target))
+    return tuple(result)
 
 
 def validate_asset_paths(task_root: Path) -> None:

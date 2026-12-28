@@ -1732,6 +1732,7 @@ class DockerProvider(Provider):
     """Supplies container sandboxes."""
 
     name = "docker"
+    supports_asset_mounts = True
 
     def __init__(
         self,
@@ -2082,6 +2083,8 @@ class DockerProvider(Provider):
             argv += ["--cap-add", capability]
         for mount in mounts:
             argv += ["--mount", mount.argument]
+        for asset in request.asset_mounts:
+            argv += ["--mount", volumes.bind_mount(asset.source, asset.target)]
         if (shown := request.shown) is not None:
             # The Task's own folder, read-only from the start: not even the agent's sudo writes
             # to it, and its assets, however large, are never copied.

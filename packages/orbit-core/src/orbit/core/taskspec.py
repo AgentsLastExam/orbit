@@ -967,6 +967,30 @@ class TaskVariables(BaseModel):
         return {**base, **self.verifier, **own}
 
 
+class AssetMount(BaseModel):
+    """One directory of solver assets, mounted read-only outside the image."""
+
+    model_config = _FROZEN
+
+    source: str
+    target: str
+
+    # --- validation ---
+
+    @model_validator(mode="after")
+    def _paths(self) -> Self:
+        # Literal path components also keep build exclusions free of glob syntax.
+        for path, root in ((self.source, "assets"), (self.target, "/data")):
+            if not re.fullmatch(re.escape(root) + r"(?:/[A-Za-z0-9_.-]+)*", path) or any(
+                part in (".", "..") for part in path.split("/")
+            ):
+                raise ValueError(
+                    f"mount path {path!r} must be {root} or a directory below it "
+                    "using letters, digits, dots, underscores and hyphens"
+                )
+        return self
+
+
 class TaskSpec(BaseModel):
     """The Task's configuration and instruction as the runtime uses them."""
 
@@ -975,6 +999,7 @@ class TaskSpec(BaseModel):
     name: TaskId
     os: OperatingSystem = OperatingSystem.LINUX
     image: ImageSpec
+    mounts: tuple[AssetMount, ...] = Field(default=(), exclude_if=lambda value: not value)
     instruction: str
     resources: Resources = Resources()
     network: NetworkPolicy = NetworkPolicy()
@@ -1095,6 +1120,24 @@ class TaskSpec(BaseModel):
     @model_validator(mode="after")
     def _valid_artifacts(self) -> Self:
         _validate_artifact_paths(self.artifacts, self.os)
+        return self
+
+    @model_validator(mode="after")
+    def _valid_mounts(self) -> Self:
+        if self.mounts:
+            if self.os is not OperatingSystem.LINUX or self.image.kind not in (
+                None,
+                ImageKind.CONTAINER,
+            ):
+                raise ValueError("environment.mounts requires a Linux container")
+            occupied = [PurePosixPath(path) for path in self.volume_candidates]
+            for mount in self.mounts:
+                target = PurePosixPath(mount.target)
+                if any(
+                    target.is_relative_to(path) or path.is_relative_to(target) for path in occupied
+                ):
+                    raise ValueError(f"mount target {target} overlaps an artifact or another mount")
+                occupied.append(target)
         return self
 
     @model_validator(mode="after")
@@ -1317,6 +1360,7 @@ class EnvironmentTable(BaseModel):
     build_timeout_sec: float = Field(default=3600, gt=0, allow_inf_nan=False, strict=True)
     build_secrets: _BuildSecrets = ()
     """Secret IDs requested by ``environment/Dockerfile`` alone."""
+    mounts: tuple[AssetMount, ...] = Field(default=(), exclude_if=lambda value: not value)
     cpus: int = Field(default=2, ge=1, strict=True)
     memory_mb: int = Field(default=8192, ge=1, strict=True)
     storage_mb: int = Field(default=DEFAULT_STORAGE_MB, ge=1, strict=True)

@@ -57,6 +57,7 @@ from orbit.core.taskspec import (
     VerifySpec,
 )
 from orbit.run import capprobe, guestd
+from orbit.run.assets import mounted_assets
 from orbit.run.gpu import cuda_probe, when_idle
 
 if TYPE_CHECKING:
@@ -400,6 +401,14 @@ class ProviderRegistry:
         refused: list[str] = []
         watched: Counter[str] = Counter()
         for task in tasks:
+            if task.spec.mounts and task.folder is not None:
+                mounted_assets(task.folder.root, task.spec.mounts)
+            if task.spec.mounts and (site := self.settings.sandbox.cluster):
+                from orbit.run.providers.cluster import ClusterProvider
+
+                cluster = self.get(site.workload_manager)
+                assert isinstance(cluster, ClusterProvider)
+                cluster.check_asset_paths(task)
             sandboxes = list(
                 _sandboxes(
                     task,
@@ -439,6 +448,15 @@ class ProviderRegistry:
                 label = " and ".join(_ROLE[role] for role, *_ in group)
                 for provider_id in candidates:
                     provider = self.get(provider_id)
+                    if (
+                        task.spec.mounts
+                        and any(role is not SandboxRole.VERIFIER for role, *_ in group)
+                        and not provider.supports_asset_mounts
+                    ):
+                        reasons.append(
+                            f"    {provider_id}: environment.mounts unsupported on this provider"
+                        )
+                        continue
                     why = await _unserved(provider, group)
                     if not why:
                         for role, _, needs, _ in group:

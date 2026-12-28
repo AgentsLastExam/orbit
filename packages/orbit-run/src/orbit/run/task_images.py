@@ -226,6 +226,10 @@ async def prepare_task_image_result(task: Task, provider: Provider) -> ImagePrep
     spec = task.spec.image
     kind = _kind(spec)
     folder = _task_folder(task)
+    if task.spec.mounts and (kind is not ImageKind.CONTAINER or not provider.supports_asset_mounts):
+        raise TaskDefinitionError(
+            "environment.mounts needs Linux containers on Docker, Podman or a cluster"
+        )
     if isinstance(provider, FleetProvider):
         return _on_fleet(task, "solver", provider)
     if isinstance(provider, RecipeProvider):
@@ -319,7 +323,7 @@ async def prepare_task_image_result(task: Task, provider: Provider) -> ImagePrep
     candidate, steps = await _prepare_local(
         dockerfile=dockerfile,
         # Setup is uploaded at setup time; it never enters an image.
-        exclude=(SETUP_DIR,),
+        exclude=_solver_exclusions(task),
         source_digest=source_identity,
         source="solver-local",
         user=spec.user,
@@ -551,7 +555,7 @@ def _on_fleet(task: Task, role: ImageRole, provider: FleetProvider) -> ImagePrep
     exclude: tuple[str, ...] = ()
     if image.ref is None:
         if role == "solver":
-            context, exclude = folder.environment_dir, (SETUP_DIR,)
+            context, exclude = folder.environment_dir, _solver_exclusions(task)
         elif role == "validation" and task.validation_image_source_digest is not None:
             context = folder.root / "validation"
         else:
@@ -614,7 +618,7 @@ async def _from_recipe(
         reference = await _stage("reference-resolution", pin(image.ref))
         source, source_identity = "external-ref", None
     elif role == "solver":
-        context, exclude = folder.environment_dir, (SETUP_DIR,)
+        context, exclude = folder.environment_dir, _solver_exclusions(task)
         source, source_identity = "solver-local", task.image_source_digest
     elif role == "validation" and task.validation_image_source_digest is not None:
         context = folder.root / "validation"
@@ -890,6 +894,10 @@ async def _prepare_local(
     return _local_container(build, source=source), steps
 
 
+def _solver_exclusions(task: Task) -> tuple[str, ...]:
+    return (SETUP_DIR, *(mount.source for mount in task.spec.mounts))
+
+
 def _context_identity(context: Path, *, exclude: tuple[str, ...] = ()) -> str:
     """What a build reads from its context, apart from the excluded directories and its
     bytecode caches.
@@ -917,7 +925,9 @@ def _context_identity(context: Path, *, exclude: tuple[str, ...] = ()) -> str:
                     stat.st_mode & 0o111,
                 ]
                 for entry in sorted(assets.rglob("*"))
-                if entry.is_file() and (stat := entry.stat())
+                if not any(entry == item or item in entry.parents for item in excluded)
+                and entry.is_file()
+                and (stat := entry.stat())
             ],
         }
     )

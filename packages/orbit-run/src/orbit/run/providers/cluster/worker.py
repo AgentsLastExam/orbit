@@ -62,7 +62,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import IO
+from typing import IO, cast
 
 # Where the workload manager delegates the job's cgroup rather than starting steps, as PBS,
 # LSF and a Kubernetes Job's Pod do, the job stages its helper beside this script, which
@@ -2317,6 +2317,20 @@ def attaching(gpus: Iterable[str]) -> list[str]:
     return flags
 
 
+def asset_volumes(node: dict[str, object]) -> list[str]:
+    """Check the shared path on this node before asking Podman to bind it."""
+    volumes = []
+    for asset in cast(list[dict[str, str]], node.get("asset_mounts", [])):
+        source = Path(asset["source"])
+        if not source.is_dir() or source.resolve() != source or ":" in str(source):
+            raise RuntimeError(
+                f"Cannot mount {source} on {socket.gethostname()}. Place the Task on a shared "
+                "filesystem at the same absolute path on every node, without colons."
+            )
+        volumes.append(f"--volume={source}:{asset['target']}:ro")
+    return volumes
+
+
 def run_container(
     command: list[str],
     flags: list[str],
@@ -2329,6 +2343,7 @@ def run_container(
     ``name`` over them as ``flags`` say, from ``node``'s image, and start it. Its volumes,
     the runtime flags every later command of Podman's gives it, and the pid of its disk's
     server (zero where gVisor alone limits the disk)."""
+    inputs = asset_volumes(node)
     laid = json.loads(
         in_namespace(
             command, "disk", stored["directory"],
@@ -2339,7 +2354,9 @@ def run_container(
     volumes = [f"--volume={each['source']}:{each['path']}" for each in mounts]
     overlaid = ":".join(each["path"] for each in mounts if each["kind"] != "engine")
     volumes.append(f"--annotation={OVERLAID}={overlaid}")
-    subprocess.run([*flags, *volumes, str(node["image"])], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(
+        [*flags, *inputs, *volumes, str(node["image"])], check=True, stdout=subprocess.DEVNULL
+    )
     if output(*command, "inspect", "--format", "{{.Image}}", name) != node["image"]:
         raise RuntimeError("Podman created a different image")
     runtime_flags = [flag for flag in flags if flag.startswith("--runtime-flag=")]

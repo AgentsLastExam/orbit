@@ -208,3 +208,9 @@ preflight of a Sandbox that asks for GPUs, and its creation, check that a CDI sp
 directories the store's configuration gives Podman names each of them, and that runsc lists
 their driver, and name what is missing; Podman's own default directories, `/etc/cdi` and
 `/var/run/cdi`, are written out so that the check and Podman read the same specs.
+
+## Runtime inputs
+
+Rootless Podman stages a build context just as the cluster builder does. Use the same
+recipe filter and read-only worker binds so running locally sees the same inputs as on
+Slurm.

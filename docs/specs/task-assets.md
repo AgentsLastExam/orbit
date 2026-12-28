@@ -7,7 +7,7 @@ stage that reads them, at these roots of a [Task folder](task-authoring.md):
 
 | Root | Read by |
 |---|---|
-| `environment/assets/` | the image build, container or VM, through its ordinary context |
+| `environment/assets/` | the image build, or the solver at a declared read-only mount |
 | `tests/assets/` | verification, and each validation round's verifier where `tests/` validates |
 | `validation/assets/` | the verifier of each [validation round](episode-protocol.md#validation-rounds) |
 | `solution/assets/` | the oracle of the reference solution |
@@ -21,6 +21,20 @@ makes the stage that validates visible. Setup has no
 asset root: large data it needs is built into the image, at a root-only location when the
 agent must not read it. Running a Task never downloads assets. Source digests leave the
 asset roots out. Orbit tracks asset contents separately.
+
+## Runtime inputs
+
+A Linux container Task can [mount](task-authoring.md) a directory instead of putting a
+second copy in the image. The source is `assets` or a directory below it relative to
+`environment/`. The target is `/data` or a directory below it. Use literal path components
+with ASCII letters, digits, dots, underscores and hyphens. Targets must be disjoint from
+one another and from artifact volumes.
+
+The solver and any Sandbox booting from its snapshot see the same read-only inputs.
+A separate verifier gets its own stage assets. Keep the Task in place and unchanged
+while using it or its snapshots. The files must be readable by the Sandbox account on
+each execution host. A [Provider](../../packages/orbit-run/src/orbit/run/providers/README.md#runtime-inputs)
+that cannot mount them is ineligible.
 
 ## Offline software
 

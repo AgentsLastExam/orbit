@@ -363,6 +363,7 @@ class PodmanProvider(Provider):
     """Rootless Podman under Orbit's gVisor on this machine."""
 
     name = "podman"
+    supports_asset_mounts = True
 
     def __init__(self, config: PodmanProviderConfig = PodmanProviderConfig()) -> None:
         self.config = config
@@ -651,17 +652,12 @@ class PodmanProvider(Provider):
                 ),
             )
             if recipe.context is not None:
-                excluded = set(recipe.exclude)
                 await asyncio.to_thread(
                     shutil.copytree,
                     recipe.context,
                     work / "context",
                     symlinks=True,
-                    ignore=lambda directory, names: (
-                        [name for name in names if name in excluded]
-                        if Path(directory) == recipe.context
-                        else []
-                    ),
+                    ignore=recipe.ignore,
                 )
             try:
                 # Its build's own limit, and time for its base's pull and the framework.
@@ -784,6 +780,7 @@ class PodmanProvider(Provider):
             runtime_args=runtime_args,
             memory_mb=memory_mb,
             cpus=record["cpus"],
+            asset_mounts=[asset.model_dump() for asset in request.asset_mounts],
             sealed=request.network.mode is not NetworkMode.OPEN,
             deviceless=deviceless,
             disk=dict(

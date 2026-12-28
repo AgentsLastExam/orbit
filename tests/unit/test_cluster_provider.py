@@ -3239,3 +3239,14 @@ async def test_cuda_failure_on_a_second_node_rejects_the_allocation():
             [Guest(node) for node in nodes], ready, Resources(gpus=1), SimpleNamespace(), None
         )
     assert tested == nodes
+
+
+def test_each_node_binds_existing_inputs_read_only(tmp_path):
+    shared = tmp_path / "assets with spaces"
+    node = {"asset_mounts": [{"source": str(shared), "target": "/data"}]}
+    with pytest.raises(RuntimeError, match="same absolute path"):
+        worker.asset_volumes(node)
+    assert not shared.exists()
+    shared.mkdir()
+    assert worker.asset_volumes(node) == [f"--volume={shared}:/data:ro"]
+    assert worker.asset_volumes({}) == []

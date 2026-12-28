@@ -1275,3 +1275,28 @@ async def test_preflight_never_waits_for_the_gpu_of_a_solver_it_is_reattaching(
     task = _selected(_task(tmp_path / "gpu", {"environment": {"gpus": 1}}), leaf.id)
     await registry.preflight([task], reattaching=True)
     assert [request.resources.gpus for request in leaf.requests] == [0]
+
+
+@pytest.mark.asyncio
+async def test_mounts_require_a_provider_with_access_to_the_task(tmp_path: Path) -> None:
+    mount = {"source": "assets/train", "target": "/data"}
+    task = _task(tmp_path / "mounted", {"environment": {"mounts": [mount]}})
+    (tmp_path / "mounted/environment/assets/train").mkdir(parents=True)
+    with pytest.raises(ProviderCapabilityError, match=r"environment\.mounts"):
+        await ProviderRegistry(_settings("daytona")).select([task])
+    await ProviderRegistry(_settings("daytona", "docker:gvisor")).select([task])
+    assert task.provider == "docker:gvisor"
+
+
+@pytest.mark.asyncio
+async def test_kubernetes_rejects_inputs_outside_its_claim_before_queueing(tmp_path: Path) -> None:
+    claim = tmp_path / "volume"
+    claim.mkdir()
+    registry = ProviderRegistry(_settings("kubernetes", kubernetes=_kubernetes(claim)))
+    task = _task(
+        tmp_path / "volume-other",
+        {"environment": {"mounts": [{"source": "assets/train", "target": "/data"}]}},
+    )
+    (tmp_path / "volume-other/environment/assets/train").mkdir(parents=True)
+    with pytest.raises(ProviderCapabilityError, match=r"volume-other.*shared_fs_dir"):
+        await registry.select([task])

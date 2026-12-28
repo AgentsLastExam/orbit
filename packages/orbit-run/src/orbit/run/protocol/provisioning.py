@@ -24,6 +24,7 @@ from orbit.core.taskspec import (
     VerificationMode,
     VerifySpec,
 )
+from orbit.run.assets import mounted_assets
 from orbit.run.gpu import when_idle
 
 
@@ -122,6 +123,7 @@ def solver_request(
         planned_saves=validations,
         volumes=spec.volume_candidates,
         shown=shown_directory(ctx),
+        asset_mounts=mounted_assets(ctx.task_dir, spec.mounts) if spec.mounts else (),
         separate_verifier=_separate_verifier(spec, validations),
         resources=spec.resources,
         **network_settings(ctx, spec.solver_network),
@@ -162,6 +164,9 @@ def verifier_request(
         role=SandboxRole.VERIFIER,
         prepared_image=prepared,
         snapshot=snapshot,
+        asset_mounts=mounted_assets(ctx.task_dir, ctx.spec.mounts)
+        if snapshot and ctx.spec.mounts
+        else (),
         volumes_from=volumes_from,
         duration_sec=timeouts.verification(ctx.spec, validation=validation),
         resources=resources,
