@@ -763,3 +763,9 @@ three times that plus 1,024 (`gvisor.pids_limit`), so that the Sentry's is reach
 the cluster Provider writes the same limit. Setting it from outside rather than patching
 runsc to take the container's needs no new build on every Host. Root in the sandbox can
 raise it; the Host's limit still holds.
+
+## Runtime inputs
+
+A solver snapshot stores writable layers. To keep large immutable inputs out of both the
+image and the snapshot, bind each declared directory read-only on creation, including
+boots from a snapshot.

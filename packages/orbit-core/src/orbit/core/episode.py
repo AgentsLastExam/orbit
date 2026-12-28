@@ -365,6 +365,7 @@ class EpisodeContext:
     """Gateway address plus this episode's bearer token — never a provider credential."""
     agent_resources: EffectiveAgentResources = field(default_factory=EffectiveAgentResources)
     task_source: TaskSourceContext = field(default_factory=TaskSourceContext)
+    shared_inputs: dict[str, Path] = field(default_factory=dict)
     variables: ResolvedVariables = field(default_factory=ResolvedVariables)
     """The Task's variables as its commands receive them."""
     trajectory_id: str = ""

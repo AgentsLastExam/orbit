@@ -876,3 +876,39 @@ def test_a_name_in_harbor_s_characters_is_read_as_written(tmp_path: Path) -> Non
         "task.toml: [task].name SWE-smith/vuejs__core.d0b513eb is Harbor's form; Orbit's is a "
         "lowercase org/name of letters, digits, '-' and '_'",
     )
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("../tests/assets", "/data"),
+        ("assets/../setup", "/data"),
+        ("assets/*", "/data"),
+        ("shared/../input", "/data"),
+        ("/etc", "/data"),
+        ("assets", "/"),
+        ("assets", "/data/../opt"),
+        ("assets", "/data:rw"),
+        ("assets", "/opt/validation"),
+    ],
+)
+def test_mounts_only_bind_literal_asset_directories(
+    tmp_path: Path, source: str, target: str
+) -> None:
+    root = write_task(
+        tmp_path, config={"environment": {"mounts": [{"source": source, "target": target}]}}
+    )
+    with pytest.raises(TaskDefinitionError, match="mount path"):
+        load_tasks(root)
+
+
+def test_mount_targets_cannot_shadow_other_mounts_or_artifacts(tmp_path: Path) -> None:
+    mount = {"source": "assets/train", "target": "/data"}
+    root = write_task(
+        tmp_path, config={"environment": {"mounts": [mount, {**mount, "target": "/data/more"}]}}
+    )
+    with pytest.raises(TaskDefinitionError, match="overlaps"):
+        load_tasks(root)
+    edit(root, {"environment": {"mounts": [mount]}, "artifacts": [{"source": "/data/out"}]})
+    with pytest.raises(TaskDefinitionError, match="overlaps"):
+        load_tasks(root)

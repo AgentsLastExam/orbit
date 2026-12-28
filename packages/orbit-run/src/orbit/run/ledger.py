@@ -6,7 +6,7 @@ import json
 import sqlite3
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -84,8 +84,21 @@ def episode_identity(
         "seed": seed,
         "config": reuse_hash,
         "resources": resources_digest,
-        "assets": asdict(assets) if assets is not None else None,
+        "assets": None,
     }
+    if assets is not None:
+        # Keep the existing commit-based identity until the first content-aware pull.
+        version = (
+            {"digest": assets.digest}
+            if assets.digest and assets.commit and not assets.dirty
+            else {"commit": assets.commit}
+        )
+        fields["assets"] = {
+            "repository": assets.repository,
+            "task_path": assets.task_path,
+            "dirty": assets.dirty,
+            **version,
+        }
     if resumed_from is not None:
         # Continuing different episodes, or telling the agent something else, is different
         # work, even with the same Task.

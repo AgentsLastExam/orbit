@@ -29,6 +29,12 @@ protocol code must use those contracts rather than backend-specific methods. The
 contracts are [Sandbox and image](../../../../../../docs/specs/sandbox-image.md) and
 [Security](../../../../../../docs/specs/security.md).
 
+## Runtime inputs
+
+[Docker](docker/README.md), [Podman](podman/README.md) and all four
+[cluster providers](cluster/README.md#runtime-inputs) support [read-only Task inputs](../../../../../../docs/specs/task-assets.md#runtime-inputs).
+The container host must see the same absolute paths as Orbit.
+
 ## Who starts the Sandbox?
 
 A Provider is the interface the episode uses. The **unit of placement** differs.

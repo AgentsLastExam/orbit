@@ -491,3 +491,11 @@ image path so a second volume cannot multiply the storage allowance.
 A driver version match and a successful device listing can still leave a Sandbox
 unable to compute. Run a tiny CUDA kernel on each assigned GPU during startup.
 The login machine may have a different driver or no GPU at all.
+
+## Runtime inputs
+
+Copying the entire context to the builder duplicates training data. All cluster managers
+use the same build exclusions and read-only worker binds. Batch sites can share several
+filesystems. A Kubernetes Pod sees the configured claim, so check the Task and resolved
+inputs against that mount before submission. Each worker still checks its own paths
+before creating the container.

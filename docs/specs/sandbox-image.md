@@ -142,12 +142,13 @@ version.
 
 ## Task image
 
-A container image builds `environment/Dockerfile` with `environment/`, less `setup/`, as
-its sole ordinary build context. A Task never inherits another Task's final image, so no
+A container image builds `environment/Dockerfile` with `environment/`, less `setup/` and
+[read-only runtime inputs](task-assets.md#runtime-inputs), as its sole ordinary build
+context. A Task never inherits another Task's final image, so no
 contract runs across Tasks; Docker's layer cache handles repeated installation. `COPY .`
 cannot expose `setup/`, `tests/`, `solution/` or `calibration/`: the last three are outside
-the context, and Orbit excludes `setup/` after the Task's own `.dockerignore` rules, so a
-Task cannot bring it back.
+the context. Orbit excludes setup and mounted inputs after the Task's own `.dockerignore`
+rules so that it cannot bring them back.
 
 Software assets are deployed while the image is built and saved into it; runtime never
 downloads them. For assets an image script downloads, Orbit hashes the authored reference,

@@ -246,17 +246,12 @@ class Builder:
             )
             write(directory / "recipe.json", json.dumps(spec).encode())
             if recipe.context is not None:
-                excluded = set(recipe.exclude)
                 await asyncio.to_thread(
                     shutil.copytree,
                     recipe.context,
                     directory / "context",
                     symlinks=True,
-                    ignore=lambda root, names: (
-                        [name for name in names if name in excluded]
-                        if Path(root) == recipe.context
-                        else []
-                    ),
+                    ignore=recipe.ignore,
                 )
             with stage_build_secrets(directory, recipe.build_secrets):
                 write(job.directory / (directory.name + ".ready"), b"ready")

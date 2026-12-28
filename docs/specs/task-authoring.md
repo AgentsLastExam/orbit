@@ -345,8 +345,9 @@ As on a cluster, `ssh NODE COMMAND` runs a command on another node, for the agen
 and for root, without a password, so the image needs no ssh of its own and `scp`, `rsync`,
 `mpirun`, `pdsh` and DeepSpeed's launcher work. A session there gets the image's variables
 and the node's, not the Task's `env` tables. `/shared` is one directory every node sees,
-where every file is the agent account's; every other path, and `storage_mb`, is each node's
-own, so a program and its data go to `/shared` or to each node:
+where every file is the agent account's. Each node sees the same read-only inputs
+declared in `[[environment.mounts]]`. Other paths and `storage_mb` are local to each node.
+Put a program in `/shared` or on every node:
 
 ```bash
 cp train.py /shared/
@@ -476,8 +477,19 @@ normally reports its log and last lines. Orbit withholds output from builds with
 for that table's own Dockerfile. Each ID may appear once. A different Dockerfile must
 request its own secrets even if it inherits other settings.
 
-A Dockerfile can take build-only large inputs through read-only BuildKit mounts; runtime
-data belongs in the image.
+For large read-only inputs the agent needs while working, put the files in
+`environment/assets/` and declare a directory in `task.toml`:
+
+```toml
+[[environment.mounts]]
+source = "assets/training"
+target = "/data"
+```
+
+For a dataset used by several Tasks, set `source = "shared/training"` to use the
+repository's `shared/training/` directory. The agent reads `/data` from startup. Write checkpoints and caches elsewhere. Keep the
+ordinary asset workflow, including when running on a cluster. See [runtime inputs](task-assets.md#runtime-inputs)
+for placement and visibility. A BuildKit mount lasts only for its Dockerfile instruction.
 
 ```dockerfile
 FROM ghcr.io/agentslastexam/container-ubuntu22-base:0.1.3

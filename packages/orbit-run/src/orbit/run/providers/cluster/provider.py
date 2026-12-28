@@ -616,6 +616,8 @@ class ClusterProvider(Provider):
     images and the snapshots written out to its cache. In an episode's job, ``current`` that
     job: the episode's Sandboxes, all in it."""
 
+    supports_asset_mounts = True
+
     def __init__(
         self, config: ClusterProviderConfig, current: CurrentAllocation | None = None
     ) -> None:
@@ -648,6 +650,20 @@ class ClusterProvider(Provider):
         return tuple(
             profile for p in self.config.partitions for profile in _profiles(p, self.config)
         )
+
+    def check_asset_paths(self, task: Task) -> None:
+        """Pods only see the submitter's files under the configured claim mount.
+        Batch nodes can also share other filesystems. Each worker checks its own paths.
+        """
+        if not isinstance(self.config, KubernetesProviderConfig) or task.folder is None:
+            return
+        root = cache(self.config)
+        for path in (task.folder.root, *task.shared_inputs.values()):
+            if not path.resolve().is_relative_to(root):
+                raise ProviderCapabilityError(
+                    f"{task.spec.name}: Kubernetes cannot see {path}. Download the Task and "
+                    f"its adjacent cache under shared_fs_dir ({root}) on the shared volume."
+                )
 
     def select_images(self, tasks: Sequence[Task]) -> None:
         """Standalone preparation targets this cluster's native container architecture.
@@ -1171,6 +1187,7 @@ class ClusterProvider(Provider):
             nodes=[
                 dict(
                     image=loaded[rank].removeprefix("sha256:"),
+                    asset_mounts=[asset.model_dump() for asset in request.asset_mounts],
                     disk=dict(
                         disk,
                         disk_mb=storage.disk_mb(0, rooms[rank]),

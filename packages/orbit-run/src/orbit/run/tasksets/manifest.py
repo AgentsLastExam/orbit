@@ -178,8 +178,8 @@ class TaskFolder:
         retained solver reverifiable, unless ``tests/`` validated its agent's rounds, which
         reverification checks itself. ``validation/`` stays in, since the agent receives its
         results, and so does ``tests/`` where the agent has a copy of it in place of a
-        ``validation/``. Asset bytes are left to their own commit identity rather than hashed
-        on every load; reverification compares that commit separately.
+        ``validation/``. Reverification compares asset contents separately through their
+        recorded Git identities without hashing large files on every load.
         """
         own = config.verifier.validation
         shown = own is not None and own.visibility and self.stage_dir(Stage.VALIDATION) is None
@@ -454,6 +454,7 @@ def _spec(config: TaskConfig, folder: TaskFolder, name: TaskId) -> TaskSpec:
         name=name,
         os=config.environment.os,
         image=_solver_image(config, folder),
+        mounts=config.environment.mounts,
         instruction=(folder.root / INSTRUCTION).read_text(encoding="utf-8"),
         resources={
             "cpus": config.environment.cpus,
@@ -610,6 +611,8 @@ def _verification(
     account = None if verifier.user is None else str(verifier.user)
     network = config.network_of(verifier)
     if mode is VerificationMode.SHARED:
+        if verifier.environment and verifier.environment.mounts:
+            raise TaskDefinitionError("verifier mounts require separate or snapshot verification")
         return VerifySpec(workdir=workdir, user=account, network=network)
     operating_system = config.environment.os
     if dockerfile is not None and operating_system is not OperatingSystem.LINUX:
@@ -667,6 +670,7 @@ def _verification(
     )
     return VerifySpec(
         environment_mode=mode,
+        mounts=owner.environment.mounts if owner and owner.environment else (),
         image=image,
         resources=resources,
         workdir=workdir,

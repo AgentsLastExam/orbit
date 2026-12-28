@@ -632,8 +632,40 @@ class VerifierResources(BaseModel):
         )
 
 
+class AssetMount(BaseModel):
+    """One directory of assets, mounted read-only outside the image."""
+
+    model_config = _FROZEN
+
+    source: str
+    target: str
+
+    # --- validation ---
+
+    @model_validator(mode="after")
+    def _paths(self) -> Self:
+        # Literal path components also keep build exclusions free of glob syntax.
+        if self.source.startswith("shared/") and not re.fullmatch(
+            r"shared/[A-Za-z0-9_-][A-Za-z0-9_.-]*", self.source
+        ):
+            raise ValueError("shared mount path must name one directory: shared/<name>")
+        for path, root in (
+            (self.source, "shared" if self.source.startswith("shared/") else "assets"),
+            (self.target, "/data"),
+        ):
+            if not re.fullmatch(re.escape(root) + r"(?:/[A-Za-z0-9_.-]+)*", path) or any(
+                part in (".", "..") for part in path.split("/")
+            ):
+                raise ValueError(
+                    f"mount path {path!r} must be {root} or a directory below it "
+                    "using letters, digits, dots, underscores and hyphens"
+                )
+        return self
+
+
 class VerifySpec(BaseModel):
     model_config = _FROZEN
+    mounts: tuple[AssetMount, ...] = Field(default=(), exclude_if=lambda value: not value)
 
     environment_mode: VerificationMode = VerificationMode.SHARED
     image: ImageSpec | None = None
@@ -655,6 +687,13 @@ class VerifySpec(BaseModel):
 
     @model_validator(mode="after")
     def _valid_topology(self) -> Self:
+        if self.mounts and (
+            self.environment_mode is VerificationMode.SHARED
+            or any(not m.source.startswith("shared/") for m in self.mounts)
+        ):
+            raise ValueError(
+                "verifier mounts need shared/<name> and separate or snapshot verification"
+            )
         if self.image is not None and self.image.base_ref is not None:
             raise ValueError("a verifier image is used directly or built, never from a base ref")
         if self.environment_mode is VerificationMode.SHARED:
@@ -975,6 +1014,7 @@ class TaskSpec(BaseModel):
     name: TaskId
     os: OperatingSystem = OperatingSystem.LINUX
     image: ImageSpec
+    mounts: tuple[AssetMount, ...] = Field(default=(), exclude_if=lambda value: not value)
     instruction: str
     resources: Resources = Resources()
     network: NetworkPolicy = NetworkPolicy()
@@ -1063,6 +1103,18 @@ class TaskSpec(BaseModel):
         return NetworkPolicy(mode=NetworkMode.OPEN)
 
     @property
+    def shared_assets(self) -> tuple[str, ...]:
+        return tuple(
+            sorted(
+                {
+                    m.source
+                    for m in (*self.mounts, *self.verify.mounts, *self.validation_spec.mounts)
+                    if m.source.startswith("shared/")
+                }
+            )
+        )
+
+    @property
     def volume_candidates(self) -> tuple[str, ...]:
         """The artifacts a Provider may mount as volumes of their own: those named by an
         absolute path, without a glob, that no other of them contains, as it decides before
@@ -1096,6 +1148,36 @@ class TaskSpec(BaseModel):
     def _valid_artifacts(self) -> Self:
         _validate_artifact_paths(self.artifacts, self.os)
         return self
+
+    @model_validator(mode="after")
+    def _valid_mounts(self) -> Self:
+        for phase in (self.verify, self.validation_spec):
+            mounts = (
+                (*self.mounts, *phase.mounts)
+                if phase.environment_mode is VerificationMode.SNAPSHOT
+                else phase.mounts
+            )
+            if not mounts:
+                continue
+            if phase.image and phase.image.kind is ImageKind.VM:
+                raise ValueError("verifier mounts require a Linux container")
+            self._check_targets(mounts)
+        if self.mounts:
+            self._check_targets(self.mounts)
+        return self
+
+    def _check_targets(self, mounts: tuple[AssetMount, ...]) -> None:
+        if self.os is not OperatingSystem.LINUX or self.image.kind not in (
+            None,
+            ImageKind.CONTAINER,
+        ):
+            raise ValueError("environment.mounts requires a Linux container")
+        occupied = [PurePosixPath(path) for path in self.volume_candidates]
+        for mount in mounts:
+            target = PurePosixPath(mount.target)
+            if any(target.is_relative_to(path) or path.is_relative_to(target) for path in occupied):
+                raise ValueError(f"mount target {target} overlaps an artifact or another mount")
+            occupied.append(target)
 
     @model_validator(mode="after")
     def _kind_left_open_only_for_a_registry(self) -> Self:
@@ -1317,6 +1399,7 @@ class EnvironmentTable(BaseModel):
     build_timeout_sec: float = Field(default=3600, gt=0, allow_inf_nan=False, strict=True)
     build_secrets: _BuildSecrets = ()
     """Secret IDs requested by ``environment/Dockerfile`` alone."""
+    mounts: tuple[AssetMount, ...] = Field(default=(), exclude_if=lambda value: not value)
     cpus: int = Field(default=2, ge=1, strict=True)
     memory_mb: int = Field(default=8192, ge=1, strict=True)
     storage_mb: int = Field(default=DEFAULT_STORAGE_MB, ge=1, strict=True)
@@ -1424,6 +1507,7 @@ class VerifierEnvironmentTable(BaseModel):
     """
 
     model_config = _FROZEN
+    mounts: tuple[AssetMount, ...] = Field(default=(), exclude_if=lambda value: not value)
 
     image: str | None = Field(default=None, min_length=1)
     """An image used directly, also named ``docker_image`` as in Harbor; ``tests/Dockerfile``

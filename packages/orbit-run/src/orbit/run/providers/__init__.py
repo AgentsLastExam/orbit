@@ -57,6 +57,7 @@ from orbit.core.taskspec import (
     VerifySpec,
 )
 from orbit.run import capprobe, guestd
+from orbit.run.assets import mounted_assets, observe_task_assets
 from orbit.run.gpu import cuda_probe, when_idle
 
 if TYPE_CHECKING:
@@ -400,6 +401,18 @@ class ProviderRegistry:
         refused: list[str] = []
         watched: Counter[str] = Counter()
         for task in tasks:
+            if task.spec.shared_assets:
+                task.asset_observation = observe_task_assets(task)
+            if task.spec.mounts and task.folder is not None:
+                mounted_assets(task.folder.root, task.spec.mounts, task.shared_inputs)
+            if (task.spec.mounts or task.spec.shared_assets) and (
+                site := self.settings.sandbox.cluster
+            ):
+                from orbit.run.providers.cluster import ClusterProvider
+
+                cluster = self.get(site.workload_manager)
+                assert isinstance(cluster, ClusterProvider)
+                cluster.check_asset_paths(task)
             sandboxes = list(
                 _sandboxes(
                     task,
@@ -415,6 +428,10 @@ class ProviderRegistry:
                 # Its solver's snapshot is kept by the Provider that saved it, and only there.
                 assert task.provider is not None, "a reused solver names its Provider"
                 ((role, user, needs, _),) = sandboxes
+                if (task.spec.mounts or task.spec.verify.mounts) and not self.get(
+                    task.provider
+                ).supports_asset_mounts:
+                    raise ProviderCapabilityError("The snapshot provider cannot mount Task assets")
                 if why := await self.get(task.provider).unserved(needs, user=user, role=role):
                     raise ProviderCapabilityError(
                         f"{task.spec.name}: its verifier boots from the snapshot "
@@ -437,8 +454,25 @@ class ProviderRegistry:
             for group, candidates in groups:
                 reasons: list[str] = []
                 label = " and ".join(_ROLE[role] for role, *_ in group)
+                phases = {"verifier": task.spec.verify, "validation": task.spec.validation_spec}
+                needs_mounts = any(
+                    phases[image].mounts
+                    if role is SandboxRole.VERIFIER
+                    else task.spec.mounts
+                    or (
+                        task.validations
+                        and task.spec.validation_spec.environment_mode is VerificationMode.SNAPSHOT
+                        and task.spec.validation_spec.mounts
+                    )
+                    for role, _, _, image in group
+                )
                 for provider_id in candidates:
                     provider = self.get(provider_id)
+                    if needs_mounts and not provider.supports_asset_mounts:
+                        reasons.append(
+                            f"    {provider_id}: environment.mounts unsupported on this provider"
+                        )
+                        continue
                     why = await _unserved(provider, group)
                     if not why:
                         for role, _, needs, _ in group:

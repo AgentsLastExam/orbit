@@ -5,6 +5,19 @@
 Orbit runs on the submitter, usually a login node or development Pod. It prepares images,
 submits episodes and collects results. Sandboxes run only on compute nodes.
 
+## Runtime inputs
+
+Slurm, PBS Professional, Spectrum LSF and Kubernetes use the same
+[read-only mounts](../../../../../../../docs/specs/task-assets.md#runtime-inputs).
+Keep the Task and its adjacent `.orbit-cache/` together through verification.
+On a batch cluster, use storage visible at the same absolute path on every assigned
+node. On Kubernetes, download inside `shared_fs_dir` on the existing shared claim.
+Orbit checks that path before submitting a Job or Pod.
+
+Each worker checks for the directories and binds only the inputs declared for that
+stage. Use paths without colons. Mounted data stays out of the image and the
+worker's local storage. A missing directory stops startup.
+
 ## Cluster comparison
 
 All four managers use a private POSIX directory visible at the same absolute path on the

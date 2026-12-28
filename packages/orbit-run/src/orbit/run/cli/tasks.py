@@ -618,19 +618,20 @@ async def _reused_solver_image(
 
 
 def _same_assets(recorded: AssetProvenance | None, current: TaskAssetObservation | None) -> bool:
-    """Whether a Task's assets are provably the committed version a source run used.
-
-    Asset bytes are identified by their commit rather than hashed, so any asset change,
-    even one only below tests/assets, needs a fresh solver run.
-    """
+    """Match clean Task inputs even when another Task advanced the dataset."""
     if recorded is None or current is None:
         return recorded is None and current is None
     return (
         not recorded.dirty
         and not current.dirty
         and recorded.commit is not None
-        and (recorded.repository, recorded.task_path, recorded.commit)
-        == (current.repository, current.task_path, current.commit)
+        and current.commit is not None
+        and (recorded.repository, recorded.task_path) == (current.repository, current.task_path)
+        and (
+            recorded.digest == current.digest
+            if recorded.digest and current.digest
+            else recorded.digest == current.digest and recorded.commit == current.commit
+        )
     )
 
 

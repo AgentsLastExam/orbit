@@ -32,6 +32,12 @@ class Recipe:
     timeout_sec: float = 3600.0
     build_secrets: tuple[BuildSecret, ...] = ()
 
+    def ignore(self, directory: str, names: list[str]) -> list[str]:
+        """copytree filter, including exclusions nested under assets/."""
+        assert self.context is not None
+        relative = Path(directory).relative_to(self.context)
+        return [name for name in names if str(relative / name) in self.exclude]
+
 
 @runtime_checkable
 class RecipeProvider(Protocol):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import py_compile
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,6 +13,7 @@ from tests.support import CONTAINER_BASE, edit_task_config
 from orbit.core.capability import Arch, CapabilityProfile
 from orbit.core.config import RunConfig, SandboxRetentionConfig
 from orbit.core.errors import (
+    AssetError,
     ConfigError,
     ProviderCapabilityError,
     ProviderStartError,
@@ -28,6 +30,7 @@ from orbit.core.taskspec import (
     OperatingSystem,
     VerifySpec,
 )
+from orbit.run.assets import mounted_assets
 from orbit.run.cli.tasks import _prepare_images
 from orbit.run.framework import QEMU_WINDOWS_PLATFORM, WindowsVmPlatform
 from orbit.run.harnesses.builtin import NopHarness
@@ -1391,6 +1394,39 @@ def _slurm(monkeypatch: pytest.MonkeyPatch) -> tuple[Provider, list[object]]:
 
     monkeypatch.setattr(slurm, "prepare_recipe", prepare_recipe)
     return slurm, recipes
+
+
+@pytest.mark.asyncio
+async def test_slurm_stages_only_build_assets(write_task_repo, monkeypatch, tmp_path):  # type: ignore[no-untyped-def]
+    folder = _task(write_task_repo).folder
+    mount = {"source": "assets/train", "target": "/data"}
+    edit_task_config(folder.root, {"environment": {"mounts": [mount]}})
+    task = load_tasks(folder.root)[0]
+    assets = folder.environment_dir / "assets"
+    assets.mkdir(exist_ok=True)
+    (assets / "small").write_text("build input")
+    training = assets / "train"
+    with pytest.raises(AssetError, match="Restore"):
+        mounted_assets(folder.root, task.spec.mounts)
+    training.symlink_to(tmp_path)
+    with pytest.raises(AssetError, match="real directory"):
+        mounted_assets(folder.root, task.spec.mounts)
+    training.unlink()
+    training.mkdir()
+    (training / "data").write_text("one")
+    slurm, recipes = _slurm(monkeypatch)
+    await prepare_task_image_result(task, slurm)
+    (recipe,) = recipes
+    staged = tmp_path / "staged"
+    shutil.copytree(recipe.context, staged, ignore=recipe.ignore)
+    assert not (staged / "assets/train").exists()
+    assert (staged / "assets/small").is_file()
+    (training / "data").write_text("changed runtime data")
+    await prepare_task_image_result(task, slurm)
+    assert recipes[-1].key == recipe.key
+    (assets / "small").write_text("changed build input")
+    await prepare_task_image_result(task, slurm)
+    assert recipes[-1].key != recipe.key
 
 
 @pytest.mark.asyncio
