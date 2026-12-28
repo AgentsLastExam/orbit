@@ -47,7 +47,7 @@ class GuiUnavailable(RuntimeError):
 
 
 class ActionFailed(GuiUnavailable):
-    """Cua Driver ran the tool and reported that it failed."""
+    """The tool failed or may already have acted. Do not restart and replay it."""
 
 
 class DesktopIdentityError(GuiUnavailable):
@@ -178,6 +178,11 @@ def _invoke(tool: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
         },
     ]
     client = _as_daemon_owner(socket)
+    # Desktop typing sends individual keystrokes. Budget 20 ms per character
+    # in addition to the normal call timeout, keeping one ordered request.
+    timeout = 60.0
+    if tool == "type_text" and arguments:
+        timeout += 0.02 * len(arguments["text"])
     try:
         result = subprocess.run(
             command,
@@ -186,11 +191,16 @@ def _invoke(tool: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=60,
+            timeout=timeout,
             check=False,
             **client,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        # Killing the proxy does not cancel work in the Driver.
+        raise ActionFailed(
+            f"cua-driver {tool} timed out. It may still be running. Check before retrying."
+        ) from exc
+    except OSError as exc:
         raise GuiUnavailable(f"cua-driver {tool} failed: {exc}") from exc
     answer = next((reply for reply in _replies(result.stdout) if reply.get("id") == 1), None)
     if answer is None or not isinstance(answer.get("result"), dict):
@@ -257,6 +267,10 @@ def _start_server() -> bool:
     global _server
     if os.name == "nt" or sys.platform == "darwin" or os.environ.get("ORBIT_CUA_DRIVER_SOCKET"):
         return False
+    # The agent's MCP process is a client of guestd's server. It must never
+    # unlink that server's socket or try to switch users.
+    if os.geteuid() != 0:
+        return False
     if _server is not None and _server.poll() is None:
         return False
     account, env = session()
@@ -315,7 +329,8 @@ for name in os.listdir("/proc"):
         if os.stat("/proc/" + name).st_uid != os.getuid():
             continue
         with open("/proc/" + name + "/comm") as handle:
-            shell = shell or handle.read().strip() in shells
+            is_shell = handle.read().strip() in shells
+            shell = shell or is_shell
         with open("/proc/" + name + "/environ", "rb") as handle:
             raw = handle.read()
     except OSError:
@@ -323,7 +338,8 @@ for name in os.listdir("/proc"):
     env = dict(i.split("=", 1) for i in raw.decode("utf-8", "replace").split("\\0") if "=" in i)
     if not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
         continue
-    score = sum(key in env for key in keys)
+    # On a tie prefer the live desktop to a process with the image's default DISPLAY.
+    score = (sum(key in env for key in keys), is_shell)
     if best is None or score > best[0]:
         best = (score, env)
 print(json.dumps(best[1] if best and shell else None))
@@ -357,7 +373,10 @@ def session() -> tuple[Any, dict[str, str]]:
     import pwd
 
     try:
-        account = pwd.getpwnam(os.environ.get("ORBIT_AGENT_USER") or "user")
+        uid = os.geteuid()
+        account = (
+            pwd.getpwuid(uid) if uid else pwd.getpwnam(os.environ.get("ORBIT_AGENT_USER") or "user")
+        )
     except KeyError as exc:
         raise GuiUnavailable("the agent account does not exist in this image") from exc
     found = _session_environment(account)
@@ -512,9 +531,14 @@ class InputSession:
 
     def _start(self) -> subprocess.Popen[str]:
         options: dict[str, Any] = {}
-        if sys.platform.startswith("linux") and os.geteuid() == 0:
-            account, env = session()
-            options = {"env": env, "preexec_fn": _demote(account)}
+        if sys.platform.startswith("linux"):
+            # A CLI may filter DISPLAY and XAUTHORITY from its MCP child.
+            as_root = os.geteuid() == 0
+            if as_root or not os.environ.get("DISPLAY"):
+                account, env = session()
+                options["env"] = env
+                if as_root:
+                    options["preexec_fn"] = _demote(account)
         elif sys.platform == "darwin":
             options = _as_daemon_owner(_socket())
             if not os.environ.get("ORBIT_CUA_DRIVER_SOCKET") or (

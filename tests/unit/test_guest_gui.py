@@ -49,6 +49,41 @@ def test_cua_driver_handles_screenshots_and_clicks(monkeypatch: pytest.MonkeyPat
     ]
 
 
+def test_mcp_client_does_not_replace_the_guestd_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    socket = tmp_path / "driver.sock"
+    socket.touch()
+    monkeypatch.setattr(gui.sys, "platform", "linux")
+    monkeypatch.setattr(gui.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(gui, "_LINUX_SOCKET", str(socket))
+    monkeypatch.setattr(gui, "_server", None)
+    monkeypatch.delenv("ORBIT_CUA_DRIVER_SOCKET", raising=False)
+    monkeypatch.setattr(gui, "session", lambda: pytest.fail("only guestd starts the driver"))
+    assert not gui._start_server()
+    assert socket.exists()
+
+
+def test_long_typing_has_time_to_finish_and_is_never_replayed_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text = "abc123" * 1200
+    calls: list[dict[str, object]] = []
+
+    def run(command: list[str], *, input: str, timeout: float, **_: object) -> None:
+        calls.append(json.loads(input.splitlines()[-1])["params"])
+        assert timeout > 120
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(gui, "_binary", lambda: "cua-driver")
+    monkeypatch.setattr(gui.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(gui.subprocess, "run", run)
+    monkeypatch.setattr(gui, "_start_server", lambda: pytest.fail("input may still be arriving"))
+    with pytest.raises(gui.ActionFailed, match="type_text timed out"):
+        gui.InputSession().dispatch_actions([{"type": "type", "text": text}])
+    assert calls == [{"name": "type_text", "arguments": {"text": text, "scope": "desktop"}}]
+
+
 def _program(path: Path, subsystem: int) -> Path:
     """A file with just the PE header fields the Windows launcher reads."""
     header = bytearray(0x200)

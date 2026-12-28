@@ -249,6 +249,36 @@ async def test_actions_reach_the_desktop_and_are_described_back(desktop) -> None
 
 
 @pytest.mark.asyncio
+async def test_held_input_survives_a_filtered_mcp_environment(desktop) -> None:  # type: ignore[no-untyped-def]
+    """A CLI can omit the X11 session variables when starting its MCP child."""
+    root = await stage_cua_desktop(desktop, WORK_DIR)
+    actions = [
+        ("key_down", {"keys": ["shift"]}),
+        ("mouse_down", {}),
+        ("mouse_up", {}),
+        ("key_up", {"keys": ["shift"]}),
+    ]
+    replies = await speak(
+        desktop,
+        f"{root}/cua_desktop_mcp.py",
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": i,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+            for i, (name, args) in enumerate(actions, 1)
+        ],
+        # The MCP process already runs as the agent. Only guestd needs the account name.
+        env="env -u DISPLAY -u XAUTHORITY ORBIT_AGENT_USER=nonexistent",
+    )
+    assert len(replies) == len(actions)
+    for reply in replies:
+        assert not reply["result"].get("isError"), reply
+
+
+@pytest.mark.asyncio
 async def test_a_failing_tool_is_reported_to_the_model_not_the_transport(desktop) -> None:  # type: ignore[no-untyped-def]
     """The agent has to be able to recover; a protocol error would end the session."""
     root = await stage_cua_desktop(desktop, WORK_DIR)
