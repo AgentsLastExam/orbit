@@ -211,6 +211,53 @@ async def test_n_rounds_give_n_validations_and_n_plus_one_turns_then_tests_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cut", [False, True])
+async def test_a_verifier_can_make_the_next_submission_final(
+    tmp_path: Path, verifiers: Verifiers, cut: bool
+) -> None:
+    def stop(sandbox: MemorySandbox) -> None:
+        sandbox.files["/logs/verifier/verification.json"] = json.dumps(
+            {"reward": 1 / 3, "end_validation": True}
+        ).encode()
+
+    verifiers.seen = stop
+    provider = RoundsProvider()
+    harness = TurnsHarness(stops={2: PhaseTimeoutError("agent", 600)} if cut else {})
+    result = await _run(tmp_path, provider, _task(tmp_path, rounds=3), harness)
+
+    assert [stage for stage, _ in verifiers.runs] == ["/opt/orbit/validation", "/opt/orbit/tests"]
+    assert [item.end_validation for item in result.record.validation_rounds] == [True]
+    assert len(harness.prompts) == 2 and _LAST in harness.prompts[1]
+    assert result.record.rewards == {"reward": 0.333 if cut else 0.667}
+    assert result.record.scored_round == (1 if cut else None)
+    solvers = provider.booted(SandboxRole.SHARED)
+    assert [request.planned_saves for request in solvers] == ([3, 0, 0] if cut else [3, 0])
+    assert result.lock is not None and result.lock.validation_rounds == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [False, "true", 1])
+async def test_only_a_boolean_flag_in_a_scored_result_ends_validation(
+    tmp_path: Path, verifiers: Verifiers, flag: bool | str | int
+) -> None:
+    def report(sandbox: MemorySandbox) -> None:
+        if len(verifiers.runs) == 1:
+            sandbox.files["/logs/verifier/verification.json"] = json.dumps(
+                {"reward": 1 / 3, "end_validation": flag, "detail": {"end_validation": True}}
+            ).encode()
+
+    verifiers.seen = report
+    verifiers.feedback["/opt/orbit/validation"] = '{{"end_validation": true}}'
+    harness = TurnsHarness()
+    result = await _run(tmp_path, RoundsProvider(), _task(tmp_path, rounds=2), harness)
+    first, second = result.record.validation_rounds
+    assert first.status is (Status.COMPLETED if flag is False else Status.TASK_ERROR)
+    assert not first.end_validation and not second.end_validation
+    assert "Validation rounds left: 1." in harness.prompts[1]
+    assert result.verdict.rewards == {"reward": 1.0}
+
+
+@pytest.mark.asyncio
 async def test_task_precision_reaches_both_verifiers_and_the_validation_prompt(
     tmp_path: Path, verifiers: Verifiers
 ) -> None:

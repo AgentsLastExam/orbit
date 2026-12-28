@@ -242,11 +242,17 @@ handle, its cleanup command and any reason.
 
 ### Validation rounds
 
-`[agent].validation_rounds`, or the Run's `validation_rounds`, is `N`, how many results of
+`[agent].validation_rounds`, or the Run's `validation_rounds`, is `N`, the maximum number of results of
 [`validation/`](task-authoring.md#validation), or of `tests/` for a Task without it, the
 agent receives. With `N > 0` the agent works in up to `N + 1` turns, a round follows each
 turn but the last, its result is the agent's next prompt, and `tests/` scores the final
 state once. Only the evaluated agent receives rounds.
+
+When the verifier [ends validation early](verification.md#ending-validation-early), Orbit
+shows the last result and reports zero rounds left. The agent has its remaining time for
+one final turn, including after a handoff. This lets it prepare a final submission when
+the Task cannot measure another one. The configured limit in the RunLock and the usual
+rule for interrupted turns still apply.
 
 A turn ends when the Harness's program exits zero with no limit, timeout or failure, so the
 agent submits by ending its turn and any Harness that resumes its session can take part. A

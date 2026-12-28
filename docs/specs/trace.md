@@ -145,7 +145,9 @@ An ignored Task directory absent from the recorded Git commit is uncommitted, ev
 when Git reports a clean working tree. A reader cannot retrieve it from that revision.
 
 `validation_rounds` lists each [validation round](episode-protocol.md#validation-rounds):
-its status, reward, failure, times and the feedback file the agent was shown.
+its status, reward, failure, times and the feedback file the agent was shown. A scored
+round records `end_validation: true` if its verifier made the next submission final.
+This travels with the round when a different worker resumes the episode.
 When an interrupted turn leaves a previous submission to score, `scored_round` names
 its round. Its trajectory is `validation/<round>/trajectory.jsonl`. The episode's own
 `trajectory.jsonl` still includes the interrupted turn.

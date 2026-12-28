@@ -98,6 +98,8 @@ class ValidationRound(BaseModel):
     failure: FailureInfo | None = None
     feedback: ValidationFeedback | None = None
     """The text the agent was shown below the reward; none when the verifier wrote none."""
+    end_validation: bool = Field(default=False, strict=True)
+    """Whether the verifier ended the rounds early, making the next submission final."""
     started_at: datetime
     finished_at: datetime
 
@@ -110,6 +112,8 @@ class ValidationRound(BaseModel):
         if self.status is Status.COMPLETED:
             if self.reward is None or self.failure is not None:
                 raise ValueError("a scored validation round has a reward and no failure")
+        elif self.end_validation:
+            raise ValueError("only a scored round can end validation")
         elif self.failure is None or self.reward is not None or self.feedback is not None:
             raise ValueError("an unscored validation round has a failure and no score")
         return self

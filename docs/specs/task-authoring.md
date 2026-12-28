@@ -635,12 +635,13 @@ optionally `verification.json` and [`feedback.md`](verification.md#feedback), an
 `orbit_verify` and Judges. It is staged only when it runs, in a stage directory of its own,
 and the agent never sees it unless the Task shows it, as below.
 
-`[agent].validation_rounds`, `N`, is how many results of the stage that validates the agent
-receives; run policy may replace it with another number. The agent then works in up to
-`N + 1` turns: each turn but the last ends with that stage scoring the state it left and
-the agent resuming with the result, and `tests/` scores the last turn's state once. The
-agent submits by ending its turn, its program finishing normally; a turn that a timeout, a
-limit or a failure ends is the last and submits nothing, so `tests/` scores the last
+`[agent].validation_rounds`, `N`, limits how many validation results the agent
+receives. A verifier can [end validation early](verification.md#ending-validation-early)
+when its own budget runs out. Run policy may replace the configured limit. The agent
+then works in up to `N + 1` turns. After each turn but the last, the verifier scores
+the submitted state and the agent resumes with the result. The final run of `tests/`
+scores the last submission once. The agent submits by ending its turn normally.
+A timeout, limit or failure ends the last turn without submitting. Orbit scores the last
 submission or, before any, the state the agent stopped in. `[agent].timeout_sec` covers all
 turns, and nothing between them spends it. Between turns the Sandbox is saved and a new one
 booted from it without setup: its disk survives, but no tmpfs, desktop session or process,

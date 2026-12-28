@@ -203,6 +203,24 @@ async def test_an_agent_improves_over_validation_rounds_in_docker(
 
 
 @pytest.mark.asyncio
+async def test_a_separate_verifier_can_leave_one_final_turn_in_docker(tmp_path: Path) -> None:
+    root = _task(tmp_path / "early", "separate", rounds=3)
+    (root / "validation/verify.py").write_text(
+        'from orbit_verify import write\nwrite({"reward": 0.25, "end_validation": True})\n'
+    )
+    result = await _episode(tmp_path, root, DockerProvider())
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert [item.end_validation for item in result.record.validation_rounds] == [True]
+    final = json.loads((result.run_dir / "verification.json").read_text())
+    assert final["lines"] == [
+        INSTRUCTION.strip(),
+        "Validation round 1 of 3: score 0.250.",
+    ]
+    assert final["prompts"] == 2
+    assert result.verdict.rewards == {"reward": 0.667}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["shared", "snapshot"])
 async def test_an_agent_improves_over_rounds_whose_snapshots_docker_flattens(
     tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch

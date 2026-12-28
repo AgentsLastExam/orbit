@@ -535,6 +535,15 @@ class _Cut:
 
 
 @dataclass(frozen=True)
+class _Score:
+    """The verifier's reward and the instructions for a validation round's next turn."""
+
+    reward: float
+    feedback: str | None
+    end_validation: bool
+
+
+@dataclass(frozen=True)
 class _Turn:
     """How a turn's next run goes on: with ``prompt``, or the instruction where none, in
     ``continuation``, giving validation round ``round_index``'s result, or resuming the move
@@ -724,6 +733,12 @@ class EpisodeProtocol:
         state: once for each of the agent's validation rounds, or once for calibration's
         validation check; each saves the solver as a snapshot."""
         return self.validation_rounds or int(self.check_validation)
+
+    def _remaining_validations(self, ctx: EpisodeContext) -> int:
+        """Rounds left after the last recorded result, including across worker handoffs."""
+        if ctx.validation_rounds and ctx.validation_rounds[-1].end_validation:
+            return 0
+        return max(self.validations - len(ctx.validation_rounds), 0)
 
     @property
     def validates(self) -> bool:
@@ -1607,7 +1622,7 @@ class EpisodeProtocol:
             prompt = _round_prompt(
                 ctx.validation_rounds[-1],
                 self.validation_rounds,
-                self.validation_rounds - index,
+                self._remaining_validations(ctx),
                 feedback,
                 continued.agent_time.total - continued.agent_time.used,
                 reward_decimals=ctx.spec.reward_decimals,
@@ -1623,7 +1638,7 @@ class EpisodeProtocol:
             provider=provider,
             snapshot=snapshot,
             image=continued.image,
-            planned_saves=continued.planned_saves,
+            planned_saves=self._remaining_validations(ctx),
             turn=turn,
             agent_time=continued.agent_time,
             session=continued.session,
@@ -1718,7 +1733,7 @@ class EpisodeProtocol:
             # The agent's last submission stays, which tests/ scores where a turn is cut.
             await self._release_rounds(ctx, [h for h in earlier if h != solver.submitted])
         # What the solver booted from this save plans: the validations still to come.
-        validations = max(self.validations - len(ctx.validation_rounds), 0)
+        validations = self._remaining_validations(ctx)
 
         async def boot() -> Sandbox:
             try:
@@ -1921,7 +1936,7 @@ class EpisodeProtocol:
         logger = logging.getLogger("orbit.execution")
         # From the round after the last, where the episode goes on from an earlier process.
         for index in itertools.count(len(ctx.validation_rounds) + 1):
-            if index > self.validations:
+            if not self._remaining_validations(ctx):
                 return
             if ctx.agent_stop is not None:
                 return
@@ -1951,9 +1966,6 @@ class EpisodeProtocol:
                 limit=self._verify_timeout(ctx, validation=True),
                 cursor=TurnCursor(began="validating", round=index),
             )
-            # What the solver booted from this round's save plans, and the rounds left then.
-            planned = max(self.validations - index, 0)
-            left = self.validation_rounds - index
             directory = ctx.run_dir / "validation" / str(index)
             artifacts: ArtifactSink | None = None
             viewed: tuple[str, ...] = ()
@@ -1998,7 +2010,7 @@ class EpisodeProtocol:
                     ctx,
                     solver,
                     budget,
-                    _HandedOff(handle, planned),
+                    _HandedOff(handle, self.validations - index),
                     TurnCursor(began="validating", round=index, verifier_ready=True, views=viewed),
                 )
             try:
@@ -2008,6 +2020,8 @@ class EpisodeProtocol:
             finally:
                 if artifacts is not None:
                     artifacts.cleanup()
+
+            planned = self._remaining_validations(ctx)
 
             async def boot(
                 handle: str = handle, index: int = index, planned: int = planned
@@ -2033,7 +2047,7 @@ class EpisodeProtocol:
                 prompt = _round_prompt(
                     ctx.validation_rounds[-1],
                     self.validation_rounds,
-                    left,
+                    planned,
                     feedback,
                     budget.remaining,
                     reward_decimals=ctx.spec.reward_decimals,
@@ -2129,7 +2143,7 @@ class EpisodeProtocol:
 
         verifier: Sandbox | None = None
 
-        async def run() -> tuple[float, str | None]:
+        async def run() -> _Score:
             nonlocal verifier
             views: tuple[str, ...] = ()
             if viewed:
@@ -2166,7 +2180,7 @@ class EpisodeProtocol:
                 self._hold_failed_stage(ctx, verifier, ctx.validation_stage, directory, error)
                 raise
 
-        outcome: tuple[float, str | None] | Exception
+        outcome: _Score | Exception
         for attempt in (1, 2):
             verifier = None
             try:
@@ -2209,7 +2223,7 @@ class EpisodeProtocol:
         directory: Path,
         started_at: datetime,
         failure_phase: Phase | None,
-        outcome: tuple[float, str | None] | Exception,
+        outcome: _Score | Exception,
     ) -> str | None:
         """Record round ``index``'s ``outcome``, its score or why it has none, and return the
         feedback text the agent receives."""
@@ -2241,7 +2255,7 @@ class EpisodeProtocol:
                     },
                 )
             return None
-        reward, feedback = outcome
+        reward, feedback = outcome.reward, outcome.feedback
         record = None
         if feedback is not None:
             path = directory / "feedback.md"
@@ -2257,6 +2271,7 @@ class EpisodeProtocol:
                 status=Status.COMPLETED,
                 reward=reward,
                 feedback=record,
+                end_validation=outcome.end_validation,
                 started_at=started_at,
                 finished_at=datetime.now(UTC),
             )
@@ -2483,7 +2498,7 @@ class EpisodeProtocol:
         """
         trajectory = scoring_trajectory(ctx.run_dir, ctx.scored_round)
         try:
-            reward, _ = await self._score(
+            score = await self._score(
                 task, ctx, sandbox, Stage.TESTS, ctx.run_dir, trajectory=trajectory
             )
         except PhaseTimeoutError:
@@ -2491,7 +2506,7 @@ class EpisodeProtocol:
         except Exception as error:
             self._hold_failed_stage(ctx, sandbox, Stage.TESTS, ctx.run_dir, error)
             raise
-        return {"reward": reward}
+        return {"reward": score.reward}
 
     async def _score(
         self,
@@ -2503,7 +2518,7 @@ class EpisodeProtocol:
         *,
         phase: Phase = Phase.VERIFY,
         trajectory: Path | None = None,
-    ) -> tuple[float, str | None]:
+    ) -> _Score:
         """Run a verifier stage, ``tests/`` or ``validation/``, in ``sandbox`` with the solver
         ``trajectory``, if there is one, and return its reward and the feedback text the
         agent receives, recording its result and Judge logs in ``records``: in ``phase``
@@ -2628,7 +2643,10 @@ class EpisodeProtocol:
         feedback = (
             await self._read_feedback(ctx, sandbox, records) if phase is Phase.VALIDATE else None
         )
-        return float(result["reward"]), feedback
+        end_validation = result.get("end_validation", False) if phase is Phase.VALIDATE else False
+        if not isinstance(end_validation, bool):
+            raise VerifierOutputError(f"{stage}/'s end_validation must be a boolean")
+        return _Score(float(result["reward"]), feedback, end_validation)
 
     def _hold_failed_stage(
         self,

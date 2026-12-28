@@ -39,6 +39,16 @@ verifier wrote no other). Episode rewards contain only `reward`; status and fail
 `result.json`. `orbit calibrate` reads the result's other numbers, at any depth, only to
 check a [calibration case](task-authoring.md#calibration)'s expectation, never to score.
 
+### Ending validation early
+
+A Task with a cumulative budget may set the top-level boolean `end_validation` in a
+round's `verification.json`. For example, the verifier can call
+`write({"reward": score, "end_validation": remaining == 0})` after charging a measurement.
+Only `true` on a successfully scored round makes the next submission final. Omission and
+`false` leave the round limit in force. A value of another type fails that round. The
+verifier must derive this field from its own accounting. Orbit never interprets feedback
+text or nested fields as instructions, and ignores the field when scoring the final state.
+
 ### Feedback
 
 A verifier may also write `feedback.md` for the agent: UTF-8, at most 64 KiB

@@ -660,13 +660,23 @@ async def test_a_verifier_no_job_lasts_ends_the_episode(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rounds", [1, 3])
 async def test_a_collected_round_runs_only_the_verifier_then_returns_to_the_solver(
-    tmp_path: Path, verifiers: Verifiers, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, verifiers: Verifiers, monkeypatch: pytest.MonkeyPatch, rounds: int
 ) -> None:
+    if rounds > 1:
+        verifiers.seen = lambda sandbox: sandbox.files.update(
+            {
+                "/logs/verifier/verification.json": json.dumps(
+                    {"reward": 1 / 3, "end_validation": True}
+                ).encode()
+            }
+        )
+
     store: dict[str, dict[str, bytes]] = {}
     task = rounds_task(
         tmp_path,
-        rounds=1,
+        rounds=rounds,
         verifier={
             "environment_mode": "snapshot",
             "environment": {"cpus": 4, "memory_mb": 2048},
@@ -702,6 +712,7 @@ async def test_a_collected_round_runs_only_the_verifier_then_returns_to_the_solv
     assert isinstance(record, EpisodeContinuation)
     assert len(middle.sandboxes) == 1 and middle.sandboxes[0].request.role == SandboxRole.VERIFIER
     assert record.turn.began == "round" and len(record.validation_rounds) == 1
+    assert record.planned_saves == 0
     assert record.agent_time.used == used_before_validation
     harness = JobHarness(30.0, 5.0)
     result = await _job(tmp_path, task, last, harness, record)
@@ -709,7 +720,8 @@ async def test_a_collected_round_runs_only_the_verifier_then_returns_to_the_solv
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     assert [item.index for item in result.record.validation_rounds] == [1]
     assert len(harness.prompts) == 1
-    assert harness.prompts[0].startswith("Validation round 1 of 1: score 0.333333.")
+    assert harness.prompts[0].startswith(f"Validation round 1 of {rounds}: score 0.333333.")
+    assert "No validation rounds are left" in harness.prompts[0]
     assert not store
 
 
