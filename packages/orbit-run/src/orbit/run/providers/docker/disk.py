@@ -260,17 +260,31 @@ in_image() {
   done
   [ -d "$found" ]
 }
-extra_bytes=0 position=0
-for argument do
-  if [ $(( position % 3 )) = 2 ] && [ -n "$argument" ] && in_image "$argument"; then
-    # Only the volume's original contents belong to the image. Restoring a
-    # large checkpoint must not add another checkpoint's worth of free space.
-    size=$(du -s -B1 "image$argument")
-    extra_bytes=$(( extra_bytes + ${size%%[[:space:]]*} ))
-  fi
-  position=$(( position + 1 ))
-done
+measure_copies() {
+  extra_bytes=0 copy_bytes=0
+  while [ "$#" -gt 0 ]; do
+    # Size the guest disk for the image's original volume contents.
+    bytes=0
+    if [ -n "$3" ] && in_image "$3"; then
+      usage=$(du -s -B1 -- "image$3")
+      bytes=${usage%%[[:space:]]*}
+      extra_bytes=$(( extra_bytes + bytes ))
+    fi
+    # On the Host, count the allocated blocks we will actually copy. A
+    # snapshot can have deleted or replaced any of the original files.
+    if [ -n "$2" ]; then
+      usage=$(du -s -B1 -- "$2")
+      bytes=${usage%%[[:space:]]*}
+    fi
+    copy_bytes=$(( copy_bytes + bytes ))
+    shift 3
+  done
+}
+measure_copies "$@"
 extra=$(( (extra_bytes + 1048575) / 1048576 ))
+copies=$(( (copy_bytes + 1048575) / 1048576 ))
+# The saved charge checked above already includes writes in these copies.
+if [ "$copies" -gt "$restore" ]; then check_room "$(dirname "$image")" 28 "$copies"; fi
 size=$(( base + extra + extra / share ))
 mkdir -p mnt
 if [ "$make" = loop ]; then

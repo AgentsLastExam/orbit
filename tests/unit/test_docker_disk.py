@@ -590,6 +590,63 @@ def test_a_private_restore_must_leave_the_host_reserve(tmp_path: Path) -> None:
 
 
 @linux_shell
+@pytest.mark.parametrize(
+    ("restoring", "headroom", "allowed"),
+    [(False, 4, False), (True, 2, False), (True, 4, True)],
+)
+def test_host_space_counts_the_blocks_of_copied_files_once(
+    tmp_path: Path, restoring: bool, headroom: int, allowed: bool
+) -> None:
+    """The seed takes six MiB. After replacing it, the volume and root together
+    take a little over three MiB, including a hard link and a large sparse file.
+    """
+    layer = tmp_path / "layer"
+    layer.mkdir()
+    (layer / "lower").write_text("base")
+    seed = tmp_path / "image" / "srv"
+    seed.mkdir(parents=True)
+    (seed / "seed").write_bytes(os.urandom(6 << 20))
+    held = ["volume", "", "/srv"]
+    if restoring:
+        for name in ("upper", "saved volume"):
+            directory = tmp_path / name
+            directory.mkdir()
+            (directory / "data").write_bytes(os.urandom(1664 << 10))
+        volume = tmp_path / "saved volume"
+        (volume / "link").hardlink_to(volume / "data")
+        with (volume / "sparse").open("wb") as sparse:
+            sparse.truncate(1 << 30)
+        held = ["", str(tmp_path / "upper"), "", "volume", str(volume), "/srv"]
+
+    # Stop just before allocating a disk. Both the image and the copy sources
+    # above are real directories, so the helper measures their actual blocks.
+    script = (
+        """
+df() { echo "$available_mb"; }
+mount() { :; }
+ptq() { echo admitted; exit 0; }
+"""
+        + disk._LAY
+    )
+    result = subprocess.run(
+        [
+            "sh", "-c", script, "sh", str(tmp_path), "4096", "32", "10240",
+            str(layer), "", "", "", "", "0", "ptq", "", str(tmp_path / "disk.img"),
+            "2" if restoring else "0", *held,
+        ],
+        env={**os.environ, "available_mb": str(10240 + headroom)},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )  # fmt: skip
+    if allowed:
+        assert result.returncode == 0 and result.stdout.strip() == "admitted", result.stderr
+    else:
+        assert result.returncode == 1 and "cannot restore" in result.stderr
+        assert not (tmp_path / "mnt").exists()
+
+
+@linux_shell
 @pytest.mark.parametrize("problem", ["filesystem", "replaced_external"])
 def test_checks_all_snapshot_sources_before_mounting_any(tmp_path: Path, problem: str) -> None:
     own = tmp_path / "new sandbox"
