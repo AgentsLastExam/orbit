@@ -43,8 +43,12 @@ the pinned release; a stock `runsc` lacks them. They change gVisor so that:
 - `df` of an overlay whose file store is on disk shows that disk instead of 8 EiB.
 - A file store on disk reserves space for its pages in 4 MiB blocks, so a write past the
   disk fails with `ENOSPC` at once instead of being lost at writeback.
-- `runsc tar rootfs-upper --mount PATH` exports the upper layer of any overlay mount, so a
-  snapshot keeps what a Sandbox wrote to each volume.
+- Restoring a filesystem checkpoint reserves disk blocks before loading the saved pages.
+  A trusted launcher passes the checkpoint paths as a JSON array of absolute paths through
+  `--overlay-restore` when the engine cannot pass flags to `runsc create`. Only a daemon
+  allowing flag overrides accepts the corresponding OCI annotation.
+- `runsc tar rootfs-upper --mount PATH` exports a volume's upper layer for a separate
+  verifier.
 - The annotation `dev.gvisor.overlay2.mounts` limits `--overlay2=all` to the mounts it
   lists.
 - NVIDIA driver 570.211.01 runs with 570.195.03's ABI, as gVisor's maintainer confirmed in
