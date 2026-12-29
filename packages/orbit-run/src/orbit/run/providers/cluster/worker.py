@@ -2572,7 +2572,7 @@ def start(index: str) -> None:
                     legacy=legacy,
                     mounts=mounts,
                 )
-                write(own / "saved", saved)
+                record_save(command, directory, index, own / "saved", saved)
                 return
             if order:
                 return
@@ -2667,6 +2667,36 @@ def save(
         subprocess.run([*command, "rmi", tag], stdout=subprocess.DEVNULL)
         raise
     return dict(image=base, volumes=stacks)
+
+
+def drop_layers(command: list[str], directory: str, layers: Iterable[str]) -> None:
+    paths = [f"{directory}/{LAYERS}/{layer}" for layer in layers]
+    subprocess.run(
+        [*command, "unshare", "rm", "-rf", "--one-file-system", "--", *paths], check=True
+    )
+
+
+def record_save(
+    command: list[str], directory: str, index: str, path: Path, saved: dict[str, object]
+) -> None:
+    """A failed job can reclaim only ranks whose receipts reached shared storage.
+    If publishing ours fails, discard this rank's newly handed-over layers here."""
+    try:
+        write(path, saved)
+    except OSError:
+        if not path.exists():
+            with contextlib.suppress(OSError):
+                path.with_name(path.name + ".tmp").unlink()
+            mounts = cast(dict[str, dict[str, list[str]]], saved["volumes"])
+            try:
+                drop_layers(command, directory, (n for m in mounts.values() for n in m["layers"]))
+            finally:
+                subprocess.run(
+                    [*command, "rmi", f"{SNAPSHOT_REPOSITORY}:{index}"],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                )
+        raise
 
 
 @contextlib.contextmanager
@@ -3008,10 +3038,7 @@ def main() -> None:
             command, stored["directory"], {args[i]: args[i + 1] for i in range(2, len(args), 2)}
         )
     elif mode == "drop":
-        layers = [f"{stored['directory']}/{LAYERS}/{layer}" for layer in args]
-        subprocess.run(
-            [*command, "unshare", "rm", "-rf", "--one-file-system", "--", *layers], check=True
-        )
+        drop_layers(command, stored["directory"], args)
     else:
         raise ValueError(mode)
 

@@ -383,7 +383,7 @@ class Allocation:
         self.directory = cache(config) / self.name
         self.id = current.job_id
         self._worker: asyncio.subprocess.Process | None = None
-        self._pending_saves: dict[str, int] = {}
+        self._pending_saves: dict[str, set[int]] = {}
 
     @classmethod
     def held(
@@ -495,7 +495,7 @@ class Allocation:
         """Stop a Sandbox and checkpoint each node in its own store. Return the
         original image, filesystem checkpoint and volumes of each, in rank order."""
         box = self.directory / "sandboxes" / index
-        self._pending_saves[index] = nodes
+        self._pending_saves[index] = set(range(nodes))
         (box / "stop").write_text("save")
         deadline = asyncio.get_running_loop().time() + timeout
         while asyncio.get_running_loop().time() < deadline:
@@ -530,12 +530,17 @@ class Allocation:
             if exists(box / "done"):
                 # A rank can finish saving after another reports an error.
                 # Only its completed receipt names data safe to discard.
-                for rank in range(self._pending_saves.pop(index, 0)):
+                pending = self._pending_saves.get(index, set())
+                for rank in sorted(pending):
                     if saved := read(box / "nodes" / str(rank) / "saved"):
                         mounts = json.loads(saved)["volumes"]
                         layers = [name for mount in mounts.values() for name in mount["layers"]]
                         await self.control("drop", *layers, nodes=(self.nodes[rank],), timeout=600)
                         await self.control("rmi", index, nodes=(self.nodes[rank],))
+                    # A transient control failure must leave this rank pending
+                    # without retrying a previous rank whose tag is already gone.
+                    pending.remove(rank)
+                self._pending_saves.pop(index, None)
                 return
             await asyncio.sleep(1)
         raise ProviderStartError(f"{self.job_label} did not end Sandbox {index}'s step")

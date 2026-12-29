@@ -1857,6 +1857,66 @@ async def test_an_aborted_save_reclaims_only_ranks_that_finished_before_teardown
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failed_command", ["drop", "rmi"])
+async def test_an_aborted_save_retries_only_unfinished_cleanup(
+    monkeypatch, tmp_path, failed_command
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    job = chain(nodes=3).job
+    box = job.directory / "sandboxes" / "1"
+    for rank in range(2):
+        node = box / "nodes" / str(rank)
+        node.mkdir(parents=True)
+        volumes = {"/": {"layers": [f"root-{rank}"]}}
+        (node / "saved").write_text(json.dumps(dict(image="a", volumes=volumes)))
+    (box / "request.json").write_text("{}")
+    (box / "error").write_text("rank 2 failed")
+    (box / "done").touch()
+    calls = []
+
+    async def control(mode, *args, nodes, timeout=60):
+        call = (nodes[0], mode)
+        calls.append(call)
+        if call == ("n1", failed_command) and calls.count(call) == 1:
+            raise ProviderStartError("temporary failure")
+
+    monkeypatch.setattr(job, "control", control)
+    with pytest.raises(ProviderStartError, match="rank 2 failed"):
+        await job.save("1", nodes=3)
+    with pytest.raises(ProviderStartError, match="temporary failure"):
+        await job.end("1")
+    await job.end("1")
+    assert calls[:2] == [("n0", "drop"), ("n0", "rmi")]
+    assert [node for node, _ in calls[2:]] == ["n1"] * (len(calls) - 2)
+    assert calls.count(("n1", failed_command)) == 2
+    assert calls[-2:] == [("n1", "drop"), ("n1", "rmi")]
+
+
+def test_a_failed_rank_receipt_reclaims_only_its_new_layers_and_tag(monkeypatch, tmp_path):
+    receipt = tmp_path / "saved"
+    volumes = {"/": {"layers": ["root"]}, "/out": {"layers": ["view"]}}
+    old = tmp_path / worker.LAYERS / "previous"
+    for name in ("root", "view", "previous"):
+        (old.parent / name).mkdir(parents=True)
+    program = tmp_path / "podman"
+    program.write_text(
+        '#!/bin/sh\nif [ "$1" = unshare ]; then shift; exec "$@"; fi\necho "$@" > "$0.log"\n'
+    )
+    program.chmod(0o755)
+
+    def fail(path, value):
+        (tmp_path / "saved.tmp").write_text("partial")
+        raise OSError("out of space")
+
+    monkeypatch.setattr(worker, "write", fail)
+    with pytest.raises(OSError, match="out of space"):
+        worker.record_save([str(program)], str(tmp_path), "1", receipt, dict(volumes=volumes))
+    assert list(old.parent.iterdir()) == [old]
+    assert not receipt.exists() and not (tmp_path / "saved.tmp").exists()
+    assert (tmp_path / "podman.log").read_text().strip() == f"rmi {worker.SNAPSHOT_REPOSITORY}:1"
+
+
+@pytest.mark.asyncio
 async def test_failed_rank_never_publishes_any_nodes_archives(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     slurm = in_job(max_nodes=2)
