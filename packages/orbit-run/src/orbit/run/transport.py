@@ -427,8 +427,17 @@ class GuestClient:
 
         A negative request accounts for margin already used by a saved Sandbox.
         """
-        data, _ = await self.call("reserve", {"free_mb": free_mb + READY_MARGIN_MB})
-        return int(data["free"]) >> 20
+        target = free_mb + READY_MARGIN_MB
+        # A failed fallocate may leave the reserve short. Retry once after
+        # transient boot writes, then refuse to expose the excess to the agent.
+        for _ in range(2):
+            data, _ = await self.call("reserve", {"free_mb": target})
+            actual = int(data["free"]) >> 20
+            if actual <= target:
+                return actual
+        raise ProviderStartError(
+            f"could not size the guest reserve: {actual} MiB free, expected at most {target} MiB"
+        )
 
     async def release_reserve(self, *, until_free: int | None = None) -> int:
         """Free Orbit's reserve, or only as much as the disk needs to have ``until_free``
