@@ -119,6 +119,9 @@ class HarnessSession(BaseModel):
         default=None, description="Where the agent starts, when the Task names a directory."
     )
 
+    solution_dir: Literal["/solution"] | None = None
+    """Oracle-only override for a reference solution staged outside its home."""
+
     @property
     def start_dir(self) -> str:
         return self.workdir or self.home

@@ -303,7 +303,7 @@ Keep raw logs and submitted artifacts private until reviewed for sensitive infor
 
 ## Coming from Harbor
 
-**Task compatibility.** Orbit reads a [subset of Harbor Tasks](specs/task-authoring.md#harbor-compatibility)
+**Task compatibility.** Orbit reads a [subset of Harbor Tasks](guides/harbor.md)
 directly, including `task.toml`, Docker image references, health checks and
 [`reward.txt` scores](../tests/integration/test_harbor_fields.py). Multi-step Tasks,
 Compose sidecars and TPU selection need redesign. Check defaults such as time

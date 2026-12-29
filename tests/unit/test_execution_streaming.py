@@ -74,7 +74,9 @@ def context(tmp_path: Path):
         episode_id=tmp_path.name,
         home="/home/user",
         session=SimpleNamespace(token=""),
+        image_workdir=None,
         spec=SimpleNamespace(
+            inputs=None,
             network=NetworkPolicy(),
             os=OperatingSystem.LINUX,
             verify=VerifySpec(),

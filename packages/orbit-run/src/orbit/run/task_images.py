@@ -48,6 +48,7 @@ from orbit.core.taskspec import (
 )
 from orbit.run.content import in_bytecode_cache, tree_digest
 from orbit.run.framework import (
+    IMAGE_WORKDIR,
     KEEP_ALIVE,
     QEMU_WINDOWS_PLATFORM,
     fleet_framework_identity,
@@ -845,7 +846,7 @@ async def _prepare_local(
             "context": _context_identity(context, exclude=exclude),
             "framework": framework_identity(user=user, vm=False, multinode=multinode),
             # Only when set, so every other Task finds the image it recorded.
-            **({"command": KEEP_ALIVE} if keep_alive else {}),
+            **({"command": KEEP_ALIVE, "workdir": IMAGE_WORKDIR} if keep_alive else {}),
         }
     )
     root = cache_root() / "images"
