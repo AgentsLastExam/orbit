@@ -13,11 +13,14 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import TYPE_CHECKING, BinaryIO, Literal
 
 from orbit.core.episode import EpisodeContext
-from orbit.core.errors import ProviderCapabilityError, ProviderCapacityError
+from orbit.core.errors import ProviderCapabilityError, ProviderCapacityError, ProviderStartError
 from orbit.core.sandbox import GpuDevice, Sandbox
+
+if TYPE_CHECKING:
+    from orbit.run.transport import GuestClient
 
 _UUID = re.compile(
     r"^GPU-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
@@ -70,6 +73,17 @@ def cuda_probe(count: int) -> list[str]:
     from orbit.run import cudaprobe, guestd
 
     return [guestd.PYTHON["linux"], "-I", "-c", Path(cudaprobe.__file__).read_text(), str(count)]
+
+
+async def check_cuda(client: GuestClient, devices: tuple[GpuDevice, ...], user: str) -> None:
+    """Prove the Sandbox user can compute on the devices actually leased for this start."""
+    code, _, err, timed_out = await client.exec(
+        cuda_probe(len(devices)), run_as=user, timeout_sec=120
+    )
+    if code != 0 or timed_out:
+        detail = "timed out" if timed_out else err.strip()[-2000:] or f"exit code {code}"
+        ids = ", ".join(device.id for device in devices)
+        raise ProviderStartError(f"CUDA probe failed on {ids}: {detail}")
 
 
 class GpusBusy(ProviderCapacityError):

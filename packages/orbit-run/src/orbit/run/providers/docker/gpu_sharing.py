@@ -142,15 +142,20 @@ def _mib(value: str) -> int | None:
     return int(value) if value.isdigit() else None
 
 
-def parse_host_gpus(output: str) -> dict[int, GpuDevice]:
+def parse_host_gpus(output: str, *, recovery: bool = False) -> dict[int, GpuDevice]:
     """The Host's GPUs by index, from ``nvidia-smi`` reporting :data:`HOST_QUERY`."""
     devices: dict[int, GpuDevice] = {}
+    unavailable: dict[int, str] = {}
     for line in output.splitlines():
         if not line.strip():
             continue
         try:
             raw_index, device_row = line.split(",", 1)
             index = int(raw_index.strip())
+            if recovery:
+                device_row, action = device_row.rsplit(",", 1)
+                if action.strip() not in {"None", "[N/A]", "N/A"}:
+                    unavailable[index] = action.strip()
             device_row, total, reserved, free = device_row.rsplit(",", 3)
         except ValueError as exc:
             raise ProviderCapabilityError(
@@ -167,19 +172,37 @@ def parse_host_gpus(output: str) -> dict[int, GpuDevice]:
         )
     if not devices:
         raise ProviderCapabilityError("nvidia-smi reported no physical GPUs")
+    for index, action in unavailable.items():
+        device = devices.pop(index)
+        _log.warning("Skipping GPU %s (%s), recovery action: %s", index, device.id, action)
+    if not devices:
+        raise ProviderCapabilityError(f"all GPUs require recovery: {unavailable}")
     return devices
 
 
-async def host_gpus() -> dict[int, GpuDevice]:
+async def host_gpus(*, healthy_only: bool = False) -> dict[int, GpuDevice]:
     """The Host's GPUs by index, as its ``nvidia-smi`` reports them now."""
     if shutil.which("nvidia-smi") is None:
         raise ProviderCapabilityError("nvidia-smi is not installed on the Host")
-    code, stdout, stderr = await run(
-        "nvidia-smi", f"--query-gpu={HOST_QUERY}", "--format=csv,noheader,nounits", timeout=30
-    )
-    if code != 0:
-        raise ProviderCapabilityError(f"host nvidia-smi failed: {stderr.strip()}")
-    return parse_host_gpus(stdout)
+
+    async def query(fields: str) -> tuple[int, str, str]:
+        return await run(
+            "nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits", timeout=30
+        )
+
+    fields = HOST_QUERY + ",gpu_recovery_action" if healthy_only else HOST_QUERY
+    code, stdout, stderr = await query(fields)
+    if (
+        code
+        and healthy_only
+        and 'Field "gpu_recovery_action" is not a valid field' in stdout + stderr
+    ):
+        # Older drivers can still prove readiness by computing inside the Sandbox.
+        healthy_only = False
+        code, stdout, stderr = await query(HOST_QUERY)
+    if code:
+        raise ProviderCapabilityError(f"host nvidia-smi failed: {(stderr or stdout).strip()}")
+    return parse_host_gpus(stdout, recovery=healthy_only)
 
 
 def eligible(

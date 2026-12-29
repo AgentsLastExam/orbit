@@ -70,7 +70,7 @@ from orbit.core.sandbox import (
 from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem
 from orbit.run import guestd
 from orbit.run.framework import MARKER, framework_identity, with_framework
-from orbit.run.gpu import parse_nvidia_smi
+from orbit.run.gpu import check_cuda, parse_nvidia_smi
 from orbit.run.guestd.protocol import READY_MARGIN_MB, RESERVE_MB
 from orbit.run.images import resolve_container_image, resolve_prepared_container_image
 from orbit.run.providers import relay
@@ -1085,6 +1085,7 @@ async def _observed_gpus(
         raise ProviderStartError(
             f"Daytona attached {', '.join(foreign)}, none of gpu_types {list(gpu_types)}"
         )
+    await check_cuda(client, devices, request.user)
     # Daytona holds the GPUs for the sandbox's life, so the sandbox is the lease.
     version = data.get("daemonVersion")
     return GpuAllocation(

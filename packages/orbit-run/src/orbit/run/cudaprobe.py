@@ -1,4 +1,4 @@
-"""Run inside a throwaway GPU Sandbox with the framework's Python and the CUDA driver."""
+"""Run inside a GPU Sandbox with the framework's Python and the CUDA driver."""
 
 from __future__ import annotations
 

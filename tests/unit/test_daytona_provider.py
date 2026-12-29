@@ -480,8 +480,10 @@ class GpuClient:
         self.run_as: list[str | None] = []
 
     async def exec(self, argv: list[str], *, run_as: str | None = None, **_: Any):
-        assert argv[0] == "nvidia-smi"
         self.run_as.append(run_as)
+        if argv[0] != "nvidia-smi":
+            assert "cuLaunchKernel" in argv[-2] and argv[-1] == "1"
+            return 0, "", "", False
         return self.code, self.output, "" if self.code == 0 else "permission denied", False
 
 
@@ -554,7 +556,7 @@ async def test_a_task_naming_only_models_daytona_does_not_offer_is_refused() -> 
 async def test_the_lock_records_the_gpus_as_the_agent_sees_them() -> None:
     client = GpuClient(H100)
     allocation = await _observed_gpus(client, gpu_request(), SANDBOX)  # type: ignore[arg-type]
-    assert client.run_as == ["user"]
+    assert client.run_as == ["user", "user"]
     assert allocation.requested_count == 1
     (device,) = allocation.observed_devices
     assert device.model == "NVIDIA H100 80GB HBM3" and device.driver_version == "580.126.16"

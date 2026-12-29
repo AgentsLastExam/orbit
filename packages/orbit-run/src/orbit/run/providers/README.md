@@ -245,11 +245,16 @@ Sharing requires the Task to name `gpu_memory_mb` too. Managed memory such as
 `cudaMallocManaged` can escape nvproxy's accounting and exhaust another
 Sandbox's memory during scoring. Use the default for benchmarks.
 
-Local gVisor preflight boots a real Sandbox even for CPU Tasks. For the first GPU
-request per leaf, it executes a small CUDA kernel on each assigned device and checks
-the answer. A Run attaching to an already running solver skips this extra GPU
-lease to avoid waiting for its own device. Cluster jobs run the kernel on each node at GPU Sandbox startup.
+Docker, Podman and Daytona run a small CUDA kernel as the Sandbox user on every GPU
+assigned at startup and check the answer before handing the Sandbox to the solver or
+verifier. A later lease can land on different hardware. Cluster jobs check each node.
 The check uses the CUDA driver and Orbit's Python and needs no PyTorch.
+
+Local gVisor preflight also boots a Sandbox for the first GPU request per leaf, even
+when only the verifier needs GPUs. Reattaching to a running solver skips this extra
+lease to avoid waiting for its own device. At admission Docker and Podman skip GPUs
+for which the Host driver reports a pending recovery action. On older drivers without
+this field the in-Sandbox computation still runs.
 
 **Admission.** A Docker leaf admits a Sandbox to the Host's GPUs under one lock per Docker
 daemon, and the running containers' labels record what each Sandbox holds. A Podman leaf

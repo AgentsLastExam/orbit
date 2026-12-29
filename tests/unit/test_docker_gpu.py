@@ -16,6 +16,7 @@ import subprocess
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from tests.support import TraceSink
@@ -819,7 +820,9 @@ class Daemon:
             observed_ref="image@" + DIGEST,
         )
 
-        async def host_gpus(_provider: DockerProvider) -> dict[int, GpuDevice]:
+        async def host_gpus(
+            _provider: DockerProvider, *, healthy_only: bool = False
+        ) -> dict[int, GpuDevice]:
             return HOST
 
         async def read_processes() -> list[GpuProcess]:
@@ -839,6 +842,8 @@ class Daemon:
         async def bridge_mac(_network: str, _host_ip: str) -> str:
             return "02:42:aa:bb:cc:01"
 
+        # Even an empty mount list would otherwise inspect images on the real daemon.
+        monkeypatch.setattr(docker_provider.volumes, "remove", AsyncMock(return_value=set()))
         monkeypatch.setattr("orbit.run.providers.docker.provider._docker", self.docker)
         monkeypatch.setattr(
             "orbit.run.providers.docker.provider.resolve_prepared_container_image", resolved
@@ -907,6 +912,72 @@ _RESERVE = {"reserve": _reserved, "release_reserve": _no_reserve}
 async def _roomy(_path: str) -> tuple[int, int, int]:
     """A root with room for the default storage, as gVisor's overlay of it shows."""
     return 32 << 30, 0, 32 << 30
+
+
+@pytest.mark.parametrize("action", ["Reset", "Reboot", "Drain and Reset"])
+async def test_admission_skips_devices_needing_recovery(monkeypatch, action):
+    async def query(*args, **kwargs):
+        assert args[1].endswith(",gpu_recovery_action")
+        return (
+            0,
+            (
+                f"0, {G0}, H100, 0000:04:00.0, 595, 80000, 470, 79000, {action}\n"
+                f"1, {G1}, H100, 0000:23:00.0, 595, 80000, 470, 30000, None\n"
+                f"2, {G2}, H100, 0000:43:00.0, 595, 80000, 470, 30000, [N/A]\n"
+            ),
+            "",
+        )
+
+    monkeypatch.setattr(gpu_sharing.shutil, "which", lambda _: "nvidia-smi")
+    monkeypatch.setattr(gpu_sharing, "run", query)
+    devices = await gpu_sharing.host_gpus(healthy_only=True)
+    assert {i: d.id for i, d in devices.items()} == {1: G1, 2: G2}
+
+
+async def test_admission_supports_older_drivers_without_masking_driver_errors(monkeypatch):
+    async def query(*args, **kwargs):
+        if args[1].endswith(",gpu_recovery_action"):
+            return 2, error, ""
+        return 0, f"0, {G0}, H100, 0000:04:00.0, 550, 80000, 470, 79000", ""
+
+    monkeypatch.setattr(gpu_sharing.shutil, "which", lambda _: "nvidia-smi")
+    monkeypatch.setattr(gpu_sharing, "run", query)
+    error = 'Field "gpu_recovery_action" is not a valid field to query.'
+    assert (await gpu_sharing.host_gpus(healthy_only=True))[0].id == G0
+    error = "Failed to initialize NVML"
+    with pytest.raises(ProviderCapabilityError, match="NVML"):
+        await gpu_sharing.host_gpus(healthy_only=True)
+
+
+@pytest.mark.parametrize("runtime", ["runc", "gvisor"])
+async def test_each_gpu_sandbox_must_compute_before_the_solver_can_start(
+    monkeypatch, tmp_path, runtime
+):
+    provider = DockerProvider(runtime=runtime, gpu_lock_dir=tmp_path, share_gpus=True)
+    _starts(monkeypatch, runtime)
+    daemon = Daemon(monkeypatch, starts=True)
+    request = _request(Resources(gpus=1, gpu_memory_mb=8192))
+    probes = []
+
+    async def run(argv, **options):
+        if "cuLaunchKernel" in str(argv):
+            assert options["run_as"] == request.user
+            assert argv[-1] == "1" and options["timeout_sec"] == 120
+            probes.append(argv)
+            if len(probes) == 2:
+                return 1, "", "cuDevicePrimaryCtxRetain failed", False
+            if len(probes) == 3:
+                return None, "", "", True
+        return 0, "", "", False
+
+    monkeypatch.setattr(__name__ + "._ran", run)
+    async with await provider.create(request):
+        assert len(probes) == 1
+    for reason in ("cuDevicePrimaryCtxRetain failed", "timed out"):
+        with pytest.raises(ProviderStartError, match=f"{G2}.*{reason}"):
+            await provider.create(request)
+        assert _free(tmp_path / "orbit-gpu-DAEMON-1.lock")
+    assert len(daemon.runs()) == 3
 
 
 def _starts(monkeypatch: pytest.MonkeyPatch, runtime: str) -> None:

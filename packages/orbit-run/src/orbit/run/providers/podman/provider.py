@@ -68,6 +68,7 @@ from orbit.core.sandbox import (
 from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem, Resources
 from orbit.run import guestd, image_recipes
 from orbit.run.framework import container_framework, stage_container_framework
+from orbit.run.gpu import check_cuda
 from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.image_recipes import Recipe
 from orbit.run.images import acquire_lock
@@ -410,8 +411,8 @@ class PodmanProvider(Provider):
             for features in gvisor.podman_features(deviceless=self.config.deviceless)
         )
 
-    async def _host_gpus(self) -> dict[int, GpuDevice]:
-        return await gpu_sharing.host_gpus()
+    async def _host_gpus(self, *, healthy_only: bool = False) -> dict[int, GpuDevice]:
+        return await gpu_sharing.host_gpus(healthy_only=healthy_only)
 
     async def _models(self) -> tuple[GpuModel, ...]:
         """The models of the machine's GPUs it may lease, read once: a machine's GPUs are a
@@ -815,7 +816,9 @@ class PodmanProvider(Provider):
             await gvisor.hold_tasks(client, SANDBOX_PIDS_LIMIT)
             await set_and_prove_elevation(client, request, request.user)
             health = await client.health(timeout_sec=90)
-            gpu = await _gpu_allocation(client, admitted, shared) if admitted else None
+            gpu = (
+                await _gpu_allocation(client, admitted, shared, request.user) if admitted else None
+            )
             desktop = None
             if health.get("gui") and request.role is not SandboxRole.VERIFIER:
                 async with asyncio.timeout(120):
@@ -932,7 +935,7 @@ class PodmanProvider(Provider):
         self, resources: Resources, candidates: tuple[str, ...]
     ) -> tuple[GpuDevice, ...]:
         folder = self.store.path / SANDBOXES
-        host = await self._host_gpus()
+        host = await self._host_gpus(healthy_only=True)
         holders: list[gpu_sharing.Holder] = []
         sentries: dict[int, str] = {}
         for each in folder.glob("*.json"):
@@ -1354,7 +1357,7 @@ def _layers(record: dict[str, object]) -> set[str]:
 
 
 async def _gpu_allocation(
-    client: GuestClient, admitted: tuple[GpuDevice, ...], shared: int | None
+    client: GuestClient, admitted: tuple[GpuDevice, ...], shared: int | None, user: str
 ) -> GpuAllocation:
     """The Sandbox's GPUs, once it shows exactly ``admitted``, by UUID, the driver's libraries
     registered: nvproxy reports no PCI address to nvidia-smi in it, so each is recorded as the
@@ -1372,6 +1375,7 @@ async def _gpu_allocation(
             f"the Sandbox leased the GPUs {', '.join(ids)} and shows {', '.join(shown) or 'none'}"
             + (f": {err.strip()}" if err.strip() else "")
         )
+    await check_cuda(client, admitted, user)
     return GpuAllocation(
         requested_count=len(admitted),
         provider_addresses=ids,
