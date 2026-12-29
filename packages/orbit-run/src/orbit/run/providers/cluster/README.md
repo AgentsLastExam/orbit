@@ -153,10 +153,11 @@ All hits require no builder. Episodes start after image preparation and prefligh
   below the cache, readable by the account alone, with the episode and the Run's `.env`,
   submits the job and waits for its `outcome.json`: a result, a continuation, which a job
   submitted at once takes up, or an error. The job's Orbit runs the Gateway with the
-  `.env`'s credentials; nothing else Orbit starts on the cluster gets them. An attempt
-  fails as `env_error`, which `episode_retries` retries, when its job ends without an
-  outcome or its first job waits in the queue past `queue_timeout_sec`; a later job waits
-  as long as the queue takes. The Run's directory (`--runs-dir`) and its Tasks belong on
+  `.env`'s credentials. The dispatcher omits build and search keys unless explicitly
+  selected for the episode. Workers receive no Gateway credentials beyond episode tokens.
+  An attempt fails as `env_error` if its job ends without an outcome or its first job
+  waits past `queue_timeout_sec`. The Run retries it up to `episode_retries` times.
+  Later jobs wait indefinitely. The Run's directory (`--runs-dir`) and its Tasks belong on
   the shared file system. `--concurrency` is how many episodes have a job at once;
   interrupting Orbit cancels them, and `orbit run --run-id` restarts the episodes the
   ledger does not record complete.

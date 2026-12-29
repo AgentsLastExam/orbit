@@ -2277,7 +2277,15 @@ class EpisodeProtocol:
         resolved = []
         for item in ctx.agent_resources.mcp_servers:
             server = item.server
-            if item.staged_files is not None and isinstance(server, StdioMcpServer):
+            if item.web_search is not None:
+                # Only a Run-selected built-in may receive the episode token. A Task
+                # may independently declare a server with the same name.
+                from orbit.run.gateway.web_search import bind_search
+
+                item = bind_search(
+                    item, sandbox.gateway_url or ctx.session.gateway_url, ctx.session.token
+                )
+            elif item.staged_files is not None and isinstance(server, StdioMcpServer):
                 target = _sandbox_path(ctx.spec.os, ctx.home, ".orbit-mcp", item.name)
                 await sandbox.upload_dir(
                     str(item.staged_files),

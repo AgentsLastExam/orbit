@@ -67,6 +67,7 @@ from orbit.core.taskspec import (
     Resources,
     TaskSpec,
     VerificationMode,
+    WebSearch,
 )
 from orbit.core.trace import ExecutionFailure, PhaseFinished, PhaseStarted
 from orbit.core.verdict import FINAL_STATUSES, Status, Verdict
@@ -1069,6 +1070,7 @@ class _EpisodeSessions:
         episode_id: str,
         recording: EpisodeRecording,
         spec: TaskSpec,
+        web_search: WebSearch | None,
         secrets: tuple[str, ...],
         model: str,
         limits: Limits | None,
@@ -1092,7 +1094,9 @@ class _EpisodeSessions:
             episode_id=episode_id,
             model=model,
             limits=limits or Limits(),
-            provider_web_tools=spec.network.mode is NetworkMode.OPEN,
+            provider_web_tools=spec.network.mode is NetworkMode.OPEN and web_search is None,
+            web_search=web_search,
+            suspended=web_search is not None,
             redacted=secrets,
             payload_dir=logs if logging_policy.transport_payloads == "debug" else None,
             exact_token_dir=logs / "tokens" if logging_policy.token_data == "exact" else None,
@@ -1197,6 +1201,12 @@ async def run_episode(
             judge_subscription = await resolve_judge_subscription(verification_config)
         if judge_subscription is not None and gateway is None:
             raise ConfigError("the Agent Judge requires a Host Gateway for its subscription")
+    agent_resources = agent_resources or EffectiveAgentResources()
+    search = next(
+        (item.web_search for item in agent_resources.mcp_servers if item.web_search), None
+    )
+    if search and (gateway is None or task.spec.network.mode is not NetworkMode.OPEN):
+        raise ConfigError("web-search requires an Orbit Gateway and a public Task network")
     skipped = protocol.skip_verification
     sandbox_retention = sandbox_retention or SandboxRetentionConfig()
     solver = await _prepare_sandboxes(task, providers, sandbox_retention, skipped=skipped)
@@ -1220,6 +1230,7 @@ async def run_episode(
         recording=recording,
         spec=task.spec,
         secrets=variables.secrets,
+        web_search=search,
         model=model,
         limits=limits,
         logging_policy=logging_policy,
@@ -1279,9 +1290,9 @@ async def run_episode(
             os=task.spec.os,
             authentication=authentication,
             profile_slot_id=profile_slot_id,
-            provider_web_tools=task.spec.network.mode is NetworkMode.OPEN,
+            provider_web_tools=task.spec.network.mode is NetworkMode.OPEN and search is None,
         ),
-        agent_resources=agent_resources or EffectiveAgentResources(),
+        agent_resources=agent_resources,
         task_source=task.source,
         variables=variables,
         trajectory_id=trajectory_id,

@@ -171,6 +171,9 @@ async def _run_one(
             agent_env, agent_mcp_headers = resolve_variables(
                 tasks, settings, oracle=oracle, agent=not oracle
             ) or (None, ())
+            resources = [task_agent_resources(task, settings, resolved.source) for task in tasks]
+            for resource in resources:
+                harness.validate_resources(resource)
             await preflight_judges(tasks, settings.verification)
             continued = (
                 load_continued_episode(
@@ -262,9 +265,7 @@ async def _run_one(
                     if marker is not None and marker.is_file():
                         interrupted[row.identity].append(row.episode_id)
         pending = []
-        for task in tasks:
-            agent_resources = task_agent_resources(task, settings, resolved.source)
-            harness.validate_resources(agent_resources)
+        for task, agent_resources in zip(tasks, resources, strict=True):
             inputs = ProvenanceInputs(
                 source=resolved.source,
                 agent=agent_provenance(

@@ -184,6 +184,12 @@ changing input coordinates. Its MCP-visible server metadata, ordered tool schema
 successful result semantics are pinned to AgentsLastExam commit
 `783b93ab969e0298014e4996c86d025302ee21ba`; its sandbox-local GUI backend may differ.
 
+The Run can add the [web-search server](../../packages/orbit-run/README.md#web-search).
+It exposes `web_search` and `web_fetch` as ordinary Streamable HTTP MCP tools. The episode
+binds the Gateway URL and token at each boot. Only a resolved built-in receives them,
+since an external server can have the same name. The RunLock records the service,
+call limit and implementation digest. The live web contents can vary.
+
 ## Limits
 
 - Gateway limits own model calls and provider-reported input, output and total tokens.

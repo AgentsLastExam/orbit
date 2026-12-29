@@ -207,12 +207,12 @@ class ModelUsage(BaseModel):
 
 
 class GatewayAccounting(BaseModel):
-    """What the limits of the agent's Gateway session count, across the episode: its
-    ``usage``, and the first limit that refused one of its calls."""
+    """Model usage, dispatched web tools and the first model limit reached across turns."""
 
     model_config = _STRICT
 
     usage: ModelUsage = ModelUsage()
+    web_calls: int = Field(default=0, ge=0)
     refusal: LimitTermination | None = None
 
 

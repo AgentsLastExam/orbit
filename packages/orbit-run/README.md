@@ -64,7 +64,8 @@ Use `--set agent.append_run_info=false` to keep just that text and the instructi
 omitting the time limit, submission rules and machine details from the first prompt.
 `[agent.env]` sets variables for every Task's agent
 ([Variables](../../docs/specs/task-authoring.md#variables)), and `agent.mcp_servers` adds
-MCP servers, each `{ builtin = "cua-desktop" }` or `{ path = "server.toml" }`, a file
+MCP servers. Choose a built-in such as `cua-desktop` or [`web-search`](#web-search),
+or use `{ path = "server.toml" }` for a file
 declaring one server's `name`, its `transport` (`stdio`, `streamable-http` or `sse`), and
 its `command`, `args`, `cwd` and `environment` or its `url` and `headers`
 ([Skills and MCP servers](../../docs/specs/task-authoring.md#skills-and-mcp-servers)). Model
@@ -80,5 +81,28 @@ uv run orbit run TASK --agent claude-code --auth api-key \
   --base-url https://dashscope.aliyuncs.com/apps/anthropic \
   --api-key-env ORBIT_QWEN_API_KEY
 ```
+
+## Web search
+
+For a Task that already allows public Internet access (`[agent]` with
+`network_mode = "public"` in **task.toml**), add one server to the **Run TOML**.
+Use a CLI Harness with Streamable HTTP MCP support.
+
+```toml
+[agent]
+mcp_servers = [{ builtin = "web-search", provider = "tavily", max_calls = 100 }]
+```
+
+Set `ORBIT_TAVILY_API_KEY` in the Host's `.env`. To use Serper instead, set
+`provider = "serper"` and supply `ORBIT_SERPER_API_KEY`. The defaults are Serper and 100
+calls per episode. Omitting the server leaves the Run's usual web tool policy in place.
+
+The agent can call `web_search(query)` for up to five titles, URLs and snippets, then
+`web_fetch(url)` for the text of a page. Those two requests spend two calls. The allowance
+covers both tools across turns and Worker handoffs, including upstream failures. It does
+not cap the provider's bill or the agent's other public traffic. The model provider's
+own hosted web tools are disabled for this agent to keep the choice of search service
+consistent. The [Gateway](src/orbit/run/gateway/README.md#web-search) sends the query or
+URL to the selected service. Results can change between runs.
 
 The durable runtime contracts are indexed by [`../../docs/README.md`](../../docs/README.md).
