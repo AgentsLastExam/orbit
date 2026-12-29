@@ -194,8 +194,8 @@ _LAY = (
     + r"""
 set -eu
 root=$1 base=$2 share=$3 keep=$4 layer=$5 address=$6 namespace=$7 snapshotter=$8
-container=$9 read=${10} make=${11} options=${12} image=${13}
-shift 13
+container=$9 read=${10} make=${11} options=${12} image=${13} restore=${14}
+shift 14
 if [ "$make" = loop ]; then
   check_images "$image" "$read" "$@"
   if [ "$image" != "$root/disk.img" ]; then fs_uuid=$(image_fs_uuid "$(dirname "$image")"); fi
@@ -214,9 +214,13 @@ check_room() {
     echo "$host" >&2
     exit "$2"
   fi
+  if [ "$host" -lt "$(( keep + $3 ))" ]; then
+    echo "cannot restore $3 MiB on $1: only $host MiB free including the $keep MiB reserve" >&2
+    exit 1
+  fi
 }
-check_room "$(dirname "$image")" 28
-if [ "$image" != "$root/disk.img" ]; then check_room "$root" 27; fi
+check_room "$(dirname "$image")" 28 "$restore"
+if [ "$image" != "$root/disk.img" ]; then check_room "$root" 27 0; fi
 while [ "$read" -gt 0 ]; do
   other=$1 source_image=$2
   (
@@ -781,7 +785,7 @@ check_backing /orbit-backing "$1"
             for part in (root, self._helper_image(image, root))
         ]
 
-    async def lay(self, container: str, room_mb: int) -> None:
+    async def lay(self, container: str, room_mb: int, *, restore_mb: int = 0) -> None:
         """Make a disk of ``room_mb`` writable MiB including the restored contents,
         and lay it over ``container``'s writable layer before the container starts: as a
         classic driver names the layer, or as containerd's snapshotter mounts the container's
@@ -811,7 +815,8 @@ check_backing /orbit-backing "$1"
             _LAY, self.root, str(storage.disk_mb(0, room_mb)), str(storage.METADATA_SHARE),
             str(storage.HOST_RESERVE_MB), layer, self.store.containerd, self.store.namespace,
             self.store.snapshotter or "", identity.strip(), str(len(self._read)),
-            *self._make(), self._helper_image(self._external, self.root), *sources, *held,
+            *self._make(), self._helper_image(self._external, self.root), str(restore_mb),
+            *sources, *held,
             scoped=True, timeout=3600 if any(copy for _, copy, _ in self._held) else 600,
         )  # fmt: skip
         size, _, cgroup = out.split()[-3:]

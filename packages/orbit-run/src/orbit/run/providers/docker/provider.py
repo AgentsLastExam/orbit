@@ -2007,7 +2007,8 @@ class DockerProvider(Provider):
             else ()
         )
         # Allocate the full writable disk. The restored state occupies its own bytes there.
-        storage.room_mb(resources.storage_mb, -(-written >> 20))
+        restore_mb = -(-written >> 20)
+        storage.room_mb(resources.storage_mb, restore_mb)
         # A disk of its own, which its root and volumes share. A rootless daemon's gVisor
         # Sandbox's root and volumes are gVisor's own overlays, whose file stores are on its disk.
         overlaid = isinstance(sandbox_disk, disk.FuseDisk)
@@ -2138,8 +2139,10 @@ class DockerProvider(Provider):
                     *argv, resolved_image.observed_ref, timeout=_START_SEC
                 )
                 if code == 0:
-                    await sandbox_disk.lay(container, resources.storage_mb)
-                    code, _, stderr = await _docker("start", container, timeout=_START_SEC)
+                    await sandbox_disk.lay(container, resources.storage_mb, restore_mb=restore_mb)
+                    # gVisor reads the filesystem checkpoint during start.
+                    timeout = gvisor.EXPORT_SEC if checkpoint else _START_SEC
+                    code, _, stderr = await _docker("start", container, timeout=timeout)
                     if code == 0:
                         await sandbox_disk.started(container)
             if code != 0:

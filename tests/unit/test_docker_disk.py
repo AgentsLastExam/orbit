@@ -556,6 +556,40 @@ async def test_external_disk_keeps_the_reserve_for_docker_itself(daemon: Daemon)
 
 
 @linux_shell
+def test_a_private_restore_must_leave_the_host_reserve(tmp_path: Path) -> None:
+    script = "df() { echo 12000; }\n" + disk._LAY
+    image = tmp_path / "disk.img"
+    result = subprocess.run(
+        [
+            "sh",
+            "-c",
+            script,
+            "sh",
+            str(tmp_path),
+            "4096",
+            "32",
+            "10240",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "0",
+            "ptq",
+            "",
+            str(image),
+            "2048",
+        ],
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 1
+    assert "cannot restore 2048 MiB" in result.stderr
+    assert "only 12000 MiB free including the 10240 MiB reserve" in result.stderr
+    assert not image.exists()
+
+
+@linux_shell
 @pytest.mark.parametrize("problem", ["filesystem", "replaced_external"])
 def test_checks_all_snapshot_sources_before_mounting_any(tmp_path: Path, problem: str) -> None:
     own = tmp_path / "new sandbox"
@@ -601,6 +635,7 @@ losetup() { echo 'unexpected loop' >&2; exit 1; }
             "loop",
             "",
             str(own / "disk.img"),
+            "0",
             str(legacy),
             str(legacy / "disk.img"),
             str(control),
