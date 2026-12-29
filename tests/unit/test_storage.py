@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 from collections import namedtuple
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -68,3 +69,29 @@ def test_a_disk_without_a_block_map_is_refused(
         ProviderStartError, match=r"without a block map .*move it with node_local_dir"
     ):
         storage.check_block_map(tmp_path, "node_local_dir")
+
+
+@pytest.mark.asyncio
+async def test_overlay_space_tracks_live_bytes_across_restores() -> None:
+    disk = AsyncMock()
+    disk.reserve.side_effect = lambda room: room
+    baseline = 20 << 20
+    disk.disk_usage.side_effect = [
+        (0, baseline + written, 2048 << 20)
+        for written in (0, 500 << 20, 500 << 20, 100 << 20, 0, -1, (1024 << 20) + 1)
+    ]
+    original, free = await storage.reserve_overlay(disk, 1024, None)
+    assert (original, free) == (baseline, 1024)
+    for remaining in (524, 524, 924, 1024, 1024):
+        assert await storage.reserve_overlay(disk, 1024, original) == (baseline, remaining)
+    with pytest.raises(ProviderStartError, match=r"node 1 requires 1025 MiB"):
+        await storage.reserve_overlay(disk, 1024, original, rank=1)
+
+
+@pytest.mark.asyncio
+async def test_overlay_must_leave_the_guest_reserve_available() -> None:
+    disk = AsyncMock()
+    disk.disk_usage.return_value = (0, 0, (1024 + RESERVE_MB - 1) << 20)
+    with pytest.raises(ProviderStartError, match=r"node 0's disk.*short of"):
+        await storage.reserve_overlay(disk, 1024, None, rank=0)
+    disk.reserve.assert_not_called()

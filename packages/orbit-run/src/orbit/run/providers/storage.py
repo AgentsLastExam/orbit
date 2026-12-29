@@ -26,6 +26,7 @@ __all__ = [
     "check_host_room",
     "disk_mb",
     "host_full",
+    "reserve_overlay",
     "room_mb",
     "settled",
 ]
@@ -70,6 +71,26 @@ def room_mb(storage_mb: int, written_mb: int, *, rank: int | None = None) -> int
             f"but storage_mb is {storage_mb}: increase storage_mb to at least {written_mb}"
         )
     return storage_mb - written_mb
+
+
+async def reserve_overlay(
+    client: GuestClient, storage_mb: int, baseline: int | None, *, rank: int | None = None
+) -> tuple[int, int]:
+    """Set aside Orbit's reserve on a private writable filesystem. Record the
+    initial boot's usage once, in bytes. Later boots measure their restored
+    data against that same baseline, even when the filesystem allocates it
+    differently. Return that byte count and the remaining room in MiB."""
+    _, used, available = await client.disk_usage("/")
+    if baseline is None:
+        baseline = used
+    charged = max(0, used - baseline)
+    room = room_mb(storage_mb, -(-charged >> 20), rank=rank)
+    if available >> 20 < room + RESERVE_MB:
+        where = "the Sandbox" if rank is None else f"node {rank}"
+        raise ProviderStartError(
+            f"{where}'s disk has {available >> 20} MiB free, short of {room + RESERVE_MB} MiB"
+        )
+    return baseline, await client.reserve(room)
 
 
 def disk_mb(image_mb: int, room_mb: int) -> int:
