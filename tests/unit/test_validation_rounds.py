@@ -1203,19 +1203,20 @@ async def test_a_solver_rounds_save_asks_for_a_leaf_that_saves_that_many_in_a_ro
 
 
 @pytest.mark.asyncio
-async def test_selection_passes_over_a_provider_that_cannot_save_every_round(
+async def test_firecracker_needs_no_extra_drives_for_later_validation_rounds(
     tmp_path: Path,
 ) -> None:
-    """Firecracker stacks a layer for each save, eight at most: a Task with more rounds goes
-    to the next Provider, or is refused before anything starts."""
+    """A leaf with a limit still yields to Firecracker for a longer chain of saves."""
     from orbit.core.errors import ProviderCapabilityError
     from orbit.run.providers.firecracker import FirecrackerProvider
 
+    limited = RoundsProvider()
+    limited.max_saves = 8
     firecracker = FirecrackerProvider(snapshot_dir=tmp_path / "snapshots")
-    for rounds, chosen in ((8, "firecracker"), (9, "docker:runc")):
+    for rounds, chosen in ((8, "docker:runc"), (10, "firecracker")):
         task = _task(tmp_path / str(rounds), rounds=rounds)
         task.validations = rounds
-        registry = provider_registry(firecracker, RoundsProvider(), only=True)
+        registry = provider_registry(limited, firecracker, only=True)
         await registry.select([task])
         assert task.provider == chosen
     task = _task(tmp_path / "alone", rounds=9)
@@ -1223,7 +1224,7 @@ async def test_selection_passes_over_a_provider_that_cannot_save_every_round(
     with pytest.raises(
         ProviderCapabilityError, match="saves 9 snapshots in a row, more than its 8"
     ):
-        await provider_registry(firecracker, only=True).select([task])
+        await provider_registry(limited, only=True).select([task])
 
 
 # --- records ---

@@ -13,9 +13,12 @@ cannot run Docker or iptables-nft inside; the machine has no display device or G
   in `firecracker-disks/` in the Orbit cache; the container base takes about a minute.
   Every Sandbox of the image mounts it read-only. It is one flat filesystem, so Tasks on
   one base share none of it.
-- **The writable disk** is a sparse ext4 the runner makes at start, of the Sandbox's room,
-  the reserve and ext4's metadata, with no blocks kept for root, which the init lays over
-  the root with overlayfs.
+- **The writable disk** is a sparse ext4 the init lays over the image with overlayfs.
+  Its root and volume changes share one quota. A saved microVM keeps the image and this
+  one checked disk, however many times it has been saved. A new boot takes a private
+  writable copy and fresh settings. Removing inherited files returns room on that disk
+  and on subsequent boots. A separate verifier views the saved volumes read-only under
+  writable changes of its own.
 - **The init**, `firecracker/guest_init.py`, is PID 1 on the framework's Python. It mounts
   the kernel's filesystems and `/dev/shm`, half the guest's memory, starts guestd as root,
   and runs the image's `ENTRYPOINT` and `CMD` as Docker would, with its `ENV`, `USER` and
