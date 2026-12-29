@@ -82,7 +82,7 @@ from orbit.core.sandbox import (
 from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem, Resources
 from orbit.run import HELPER_RUNTIME, guestd, orbit_image
 from orbit.run.framework import with_framework
-from orbit.run.gpu import parse_nvidia_smi
+from orbit.run.gpu import check_cuda, parse_nvidia_smi
 from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.images import resolve_container_image, resolve_prepared_container_image
 from orbit.run.iptables import GATEWAY_CHAIN
@@ -2221,6 +2221,7 @@ class DockerProvider(Provider):
             observed_gpu: tuple[GpuDevice, ...] = ()
             if admitted:
                 observed_gpu = _verify_docker_gpu(admitted, await self._container_gpus(client))
+                await check_cuda(client, observed_gpu, agent_user)
             desktop: DesktopResolution | None = None
             if has_desktop:
                 await self._await_desktop(client)
@@ -2401,7 +2402,7 @@ class DockerProvider(Provider):
     ) -> tuple[GpuDevice, ...]:
         """The GPUs among ``candidates`` a Sandbox of ``resources`` takes, as nvidia-smi
         reports them now. Only a decision under the admission lock reserves them."""
-        host = await self._host_gpus()
+        host = await self._host_gpus(healthy_only=True)
         holders = await _gpu_holders()
         shared = resources.gpu_memory_mb if self.share_gpus else None
         sharing = {holder.container for holder in holders if holder.memory_mb is not None}
@@ -2419,8 +2420,8 @@ class DockerProvider(Provider):
             margin_mb=self.gpu_memory_margin_mb,
         )
 
-    async def _host_gpus(self) -> dict[int, GpuDevice]:
-        return await gpu_sharing.host_gpus()
+    async def _host_gpus(self, *, healthy_only: bool = False) -> dict[int, GpuDevice]:
+        return await gpu_sharing.host_gpus(healthy_only=healthy_only)
 
     async def _container_gpus(self, client: GuestClient) -> tuple[GpuDevice, ...]:
         code, stdout, stderr, _ = await client.exec(

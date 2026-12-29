@@ -58,7 +58,7 @@ from orbit.core.taskspec import (
 )
 from orbit.run import capprobe, guestd
 from orbit.run.assets import mounted_assets, observe_task_assets
-from orbit.run.gpu import cuda_probe, when_idle
+from orbit.run.gpu import when_idle
 
 if TYPE_CHECKING:
     from orbit.run.providers.fleet import FleetClient
@@ -611,14 +611,7 @@ class ProviderRegistry:
                     request = cpu
             async with await when_idle(partial(leaf.create, request)) as sandbox:
                 if cuda:
-                    result = await sandbox.exec(cuda_probe(request.resources.gpus), timeout_sec=120)
-                    if not result.ok:
-                        detail = (
-                            "timed out"
-                            if result.timed_out
-                            else result.stderr.strip()[-2000:] or f"exit code {result.exit_code}"
-                        )
-                        raise ProviderStartError(f"{provider_id} CUDA preflight failed: {detail}")
+                    # The leaf proves CUDA readiness on every GPU Sandbox it creates.
                     self._cuda_checked.add(provider_id)
                 if check := checks.pop(provider_id, None):
                     await check(sandbox)

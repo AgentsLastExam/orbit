@@ -1240,19 +1240,20 @@ async def test_cuda_preflight_keeps_the_gpu_and_retries_a_failed_kernel(
     leaf = _Leaf(name)
     registry = ProviderRegistry(_settings(name), {name: leaf})
     task = _selected(_task(tmp_path / "gpu", {"environment": {"gpus": 2}}), name)
-    probes: list[list[str]] = []
+    create = leaf.create
 
-    async def execute(self: MemorySandbox, argv: list[str], *, timeout_sec: int) -> ExecResult:
-        assert timeout_sec == 120 and argv[-1] == "2" and "cuLaunchKernel" in argv[-2]
-        probes.append(argv)
-        return ExecResult(exit_code=int(len(probes) == 1), stderr="cuInit failed")
+    async def start(request: SandboxRequest) -> MemorySandbox:
+        if not leaf.requests:
+            leaf.requests.append(request)
+            raise ProviderStartError("CUDA probe failed")
+        return await create(request)
 
-    monkeypatch.setattr(MemorySandbox, "exec", execute)
-    with pytest.raises(ProviderStartError, match="CUDA preflight failed: cuInit failed"):
+    monkeypatch.setattr(leaf, "create", start)
+    with pytest.raises(ProviderStartError, match="CUDA probe failed"):
         await registry.preflight([task])
     await registry.preflight([task])
     await registry.preflight([task])
-    assert len(leaf.destroyed) == len(probes) == 2
+    assert len(leaf.destroyed) == 1
     assert [request.resources.gpus for request in leaf.requests] == [2, 2]
 
 

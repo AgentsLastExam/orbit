@@ -670,7 +670,7 @@ HOST = gpu_sharing.parse_host_gpus(
 def _gpu_leaf(monkeypatch, tmp_path: Path, **config: object) -> PodmanProvider:
     """A leaf whose store is at ``tmp_path`` on a machine with :data:`HOST`'s GPUs."""
 
-    async def host_gpus(self):
+    async def host_gpus(self, *, healthy_only=False):
         return HOST
 
     async def busy():
@@ -746,10 +746,10 @@ async def test_sandboxes_leasing_at_once_from_two_processes_take_different_gpus(
     reading = asyncio.Event()
     host = PodmanProvider._host_gpus
 
-    async def slow(self):
+    async def slow(self, *, healthy_only=False):
         reading.set()
         await asyncio.sleep(0.3)
-        return await host(self)
+        return await host(self, healthy_only=healthy_only)
 
     monkeypatch.setattr(PodmanProvider, "_host_gpus", slow)
     leases = await asyncio.gather(
@@ -842,14 +842,16 @@ async def test_a_sandbox_must_show_exactly_the_gpus_it_leased():
         guest,  # type: ignore[arg-type]
         (HOST[1],),
         8192,
+        "user",
     )
     assert guest.ran[0] == ["ldconfig"]
+    assert "cuLaunchKernel" in guest.ran[-1][-2] and guest.ran[-1][-1] == "1"
     assert allocation.observed_devices == (HOST[1],)
     assert (allocation.hold, allocation.memory_mb) == (GpuHold.LIMIT, 8192)
-    whole = await provider._gpu_allocation(guest, (HOST[1],), None)  # type: ignore[arg-type]
+    whole = await provider._gpu_allocation(guest, (HOST[1],), None, "user")  # type: ignore[arg-type]
     assert (whole.hold, whole.memory_mb, whole.lease_keys) == (GpuHold.WHOLE, None, (G1,))
     with pytest.raises(ProviderStartError, match=f"leased the GPUs {G0}, {G1} and shows {G1}"):
-        await provider._gpu_allocation(guest, (HOST[0], HOST[1]), None)  # type: ignore[arg-type]
+        await provider._gpu_allocation(guest, (HOST[0], HOST[1]), None, "user")  # type: ignore[arg-type]
 
 
 def test_a_deviceless_machine_needs_no_fuse_device(monkeypatch, tmp_path):
