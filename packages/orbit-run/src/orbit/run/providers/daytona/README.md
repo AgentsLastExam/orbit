@@ -7,6 +7,10 @@ works around several of its defaults to hold the same contract; why is in
 [`daytona/AGENTS.md`](AGENTS.md), and operating it in
 [`docs/guides/daytona.md`](../../../../../../../docs/guides/daytona.md).
 
+Orbit allows up to 45 minutes per start for Daytona to build a cold snapshot and start the
+sandbox. A reported build or start failure ends the wait immediately. This wait is outside
+the agent's time budget.
+
 | Daytona | What the Provider does |
 |---|---|
 | Builds sandboxes only from registries registered with the organization, pulling with the oldest entry's credentials for a URL; push credentials expire hourly; a Dockerfile whose build failed fails every later sandbox built from it | `daytona/image.py` adds one layer (`USER root`, and `iptables` if absent), pushes it by digest to Daytona's own registry, and keeps one organization registry entry, `orbit-transient`, holding the current credentials. The sandbox is built `FROM` that digest by a Dockerfile that also names the publication, so an image published again after a failed pull is built afresh |

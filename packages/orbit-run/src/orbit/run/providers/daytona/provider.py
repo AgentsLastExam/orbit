@@ -123,7 +123,7 @@ _RUNNER_PROXY_VARIABLES = (
 )
 #: How long a fresh SSH access token lives. Sessions already open outlive it.
 _SSH_MINUTES = 60
-_START_TIMEOUT_SEC = 900
+_START_TIMEOUT_SEC = 45 * 60
 #: How long a cancelled start waits for Daytona's reply to the create it already sent.
 _CREATE_REPLY_SEC = 30
 #: What root in a Daytona sandbox has without being granted anything, as measured (see the

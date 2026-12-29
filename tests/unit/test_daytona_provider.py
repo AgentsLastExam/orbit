@@ -10,6 +10,7 @@ import stat
 import struct
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -33,6 +34,7 @@ from orbit.core.taskspec import ImageKind, NetworkMode, NetworkPolicy, Resources
 from orbit.run import guestd
 from orbit.run.guestd import tunnel as guest_tunnel
 from orbit.run.providers import RETAINING_PROVIDERS, ProviderRegistry, provider_named
+from orbit.run.providers.daytona import api as daytona_api
 from orbit.run.providers.daytona import image as daytona_image
 from orbit.run.providers.daytona import provider as daytona_module
 from orbit.run.providers.daytona.api import DaytonaError
@@ -1031,6 +1033,39 @@ def starting(api: StartingApi) -> DaytonaProvider:
     provider._api_client = api  # type: ignore[assignment]
     provider._images_client = PublishedImages()  # type: ignore[assignment]
     return provider
+
+
+@pytest.mark.parametrize("minutes", [20, 46])
+async def test_a_cold_snapshot_has_time_to_build_but_a_stalled_one_is_deleted(
+    monkeypatch: pytest.MonkeyPatch, minutes: int
+) -> None:
+    elapsed = 0.0
+
+    async def advance(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    clock = SimpleNamespace(time=lambda: elapsed)
+    monkeypatch.setattr(
+        daytona_api, "asyncio", SimpleNamespace(get_running_loop=lambda: clock, sleep=advance)
+    )
+
+    class ColdStart(StartingApi):
+        wait_started = daytona_api.DaytonaApi.wait_started
+
+        async def get_sandbox(self, name: str) -> dict[str, Any]:
+            return {"id": name, "state": "started" if elapsed >= minutes * 60 else "building"}
+
+    api = ColdStart()
+    start = starting(api)._start(request(), "framed", "s", None)
+    if minutes == 20:
+        _, _, data = await start
+        assert data["state"] == "started"
+        assert not api.deleted
+    else:
+        with pytest.raises(ProviderStartError, match="still building after 2700s"):
+            await start
+        assert api.deleted == ["sandbox-1"]
 
 
 class RefusingFirstApi:
