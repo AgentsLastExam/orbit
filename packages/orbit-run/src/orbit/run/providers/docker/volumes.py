@@ -1,28 +1,13 @@
-"""Volumes of Docker Sandboxes.
+"""Docker volumes in a Sandbox and its snapshots.
 
-A Sandbox's volumes are Docker volumes of their own: each of its volume candidates that is a
-directory in its image, which Docker fills with what the image holds there as the container
-first mounts it, and, in a Sandbox that runs a container engine, the engine's storage. A
-snapshot keeps each as the top of the stack of layers it records for its path. A Sandbox the
-snapshot serves mounts, of a candidate, an overlay view of that stack under an empty layer of
-its own, so that what it writes reaches no other Sandbox, and saving it puts that layer on
-top; of an engine's storage, a copy, as an overlay view hides the whiteouts of the engine's
-own layers and refuses new ones. A stack about to grow past :data:`MAX_LAYERS` is copied into
-one layer instead. A layer goes once no snapshot and no view stacks it.
+A full restore gives each volume its own writable copy on the Sandbox's disk. The
+rootless runtime restores the writable overlay from a filesystem checkpoint, so
+only its original, untouched Docker volume is reused. An engine needs a plain
+directory to manage its own whiteouts.
 
-A Sandbox holds what it writes to its volumes on its disk (disk.py): each volume that does is a
-bind of a directory of the disk, which the disk's helper fills with what the image holds at its
-path, as Docker would, or with the layer of an engine's storage it copies, and a view's upper
-and work directories are two of its directories, which an overlay needs on one mount. A
-snapshot keeps such a layer where it is, on the disk, which stays while a snapshot or a view
-stacks a layer of it.
-
-A rootless gVisor Sandbox, whose disk is a FUSE mount, writes none of its volumes but an engine's
-storage there: gVisor overlays each of the others, its file store on the disk. A fresh one is a
-volume Docker fills from the image, its lower; a booted one a view that only reads its stack: a
-bind of its one layer, or a read-only kernel overlay of its layers. Its snapshot exports what
-gVisor's overlay holds of each as one more layer (``runsc tar --mount``), on the Host's own
-filesystem.
+A separate verifier sees the solver volumes through private overlays. Each such
+view pins the snapshot's volume layers while it reads them. Copying, mounting and
+removing the underlying disks belongs to disk.py.
 """
 
 from __future__ import annotations
@@ -36,7 +21,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from orbit.core.errors import ProviderCapabilityError, ProviderStartError
+from orbit.core.errors import ProviderStartError
 from orbit.run import HELPER_RUNTIME
 from orbit.run.process import run
 
@@ -44,7 +29,6 @@ if TYPE_CHECKING:
     from orbit.run.providers.docker.disk import Disk
 
 __all__ = [
-    "MAX_LAYERS",
     "Mount",
     "Root",
     "Stack",
@@ -53,9 +37,11 @@ __all__ = [
     "decode",
     "directories",
     "freeze",
+    "freeze_root",
     "layer",
     "mount",
     "remove",
+    "restore_root",
 ]
 
 #: On every volume made for a Sandbox: the Sandbox it was made for.
@@ -64,11 +50,10 @@ VOLUME_LABEL = "orbit.volume"
 LOWERS_LABEL = "orbit.volume-lowers"
 #: On a snapshot: each path's stack, topmost layer first, and its root's owner and mode.
 LAYERS_LABEL = "orbit.volumes"
+#: The private upper of a snapshot, or the gVisor filesystem checkpoint on rootless Docker.
+ROOT_LABEL = "orbit.root"
 #: On a container: its mounts, by which its volumes go with it.
 MOUNTS_LABEL = "orbit.volume-mounts"
-#: The most layers a view stacks: the overlay's options, which name the mount point of each,
-#: must fit in one page.
-MAX_LAYERS = 60
 #: Prints which of the directories it is given are directories, no link on their way.
 _DIRECTORIES = (
     "import json,os,sys; print(json.dumps([p for p in sys.argv[1:] "
@@ -76,11 +61,6 @@ _DIRECTORIES = (
 )
 #: Where a layer's files are: the directory of a disk that a volume binds, or its own.
 _LOCATION = '{{or (index .Options "device") .Mountpoint}}'
-#: Copies one volume into another as a whole, its root's owner and mode included: reflinked
-#: where the filesystem can, so that it takes no data's time. An overlay's upper layer keeps
-#: what was deleted as whiteouts and a directory that replaced one below it as opaque, an
-#: attribute (``trusted.overlay.opaque``) only CAP_SYS_ADMIN reads and writes.
-_COPY = "cp -a --reflink=auto /s/. /d/ && chown --reference=/s /d && chmod --reference=/s /d"
 
 
 def bind_mount(source: str, target: str) -> str:
@@ -258,61 +238,54 @@ async def _writable(
     return await _create(owner, created, *_bound(disk, name), name=name)
 
 
-async def _copy(source: str, target: str, helper: str) -> None:
-    await _docker(
-        "run", "--rm", *HELPER_RUNTIME, "--network", "none", "--cap-add", "SYS_ADMIN",
-        "-v", f"{source}:/s:ro", "-v", f"{target}:/d", "--entrypoint", "sh", helper,
-        "-c", _COPY, timeout=3600,
-    )  # fmt: skip
-
-
 async def mount(
     owner: str,
     *,
     fresh: Sequence[str] = (),
     engines: Sequence[str] = (),
     stacks: Mapping[str, Stack] | None = None,
+    restore: bool = False,
     disk: Disk,
 ) -> tuple[Mount, ...]:
-    """A Sandbox's volumes: of its own at the candidates ``fresh`` and the engine paths
-    ``engines``, or, from a snapshot's ``stacks``, a view of each candidate's and a copy of
-    each engine's, an engine path the snapshot lacks being of its own too. What they hold of
-    the Sandbox's writes is on its ``disk``, which makes their directories, fills and copies
-    as it is laid."""
+    """Prepare new volume contents, private writable restores, or verifier views."""
     created: list[str] = []
     mounts: list[Mount] = []
     overlaid = disk.kind == "fuse"
     try:
         for path, stack in (stacks or {}).items():
-            if stack.copied:
-                if path not in engines:
-                    continue
-                volume = await _writable(owner, created, disk, copy=stack.layers[0])
-                mounts.append(Mount(path, volume, copied=True, restored=True))
+            if stack.copied and path not in engines:
                 continue
-            if len(stack.layers) >= MAX_LAYERS:
-                raise ProviderCapabilityError(
-                    f"the volume at {path} stacks {len(stack.layers)} layers, "
-                    "more than a view takes"
-                )
+            if stack.copied or (restore and not overlaid and len(stack.layers) == 1):
+                # A continuation can reclaim its own files by unlinking or truncating them.
+                (source,) = stack.layers
+                volume = await _writable(owner, created, disk, copy=source, fill=path)
+                mounts.append(Mount(path, volume, copied=stack.copied, restored=True))
+                continue
+            # A separate verifier sees every layer. When restoring a writable view,
+            # the top layer is its own and the remaining layers are still read-only.
+            layers = stack.layers[1:] if restore else stack.layers
             if overlaid:
-                # gVisor's overlay holds what the Sandbox writes: the view only reads the stack.
-                view = await _view(owner, created, stack.layers)
-                mounts.append(Mount(path, view, stack.layers, root=stack.root, overlaid=True))
+                if restore and len(layers) == 1:
+                    # gVisor restores the upper over the same untouched image contents.
+                    mounts.append(Mount(path, layers[0], overlaid=True, restored=True))
+                else:
+                    view = await _view(owner, created, layers)
+                    mounts.append(Mount(path, view, layers, root=stack.root, overlaid=True))
                 continue
-            lowers = [await _location(volume) for volume in stack.layers]
+            lowers = [await _location(volume) for volume in layers]
             disk.reads(*lowers)
-            # Both on the disk's own mount, which the overlay needs them on.
             upper, work = _name(), ""
-            upper_dir, work_dir = disk.hold(upper), disk.hold(f"{upper}.work")
+            source = await _location(stack.layers[0]) if restore else ""
+            upper_dir = disk.hold(upper, copy=source)
+            work_dir = disk.hold(f"{upper}.work")
             await _create(owner, created, *_bound(disk, upper), name=upper)
             options = f"lowerdir={':'.join(lowers)},upperdir={upper_dir},workdir={work_dir}"
             view = await _create(
                 owner, created,
                 "--driver", "local", "--opt", "type=overlay", "--opt", "device=overlay",
-                "--opt", f"o={options}", "--label", f"{LOWERS_LABEL}={encode(list(stack.layers))}",
+                "--opt", f"o={options}", "--label", f"{LOWERS_LABEL}={encode(list(layers))}",
             )  # fmt: skip
-            mounts.append(Mount(path, view, stack.layers, upper, work, stack.root))
+            mounts.append(Mount(path, view, layers, upper, work, stack.root))
         mounted = {m.path for m in mounts}
         for path in fresh if stacks is None else ():
             if overlaid:
@@ -330,54 +303,52 @@ async def mount(
     return tuple(mounts)
 
 
-async def freeze(
-    owner: str,
+def freeze(
     mounts: Sequence[Mount],
     roots: Mapping[str, Root],
-    helper: str,
     exported: Mapping[str, str] | None = None,
 ) -> str:
-    """The label of a snapshot of a stopped Sandbox's ``mounts``, which keeps each mount's top
-    layer where it is, on its stack: of an overlaid mount, the layer ``exported`` holds of what
-    it wrote (:func:`layer`). A stack that would pass :data:`MAX_LAYERS` is kept as one layer
-    instead, a copy of what a view of it holds."""
-    created: list[str] = []
-    views: list[str] = []
-    stacks: dict[str, Stack] = {}
-    try:
-        for m in mounts:
-            if m.copied:
-                stacks[m.path] = Stack((m.top,), roots[m.path], copied=True)
-                continue
-            layers = ((exported or {})[m.path], *m.stack) if m.overlaid else m.stack
-            if len(layers) >= MAX_LAYERS:
-                view = await _view(owner, views, layers) if m.overlaid else m.volume
-                merged = await _create(owner, created)
-                await _copy(view, merged, helper)
-                layers = (merged,)
-            stacks[m.path] = Stack(layers, roots[m.path])
-    except BaseException:
-        await _remove(reversed(created))
-        raise
-    finally:
-        await _remove(views)
+    """Pin each independent disk volume and gVisor's immutable verifier views."""
+    stacks = {}
+    for mount in mounts:
+        layers = mount.stack
+        if mount.overlaid:
+            assert exported is not None
+            layers = (exported[mount.path], *layers)
+        stacks[mount.path] = Stack(layers, roots[mount.path], copied=mount.copied)
     return _label(stacks)
 
 
 async def _view(owner: str, created: list[str], layers: Sequence[str]) -> str:
-    """A volume that only reads ``layers``, topmost first: a bind of one, or a read-only kernel
-    overlay of several, which reads their opaque directories' marks in the user namespace
-    (``userxattr``), where a rootless daemon keeps them."""
+    """Read the exported upper over the untouched image volume. Rootless Docker
+    uses the user namespace for opaque-directory marks (``userxattr``)."""
     lowers = [await _location(layer) for layer in layers]
-    options = (
-        ("type=none", "o=bind,ro", f"device={lowers[0]}")
-        if len(lowers) == 1
-        else ("type=overlay", "device=overlay", f"o=ro,userxattr,lowerdir={':'.join(lowers)}")
-    )
     return await _create(
-        owner, created, "--driver", "local", *(part for opt in options for part in ("--opt", opt)),
+        owner, created, "--driver", "local", "--opt", "type=overlay", "--opt", "device=overlay",
+        "--opt", f"o=ro,userxattr,lowerdir={':'.join(lowers)}",
         "--label", f"{LOWERS_LABEL}={encode(list(layers))}",
     )  # fmt: skip
+
+
+async def freeze_root(disk: Disk) -> str:
+    """Keep the raw upper under a volume name the snapshot pins."""
+    name = _name()
+    created: list[str] = []
+    try:
+        await _create(disk.owner, created, *_bound(disk, name), name=name)
+        await disk.freeze_root(name)
+        return name
+    except BaseException:
+        await _remove(created)
+        raise
+
+
+async def restore_root(disk: Disk, name: str) -> str | None:
+    """Return the gVisor checkpoint, or arrange a raw upper copy as the disk is laid."""
+    if disk.kind == "fuse":
+        return await _mountpoint(name)
+    disk.hold("", copy=await _location(name))
+    return None
 
 
 async def layer(owner: str) -> tuple[str, str]:
@@ -444,6 +415,8 @@ async def collect(layers: Iterable[str]) -> set[str]:
     images = await _docker("image", "ls", "-q", "--no-trunc", "--filter", f"label={LAYERS_LABEL}")
     for image in await _inspected("image", list(dict.fromkeys(images.split()))):
         labels = (image.get("Config") or {}).get("Labels") or {}  # type: ignore[union-attr]
+        if root := labels.get(ROOT_LABEL):
+            used.add(root)
         used.update(
             layer for stack in decode(labels.get(LAYERS_LABEL)).values() for layer in stack.layers
         )

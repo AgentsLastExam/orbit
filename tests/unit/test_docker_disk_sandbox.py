@@ -15,6 +15,7 @@ from tests.unit.test_docker_gpu import DIGEST, Daemon, _nothing, _ran, _request,
 from orbit.core.errors import ProviderCapabilityError, ProviderStartError
 from orbit.core.sandbox import ResolvedImage, ResourceAllocation
 from orbit.core.taskspec import NetworkMode, Resources
+from orbit.run.providers import storage
 from orbit.run.providers.docker import disk, rootless
 from orbit.run.providers.docker.provider import (
     PREPARED_LABEL,
@@ -255,22 +256,37 @@ async def test_any_leaf_of_a_rootless_daemon_removes_a_gvisor_sandboxs_disk_by_i
 async def test_a_sandbox_from_a_snapshot_has_its_tasks_storage_less_what_the_snapshot_holds(
     monkeypatch: pytest.MonkeyPatch, disks: Disks
 ) -> None:
-    """Its disk has room for the Task's storage_mb less what the snapshot holds, which its
-    allocation records."""
+    """Charge the restored blocks even if the old disk held a different amount."""
     Daemon(monkeypatch, starts=True)
     _guest(monkeypatch, disks)
 
     async def record(_handle: str) -> tuple[dict[str, str], str]:
-        return {PREPARED_LABEL: DIGEST, WRITTEN_LABEL: str(300 << 20)}, DIGEST
+        return {
+            PREPARED_LABEL: DIGEST,
+            WRITTEN_LABEL: str(300 << 20),
+            "orbit.base": DIGEST,
+            "orbit.baseline": str(25 << 20),
+            "orbit.root": "orbit-v-c0ffeedeadbe",
+        }, DIGEST
 
+    async def restore(_disk: disk.Disk, name: str) -> None:
+        assert name == "orbit-v-c0ffeedeadbe"
+
+    monkeypatch.setattr("orbit.run.providers.docker.volumes.restore_root", restore)
     monkeypatch.setattr("orbit.run.providers.docker.provider._snapshot_record", record)
     asked = _request(Resources(storage_mb=1024)).model_copy(
         update={"snapshot": "docker:snapshot:e0-abcdef"}
     )
+    with pytest.raises(ProviderStartError, match="requires 300 MiB"):
+        await DockerProvider().create(
+            asked.model_copy(update={"resources": Resources(storage_mb=200)})
+        )
+    assert not disks.volumes
     sandbox = await DockerProvider().create(asked)
     try:
-        assert sandbox.allocation.storage_mb == 1024 - 300
-        assert sandbox.written == 300 << 20
+        assert sandbox.allocation.storage_mb == 1024 - 75
+        assert sandbox.base_image == DIGEST
+        assert disks.size == storage.disk_mb(0, 1024)
     finally:
         await sandbox.destroy()
 

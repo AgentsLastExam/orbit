@@ -4,18 +4,22 @@
 
 ## Docker volumes
 
-A Docker Sandbox ([`docker/volumes.py`](volumes.py)) mounts a named volume of its
-own, filled from the image, at each volume candidate that is a directory in the image with
-no link on its way. Its snapshot records each path's stack of layers in the image's
-`orbit.volumes` label, the top one the volume that held its writes, and a Sandbox booted
-from it mounts an overlay volume of the stack under an empty layer of its own, which its own
-snapshot stacks on; a stack of 60 layers is copied into one, since an overlay's options must
-fit in one page. A Sandbox that asks for `nested_containers` keeps `/var/lib/docker`,
-`/var/lib/containerd` and `/var/lib/containers` on volumes too, which a Sandbox booted from
-its snapshot copies rather than views. Under rootless gVisor a volume is gVisor's overlay,
-whose upper layer a snapshot exports into a volume of its own, and a view is the stack
-read-only under a new overlay. gVisor shares a view with its sandbox through its gofer, as
-any volume.
+A Docker Sandbox ([`docker/volumes.py`](volumes.py)) mounts a named volume at each
+candidate that is a directory in the image with no symlink on its path. A fresh volume
+starts with that directory's contents. A snapshot records its root and volumes in the
+`orbit.root` and `orbit.volumes` labels of an image based on the original framed image.
+Restore it through Orbit. The image alone holds only the base and snapshot metadata.
+
+Each full restore puts the saved files on a private writable disk. On rootful Docker this
+copies the raw overlay upper and volume directories. On rootless Docker gVisor restores
+the root and volume overlays from a filesystem checkpoint. An engine's storage always
+gets a private directory so the engine can manage its own layers. A separate verifier
+receives only the solver's candidate volumes, as read-only layers under its own writes.
+
+The first boot records its disk usage when ready. Each restore measures the blocks
+currently in use against that baseline. Rewriting a checkpoint in place costs only the
+blocks it still occupies. Deleting it frees space in that Sandbox. The Host must have
+space for the retained snapshot and each live restore until they are removed.
 
 ## Docker runtimes
 

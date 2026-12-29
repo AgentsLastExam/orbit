@@ -529,8 +529,9 @@ async def test_a_snapshot_verifier_sees_the_solvers_disk_with_its_own_resources(
     )
     (task / "tests/verify.py").write_text(_SNAPSHOT_VERIFY)
 
+    prepared_task = load_tasks(task)[0]
     result = await run_episode(
-        load_tasks(task)[0],
+        prepared_task,
         EpisodeProtocol(OracleHarness()),
         provider_registry(provider),
         run_dir=tmp_path / "runs",
@@ -566,13 +567,19 @@ async def test_a_snapshot_verifier_sees_the_solvers_disk_with_its_own_resources(
             assert kept == [handle] and handle in listed
             assert by_role[("solver",)].outcome == "snapshotted"
             # The kept snapshot is the solver's disk as it was before the verifier ran.
-            probe = subprocess.run(
-                ["docker", "run", "--rm", "--entrypoint", "sh", image, "-c",
-                 "test -s /home/user/checkpoints/step-1000.bin "
-                 "&& test ! -e /home/user/verifier-was-here && test ! -e /logs/verifier"],
-                capture_output=True,
-            )  # fmt: skip
-            assert probe.returncode == 0, probe.stderr
+            assert prepared_task.prepared_image is not None
+            request = SandboxRequest(
+                episode_id="probe",
+                prepared_image=prepared_task.prepared_image,
+                snapshot=handle,
+                resources=prepared_task.spec.resources,
+                network=NetworkPolicy(mode=NetworkMode.BLOCK),
+                user=prepared_task.spec.image.user,
+            )
+            async with await provider.create(request) as probe:
+                assert await probe.read_file("/home/user/checkpoints/step-1000.bin") == b"weights"
+                assert not await probe.list_files("/home/user/verifier-was-here")
+                assert not await probe.list_files("/logs/verifier")
     finally:
         for handle in kept:
             await provider.destroy_retained(handle)

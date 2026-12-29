@@ -7,8 +7,7 @@ which one script, between ``docker create`` and ``docker start``, makes, sizes o
 over the container's writable layer, with a directory on it for each of its volumes
 (volumes.py), holding what the image has at the volume's path or the layer a snapshot copies
 onto it. Its root and its volumes then share one disk, which ``df`` shows and which fails a
-write past it with ENOSPC, as a machine's does, while ``docker commit`` and the daemon's count
-read the layer where they always do.
+write past it with ENOSPC, as a machine's does, and the daemon sees the layer where it expects it.
 
 Under a rootful daemon the disk is a sparse ext4 image (:class:`Disk`), which a privileged
 helper makes and mounts on the Host, its mounts propagating to the Host's mount namespace,
@@ -179,16 +178,16 @@ mount_disk() (
 #: and before it starts. It refuses a Host whose filesystem has less free than Orbit keeps, and
 #: mounts again each image disk whose layers the Sandbox reads that is not mounted. It mounts
 #: the container's image read-only and sizes the disk once, for its room and what it copies on:
-#: each volume's path in the image, as Docker would fill the volume, and each layer a snapshot
-#: copies onto it; a path that passes through a link is left out, as it would lead out of the
-#: image. An image disk is ext4 without blocks for root, who is the agent's root too, mounted
+#: each volume's path in the original image, as Docker would fill the volume. A restored
+#: upper and changes in a volume occupy the writable budget. A symlink could lead out of the
+#: image, so such paths are left out. The disk is ext4 without reserved blocks for root, mounted
 #: with direct I/O and discards, so that what the Sandbox deletes goes back to the Host, and the
 #: container's writable layer is copied onto it and bound over it: one mount, so that the
 #: overlay's upper and work directories, which must share one, do. A FUSE disk is ptq's mount of
 #: ``src`` with that quota, ``make`` its command, with ``files`` for gVisor's file stores. It
-#: records what the disk holds then. It prints the disk's
-#: size and free space and the cgroup the script ran in. The image's layers are mounted by
-#: ``mount(2)``, as Docker mounts them: util-linux 2.41's fd-based mount refuses them.
+#: prints the disk's size and free space and the cgroup the script ran in. The image's
+#: layers are mounted by ``mount(2)``, as Docker mounts them: util-linux 2.41's fd-based
+#: mount refuses them.
 _LAY = (
     _CHECK_BACKING
     + _LOOP_DISK
@@ -257,15 +256,17 @@ in_image() {
   done
   [ -d "$found" ]
 }
-extra=0 position=0
+extra_bytes=0 position=0
 for argument do
-  if [ $(( position % 3 )) = 1 ] && [ -n "$argument" ]; then
-    extra=$(( extra + $(du -s -B1M "$argument" | cut -f1) ))
-  elif [ $(( position % 3 )) = 2 ] && [ -n "$argument" ] && in_image "$argument"; then
-    extra=$(( extra + $(du -s -B1M "image$argument" | cut -f1) ))
+  if [ $(( position % 3 )) = 2 ] && [ -n "$argument" ] && in_image "$argument"; then
+    # Only the volume's original contents belong to the image. Restoring a
+    # large checkpoint must not add another checkpoint's worth of free space.
+    size=$(du -s -B1 "image$argument")
+    extra_bytes=$(( extra_bytes + ${size%%[[:space:]]*} ))
   fi
   position=$(( position + 1 ))
 done
+extra=$(( (extra_bytes + 1048575) / 1048576 ))
 size=$(( base + extra + extra / share ))
 mkdir -p mnt
 if [ "$make" = loop ]; then
@@ -288,8 +289,22 @@ else
   mkdir -p mnt/files
 fi
 mkdir -p mnt/volumes
+if [ "$make" = loop ]; then
+  cp -a "$layer/." mnt/layer/
+  printf '%s' "$layer" > layer
+fi
+# Mark the disk as laid even if the boot never reaches guestd.
+touch laid
 while [ $# -gt 0 ]; do
   directory=mnt/volumes/$1 source=$2
+  if [ -z "$1" ]; then
+    # Only the raw upper belongs to the restored root. The lower chain,
+    # Docker init layer and overlay workdir are those of this container.
+    directory=mnt/layer/diff
+    if [ -n "$snapshotter" ]; then directory=mnt/layer/fs; fi
+    # Docker may already have made the working directory on this fresh disk.
+    rm -rf -- "$directory"
+  fi
   if [ -z "$source" ] && [ -n "$3" ] && in_image "$3"; then
     source=image$3
   fi
@@ -301,20 +316,16 @@ while [ $# -gt 0 ]; do
   shift 3
 done
 umount image
-if [ "$make" = loop ]; then
-  cp -a "$layer/." mnt/layer/
-  printf '%s' "$layer" > layer
-fi
-df -B1M --output=used mnt | tail -n 1 > laid
 if [ -e layer ]; then mount --bind mnt/layer "$layer"; fi
 echo "$(df -B1M --output=size,avail mnt | tail -n 1) cgroup=$(sed -n 's/^0:://p' /proc/self/cgroup)"
 """
 )
 
-#: What it holds over what it held as it was laid, in MiB.
+#: The initial boot's baseline and the blocks in use now, both in bytes.
 _WRITTEN = r"""
 set -eu
-echo $(( $(df -B1M --output=used "$1/mnt" | tail -n 1) - $(cat "$1/laid") ))
+cat "$1/laid"
+df -B1 --output=used "$1/mnt" | tail -n 1
 """
 
 #: Unmount the disk from the writable layer, if laid there, and from its own directory; or,
@@ -525,6 +536,7 @@ class Disk:
         self._cgroup = ""
         #: Its filesystem's size, in MiB, once it is made.
         self.size_mb = 0
+        self.baseline_bytes = 0
 
     def of(self, owner: str) -> Disk:
         """The disk of the Sandbox ``owner``, of the same kind."""
@@ -572,6 +584,29 @@ class Disk:
         self._held.append((name, copy, fill))
         self.reads(copy)
         return self.directory(name)
+
+    async def freeze_root(self, name: str) -> None:
+        """Keep the stopped container's upper as a layer on its disk, without copying it.
+
+        The Docker daemon owns the layer directory and its workdir. Only its diff moves
+        into the snapshot. Both directories are on this disk, so the rename is atomic.
+        """
+        await self._run(
+            _LOOP_DISK
+            + r"""
+set -eu
+exec 9<"$1"
+flock 9
+check_mount "$2" "$1/mnt"
+source=$1/mnt/layer/$3
+mv -T "$source" "$1/mnt/volumes/$4"
+mkdir "$source"
+""",
+            self.root,
+            self._helper_image(self._external, self.root),
+            "fs" if self.store.snapshotter else "diff",
+            name,
+        )
 
     def reads(self, *directories: str) -> None:
         """Have the disk of another Sandbox that holds any of ``directories`` mounted as this
@@ -747,7 +782,7 @@ check_backing /orbit-backing "$1"
         ]
 
     async def lay(self, container: str, room_mb: int) -> None:
-        """Make the disk, with ``room_mb`` MiB free beside Orbit's reserve and what it holds,
+        """Make a disk of ``room_mb`` writable MiB including the restored contents,
         and lay it over ``container``'s writable layer before the container starts: as a
         classic driver names the layer, or as containerd's snapshotter mounts the container's
         snapshot."""
@@ -777,7 +812,7 @@ check_backing /orbit-backing "$1"
             str(storage.HOST_RESERVE_MB), layer, self.store.containerd, self.store.namespace,
             self.store.snapshotter or "", identity.strip(), str(len(self._read)),
             *self._make(), self._helper_image(self._external, self.root), *sources, *held,
-            scoped=True,
+            scoped=True, timeout=3600 if any(copy for _, copy, _ in self._held) else 600,
         )  # fmt: skip
         size, _, cgroup = out.split()[-3:]
         self.size_mb, self._cgroup = int(size), cgroup.removeprefix("cgroup=")
@@ -786,9 +821,15 @@ check_backing /orbit-backing "$1"
         """How :data:`_LAY` makes the disk, and the options of its mount of the image."""
         return "loop", ""
 
+    async def ready(self, baseline_bytes: int) -> None:
+        """Persist the first boot's usage outside the Sandbox for a later reattach."""
+        await self._run('echo "$2" > "$1/laid"', self.root, str(baseline_bytes))
+
     async def written_mb(self) -> int:
-        """What it holds over what it held as it was laid, in MiB."""
-        return max(0, int((await self._run(_WRITTEN, self.root)).split()[-1]))
+        """What the disk holds above its original ready state, rounded up to MiB."""
+        baseline, used = (await self._run(_WRITTEN, self.root)).split()[-2:]
+        self.baseline_bytes = int(baseline)
+        return max(0, -((self.baseline_bytes - int(used)) >> 20))
 
     async def started(self, container: str) -> None:
         """What ``container`` needs of it once started."""

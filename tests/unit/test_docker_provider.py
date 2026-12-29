@@ -220,7 +220,9 @@ def _volumes_of_no_daemon(monkeypatch: pytest.MonkeyPatch) -> None:
             case ("volume", "create"):
                 return 0, argv[-1], ""
             case ("volume", "inspect"):
-                return 0, f"/var/lib/docker/volumes/{argv[-1]}/_data", ""
+                if "--format" in argv:
+                    return 0, f"/var/lib/docker/volumes/{argv[-1]}/_data", ""
+                return 0, "[]", ""
         if argv[1] == "run" and "-I" in argv:
             return 0, "[]", ""
         return 0, "", ""
@@ -265,6 +267,7 @@ class _Disk:
     daemon."""
 
     kind = "loop"
+    baseline_bytes = 0
 
     async def written_mb(self) -> int:
         return WRITTEN >> 20
@@ -283,6 +286,7 @@ def _layered(monkeypatch: pytest.MonkeyPatch, *, layers: int = 3) -> None:
         return layers
 
     monkeypatch.setattr("orbit.run.providers.docker.provider._layers", stacked)
+    monkeypatch.setattr(volumes, "freeze_root", AsyncMock(return_value="orbit-v-root"))
 
 
 def _created(calls: list[tuple[str, ...]]) -> list[tuple[str, IPv4Network, str, bool]]:
@@ -415,7 +419,7 @@ def _sandbox() -> DockerSandbox:
     sandbox._context = contextvars.copy_context()
     sandbox.container_id = "f" * 64
     sandbox._relay = None
-    sandbox.written = 0
+    sandbox.base_image = DIGEST
     sandbox._committing = False
     sandbox.mounts = ()
     sandbox._exported = {}
@@ -461,40 +465,45 @@ async def test_a_snapshot_commits_the_stopped_container_without_its_gpus(
     calls = _scripted(monkeypatch)
     _layered(monkeypatch)
     retained = await _sandbox().snapshot(roles=("solver",), reason="kept")
-    assert calls == [
-        ("stop", "--time", "30", "orbit-e1-abcdef"),
-        (
-            "commit",
-            "--change",
-            "LABEL orbit.retention=snapshot",
-            "--change",
-            'LABEL orbit.gpus=""',
-            "--change",
-            'LABEL orbit.gpu_memory_mb=""',
-            "--change",
-            f"LABEL orbit.prepared={DIGEST}",
-            "--change",
-            f"LABEL orbit.written={WRITTEN}",
-            "orbit-e1-abcdef",
-            "orbit-snapshot:e1-abcdef",
-        ),
-    ]
+    assert calls[0] == ("stop", "--time", "30", "orbit-e1-abcdef")
+    assert calls[1][0] == "create" and calls[1][-1] == DIGEST
+    assert calls[2] == (
+        "commit",
+        "--change",
+        "LABEL orbit.retention=snapshot",
+        "--change",
+        'LABEL orbit.gpus=""',
+        "--change",
+        'LABEL orbit.gpu_memory_mb=""',
+        "--change",
+        f"LABEL orbit.prepared={DIGEST}",
+        "--change",
+        f"LABEL orbit.written={WRITTEN}",
+        "--change",
+        "LABEL orbit.baseline=0",
+        "--change",
+        "LABEL orbit.root=orbit-v-root",
+        "--change",
+        f"LABEL orbit.volumes={volumes.encode({})}",
+        "orbit-commit-e1-abcdef",
+        "orbit-snapshot:e1-abcdef",
+    )
+    assert calls[3] == ("rm", "-f", "-v", "orbit-commit-e1-abcdef")
     assert retained.handle == "docker:snapshot:e1-abcdef"
     assert retained.gpu_devices == ()
 
 
 @pytest.mark.asyncio
-async def test_a_snapshot_of_a_snapshot_holds_what_both_wrote(
+async def test_a_later_snapshot_counts_only_the_live_writable_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Its storage counts what the snapshot it booted from holds, as a disk of that size
-    would, so the next snapshot holds both."""
+    """Restored bytes already occupy this disk. Never add a parent charge to them."""
     calls = _scripted(monkeypatch)
     _layered(monkeypatch)
     sandbox = _sandbox()
-    sandbox.written = 5 << 20
+    sandbox.request = request(snapshot="docker:snapshot:previous")
     await sandbox.snapshot(roles=("solver",), reason="kept")
-    assert f"LABEL orbit.written={(5 << 20) + WRITTEN}" in calls[1]
+    assert f"LABEL orbit.written={WRITTEN}" in calls[2]
 
 
 @pytest.mark.asyncio
@@ -520,8 +529,9 @@ async def test_a_commit_cut_short_leaves_no_snapshot_behind(
     with pytest.raises(asyncio.CancelledError):
         await sandbox.snapshot(roles=("solver",), reason="kept")
     await sandbox.destroy()
-    removed = [call[:2] for call in calls if call[0] in {"rm", "rmi"}]
-    assert removed == [("rm", "-f"), ("rmi", "orbit-snapshot:e1-abcdef")]
+    removed = [call[-1] for call in calls if call[0] in {"rm", "rmi"}]
+    assert removed[-1] == "orbit-snapshot:e1-abcdef"
+    assert set(removed[:-1]) == {"orbit-commit-e1-abcdef", "orbit-e1-abcdef"}
 
     kept = _sandbox()
     kept.confinement = SimpleNamespace(remove=AsyncMock())  # type: ignore[assignment]
@@ -555,12 +565,12 @@ async def test_a_snapshot_boots_only_for_the_tasks_prepared_image(
 
     monkeypatch.setattr("orbit.run.providers.docker.provider._docker", docker)
     provider = DockerProvider()
-    image, written = await provider._snapshot_image("docker:snapshot:e1-abcdef", request())
+    image, written, _ = await provider._snapshot_image("docker:snapshot:e1-abcdef", request())
     assert (image.observed_identity, image.observed_ref) == ("sha256:" + "5" * 64,) * 2
     assert image.prepared_identity == DIGEST
     assert written == 0
     labels["orbit.written"] = "4096"
-    _, written = await provider._snapshot_image("docker:snapshot:e1-abcdef", request())
+    _, written, _ = await provider._snapshot_image("docker:snapshot:e1-abcdef", request())
     assert written == 4096
 
     labels["orbit.prepared"] = "sha256:" + "1" * 64
@@ -684,14 +694,15 @@ def test_an_agents_link_in_an_upper_layer_leaves_the_hosts_files_alone(
     assert victim.read_text() == "the Host's"
 
 
-#: A stand-in for runsc's ``tar rootfs-upper``, of the root or a mount: writes the tar beside
+#: A stand-in for runsc's ``tar rootfs-upper --mount``, which writes the tar beside
 #: it to the file it is given, after a line on its output, as runsc does; fails for the
 #: container ``gone``.
 _RUNSC_TAR = """
 import sys
 args = sys.argv[1:]
-if args[4] == "--mount":
-    del args[4:6]
+assert args.pop(2) == "--allow-flag-override"
+assert args[4:6] == ["--mount", "/work"]
+del args[4:6]
 assert args[:2] == ["--root", "/state"] and args[2:5] == ["tar", "rootfs-upper", "--file"]
 print("Serializing rootfs upper layer into a tar archive for container:", args[6])
 if args[6] == "gone":
@@ -713,7 +724,7 @@ async def test_runsc_exports_a_sandboxs_upper_layer_into_a_pipe(tmp_path: Path) 
     def read(source: Any) -> bytes:
         return source.read()
 
-    assert await gvisor.export_upper(path, "/state", "c1", read) == _upper_tar()
+    assert await gvisor.export_upper(path, "/state", "c1", read, "/work") == _upper_tar()
     with pytest.raises(ProviderStartError, match=r"upper layer of gone's /work: .*not found"):
         await gvisor.export_upper(path, "/state", "gone", read, "/work")
 
@@ -735,16 +746,17 @@ def test_a_gvisor_sandboxs_state_is_where_its_process_says(named: list[str]) -> 
         process.wait()
 
 
-#: The writable layer of the container an overlaid Sandbox's snapshot is committed from.
-_COMMIT_UPPER = "/home/u/docker/overlay2/c0/diff"
-
-
 def _overlaid_daemon(monkeypatch: pytest.MonkeyPatch, *, cut_at: str = "") -> list[tuple[str, ...]]:
-    """A rootless daemon whose ``runsc-nested`` runs an overlaid Sandbox, which runsc exports
-    paused into the writable layer of the container its snapshot is committed from;
-    ``cut_at`` is a command the episode's cancellation interrupts."""
+    """A rootless daemon that saves a filesystem checkpoint while paused."""
     calls: list[tuple[str, ...]] = []
-    labels = {"orbit.managed": "true", "orbit.episode": "e1", "orbit.gpus": "GPU-1"}
+
+    async def checkpoint(*argv: str, **_: object) -> tuple[int, str, str]:
+        calls.append(("checkpoint", *argv))
+        if cut_at == "checkpoint":
+            raise asyncio.CancelledError
+        return 0, "", ""
+
+    monkeypatch.setattr(docker_provider, "run", checkpoint)
 
     async def docker(*argv: str, **_: object) -> tuple[int, str, str]:
         calls.append(argv)
@@ -752,17 +764,14 @@ def _overlaid_daemon(monkeypatch: pytest.MonkeyPatch, *, cut_at: str = "") -> li
             raise asyncio.CancelledError
         if argv[:2] == ("info", "--format"):
             return 0, json.dumps({"runsc-nested": {"path": "/opt/gvisor/runsc"}}), ""
-        if argv[:2] == ("inspect", "--format") and "GraphDriver" in argv[2]:
-            assert argv[3] == "orbit-commit-e1-abcdef"
-            return 0, json.dumps({"UpperDir": _COMMIT_UPPER}), ""
         if argv[:2] == ("inspect", "--format"):
-            return 0, ("4242\n" if "State.Pid" in argv[2] else json.dumps(labels)), ""
+            return 0, "4242\n", ""
         if argv[0] == "commit":
             return 0, "sha256:" + "c" * 64 + "\n", ""
         return 0, "", ""
 
     async def export_upper(
-        runsc: str, root: str, container_id: str, consume: Any, mount: str = ""
+        runsc: str, root: str, container_id: str, consume: Any, mount: str
     ) -> object:
         calls.append(("export", runsc, root, container_id, mount))
         return consume(io.BytesIO(_upper_tar()))
@@ -783,11 +792,9 @@ def _overlaid_daemon(monkeypatch: pytest.MonkeyPatch, *, cut_at: str = "") -> li
 
 
 def _overlaid_sandbox() -> DockerSandbox:
-    """A Sandbox booted from a snapshot that held 5 MiB, on gVisor's overlay, whose FUSE disk
-    holds 7 MiB more than it held as it was laid."""
+    """A gVisor overlay with 7 MiB on its disk."""
     sandbox = _sandbox()
     sandbox.overlaid = True
-    sandbox.written = 5 << 20
     held = disk.FuseDisk("e1-abcdef", disk.Store(root="/home/u/docker"), ("ptq",), 1)
     held.written_mb = AsyncMock(return_value=7)  # type: ignore[method-assign]
     held.remove = AsyncMock()  # type: ignore[method-assign]
@@ -805,58 +812,44 @@ def _overlaid_sandbox() -> DockerSandbox:
 
 
 @pytest.mark.asyncio
-async def test_an_overlaid_snapshot_keeps_its_upper_layer_in_a_container_never_run(
+async def test_an_overlaid_snapshot_keeps_its_checkpoint_over_the_fixed_base(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Docker sees none of what a Sandbox on gVisor's overlay wrote: shut down as a machine
-    is, its first process stopped and every other ended, then paused, the Sandbox's upper
-    layer is applied, as root in the daemon's namespaces, to the writable layer of a container
-    of the Sandbox's own image with its labels that never starts, which is committed; the
-    snapshot holds what its disk gained, measured before the container stops, and all it
-    booted from."""
     calls = _overlaid_daemon(monkeypatch)
     retained = await _overlaid_sandbox().snapshot(roles=("solver",), reason="kept")
     steps = [call[0] for call in calls]
-    assert steps.index("create") < steps.index("pause") < steps.index("export")
-    assert steps.index("unpack") < steps.index("unpause") < steps.index("stop")
-    (unpacked,) = [call for call in calls if call[0] == "unpack"]
-    assert unpacked == ("unpack", "1", _COMMIT_UPPER, str(len(_upper_tar())))
+    assert steps.index("pause") < steps.index("checkpoint") < steps.index("unpause")
+    assert steps.index("stop") < steps.index("create") < steps.index("commit")
+    assert "unpack" not in steps
     (created,) = [call for call in calls if call[0] == "create"]
-    assert created[-1] == "sha256:" + "5" * 64 and "orbit.gpus=" in created
+    assert created[-1] == DIGEST and not any("GPU-1" in arg for arg in created)
     (commit,) = [call for call in calls if call[0] == "commit"]
     assert commit[-2:] == ("orbit-commit-e1-abcdef", "orbit-snapshot:e1-abcdef")
-    assert f"LABEL orbit.written={(5 + 7) << 20}" in commit
+    assert f"LABEL orbit.written={7 << 20}" in commit
     assert calls[-1] == ("rm", "-f", "-v", "orbit-commit-e1-abcdef")
     assert retained.handle == "docker:snapshot:e1-abcdef"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cut_at", ["export", "commit"])
+@pytest.mark.parametrize("cut_at", ["checkpoint", "commit"])
 async def test_an_overlaid_snapshot_cut_short_leaves_no_image(
     monkeypatch: pytest.MonkeyPatch, cut_at: str
 ) -> None:
-    """Destroying the Sandbox then removes the container its image is committed from, which
-    fails a commit still in the daemon, and the image if the daemon finished it; a paused
-    Sandbox is let go on first."""
-    calls = _overlaid_daemon(monkeypatch, cut_at="commit")
+    calls = _overlaid_daemon(monkeypatch, cut_at=cut_at)
     sandbox = _overlaid_sandbox()
-    if cut_at == "export":
-
-        async def cut(*_: object) -> None:
-            raise asyncio.CancelledError
-
-        monkeypatch.setattr(gvisor, "export_upper", cut)
     with pytest.raises(asyncio.CancelledError):
         await sandbox.snapshot(roles=("solver",), reason="kept")
-    if cut_at == "export":
-        assert calls[-2:] == [("pause", "orbit-e1-abcdef"), ("unpause", "orbit-e1-abcdef")]
+    assert ("unpause", "orbit-e1-abcdef") in calls
     calls.clear()
     await sandbox.destroy()
-    assert calls == [
-        ("rm", "-f", "-v", "orbit-e1-abcdef"),
-        ("rm", "-f", "-v", "orbit-commit-e1-abcdef"),
-        ("rmi", "orbit-snapshot:e1-abcdef"),
-    ]
+    assert calls[0] == ("rm", "-f", "-v", "orbit-e1-abcdef")
+    if cut_at == "commit":
+        assert calls[1:] == [
+            ("rm", "-f", "-v", "orbit-commit-e1-abcdef"),
+            ("rmi", "orbit-snapshot:e1-abcdef"),
+        ]
+    else:
+        assert len(calls) == 1
 
 
 @pytest.mark.asyncio
@@ -885,9 +878,11 @@ async def test_an_overlaid_snapshot_keeps_what_gvisor_overlaid_of_each_volume_as
     )
     await sandbox.snapshot(roles=("solver",), reason="kept")
     exports = [call[-1] for call in calls if call[0] == "export"]
-    assert exports == ["", "/work"]
+    (checkpoint,) = [call for call in calls if call[0] == "checkpoint"]
+    assert checkpoint[-3:] == ("--path=rootfs=/", "--path=rootfs=/work", "f" * 64)
+    assert exports == ["/work"]
     unpacked = [call[2] for call in calls if call[0] == "unpack"]
-    assert unpacked == [_COMMIT_UPPER, "/home/u/docker/volumes/orbit-v-top/_data"]
+    assert unpacked == ["/home/u/docker/volumes/orbit-v-top/_data"]
     steps = [call[0] for call in calls]
     assert steps.index("unpause") > len(steps) - 1 - steps[::-1].index("export")
     (commit,) = [call for call in calls if call[0] == "commit"]
@@ -895,30 +890,6 @@ async def test_an_overlaid_snapshot_keeps_what_gvisor_overlaid_of_each_volume_as
     stacks = volumes.decode(label.partition("=")[2])
     assert stacks["/work"].layers == ("orbit-v-top", "orbit-v-fill")
     assert stacks["/var/lib/docker"].layers == ("orbit-v-engine",)
-
-
-@pytest.mark.asyncio
-async def test_an_overlaid_snapshot_of_a_long_chain_is_flattened_from_its_commit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Its whiteouts are deletions only once committed: the commit is flattened from a
-    container of it, never from the container it was copied into."""
-    calls = _overlaid_daemon(monkeypatch)
-    flattened: list[str] = []
-
-    async def deep(container: str) -> int:
-        return docker_provider.MAX_LAYER_DEPTH - 1
-
-    async def flatten(container: str, tag: str, changes: Any) -> None:
-        flattened.append(next(call for call in calls if call[0] == "create")[-1])
-        flattened.append(calls[-1][-1])
-
-    monkeypatch.setattr("orbit.run.providers.docker.provider._layers", deep)
-    monkeypatch.setattr("orbit.run.providers.docker.provider._flatten", flatten)
-    await _overlaid_sandbox().snapshot(roles=("solver",), reason="kept")
-    assert flattened == ["sha256:" + "5" * 64, "orbit-snapshot:e1-abcdef"]
-    # The commit it was flattened from, which nothing tags now, goes.
-    assert calls[-1] == ("rmi", "sha256:" + "c" * 64)
 
 
 @pytest.mark.asyncio
@@ -937,7 +908,14 @@ async def test_a_rootless_gvisor_sandbox_roots_in_gvisors_overlay_on_its_disk(
         held.append(made)
         return made
 
-    labels = {"orbit.managed": "true", "orbit.retention": "snapshot", "orbit.prepared": DIGEST}
+    labels = {
+        "orbit.managed": "true",
+        "orbit.retention": "snapshot",
+        "orbit.prepared": DIGEST,
+        "orbit.base": DIGEST,
+        "orbit.root": "orbit-v-c0ffeedeadbe",
+        "orbit.baseline": "0",
+    }
 
     async def docker(*argv: str, **_: object) -> tuple[int, str, str]:
         calls.append(argv)
@@ -957,7 +935,11 @@ async def test_a_rootless_gvisor_sandbox_roots_in_gvisors_overlay_on_its_disk(
     annotations = [created[index + 1] for index, arg in enumerate(created) if arg == "--annotation"]
     (made,) = held
     # Its root alone: the snapshot it boots from keeps no volume.
-    assert annotations == gvisor.overlaid(made.files, [])
+    assert annotations == [
+        *gvisor.overlaid(made.files, []),
+        'dev.gvisor.flag.overlay-restore=["/var/lib/docker/volumes/'
+        'orbit-v-c0ffeedeadbe/_data/rootfs"]',
+    ]
     made.create.assert_awaited_once()  # type: ignore[attr-defined]
     made.remove.assert_awaited_once()  # type: ignore[attr-defined]
 
@@ -2853,10 +2835,10 @@ async def test_a_commit_that_would_pass_the_layer_stores_limit_is_flattened(
 
     monkeypatch.setattr("orbit.run.providers.docker.provider._flatten", flatten)
     retained = await _sandbox().snapshot(roles=("solver",), reason="kept")
-    assert calls == [("stop", "--time", "30", "orbit-e1-abcdef")]
+    assert [call[0] for call in calls] == ["stop", "create", "rm"]
     assert flattened == [
         (
-            "orbit-e1-abcdef",
+            "orbit-commit-e1-abcdef",
             "orbit-snapshot:e1-abcdef",
             [
                 "LABEL orbit.retention=snapshot",
@@ -2864,6 +2846,9 @@ async def test_a_commit_that_would_pass_the_layer_stores_limit_is_flattened(
                 'LABEL orbit.gpu_memory_mb=""',
                 f"LABEL orbit.prepared={DIGEST}",
                 f"LABEL orbit.written={WRITTEN}",
+                "LABEL orbit.baseline=0",
+                "LABEL orbit.root=orbit-v-root",
+                f"LABEL orbit.volumes={volumes.encode({})}",
             ],
         )
     ]

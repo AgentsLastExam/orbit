@@ -106,6 +106,9 @@ class _UnitDisk:
     async def started(self, container: str) -> None:
         pass
 
+    async def ready(self, baseline_bytes: int) -> None:
+        self.baseline_bytes = baseline_bytes
+
     async def written_mb(self) -> int:
         return 0
 
