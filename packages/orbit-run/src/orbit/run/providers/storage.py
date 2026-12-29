@@ -26,6 +26,7 @@ __all__ = [
     "check_host_room",
     "disk_mb",
     "host_full",
+    "room_mb",
     "settled",
 ]
 
@@ -56,6 +57,19 @@ def host_full(path: object, free_mb: object) -> ProviderStartError:
         f"the Host's filesystem holding {path} has {free_mb} MB free, less than the "
         f"{HOST_RESERVE_MB} MB Orbit keeps free there: free some before starting a Sandbox"
     )
+
+
+def room_mb(storage_mb: int, written_mb: int, *, rank: int | None = None) -> int:
+    """Free space once this node's private writable copy of a snapshot is in place."""
+    where = "" if rank is None else f" on node {rank}"
+    if written_mb < 0:
+        raise ProviderStartError(f"invalid snapshot storage{where}: {written_mb} MiB")
+    if written_mb > storage_mb:
+        raise ProviderStartError(
+            f"snapshot{where} requires {written_mb} MiB of writable storage, "
+            f"but storage_mb is {storage_mb}: increase storage_mb to at least {written_mb}"
+        )
+    return storage_mb - written_mb
 
 
 def disk_mb(image_mb: int, room_mb: int) -> int:

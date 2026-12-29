@@ -34,6 +34,15 @@ def test_a_disk_holds_its_image_its_room_the_reserve_and_their_metadata() -> Non
     assert storage.disk_mb(6611, 16384) == 6611 + written + written // 32 + storage.MARGIN_MB
 
 
+def test_snapshot_must_fit_the_requested_disk() -> None:
+    assert storage.room_mb(1024, 512) == 512
+    assert storage.room_mb(1024, 1024) == 0
+    with pytest.raises(ProviderStartError, match=r"node 1 requires 1025 MiB.*storage_mb is 1024"):
+        storage.room_mb(1024, 1025, rank=1)
+    with pytest.raises(ProviderStartError, match="invalid snapshot storage"):
+        storage.room_mb(1024, -1)
+
+
 def test_a_disk_without_a_block_map_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
