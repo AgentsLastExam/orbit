@@ -793,10 +793,10 @@ class PodmanProvider(Provider):
         try:
             admitted = await self._lease(record, resources, candidates) if resources.gpus else ()
             spec["gpus"] = [device.id for device in admitted]
+            # runsc reads the full filesystem checkpoint during startup.
+            timeout = gvisor.EXPORT_SEC if request.snapshot else START_TIMEOUT_SEC
             ready = json.loads(
-                await store.worker(
-                    "boot", json.dumps(spec), timeout=START_TIMEOUT_SEC, memory_mb=memory_mb
-                )
+                await store.worker("boot", json.dumps(spec), timeout=timeout, memory_mb=memory_mb)
             )
             record.update(
                 mounts=ready["mounts"],

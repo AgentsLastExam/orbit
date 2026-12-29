@@ -1202,7 +1202,8 @@ class ClusterProvider(Provider):
             spec["shared"] = dict(path=shared[0], readonly=shared[1], account=request.user)
         stack = AsyncExitStack()
         try:
-            readies = await chain.job.start(index, spec, nodes=count, timeout=START_TIMEOUT_SEC)
+            timeout = gvisor.EXPORT_SEC if request.snapshot else START_TIMEOUT_SEC
+            readies = await chain.job.start(index, spec, nodes=count, timeout=timeout)
             if [ready.node for ready in readies] != [node.node for node in nodes]:
                 raise ProviderStartError(
                     f"{self.name} ran Sandbox {index} on {[r.node for r in readies]}, not its nodes"
