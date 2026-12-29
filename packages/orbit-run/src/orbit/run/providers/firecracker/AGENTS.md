@@ -11,7 +11,8 @@ charged to the next one.
 
 **Decision.** A snapshot keeps the immutable root and a checked sparse copy of the one
 writable ext4. Its next boot gets a private clone of that copy. Reflinks share unchanged
-blocks where available. The runner's e2fsck checks the saved copy and discards free
+blocks where available. If copying all allocated blocks would use the Host reserve,
+the copy requires a reflink. The runner's e2fsck checks the saved copy and discards free
 extents before Orbit records its identity. A larger budget grows only the clone using
 resize2fs in the same runner image. The Host never mounts a guest filesystem.
 

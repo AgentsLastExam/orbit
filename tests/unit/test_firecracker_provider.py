@@ -56,7 +56,7 @@ from orbit.run.providers.firecracker.provider import (
     _view_devices,
     _vm_config,
 )
-from orbit.run.providers.storage import disk_mb
+from orbit.run.providers.storage import HOST_RESERVE_MB, disk_mb
 
 pytestmark = pytest.mark.unit
 
@@ -433,6 +433,22 @@ async def test_a_snapshot_too_large_for_the_new_budget_is_refused_before_copy(
             request(snapshot=f"{SNAPSHOT_PREFIX}e1-abc", resources=Resources(storage_mb=512))
         )
     assert recorder.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_large_disk_may_only_share_blocks_when_a_copy_would_fill_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source.ext4"
+    source.write_bytes(b"disk")
+    usage = shutil.disk_usage(tmp_path)._replace(free=HOST_RESERVE_MB << 20)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: usage)
+    copy = AsyncMock(return_value=(1, "", "cannot clone"))
+    monkeypatch.setattr("orbit.run.providers.firecracker.provider._run", copy)
+    with pytest.raises(ProviderStartError, match="only 0 MiB above the Host reserve"):
+        await _restore_disk(source, tmp_path / SNAPSHOT_STATE, 512, "unused")
+    copy.assert_awaited_once()
+    assert "--reflink=always" in copy.await_args.args
 
 
 @pytest.mark.asyncio

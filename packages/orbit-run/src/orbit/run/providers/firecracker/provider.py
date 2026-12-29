@@ -82,6 +82,7 @@ from orbit.run.providers.runner import (
     url_port,
 )
 from orbit.run.providers.storage import (
+    HOST_RESERVE_MB,
     charge_mb,
     check_host_room,
     disk_mb,
@@ -617,6 +618,22 @@ async def _link_or_copy(source: Path, target: Path) -> None:
 
 
 async def _sparse_copy(source: Path, target: Path) -> None:
+    # A clone may be cheap, but cp --reflink=auto can silently fall back to
+    # a full copy. Count allocated blocks only, never the sparse disk length.
+    try:
+        available = (shutil.disk_usage(target.parent).free >> 20) - HOST_RESERVE_MB
+        allocated = -(-(source.stat().st_blocks * 512) >> 20)
+    except OSError as error:
+        raise ProviderStartError(f"could not copy {source}: {error}") from error
+    if allocated > available:
+        check_host_room(target.parent)
+        code, _, stderr = await _run("cp", "--reflink=always", str(source), str(target))
+        if code:
+            raise ProviderStartError(
+                f"could not clone {source} on {target.parent}: {stderr.strip()}. "
+                f"A copy needs {allocated} MiB, only {available} MiB above the Host reserve"
+            )
+        return
     code, _, stderr = await _run(
         "cp", "--reflink=auto", "--sparse=always", str(source), str(target), timeout=1800
     )
