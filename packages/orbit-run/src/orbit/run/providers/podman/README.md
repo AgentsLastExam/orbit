@@ -67,7 +67,7 @@ directly.
   of the writable changes. Each restore gets a private writable disk. Removing a
   saved file releases space even when another Sandbox is still using the snapshot.
 - **A shared file system.** `[sandbox.podman].shared_fs_dir`, unset by default, names a
-  directory that other machines share, as a cluster's nodes share a home. Each image the
+  shared directory with hard link support for publishing archives. Each image the
   store prepares, and each snapshot a Run may keep, which a validation round's is not, is
   written out there as a cluster's job writes one, its volume layers beside it; another
   machine of the setting loads it into its own store when it first uses it. A snapshot

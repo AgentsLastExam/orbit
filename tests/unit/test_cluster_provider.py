@@ -1828,6 +1828,60 @@ async def test_each_node_of_a_sandbox_boots_from_the_same_node_of_its_snapshot(
 
 
 @pytest.mark.asyncio
+async def test_an_aborted_save_reclaims_only_ranks_that_finished_before_teardown(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    job = chain(nodes=2).job
+    box = job.directory / "sandboxes" / "1"
+    box.mkdir(parents=True)
+    (box / "request.json").write_text("{}")
+    (box / "error").write_text("disk full")
+    calls = []
+
+    async def control(*args, nodes, timeout=60):
+        calls.append((args, nodes))
+
+    monkeypatch.setattr(job, "control", control)
+    with pytest.raises(ProviderStartError, match="disk full"):
+        await job.save("1", nodes=2)
+    # The other rank completes only after Orbit has heard the error.
+    node = box / "nodes" / "1"
+    node.mkdir(parents=True)
+    volumes = {"/": {"layers": ["root"]}, "/out": {"layers": ["view"]}}
+    (node / "saved").write_text(json.dumps(dict(image="a", volumes=volumes)))
+    (box / "done").touch()
+    await job.end("1")
+    await job.end("1")
+    assert calls == [(("drop", "root", "view"), ("n1",)), (("rmi", "1"), ("n1",))]
+
+
+@pytest.mark.asyncio
+async def test_failed_rank_never_publishes_any_nodes_archives(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    slurm = in_job(max_nodes=2)
+    held = chain(nodes=2, held_by=slurm)
+    _, snapshot = _group_snapshot(slurm, held)
+    folder = tmp_path / CACHE / "snapshots"
+    folder.mkdir(parents=True)
+    previous = folder / f"{held.job.name}-1.0.tar"
+    previous.write_text("previous")
+
+    async def control(*args, nodes, timeout=60):
+        archive = tmp_path / CACHE / args[2]
+        archive.write_text("new")
+        archive.with_suffix(".layer.tar").write_text("layer")
+        if nodes == ("n1",):
+            raise ProviderStartError("disk full")
+
+    monkeypatch.setattr(held.job, "control", control)
+    with pytest.raises(ProviderStartError, match="disk full"):
+        await slurm.write_out(held, snapshot)
+    assert not snapshot.archives
+    assert list(folder.iterdir()) == [previous] and previous.read_text() == "previous"
+
+
+@pytest.mark.asyncio
 async def test_each_node_writes_its_own_part_of_a_snapshot_out(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / CACHE / "snapshots").mkdir(parents=True)
@@ -1837,7 +1891,11 @@ async def test_each_node_writes_its_own_part_of_a_snapshot_out(tmp_path, monkeyp
     ran = []
 
     async def control(job, *args, nodes, timeout=60):
-        ran.append((args, tuple(nodes)))
+        archive = tmp_path / CACHE / args[2]
+        assert archive.parent.parent == tmp_path / CACHE / "snapshots"
+        assert archive.parent.name.startswith(".export-")
+        archive.write_text(args[1])
+        ran.append(((*args[:2], f"snapshots/{archive.name}", *args[3:]), tuple(nodes)))
 
     monkeypatch.setattr(Allocation, "control", control)
     archives = await slurm.write_out(held, snapshot)
@@ -1851,6 +1909,7 @@ async def test_each_node_writes_its_own_part_of_a_snapshot_out(tmp_path, monkeyp
     assert record["images"] == [A, B] and record["written"] == [5 << 20, 7 << 20]
     assert record["volumes"] == list(snapshot.volumes)
     assert snapshot.archives == archives
+    assert [(tmp_path / CACHE / name).read_text() for name in archives] == ["a" * 64, "b" * 64]
 
 
 def test_a_sandbox_step_spans_the_first_nodes_of_the_allocation(monkeypatch, tmp_path):
@@ -1928,7 +1987,7 @@ def test_a_save_checkpoints_the_paused_filesystem_and_tags_the_original_image(
     ran, saved, raised = _save(monkeypatch, tmp_path)
     assert ran == [
         "inspect", "inspect", "kill", "exec", "pause", "keep", "unpause", "stop", "rm",
-        "handover", "tag",
+        "tag", "handover",
     ]  # fmt: skip
     assert saved == {"image": "abc", "volumes": {"/": {"kind": "root", "layers": ["new"]}}}
     assert raised is None
@@ -2136,6 +2195,80 @@ def test_restoring_a_checkpoint_keeps_the_host_reserve_free(monkeypatch, tmp_pat
     assert not (tmp_path / "store" / worker.DISKS).exists()
 
 
+@pytest.mark.parametrize("fail_at", ["checkpoint", "view", "handover"])
+def test_failed_checkpoint_keeps_only_the_prior_generation(monkeypatch, tmp_path, fail_at):
+    monkeypatch.chdir(tmp_path)
+    kept = tmp_path / worker.LAYERS
+    kept.mkdir()
+    previous = kept / worker.layer_id("1.0", 1)
+    previous.mkdir()
+    (previous / "old").write_text("keep")
+    mounts = [dict(path=path, number=i, kind="candidate") for i, path in enumerate(("/a", "/b"))]
+
+    def checkpoint(argv, **kwargs):
+        target = Path(next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--image-path=")))
+        (target / "data").write_text("partial")
+        if fail_at == "checkpoint":
+            raise RuntimeError("checkpoint failed")
+
+    def view(argv, apply):
+        if fail_at == "view" and argv[-2] == "/b":
+            raise RuntimeError("candidate failed")
+
+    monkeypatch.setattr(worker.subprocess, "run", checkpoint)
+    monkeypatch.setattr(worker, "_written_out", view)
+    with pytest.raises(FileExistsError if fail_at == "handover" else RuntimeError):
+        worker.keep(str(tmp_path), "1.0", "runsc", "/state", "abc", json.dumps(mounts))
+        worker.hand_over(str(tmp_path), dict(id="1.0", mounts=mounts))
+    if fail_at != "handover":
+        assert not (tmp_path / worker.DISKS / "1.0" / "pending").exists()
+    assert list(kept.iterdir()) == [previous]
+    assert (previous / "old").read_text() == "keep"
+
+
+def test_publish_collision_rolls_back_only_this_writers_files(tmp_path):
+    marker = tmp_path / "snapshot.json"
+    previous = tmp_path / "old.tar"
+    previous.write_text("old")
+    with pytest.raises(FileExistsError), worker.staged_export(marker) as staged:
+        staged.write_text("new")
+        staged.with_suffix(".tar").write_text("payload")
+        # A concurrent writer publishes its own record first.
+        marker.write_text("existing")
+    assert marker.read_text() == "existing" and previous.read_text() == "old"
+    assert not marker.with_suffix(".tar").exists()
+    with (
+        pytest.raises(ValueError, match="expected a regular"),
+        worker.staged_export(tmp_path / "link.tar") as staged,
+    ):
+        staged.symlink_to(previous)
+    assert set(tmp_path.iterdir()) == {marker, previous}
+
+
+def test_a_failed_layer_export_leaves_no_parts_and_preserves_existing_archives(
+    tmp_path, monkeypatch
+):
+    image = tmp_path / "image.tar"
+    previous = tmp_path / "image.first.tar"
+    previous.write_text("keep")
+
+    def run(argv, *, stdout=None, **kwargs):
+        if stdout:
+            stdout.write(b"image")
+        else:
+            archive = Path(argv[argv.index("-cf") + 1])
+            archive.write_text("partial")
+            if archive.name == "image.second.tar":
+                raise subprocess.CalledProcessError(1, argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(worker.subprocess, "run", run)
+    with pytest.raises(subprocess.CalledProcessError):
+        worker.export(["podman"], str(tmp_path), "image", str(image), ["first", "second"])
+    assert list(tmp_path.iterdir()) == [previous]
+    assert previous.read_text() == "keep"
+
+
 def test_a_save_keeps_one_writable_checkpoint_and_independent_artifact_views(monkeypatch, tmp_path):
     """Every save is self-contained over the image. Candidate volumes have an
     extra read-only export for separate verifiers. Engine data is moved once."""
@@ -2158,7 +2291,7 @@ def test_a_save_keeps_one_writable_checkpoint_and_independent_artifact_views(mon
     assert ran == [
         [
             "runsc", "--root", "/state", "fscheckpoint", "--leave-running",
-            f"--image-path={tmp_path}/{worker.LAYERS}/{root}",
+            f"--image-path={disk}/pending/{root}",
             "--path=fs=/", "--path=fs=/out", "--path=fs=/v=1", "abc",
         ],
         ["runsc", "--root", "/state", "tar", "rootfs-upper", "--mount", "/out", "abc"],

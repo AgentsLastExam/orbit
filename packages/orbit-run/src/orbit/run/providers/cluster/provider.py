@@ -1348,35 +1348,38 @@ class ClusterProvider(Provider):
         archives = tuple(
             _archive(chain.job.name, snapshot.index, rank) for rank in range(len(snapshot.images))
         )
-        # Every node's at once, each to its end before a failure is raised.
-        exported = await asyncio.gather(
-            *(
-                chain.job.control(
-                    "export",
-                    image.removeprefix("sha256:"),
-                    archives[rank],
-                    *sorted(snapshot.layers_of(rank)),
-                    nodes=(chain.nodes[rank],),
-                    timeout=3600,
-                )
-                for rank, image in enumerate(snapshot.images)
-            ),
-            return_exceptions=True,
-        )
-        if failed := next((each for each in exported if isinstance(each, BaseException)), None):
-            raise failed
-        record = dict(
-            handle=_handle(chain.job, snapshot.index),
-            images=list(snapshot.images),
-            prepared_identity=snapshot.prepared_identity,
-            episode=snapshot.episode_id,
-            roles=list(snapshot.roles),
-            reason=snapshot.reason,
-            volumes=list(snapshot.volumes),
-            written=list(snapshot.written),
-            shared=snapshot.shared,
-        )
-        write(cache(self.config) / SNAPSHOTS / f"{name}.json", json.dumps(record).encode())
+        root = cache(self.config)
+        # Keep every rank private until the last export and the record succeed.
+        with worker.staged_export(root / SNAPSHOTS / f"{name}.json") as staged:
+            # Every node's at once, each to its end before a failure is raised.
+            exported = await asyncio.gather(
+                *(
+                    chain.job.control(
+                        "export",
+                        image.removeprefix("sha256:"),
+                        str(staged.parent.relative_to(root) / Path(archives[rank]).name),
+                        *sorted(snapshot.layers_of(rank)),
+                        nodes=(chain.nodes[rank],),
+                        timeout=3600,
+                    )
+                    for rank, image in enumerate(snapshot.images)
+                ),
+                return_exceptions=True,
+            )
+            if failed := next((each for each in exported if isinstance(each, BaseException)), None):
+                raise failed
+            record = dict(
+                handle=_handle(chain.job, snapshot.index),
+                images=list(snapshot.images),
+                prepared_identity=snapshot.prepared_identity,
+                episode=snapshot.episode_id,
+                roles=list(snapshot.roles),
+                reason=snapshot.reason,
+                volumes=list(snapshot.volumes),
+                written=list(snapshot.written),
+                shared=snapshot.shared,
+            )
+            write(staged, json.dumps(record).encode())
         snapshot.archives = archives
         return archives
 

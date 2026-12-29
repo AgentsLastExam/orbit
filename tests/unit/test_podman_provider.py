@@ -540,13 +540,17 @@ async def test_a_snapshot_that_cannot_be_written_out_stays_saved_here_saying_so(
     local = tmp_path / "a" / "snapshots" / "aaa.json"
     local.parent.mkdir(parents=True)
     local.write_text(json.dumps(KEPT))
+    folder = tmp_path / "shared" / "snapshots"
+    folder.mkdir(parents=True)
+    previous = folder / "aaa.a.aaa.0.tar"
+    previous.write_text("keep")
     with pytest.raises(
         ProviderStartError,
         match=r"saved podman:snapshot:aaa on this machine, but could not write it out to "
         r".*No space left on device",
     ):
         await here.write_out("aaa", KEPT)
-    assert list((tmp_path / "shared" / "snapshots").iterdir()) == []
+    assert list(folder.iterdir()) == [previous] and previous.read_text() == "keep"
     assert json.loads(local.read_text()) == KEPT
     assert [item["handle"] for item in await here.list_retained()] == ["podman:snapshot:aaa"]
 
@@ -607,7 +611,8 @@ async def test_every_machine_of_the_setting_uses_the_image_the_shared_directory_
     kept, reused = await there.prepare_recipe(first)
     assert kept.prepared_identity == older and reused
     archive = str(tmp_path / "shared" / "images" / f"{'1' * 64}.tar")
-    assert calls == [("b", "write-out", "c" * 64, archive)]
+    assert len(calls) == 1 and calls[0][:3] == ("b", "write-out", "c" * 64)
+    assert Path(calls[0][3]).name == Path(archive).name and Path(archive).is_file()
     loaded, reused = await here.prepare_recipe(first)
     assert loaded.prepared_identity == older and reused
     assert calls[1:] == [("a", "import", archive, "c" * 64, "localhost/orbit-image:cccccccccccc")]

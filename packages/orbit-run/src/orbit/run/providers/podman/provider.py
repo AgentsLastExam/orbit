@@ -600,17 +600,14 @@ class PodmanProvider(Provider):
                     await self.store.worker("import", str(archive), image, tag, timeout=3600)
                 return recorded, True
             prepared = held or await self._frame(recipe) | {"user": recipe.user}
-            try:
+            with worker.staged_export(found) as staged:
                 await self.store.worker(
                     "write-out",
                     str(prepared["image"]).removeprefix("sha256:"),
-                    str(archive),
+                    str(staged.with_suffix(".tar")),
                     timeout=3600,
                 )
-            except BaseException:
-                archive.unlink(missing_ok=True)
-                raise
-            _write(found, prepared)
+                _write(staged, prepared)
             return prepared, held is not None
 
     async def _holds(self, image: str) -> bool:
@@ -1005,17 +1002,16 @@ class PodmanProvider(Provider):
             return
         await asyncio.to_thread(folder.mkdir, mode=0o700, parents=True, exist_ok=True)
         try:
-            await self.store.worker(
-                "write-out",
-                str(record["image"]).removeprefix("sha256:"),
-                str(folder / f"{identity}.tar"),
-                *sorted(_layers(record)),
-                timeout=3600,
-            )
-            _write(folder / f"{identity}.json", record)
+            with worker.staged_export(folder / f"{identity}.json") as staged:
+                await self.store.worker(
+                    "write-out",
+                    str(record["image"]).removeprefix("sha256:"),
+                    str(staged.with_suffix(".tar")),
+                    *sorted(_layers(record)),
+                    timeout=3600,
+                )
+                _write(staged, record)
         except BaseException as error:
-            for path in folder.glob(f"{identity}.*"):
-                path.unlink(missing_ok=True)
             if not isinstance(error, (ProviderStartError, OSError)):
                 raise
             raise ProviderStartError(

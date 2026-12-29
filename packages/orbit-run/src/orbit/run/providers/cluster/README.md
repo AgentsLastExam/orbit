@@ -345,6 +345,8 @@ truncated file. Each node measures live bytes above its own initial disk usage.
 Plan local space for the running disk, any snapshots still in use and the new
 checkpoint while it is saved. Each volume candidate also has a separate export
 for verifiers on another image. Unreferenced generations are collected.
+The shared cache must support hard links to publish completed snapshot archives
+without overwriting an existing generation.
 
 ## PBS Professional and Spectrum LSF
 

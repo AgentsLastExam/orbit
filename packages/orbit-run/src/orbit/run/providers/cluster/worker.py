@@ -520,17 +520,31 @@ def hand_over(directory: str, request: dict[str, object]) -> dict[str, dict[str,
     store = Path(directory)
     identity = str(request["id"])
     disk = store / DISKS / identity
-    stacks = {"/": dict(kind="root", layers=[layer_id(identity, -1)])}
+    root = layer_id(identity, -1)
+    pending = disk / "pending"
+    stacks = {"/": dict(kind="root", layers=[root])}
+    changes = {root: pending / root}
     for each in request["mounts"]:  # type: ignore[attr-defined]
         number = each["number"]
         layer = layer_id(identity, number)
         if each["kind"] == "engine":
-            os.rename(disk / "src" / "volumes" / str(number), store / LAYERS / layer)
+            changes[layer] = disk / "src" / "volumes" / str(number)
+        elif each["kind"] == "candidate":
+            changes[layer] = pending / layer
         stacks[each["path"]] = dict(
             kind=each["kind"],
             layers=[] if each["kind"] == "volume" else [layer],
             fill=each.get("fill", False),
         )
+    (store / LAYERS).mkdir(exist_ok=True)
+    with contextlib.ExitStack() as rollback:
+        for layer, source in changes.items():
+            target = store / LAYERS / layer
+            if target.exists():
+                raise FileExistsError(target)
+            source.rename(target)
+            rollback.callback(shutil.rmtree, target)
+        rollback.pop_all()
     return stacks
 
 
@@ -924,25 +938,31 @@ def keep(directory: str, disk: str, runsc: str, root: str, sandbox: str, mounts:
     overlays, including sparse files and whiteouts. Export only the candidates as
     individual read-only layers for separate verifiers, which have a different
     image and must never pay for or modify the solver's files."""
-    layers = Path(directory) / LAYERS
-    checkpoint = layers / layer_id(disk, -1)
-    checkpoint.mkdir(parents=True)
-    runtime = [runsc, "--root", root]
-    overlaid = [each for each in json.loads(mounts) if each["kind"] != "engine"]
-    paths = ["/", *(each["path"] for each in overlaid)]
-    subprocess.run(
-        [*runtime, "fscheckpoint", "--leave-running", f"--image-path={checkpoint}",
-         *(f"--path={CHECKPOINT_PREFIX}={path}" for path in paths), sandbox],
-        check=True, stdout=subprocess.DEVNULL,
-    )  # fmt: skip
-    for each in overlaid:
-        if each["kind"] == "candidate":
-            target = layers / layer_id(disk, each["number"])
-            target.mkdir()
-            _written_out(
-                [*runtime, "tar", *MOUNT_UPPER, each["path"], sandbox],
-                lambda stream, target=target: apply_upper(stream, str(target), layer=True),
-            )
+    # A failed stop or tag still runs unlay, so keep all unpublished data
+    # inside the disposable disk until hand_over moves the complete set.
+    layers = Path(directory) / DISKS / disk / "pending"
+    layers.mkdir(parents=True)
+    with contextlib.ExitStack() as rollback:
+        rollback.callback(shutil.rmtree, layers)
+        checkpoint = layers / layer_id(disk, -1)
+        checkpoint.mkdir()
+        runtime = [runsc, "--root", root]
+        overlaid = [each for each in json.loads(mounts) if each["kind"] != "engine"]
+        paths = ["/", *(each["path"] for each in overlaid)]
+        subprocess.run(
+            [*runtime, "fscheckpoint", "--leave-running", f"--image-path={checkpoint}",
+             *(f"--path={CHECKPOINT_PREFIX}={path}" for path in paths), sandbox],
+            check=True, stdout=subprocess.DEVNULL,
+        )  # fmt: skip
+        for each in overlaid:
+            if each["kind"] == "candidate":
+                target = layers / layer_id(disk, each["number"])
+                target.mkdir()
+                _written_out(
+                    [*runtime, "tar", *MOUNT_UPPER, each["path"], sandbox],
+                    lambda stream, target=target: apply_upper(stream, str(target), layer=True),
+                )
+        rollback.pop_all()
 
 
 def lay_link(directory: str, name: str) -> None:
@@ -2637,12 +2657,35 @@ def save(
     if subprocess.run(stop, stdout=subprocess.DEVNULL).returncode:
         subprocess.run(stop, check=True, stdout=subprocess.DEVNULL)
     subprocess.run([*command, "rm", "-f", "-t", "1", name], check=True, stdout=subprocess.DEVNULL)
-    stacks = json.loads(
-        in_namespace(command, "handover", directory, json.dumps(dict(id=disk, mounts=mounts)))
-    )
     base = image.removeprefix("sha256:")
     subprocess.run([*command, "tag", base, tag], check=True, stdout=subprocess.DEVNULL)
+    try:
+        stacks = json.loads(
+            in_namespace(command, "handover", directory, json.dumps(dict(id=disk, mounts=mounts)))
+        )
+    except BaseException:
+        subprocess.run([*command, "rmi", tag], stdout=subprocess.DEVNULL)
+        raise
     return dict(image=base, volumes=stacks)
+
+
+@contextlib.contextmanager
+def staged_export(destination: Path) -> Iterator[Path]:
+    """Stage one immutable export beside its destination. Publish its marker
+    last and undo only our own links if any file cannot be published."""
+    folder = destination.parent
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder, prefix=".export-") as temporary:
+        staged = Path(temporary) / destination.name
+        yield staged
+        with contextlib.ExitStack() as rollback:
+            for source in sorted(staged.parent.iterdir(), key=lambda item: item == staged):
+                if not stat.S_ISREG(source.lstat().st_mode):
+                    raise ValueError(f"expected a regular archive or record at {source}")
+                target = folder / source.name
+                os.link(source, target, follow_symlinks=False)
+                rollback.callback(target.unlink, missing_ok=True)
+            rollback.pop_all()
 
 
 def export(
@@ -2653,22 +2696,17 @@ def export(
     Neither is compressed, as one gzip process is the slowest part: see this Provider's
     AGENTS.md."""
     path = Path.cwd().parent / destination
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    temporary = path.with_name(path.name + ".part")
-    with temporary.open("wb") as file:
-        if subprocess.run([*command, "save", image], stdout=file, check=False).returncode:
-            temporary.unlink()
-            raise RuntimeError(f"could not export {image}")
-    for layer in layers:
-        archive = path.with_name(layer_archive(path.name, layer))
-        part = archive.with_name(archive.name + ".part")
-        subprocess.run(
-            [*command, "unshare", *TAR, "--sparse", "-cf", str(part), "-C",
-             f"{directory}/{LAYERS}/{layer}/", "."],
-            check=True,
-        )  # fmt: skip
-        part.replace(archive)
-    temporary.replace(path)
+    with staged_export(path) as temporary:
+        with temporary.open("wb") as file:
+            if subprocess.run([*command, "save", image], stdout=file, check=False).returncode:
+                raise RuntimeError(f"could not export {image}")
+        for layer in layers:
+            archive = temporary.with_name(layer_archive(path.name, layer))
+            subprocess.run(
+                [*command, "unshare", *TAR, "--sparse", "-cf", str(archive), "-C",
+                 f"{directory}/{LAYERS}/{layer}/", "."],
+                check=True,
+            )  # fmt: skip
 
 
 def layer_archive(image_archive: str, layer: str) -> str:
