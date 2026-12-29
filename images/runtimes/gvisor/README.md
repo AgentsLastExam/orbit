@@ -59,6 +59,9 @@ the pinned release; a stock `runsc` lacks them. They change gVisor so that:
 - `/proc/<pid>/task` lists a thread group whose leader has exited while another thread runs,
   the zombie leader included, as Linux does until the group is reaped, so `ps -L` or a
   check that no process is left running finds it.
+- `/proc/<pid>/task/<tid>/children` lists one PID per child process, as Linux does.
+  A supervisor can open a pidfd for each child without mistaking a worker thread for
+  another process. Adapted from [gVisor #17032](https://github.com/gvisor/gvisor/pull/17032).
 - `/proc/<pid>/status` shows `Mems_allowed` as a mask of 1024 NUMA nodes, as Linux does,
   rather than `1`: libcuda sizes its table of NUMA nodes from it, and on a GB200 node, whose
   GPUs' memory is on NUMA nodes up to 26, wrote past it and aborted CUDA processes as they
