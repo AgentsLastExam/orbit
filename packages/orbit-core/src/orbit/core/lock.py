@@ -31,6 +31,7 @@ from orbit.core.taskspec import (
     OperatingSystem,
     Resources,
     VerificationMode,
+    WebSearch,
 )
 
 __all__ = [
@@ -234,8 +235,8 @@ class AgentProvenance(BaseModel):
     """The settings the Run asked for."""
     provider_web_tools: bool = False
     """Whether the model provider's own network tools, such as hosted web search, were
-    allowed: only in a Task whose network is ``open``. ``settings`` says whether the program
-    was asked to use them."""
+    allowed. They require an open Task network and no built-in search server.
+    ``settings`` says whether the program was asked to use them."""
     native_limits: dict[str, int | float | str] = Field(default_factory=dict)
     """The settings among ``settings`` that bound the program itself: its turns, and the
     context window, auto-compaction threshold and output-token ceiling it gives its model."""
@@ -270,6 +271,7 @@ class AgentResourceProvenance(BaseModel):
     name: str
     source_layers: tuple[Literal["task", "preset", "run", "cli"], ...]
     resolved_source: str
+    web_search: WebSearch | None = Field(default=None, exclude_if=lambda x: x is None)
     digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     source_version: str | None = None
     reportable: bool

@@ -12,6 +12,21 @@ rules the Gateway follows are in [Security](../../../../../../docs/specs/securit
 [Trace](../../../../../../docs/specs/trace.md#transport-trace); this file records how each
 dialect meets them.
 
+## Web search
+
+The [Run's optional server](../../../../README.md#web-search) accepts stateless
+Streamable HTTP MCP requests at `POST /mcp/web-search` with the active agent's bearer
+token. It rejects browser origins, batches and request bodies over 64 KiB. Only the
+Host adds the service key. It calls Serper Search and Scrape or Tavily Search and
+Extract at fixed HTTPS endpoints, with no upstream redirect or automatic retry.
+The search service retrieves the page remotely. The Gateway never opens the supplied URL.
+
+Each tool accepts one string up to 4,096 characters. Requests time out after 30 seconds.
+The Gateway rejects upstream bodies over 4 MiB and marks page text truncated after
+50,000 characters. A failure returns a tool error without the provider's response body.
+Discovery, invalid arguments and calls refused at the episode cap cost no allowance.
+A valid call spends one unit before dispatch, so concurrent calls cannot exceed the cap.
+
 ## Dialects
 
 | Dialect | Sandbox-side route | Episode token in | Model imposed in | Stream complete at | Body ceiling |
@@ -115,10 +130,10 @@ reads it when the agent's program stops.
 
 ## Provider-side network tools
 
-Unless the Task's network is `open` or the session is a Judge's, a request that asks the
-provider to reach the network on the agent's behalf is refused as `web_tools` before it
-reaches the provider; the error names what was refused. Otherwise it is forwarded
-unchanged. What each dialect refuses, as the providers Orbit ships document it:
+The Gateway allows provider-side network tools for Judges and for agents whose Task
+network is `open` and whose Run has not selected the built-in search server. Otherwise
+it refuses the request as `web_tools` before forwarding and names the tools it refused.
+Each dialect checks the following fields.
 
 | Dialect | Refused |
 |---|---|

@@ -76,6 +76,7 @@ __all__ = [
     "VerifierResources",
     "VerifierTable",
     "VerifySpec",
+    "WebSearch",
     "env_problem",
     "host_listed",
     "is_credential_header",
@@ -395,6 +396,19 @@ class SkillSource(BaseModel):
     declared: str | None = Field(default=None, exclude=True)
 
 
+class WebSearch(BaseModel):
+    """The built-in server's two tools share one upstream and one episode budget."""
+
+    model_config = _FROZEN
+
+    provider: Literal["serper", "tavily"] = "serper"
+    max_calls: int = Field(default=100, gt=0, strict=True)
+
+    @property
+    def key_env(self) -> str:
+        return f"ORBIT_{self.provider.upper()}_API_KEY"
+
+
 class McpSource(BaseModel):
     model_config = _FROZEN
 
@@ -403,13 +417,29 @@ class McpSource(BaseModel):
     #: The longest side, in pixels, of a screenshot the built-in ``cua-desktop`` returns;
     #: unset, it returns the screen as Cua Driver captures it.
     screenshot_max_dimension: int | None = Field(default=None, ge=1)
+    provider: Literal["serper", "tavily"] | None = Field(
+        default=None, exclude_if=lambda x: x is None
+    )
+    max_calls: int | None = Field(default=None, gt=0, strict=True, exclude_if=lambda x: x is None)
     origin: Literal["preset", "run", "cli"] | None = Field(default=None, exclude=True)
     declared: str | None = Field(default=None, exclude=True)
+
+    @property
+    def web_search(self) -> WebSearch | None:
+        if self.builtin != "web-search":
+            return None
+        return WebSearch.model_validate(
+            self.model_dump(include={"provider", "max_calls"}, exclude_none=True)
+        )
 
     # --- validation ---
 
     @model_validator(mode="after")
     def _exactly_one_source(self) -> Self:
+        if self.builtin != "web-search" and (
+            self.provider is not None or self.max_calls is not None
+        ):
+            raise ValueError("provider and max_calls apply to the built-in web-search only")
         if (self.path is None) == (self.builtin is None):
             raise ValueError("an MCP source requires exactly one of path or builtin")
         if self.screenshot_max_dimension is not None and self.builtin != "cua-desktop":

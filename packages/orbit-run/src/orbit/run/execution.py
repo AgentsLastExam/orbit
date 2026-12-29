@@ -205,10 +205,11 @@ async def _services(
 
 
 def _protected(settings: RunConfig) -> tuple[str | None, ...]:
-    """The variables beyond the ``ORBIT_`` ones that hold the Host's own credentials."""
+    """The Host credentials explicitly selected by this Run."""
     return (
         settings.gateway.api_key_env,
         settings.sandbox.daytona.api_key_env,
+        *(search.key_env for source in settings.agent.mcp_servers if (search := source.web_search)),
     )
 
 

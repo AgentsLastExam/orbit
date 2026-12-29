@@ -29,6 +29,7 @@ __all__ = [
     "TransportEvent",
     "TransportReplay",
     "UpstreamError",
+    "WebToolCall",
     "read_jsonl",
 ]
 
@@ -145,6 +146,19 @@ class TransportCall(_Event):
         return self
 
 
+class WebToolCall(_Event):
+    """Gateway evidence for search traffic, separate from model usage."""
+
+    kind: Literal["web_tool"] = "web_tool"
+    provider: Literal["serper", "tavily"]
+    tool: Literal["web_search", "web_fetch"]
+    request_digest: str
+    response_digest: str | None = None
+    disposition: Literal["forwarded", "failed", "refused"]
+    latency_ms: int = Field(ge=0)
+    upstream_status: int | None = None
+
+
 class TransportReplay(_Event):
     kind: Literal["replay"] = "replay"
     call_id: str
@@ -161,7 +175,7 @@ class TrajectoryLink(_Event):
 
 
 TransportEvent = Annotated[
-    TransportCall | TransportReplay | TrajectoryLink,
+    TransportCall | TransportReplay | TrajectoryLink | WebToolCall,
     Field(discriminator="kind"),
 ]
 
