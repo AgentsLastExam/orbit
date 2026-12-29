@@ -571,7 +571,9 @@ async def episode_job(directory: Path) -> int:
         harness = build_harness(settings)
         subscription = await solver_subscription(authentication, settings, harness)
         (task,) = [
-            each for each in load_tasks(Path(spec.task)) if each.task_digest == spec.task_digest
+            each
+            for each in load_tasks(Path(spec.task), force_build=settings.force_build)
+            if each.task_digest == spec.task_digest
         ]
         task.validations = spec.validations
         task.provider = task.verifier_provider = site.workload_manager

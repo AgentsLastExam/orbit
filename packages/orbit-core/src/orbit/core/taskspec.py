@@ -65,6 +65,7 @@ __all__ = [
     "StreamableHttpMcpServer",
     "TaskConfig",
     "TaskEnv",
+    "TaskInputs",
     "TaskSpec",
     "TaskTable",
     "TaskVariables",
@@ -1036,6 +1037,15 @@ class TaskVariables(BaseModel):
         return {**base, **self.verifier, **own}
 
 
+class TaskInputs(BaseModel):
+    """Linux container inputs outside the framework's private stage tree."""
+
+    model_config = _FROZEN
+    tests_dir: Literal["/tests"] = "/tests"
+    solution_dir: Literal["/solution"] = "/solution"
+    tests_source: Literal["upload", "image"] = "upload"
+
+
 class TaskSpec(BaseModel):
     """The Task's configuration and instruction as the runtime uses them."""
 
@@ -1046,11 +1056,12 @@ class TaskSpec(BaseModel):
     image: ImageSpec
     mounts: tuple[AssetMount, ...] = Field(default=(), exclude_if=lambda value: not value)
     instruction: str
+    inputs: TaskInputs | None = Field(default=None, exclude_if=lambda value: value is None)
     resources: Resources = Resources()
     network: NetworkPolicy = NetworkPolicy()
     workdir: str | None = None
     """``[agent].workdir``: where the evaluated agent starts, below its home when relative;
-    ``None`` for its home."""
+    ``None`` for the imported image workdir or its home."""
     timeouts: PhaseTimeouts = PhaseTimeouts()
     reward_decimals: _RewardDecimals = _DEFAULT_REWARD_DECIMALS
     """Decimal places for the stored reward in both validation and final verification."""
@@ -1090,8 +1101,10 @@ class TaskSpec(BaseModel):
             raise ValueError("a specification is hashed once the kinds of its images are decided")
         return content_hash(self.model_dump(mode="json"))
 
-    def start_directory(self, home: str) -> str:
+    def start_directory(self, home: str, *, image_workdir: str | None = None) -> str:
         """Where the agent starts, given the agent's ``home``."""
+        if self.workdir is None and image_workdir is not None:
+            return image_workdir
         return str(_task_path(home, self.os) / (self.workdir or ""))
 
     @property
@@ -1168,9 +1181,12 @@ class TaskSpec(BaseModel):
             )
         )
 
-    def artifact_path(self, artifact: Artifact, home: str) -> str:
+    def artifact_path(
+        self, artifact: Artifact, home: str, *, image_workdir: str | None = None
+    ) -> str:
         """Where ``artifact`` is, given the agent's ``home``."""
-        return str(_task_path(self.start_directory(home), self.os) / artifact.source)
+        cwd = self.start_directory(home, image_workdir=image_workdir)
+        return str(_task_path(cwd, self.os) / artifact.source)
 
     # --- validation ---
 
@@ -1243,7 +1259,7 @@ class TaskSpec(BaseModel):
 SCHEMA_VERSION = "0.2"
 #: Harbor's format versions, ``1.0`` through its current ``1.4``. A Task naming one, or none,
 #: which Harbor reads as its own current version, is Harbor's (``TaskConfig.harbor``).
-_HARBOR_SCHEMA = re.compile(r"1\.[0-9]+")
+_HARBOR_SCHEMA = re.compile(r"1\.[0-4]")
 #: The account Harbor's agent runs as in an image that names no other ``USER``.
 HARBOR_ACCOUNT = "root"
 
@@ -1847,7 +1863,8 @@ class TaskConfig(BaseModel):
         if value is None or value == SCHEMA_VERSION or _HARBOR_SCHEMA.fullmatch(value):
             return value
         raise ValueError(
-            f'"{value}" is neither Orbit\'s format "{SCHEMA_VERSION}" nor one of Harbor\'s, 1.<n>'
+            f'"{value}" is neither Orbit\'s format "{SCHEMA_VERSION}" nor one of Harbor\'s, '
+            "1.0 through 1.4"
         )
 
     @model_validator(mode="before")

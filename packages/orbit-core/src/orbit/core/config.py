@@ -790,6 +790,8 @@ class RunConfig(BaseModel):
         ),
     )
     logging: LoggingPolicy = LoggingPolicy()
+    force_build: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+    """Prefer each available Dockerfile to its prebuilt image, retaining normal build caches."""
     episodes: int = Field(default=1, ge=1)
     episode_retries: int = Field(default=0, ge=0, strict=True)
     seed: int = 0
