@@ -96,7 +96,7 @@ from orbit.run.providers.gce.setup import (
 )
 from orbit.run.providers.privileges import set_and_prove_elevation
 from orbit.run.providers.runner import Console, connect_guest, issue_guest_token, read_guest_token
-from orbit.run.providers.storage import disk_mb, room_mb
+from orbit.run.providers.storage import charge_mb, disk_mb, room_mb
 from orbit.run.providers.tunnel import (
     EGRESS_PROBE,
     PROXY_PORT,
@@ -826,7 +826,7 @@ class GceSandbox(TunneledSandbox):
                     "os": self.request.os.value,
                     "prepared_identity": self.request.prepared_image.prepared_identity,
                     "image": self.request.prepared_image.runtime_ref,
-                    "written_mb": written_mb,
+                    "written_mb": charge_mb(self.request.resources.storage_mb, written_mb),
                     "used_mb": used_mb,
                     # Its volumes, each a layer on the disk named by its path.
                     "volumes": list(self.volumes),

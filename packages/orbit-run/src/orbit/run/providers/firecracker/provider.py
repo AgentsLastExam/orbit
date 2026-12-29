@@ -81,7 +81,13 @@ from orbit.run.providers.runner import (
     read_guest_token,
     url_port,
 )
-from orbit.run.providers.storage import check_host_room, disk_mb, reserve_overlay, room_mb
+from orbit.run.providers.storage import (
+    charge_mb,
+    check_host_room,
+    disk_mb,
+    reserve_overlay,
+    room_mb,
+)
 from orbit.run.providers.vm_guest import is_blank
 from orbit.run.sources import cache_root
 from orbit.run.transport import GuestClient
@@ -519,7 +525,7 @@ class FirecrackerSandbox(Sandbox):
                 "os": self.request.os.value,
                 "prepared_identity": self.request.prepared_image.prepared_identity,
                 "disks": [SNAPSHOT_ROOTFS, SNAPSHOT_STATE],
-                "written_mb": written_mb,
+                "written_mb": charge_mb(self.request.resources.storage_mb, written_mb),
                 "baseline": baseline,
                 # Its volumes live on the same disk as the upper layer of the root.
                 "volumes": list(self.volumes),

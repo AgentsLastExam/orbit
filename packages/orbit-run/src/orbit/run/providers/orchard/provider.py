@@ -84,7 +84,7 @@ from orbit.run.providers.orchard.framing import (
     remove_locks,
 )
 from orbit.run.providers.privileges import set_elevation, verify_identities
-from orbit.run.providers.storage import check_host_room
+from orbit.run.providers.storage import charge_mb, check_host_room
 from orbit.run.providers.storage import room_mb as snapshot_room_mb
 from orbit.run.transport import GuestClient
 
@@ -711,6 +711,7 @@ class OrchardSandbox(Sandbox):
             ready=int(held["used_mb"]),
             used=(disk - free) // _MIB,
         )
+        written_mb = charge_mb(self.request.resources.storage_mb, written_mb)
         await self._client.write_file(
             _STORAGE_RECORD, json.dumps({"written_mb": written_mb}).encode()
         )
@@ -1241,10 +1242,11 @@ class OrchardProvider(Provider):
                 room_mb = snapshot_room_mb(request.resources.storage_mb, written_mb)
                 await guest.release_reserve()
                 disk_bytes, free = await _disk_space(guest)
-                if free < (room_mb + RESERVE_MB) * _MIB:
+                writable = max(0, room_mb)
+                if free < (writable + RESERVE_MB) * _MIB:
                     raise ProviderStartError(
                         f"a VM of {disk} GB had {free // _MIB} MiB free once ready, short of "
-                        f"the {room_mb} MiB it may write and Orbit's {RESERVE_MB} MiB: it held "
+                        f"the {writable} MiB it may write and Orbit's {RESERVE_MB} MiB: it held "
                         f"{(disk_bytes - free - framed.held_bytes) // _MIB} MiB beyond what "
                         "its image held when framed"
                     )

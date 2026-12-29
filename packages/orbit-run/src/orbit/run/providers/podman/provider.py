@@ -290,7 +290,7 @@ class PodmanSandbox(TunneledSandbox):
         together with the original baseline, is independent of the last save."""
         await self._client.release_reserve()
         laid = int(self.record["laid"])  # type: ignore[call-overload]
-        written = max(0, await storage.settled(self._client) - laid)
+        written = await storage.settled(self._client, laid, self.request.resources.storage_mb)
         await relay.stop(self._client, self.request)
         self._relay = None
         await self.connections.aclose()

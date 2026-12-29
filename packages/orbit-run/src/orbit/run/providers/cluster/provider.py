@@ -525,7 +525,7 @@ class ClusterSandbox(TunneledSandbox):
         written = []
         for client, laid in zip(self._clients, self.laid, strict=True):
             await client.release_reserve()
-            written.append(max(0, await storage.settled(client) - laid))
+            written.append(await storage.settled(client, laid, self.request.resources.storage_mb))
         # The relay and the guest's sessions end before the container stops.
         for client in self._clients:
             await relay.stop(client, self.request)

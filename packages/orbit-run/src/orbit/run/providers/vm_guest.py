@@ -144,7 +144,7 @@ async def fit_root(
     """
     await client.release_reserve()
     used_mb, free_mb = await root_usage_mb(client, operating_system)
-    wanted_mb = room_mb + RESERVE_MB
+    wanted_mb = max(0, room_mb) + RESERVE_MB
     if free_mb < wanted_mb:
         await extend_root(client, operating_system)
         used_mb, free_mb = await root_usage_mb(client, operating_system)

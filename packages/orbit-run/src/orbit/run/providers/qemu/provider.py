@@ -92,7 +92,7 @@ from orbit.run.providers.runner import (
     read_guest_token,
     url_port,
 )
-from orbit.run.providers.storage import check_host_room, disk_mb
+from orbit.run.providers.storage import charge_mb, check_host_room, disk_mb
 from orbit.run.providers.storage import room_mb as snapshot_room_mb
 from orbit.run.providers.vm_guest import MIB, VIEW_DISK_NAME
 from orbit.run.sources import cache_root
@@ -519,7 +519,7 @@ class QemuSandbox(Sandbox):
                 "role": self.request.role.value,
                 "os": self.request.os.value,
                 "prepared_identity": self.request.prepared_image.prepared_identity,
-                "written_mb": written_mb,
+                "written_mb": charge_mb(self.request.resources.storage_mb, written_mb),
                 # Its volumes, each a layer on the disk named by its path.
                 "volumes": list(self.volumes),
             }

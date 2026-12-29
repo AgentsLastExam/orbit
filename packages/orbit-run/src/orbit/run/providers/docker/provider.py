@@ -1420,6 +1420,7 @@ class DockerSandbox(Sandbox):
         if not self.overlaid:
             written = await self.disk.written_mb()
             self._exported["/"] = await volumes.freeze_root(self.disk)
+        written = storage.charge_mb(self.request.resources.storage_mb, written)
         label = volumes.freeze(self.mounts, roots, self._exported)
         changes += [
             f"LABEL {WRITTEN_LABEL}={written << 20}",

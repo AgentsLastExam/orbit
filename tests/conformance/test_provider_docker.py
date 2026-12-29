@@ -138,6 +138,35 @@ async def test_rootful_snapshot_reopens_its_disk_after_the_disk_directory_change
 
 
 @pytest.mark.asyncio
+async def test_a_full_docker_snapshot_reopens_to_delete_files() -> None:
+    provider = docker_leaf()
+    request = (await _plain_request(provider, "full-disk")).model_copy(
+        update={
+            "resources": Resources(cpus=1, memory_mb=1024, storage_mb=256),
+            "retention": "snapshot",
+        }
+    )
+    async with await provider.create(request) as first:
+        result = await first.exec(
+            ["sh", "-ec", "head -c 384M /dev/urandom >/root/model"], timeout_sec=90
+        )
+        assert not result.ok and "No space left" in result.stderr
+        saved = await first.snapshot(roles=("solver",), reason="round")
+    try:
+        async with await provider.create(
+            request.model_copy(update={"snapshot": saved.handle})
+        ) as second:
+            assert second.allocation.storage_mb < 32
+            result = await second.exec(
+                ["sh", "-ec", "rm /root/model && head -c 200M /dev/urandom >/root/model"],
+                timeout_sec=90,
+            )
+            assert result.ok, result.stderr
+    finally:
+        await provider.destroy_retained(saved.handle)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("runtime", ["runc", "gvisor"])
 async def test_a_snapshot_restores_writable_files_in_one_shared_quota(runtime: str) -> None:
     """With less than one checkpoint free, rewrite a root file and a volume in place.

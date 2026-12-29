@@ -423,9 +423,10 @@ class GuestClient:
         )
 
     async def reserve(self, free_mb: int) -> int:
-        """Size Orbit's reserve so that the agent's disk has ``free_mb`` MiB free, and
-        ``READY_MARGIN_MB`` more for what the guest writes as it starts, the reserve taking the
-        rest; what the disk has free then, in MiB."""
+        """Return free MiB after reserving all but the requested space and startup margin.
+
+        A negative request accounts for margin already used by a saved Sandbox.
+        """
         data, _ = await self.call("reserve", {"free_mb": free_mb + READY_MARGIN_MB})
         return int(data["free"]) >> 20
 
