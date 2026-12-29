@@ -7,18 +7,14 @@ on every other node holds that node's. Each loads the image that node was seeded
 Sandbox Orbit asks for runs as a job step of its own over the first nodes it spans, one task
 on each, which Slurm holds to that Sandbox's CPUs, memory and GPUs on each; Orbit's control
 commands run on its own node, and as steps that overlap it on the others. A Sandbox saved as
-a snapshot is committed to the store of each of its nodes, where the next one boots from it.
+a snapshot is checkpointed on every node, for the next Sandbox to restore there.
 
-Each node of a Sandbox has a disk of its own, of the size it may write there: a quota
-passthrough FUSE (ptq, shipped with Orbit's runsc) of a directory of the store, which the
-Sandbox's step runs in Podman's namespace. gVisor overlays its root and every volume but a
-container engine's storage, with their file store on that disk, so ``df`` shows the disk on
-each and a write past it fails with ENOSPC; a volume's lower is on the node's own
-filesystem: what its image holds at its path, or a snapshot's layers in the store over that.
-An engine's storage is a directory of the disk. No command of Podman's sees what gVisor's
-overlays hold, so a save has gVisor write each upper layer out (``runsc tar``): the root's is
-applied to a container of the same image that never runs, which is committed, and each
-volume's is kept as a new layer of the store.
+Each node has one disk. Under ptq, gVisor overlays the root and volumes with
+their file stores on that disk. An inner engine needs a plain directory of its
+own there. On a deviceless worker the root overlay alone holds every write.
+A save keeps the initial image and a gVisor filesystem checkpoint of the
+writable overlays. Only candidate volumes also get read-only exports so a
+separate verifier can mount them over the solver's image.
 
 The nodes of a Sandbox that spans several share a network of their own: on each node a
 router namespace, which only this worker enters, holds a WireGuard device to the other
@@ -90,9 +86,9 @@ FILES_AT_ONCE = 32
 #: How long a node waits for the others: their routers' keys, or their stores.
 GROUP_TIMEOUT_SEC = 600
 SNAPSHOT_REPOSITORY = "localhost/orbit-snapshot"
-#: Measured: a chain of 200 commits, each booted from the one before, over a one-layer image.
-#: A snapshot whose image stacks more is flattened to one.
-MAX_LAYERS = 200
+#: Runsc names the files of this checkpoint bundle with a common prefix. Supplying
+#: the prefix explicitly also makes a mount path containing "=" unambiguous.
+CHECKPOINT_PREFIX = "fs"
 LOADED_REPOSITORY = "localhost/orbit-image"
 #: Each allocation's Podman store on its node, below its configured directory.
 STORE_PREFIX = "orbit-slurm-"
@@ -362,18 +358,19 @@ def layer_id(index: str, number: int) -> str:
     return f"{Path.cwd().name.removeprefix('orbit-')[:6]}.{index}.{number}"
 
 
+def baseline(stacks: dict[str, dict[str, object]] | None) -> int:
+    """The disk usage of the initial boot, carried unchanged in each saved root."""
+    initial = ((stacks or {}).get("/") or {}).get("baseline")
+    if not isinstance(initial, int) or initial < 0:
+        raise ValueError("snapshot lacks the initial writable filesystem baseline")
+    return initial
+
+
 def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
-    """In Podman's namespace: make a Sandbox node's disk, a quota passthrough FUSE (ptq) of a
-    directory of the store, which this process's step runs, so that the page cache it writes
-    is charged to the Sandbox, and the source of each of its volumes. gVisor overlays every
-    volume but a container engine's storage, with its file store on the disk, over a lower on
-    the Host's own filesystem, never the disk: for a fresh volume, what the image holds at its
-    path, or nothing; from a snapshot's ``stacks``, its layers in the store over what the image
-    ``fill`` held there, a read-only overlay of them where there are several. An engine's
-    storage, which an inner engine needs plain, is a directory of the disk, filled from the
-    image or copied from its snapshot's layer. The disk is sized once, for its room and what it
-    copies on (``storage.disk_mb``). Its volumes, each with its source on the Host, and ptq's
-    pid."""
+    """Make the node's disk and bind each overlay's lower directory. A restored
+    filesystem has its own writable copy of the saved upper layers over the same
+    image. Only a separate verifier stacks read-only candidate data over the solver
+    image. An inner engine always needs a plain copy of its storage on the disk."""
     store = Path(directory)
     disk = store / DISKS / str(request["id"])
     command = podman(directory)
@@ -386,6 +383,10 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
     if engines and request.get("deviceless"):
         raise RuntimeError("nested container storage requires the ptq disk")
     stacks: dict[str, dict[str, object]] | None = request["stacks"]  # type: ignore[assignment]
+    # The root entry names the writable filesystem bundle. The other entries
+    # describe which mounts to recreate over the original image before loading it.
+    stacks = stacks.copy() if stacks else stacks
+    checkpoint = stacks.pop("/", None) if stacks else None
     if request.get("single_overlay"):
         # runsc caps each overlay independently. Keep candidates and image VOLUMEs
         # in the single root overlay. Separate verifiers receive copied artifacts.
@@ -403,6 +404,8 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
             layers = list(stack["layers"])  # type: ignore[call-overload]
             if stack["kind"] != "engine":
                 below = [from_layers(store, roots[fill]) + path] if stack["fill"] else []
+                if checkpoint:
+                    layers = []  # Candidate exports are only for a separate verifier.
                 plan.append(dict(stack, path=path, image=fill, lowers=[*layers, *below]))
             elif path in engines:
                 plan.append(dict(path=path, kind="engine", source=str(store / LAYERS / layers[0])))
@@ -426,14 +429,21 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
             if path not in mounted:
                 source = root + path if directories_in(root, [path]) else ""
                 plan.append(dict(path=path, kind="engine", source=source))
+        # Only data from the immutable image is free. A copy of a saved
+        # engine may be much larger, but its changes are in storage_mb already.
         extra = sum(
-            int(output("du", "-s", "-B1M", str(each["source"])).split()[0])
-            for each in plan
-            if each.get("source")
+            int(output("du", "-s", "-B1M", root + path).split()[0])
+            for path in directories_in(root, engines)
         )
         free = shutil.disk_usage(directory).free >> 20
         if free < int(request["reserve_mb"]):  # type: ignore[call-overload]
             raise RuntimeError(str(request["full"]).format(path=directory, free_mb=free))
+        restore_mb = int(request.get("restore_mb", 0))  # type: ignore[call-overload]
+        if free < int(request["reserve_mb"]) + restore_mb:  # type: ignore[call-overload]
+            raise RuntimeError(
+                f"cannot restore {restore_mb} MiB on {directory}: only {free} MiB free "
+                f"including the Host reserve of {request['reserve_mb']} MiB"
+            )
         (disk / "src").mkdir(parents=True)
         (disk / "mnt").mkdir()
         if request.get("deviceless"):
@@ -484,7 +494,11 @@ def lay_disk(directory: str, request: dict[str, object]) -> dict[str, object]:
                         cwd=store / LAYERS, check=True,
                     )  # fmt: skip
             mounts.append(dict(each, source=str(source), number=number))
-        return dict(mounts=mounts, server=server_pid)
+        result = dict(mounts=mounts, server=server_pid)
+        if checkpoint:
+            (layer,) = checkpoint["layers"]  # type: ignore[misc]
+            result["restore"] = str(store / LAYERS / layer / CHECKPOINT_PREFIX)
+        return result
     finally:
         for each in roots:
             subprocess.run(
@@ -500,54 +514,22 @@ def from_layers(store: Path, directory: str) -> str:
 
 
 def hand_over(directory: str, request: dict[str, object]) -> dict[str, dict[str, object]]:
-    """In Podman's namespace, once a Sandbox node's container is gone: each of its volumes' new
-    layer, which its snapshot keeps over the layers below it: an overlaid volume's upper layer,
-    which gVisor wrote out into the store as it was saved (``keep``), or, where its stack would
-    reach ``max_layers``, the whole of what it held copied into one; an engine's storage, its
-    directory of the disk, moved into the store uncopied. Each volume's stack, by path."""
+    """Publish one complete state, without retaining the previous generation.
+    The filesystem bundle holds all overlays together. A separate verifier can
+    mount a candidate independently, and an inner engine needs its own copy."""
     store = Path(directory)
-    disk = store / DISKS / str(request["id"])
-    (store / LAYERS).mkdir(exist_ok=True)
-    stacks = {}
+    identity = str(request["id"])
+    disk = store / DISKS / identity
+    stacks = {"/": dict(kind="root", layers=[layer_id(identity, -1)])}
     for each in request["mounts"]:  # type: ignore[attr-defined]
-        number, layers = each["number"], list(each.get("layers") or [])
-        layer = layer_id(str(request["id"]), number)
+        number = each["number"]
+        layer = layer_id(identity, number)
         if each["kind"] == "engine":
             os.rename(disk / "src" / "volumes" / str(number), store / LAYERS / layer)
-        elif (layers or each["fill"]) and len(layers) + 1 + each["fill"] > int(
-            request["max_layers"]  # type: ignore[call-overload]
-        ):
-            # What the Sandbox saw at the volume: the layers below and over them its own.
-            seen = disk / f"{number}.seen"
-            seen.mkdir()
-            os.rename(store / LAYERS / layer, store / LAYERS / f"{layer}.top")
-            lowers = [f"{layer}.top", *layers]
-            command = podman(directory)
-            if each["fill"]:
-                root = output(*command, "image", "mount", each["image"])
-                lowers.append(from_layers(store, root) + each["path"])
-            subprocess.run(
-                ["mount", "-t", "overlay", "overlay", "-o",
-                 f"ro,userxattr,lowerdir={':'.join(lowers)}", str(seen)],
-                cwd=store / LAYERS, check=True,
-            )  # fmt: skip
-            (store / LAYERS / layer).mkdir()
-            subprocess.run(
-                ["sh", "-c", COPY, "sh", str(seen), f"{store}/{LAYERS}/{layer}"], check=True
-            )
-            subprocess.run(["umount", str(seen)], check=True)
-            if each["fill"]:
-                subprocess.run(
-                    [*command, "image", "unmount", each["image"]],
-                    check=False, stdout=subprocess.DEVNULL,
-                )  # fmt: skip
-            subprocess.run(
-                ["rm", "-rf", "--one-file-system", f"{store}/{LAYERS}/{layer}.top"], check=True
-            )
-            stacks[each["path"]] = dict(kind=each["kind"], layers=[layer], fill=False)
-            continue
         stacks[each["path"]] = dict(
-            kind=each["kind"], layers=[layer, *layers], fill=each.get("fill", False)
+            kind=each["kind"],
+            layers=[] if each["kind"] == "volume" else [layer],
+            fill=each.get("fill", False),
         )
     return stacks
 
@@ -572,9 +554,8 @@ def unlay(directory: str, name: str) -> None:
 
 
 def load_layers(command: list[str], directory: str, archives: dict[str, str]) -> None:
-    """Unpack a written-out snapshot's volume layers, below the cache, into the store, but
-    those it holds: snapshots of one Sandbox share the layers of the one it booted from. Each
-    is unpacked beside its place and renamed there, so a layer the store holds is whole."""
+    """Unpack any missing snapshot bundles into the store. Rename each into
+    place only when complete, so concurrent imports can reuse it safely."""
     root = Path(directory) / LAYERS
     if archives:
         root.mkdir(parents=True, exist_ok=True)
@@ -938,27 +919,30 @@ def _written_out(argv: list[str], apply: Callable[[IO[bytes]], None]) -> None:
             raise failed
 
 
-def keep(
-    directory: str, holder: str, runsc: str, root: str, sandbox: str, exports: str = "[]"
-) -> None:
-    """In Podman's namespace, the Sandbox ``sandbox`` paused: what it holds in its root's
-    overlay, as gVisor writes it out, applied as it streams to the root of the container
-    ``holder``, of the image it booted from, through its mount; and the upper layer of each
-    of its overlaid volumes, by its path in ``exports``, kept as a new layer of the store."""
-    command = podman(directory)
-    mounted = output(*command, "mount", holder)
-    tar = [runsc, "--root", root, "tar"]
-    try:
-        _written_out([*tar, "rootfs-upper", sandbox], lambda stream: apply_upper(stream, mounted))
-        for path, layer in json.loads(exports):
-            target = Path(directory) / LAYERS / layer
-            target.mkdir(parents=True)
+def keep(directory: str, disk: str, runsc: str, root: str, sandbox: str, mounts: str) -> None:
+    """In Podman's namespace, checkpoint the paused container's disk-backed
+    overlays, including sparse files and whiteouts. Export only the candidates as
+    individual read-only layers for separate verifiers, which have a different
+    image and must never pay for or modify the solver's files."""
+    layers = Path(directory) / LAYERS
+    checkpoint = layers / layer_id(disk, -1)
+    checkpoint.mkdir(parents=True)
+    runtime = [runsc, "--root", root]
+    overlaid = [each for each in json.loads(mounts) if each["kind"] != "engine"]
+    paths = ["/", *(each["path"] for each in overlaid)]
+    subprocess.run(
+        [*runtime, "fscheckpoint", "--leave-running", f"--image-path={checkpoint}",
+         *(f"--path={CHECKPOINT_PREFIX}={path}" for path in paths), sandbox],
+        check=True, stdout=subprocess.DEVNULL,
+    )  # fmt: skip
+    for each in overlaid:
+        if each["kind"] == "candidate":
+            target = layers / layer_id(disk, each["number"])
+            target.mkdir()
             _written_out(
-                [*tar, *MOUNT_UPPER, path, sandbox],
+                [*runtime, "tar", *MOUNT_UPPER, each["path"], sandbox],
                 lambda stream, target=target: apply_upper(stream, str(target), layer=True),
             )
-    finally:
-        subprocess.run([*command, "umount", holder], check=False, stdout=subprocess.DEVNULL)
 
 
 def lay_link(directory: str, name: str) -> None:
@@ -1626,10 +1610,8 @@ def launch(
 
 
 def load(command: list[str], archive: str, image: str, tag: str | None = None) -> None:
-    """Load an image's archive, below the cache, into the store, and tag it, by default as
-    an image prepared there: Podman removes an untagged image with the last snapshot
-    committed over it, which a Sandbox of the image, a separate verifier's, or of a snapshot
-    an earlier job wrote out, may start after."""
+    """Load an image and pin it under its own tag so dropping a snapshot
+    cannot remove the prepared image needed by later Sandboxes."""
     subprocess.run(
         [*command, "load", "-q", "-i", str(Path.cwd().parent / archive)],
         check=True,
@@ -2120,7 +2102,6 @@ def remove_step(directory: str, index: str) -> None:
     # Later commands see the marker before they can touch the store.
     command = podman(directory)
     name = container(index)
-    remove_container(command, name + "-saved")
     remove(command, directory, name, f"{index}.0", check_lookup=True)
 
 
@@ -2129,8 +2110,8 @@ def finish_step(
 ) -> bool:
     if delegated is not None:
         if code and (delegated.sandboxes_in_job_cgroup or step_lock(directory, index).exists()):
-            # A killed step can leave a disk helper finishing its mounts, a snapshot holder
-            # being created or a link opened by a control process outside the step cgroup.
+            # A killed step can leave a disk helper finishing its mounts or a link
+            # opened by a control process outside the step cgroup.
             # Keep its resources until cleanup has finished.
             if index not in removals:
                 with (SANDBOXES / index / "step.log").open("ab") as log:
@@ -2354,13 +2335,18 @@ def run_container(
     volumes = [f"--volume={each['source']}:{each['path']}" for each in mounts]
     overlaid = ":".join(each["path"] for each in mounts if each["kind"] != "engine")
     volumes.append(f"--annotation={OVERLAID}={overlaid}")
+    runtime_flags = [flag for flag in flags if flag.startswith("--runtime-flag=")]
+    startup = runtime_flags
+    if restore := laid.get("restore"):
+        flag = f"--runtime-flag=overlay-restore={json.dumps([restore])}"
+        flags = [*flags, flag]
+        startup = [*runtime_flags, flag]
     subprocess.run(
         [*flags, *inputs, *volumes, str(node["image"])], check=True, stdout=subprocess.DEVNULL
     )
     if output(*command, "inspect", "--format", "{{.Image}}", name) != node["image"]:
         raise RuntimeError("Podman created a different image")
-    runtime_flags = [flag for flag in flags if flag.startswith("--runtime-flag=")]
-    subprocess.run([*command, *runtime_flags, "start", name], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([*command, *startup, "start", name], check=True, stdout=subprocess.DEVNULL)
     return mounts, runtime_flags, int(laid["server"])
 
 
@@ -2556,11 +2542,9 @@ def start(index: str) -> None:
                     command,
                     stored,
                     name,
-                    environment,
                     node["image"],
                     # By the Sandbox's index alone, which its handle names on every node.
                     tag=f"{SNAPSHOT_REPOSITORY}:{index}",
-                    max_layers=int(spec["max_layers"]),
                     python=str(spec["python"]),
                     end_processes=str(spec["end_processes"]),
                     runtime_flags=runtime_flags,
@@ -2601,11 +2585,9 @@ def save(
     command: list[str],
     stored: dict[str, str],
     name: str,
-    environment: list[str],
     image: str,
     *,
     tag: str,
-    max_layers: int,
     python: str,
     end_processes: str,
     legacy: bool = False,
@@ -2613,108 +2595,54 @@ def save(
     disk: str,
     mounts: list[dict[str, object]] = (),  # type: ignore[assignment]
 ) -> dict[str, object]:
-    """Save a node of the Sandbox as an image in the node's store, which a Sandbox booted from
-    the snapshot starts from there. Its processes end first, as a machine's do as it shuts
-    down (``end_processes``, the engine's script, run by ``python``), but its first, which
-    gVisor's Sandbox ends with. What the Sandbox wrote over ``image``, the image it booted
-    from, is in its root's overlay, which gVisor alone sees: with the Sandbox paused, gVisor
-    writes that overlay's upper layer out, which is applied, as it streams, to a container
-    of ``image`` and the Sandbox's ``environment`` that never runs, through its mount, and
-    that container is committed. A commit that a Sandbox booted from it would stack past
-    ``max_layers`` with its own layer is flattened to one, which ``tag`` names. The snapshot
-    keeps the top layer of each of the Sandbox's volume ``mounts``, on its ``disk``, where it
-    is (:func:`hand_over`). The saved image's ID, its layers and each volume's stack."""
+    """End the Sandbox's processes and checkpoint the paused node. Pin its
+    initial image under the snapshot tag only after every export succeeds. No
+    commit or overlay chain is required to restore the writable filesystem."""
     directory = stored["directory"]
-    holder = name + "-saved"
+    sandbox = output(*command, "inspect", "--format", "{{.Id}}", name)
+    root = state_root(int(output(*command, "inspect", "--format", "{{.State.Pid}}", name)))
     subprocess.run(
-        [*command, "create", "--name", holder, *environment, "--image-volume=ignore",
-         "--network=none", image],
+        [*command, "kill", "--signal", "STOP", name], check=True, stdout=subprocess.DEVNULL
+    )
+    subprocess.run(
+        [*command, *runtime_flags, "exec", "--user", "0", name, python, "-I", "-c",
+         end_processes],
         check=True,
         stdout=subprocess.DEVNULL,
     )  # fmt: skip
+    # Paused, so that what it holds is one moment's.
+    pause, resume = [*command, "pause", name], [*command, "unpause", name]
+    if legacy:
+        # Rootless Podman refuses pause on v1. runsc stops the guest itself.
+        runtime = [*command, "unshare", stored["runsc"], "--root", root]
+        pause, resume = [*runtime, "pause", sandbox], [*runtime, "resume", sandbox]
+    subprocess.run(pause, check=True, stdout=subprocess.DEVNULL)
     try:
-        sandbox = output(*command, "inspect", "--format", "{{.Id}}", name)
-        root = state_root(int(output(*command, "inspect", "--format", "{{.State.Pid}}", name)))
-        subprocess.run(
-            [*command, "kill", "--signal", "STOP", name], check=True, stdout=subprocess.DEVNULL
+        in_namespace(
+            command, "keep", directory, disk, stored["runsc"], root, sandbox, json.dumps(mounts)
         )
+    finally:
         subprocess.run(
-            [*command, *runtime_flags, "exec", "--user", "0", name, python, "-I", "-c",
-             end_processes],
-            check=True,
+            resume,
+            check=False,
             stdout=subprocess.DEVNULL,
-        )  # fmt: skip
-        # Paused, so that what it holds is one moment's.
-        pause, resume = [*command, "pause", name], [*command, "unpause", name]
-        if legacy:
-            # Rootless Podman refuses pause on v1. runsc stops the guest itself.
-            runtime = [*command, "unshare", stored["runsc"], "--root", root]
-            pause, resume = [*runtime, "pause", sandbox], [*runtime, "resume", sandbox]
-        subprocess.run(pause, check=True, stdout=subprocess.DEVNULL)
-        exports = [
-            [each["path"], layer_id(disk, each["number"])]
-            for each in mounts
-            if each["kind"] != "engine"
-        ]
-        try:
-            in_namespace(
-                command, "keep", directory, holder, stored["runsc"], root, sandbox,
-                json.dumps(exports),
-            )  # fmt: skip
-        finally:
-            subprocess.run(
-                resume,
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        # Its first process, stopped, ends at once: what it held is saved.
-        stop = [*command, "stop", "-t", "1", name]
-        # A guest session whose process on Orbit's side was killed, an srun step's of another
-        # node, ended with its step, and Podman's monitor of it too, before the monitor wrote
-        # the session's exit: Podman stops the container, then fails as it waits for that
-        # exit, but records the session ended, so a second stop finishes the first (AGENTS.md).
-        if subprocess.run(stop, stdout=subprocess.DEVNULL).returncode:
-            subprocess.run(stop, check=True, stdout=subprocess.DEVNULL)
-        # Its overlay's file goes with it, before the commit takes as much again.
-        subprocess.run([*command, "rm", "-f", "-t", "1", name], stdout=subprocess.DEVNULL)
-        stacks = json.loads(
-            in_namespace(
-                command, "handover", directory,
-                json.dumps(dict(id=disk, mounts=mounts, max_layers=max_layers)),
-            )
-        )  # fmt: skip
-        snapshot = output(*command, "commit", "-q", holder, tag)
-    finally:
-        subprocess.run(
-            [*command, "rm", "-f", holder], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            stderr=subprocess.DEVNULL,
         )
-    if layers_of(command, snapshot) + 1 > max_layers:
-        snapshot = squash(command, directory, snapshot, tag)
-    return dict(
-        image=snapshot.removeprefix("sha256:"), layers=layers_of(command, snapshot), volumes=stacks
+    # Its first process, stopped, ends at once: what it held is saved.
+    stop = [*command, "stop", "-t", "1", name]
+    # A guest session whose process on Orbit's side was killed, an srun step's of another
+    # node, ended with its step, and Podman's monitor of it too, before the monitor wrote
+    # the session's exit: Podman stops the container, then fails as it waits for that
+    # exit, but records the session ended, so a second stop finishes the first (AGENTS.md).
+    if subprocess.run(stop, stdout=subprocess.DEVNULL).returncode:
+        subprocess.run(stop, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([*command, "rm", "-f", "-t", "1", name], check=True, stdout=subprocess.DEVNULL)
+    stacks = json.loads(
+        in_namespace(command, "handover", directory, json.dumps(dict(id=disk, mounts=mounts)))
     )
-
-
-def layers_of(command: list[str], image: str) -> int:
-    """How many layers ``image`` stacks."""
-    return int(output(*command, "image", "inspect", "--format", "{{len .RootFS.Layers}}", image))
-
-
-def squash(command: list[str], directory: str, image: str, tag: str) -> str:
-    """Rebuild ``image`` as ``tag`` in one layer, with its configuration, and remove it;
-    the new image's ID."""
-    context = tempfile.mkdtemp(dir=directory)
-    try:
-        Path(context, "Containerfile").write_text(f"FROM {image}\n")
-        squashed = output(
-            *command, "build", "--quiet", "--squash-all", "--pull=never", "--tag", tag,
-            "--file", f"{context}/Containerfile", context,
-        )  # fmt: skip
-    finally:
-        shutil.rmtree(context, ignore_errors=True)
-    subprocess.run([*command, "rmi", image], check=False, stdout=subprocess.DEVNULL)
-    return squashed
+    base = image.removeprefix("sha256:")
+    subprocess.run([*command, "tag", base, tag], check=True, stdout=subprocess.DEVNULL)
+    return dict(image=base, volumes=stacks)
 
 
 def export(
@@ -2735,8 +2663,8 @@ def export(
         archive = path.with_name(layer_archive(path.name, layer))
         part = archive.with_name(archive.name + ".part")
         subprocess.run(
-            [*command, "unshare", *TAR, "-cf", str(part), "-C", f"{directory}/{LAYERS}/{layer}/",
-             "."],
+            [*command, "unshare", *TAR, "--sparse", "-cf", str(part), "-C",
+             f"{directory}/{LAYERS}/{layer}/", "."],
             check=True,
         )  # fmt: skip
         part.replace(archive)
@@ -2784,6 +2712,8 @@ def boot(directory: str, spec: dict[str, object]) -> dict[str, object]:
         size_mb=int(spec["disk"]["disk_mb"]) if deviceless else None,  # type: ignore[index]
     )
     flags.append("--cgroups=no-conmon")
+    if deviceless:
+        flags.append("--image-volume=ignore")
     if spec.get("gpus"):
         flags += attaching(str(gpu) for gpu in spec["gpus"])  # type: ignore[attr-defined]
     if spec.get("cpus"):
@@ -2840,9 +2770,8 @@ def sealed(command: list[str], name: str) -> bool:
 
 def frame(directory: str) -> None:
     """Prepare the image ``recipe.json`` describes in a machine's own store ``directory``, as
-    a preparation job does in its own (:func:`framed`), and keep it there, tagged, as Podman
-    removes an untagged image with the last image committed over it; record it in
-    ``prepared``."""
+    a preparation job does in its own (:func:`framed`). Pin it independently of
+    snapshot tags and record it in ``prepared``."""
     command = podman(directory)
     prepared = framed(command, json.loads(Path("recipe.json").read_text()))
     image = str(prepared["image"])
@@ -3026,8 +2955,7 @@ def main() -> None:
             ],
         )
     elif mode == "rmi":
-        # By its tag: a snapshot that a later one was committed over stays as that one's
-        # parent, and removing it only untags it.
+        # Only the snapshot tag goes. The prepared image has its own tag.
         subprocess.run(
             [*command, "rmi", f"{SNAPSHOT_REPOSITORY}:{args[0]}"],
             check=True,

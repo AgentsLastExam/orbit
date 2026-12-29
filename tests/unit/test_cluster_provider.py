@@ -172,11 +172,11 @@ async def test_a_solver_and_its_snapshot_verifier_share_one_partition(solver, ve
 
 @pytest.mark.asyncio
 async def test_any_number_of_snapshots_is_saved_in_a_row_container_engine_or_not():
-    """A snapshot whose image would stack more than was measured is flattened."""
+    """Each writable checkpoint is independent of its predecessors."""
     slurm = provider()
     for feature in (None, "raw_sockets", "nested_containers"):
         resources = Resources(container_features=(feature,) if feature else ())
-        saved = needs(resources, saves=10 * worker.MAX_LAYERS)
+        saved = needs(resources, saves=2000)
         assert not await slurm.unserved(saved, user="user", role=SandboxRole.SOLVER)
 
 
@@ -225,6 +225,7 @@ def test_only_a_ptq_disk_can_bound_a_nested_engine_in_a_pod(tmp_path):
         features = set().union(*(profile.container_features for profile in profiles))
         assert ContainerFeature.RAW_SOCKETS in features
         assert (ContainerFeature.NESTED_CONTAINERS in features) is not config.deviceless
+        assert all(profile.volumes is not deviceless for profile in profiles)
 
 
 def test_each_node_may_write_its_storage_less_what_its_snapshot_holds_there():
@@ -232,8 +233,9 @@ def test_each_node_may_write_its_storage_less_what_its_snapshot_holds_there():
     assert _rooms(resources, ()) == [4096, 4096]
     # Rounded up to the MiB, node by node.
     assert _rooms(resources, [100 << 20, (1 << 20) + 1]) == [3996, 4094]
-    # None where the snapshot holds it all, as on the disk it filled.
-    assert _rooms(resources, [0, 5000 << 20]) == [4096, 0]
+    assert _rooms(resources, [0, 4096 << 20]) == [4096, 0]
+    with pytest.raises(ProviderStartError, match="node 1 requires 5000 MiB"):
+        _rooms(resources, [0, 5000 << 20])
 
 
 def test_the_largest_sandbox_a_profile_declares_fits_its_partition_beside_orbit():
@@ -799,7 +801,7 @@ def test_recovery_waits_for_a_killed_steps_disk_helper(tmp_path, monkeypatch):
         assert not removal.done() and not removed
         finish.touch()
         removal.result(timeout=10)
-    assert removed == ["sandbox-1-saved", "sandbox-1"]
+    assert removed == ["sandbox-1"]
     assert detached == [disk] and not disk.exists() and sibling.exists()
     late = subprocess.run([*command, "touch", str(tmp_path / "late")], check=False)
     assert late.returncode and not (tmp_path / "late").exists()
@@ -1887,11 +1889,10 @@ def _save(monkeypatch, tmp_path, *, stops=(0,), keep=None, legacy=False):
         ran.append(mode)
         if mode == "handover":
             given = json.loads(args[1])
-            assert args[0] == str(tmp_path) and given["id"] == "1.0" and given["max_layers"] == 200
-            return json.dumps({"/out": {"kind": "candidate", "layers": ["x", "o"], "fill": True}})
-        # Each overlaid volume's upper layer, written out with the root's, into a layer.
-        exports = json.dumps([["/out", worker.layer_id("1.0", 0)]])
-        assert args == (str(tmp_path), "sandbox-1-saved", "/runsc", "/state", "sha256:abc", exports)
+            assert args[0] == str(tmp_path) and given["id"] == "1.0"
+            return json.dumps({"/": {"kind": "root", "layers": ["new"]}})
+        assert args[:5] == (str(tmp_path), "1.0", "/runsc", "/state", "sha256:abc")
+        assert [each["kind"] for each in json.loads(args[5])] == ["candidate", "engine"]
         if keep is not None:
             raise keep
 
@@ -1903,13 +1904,12 @@ def _save(monkeypatch, tmp_path, *, stops=(0,), keep=None, legacy=False):
     monkeypatch.setattr(worker, "output", output)
     monkeypatch.setattr(worker, "in_namespace", namespaced)
     monkeypatch.setattr(worker, "state_root", lambda sentry: "/state" if sentry == 41 else "")
-    monkeypatch.setattr(worker, "layers_of", lambda command, image: 1)
     stored = {"directory": str(tmp_path), "runsc": "/runsc"}
     raised = recorded = None
     try:
         recorded = worker.save(
-            ["podman"], stored, "sandbox-1", ["--env=A=1"], "image",
-            tag=f"{worker.SNAPSHOT_REPOSITORY}:1", max_layers=200,
+            ["podman"], stored, "sandbox-1", "sha256:abc",
+            tag=f"{worker.SNAPSHOT_REPOSITORY}:1",
             python="/opt/orbit-python/bin/python3",
             end_processes=gvisor.END_PROCESSES, disk="1.0", legacy=legacy,
             mounts=[
@@ -1922,30 +1922,25 @@ def _save(monkeypatch, tmp_path, *, stops=(0,), keep=None, legacy=False):
     return ran, recorded, raised
 
 
-def test_a_save_applies_gvisors_overlay_to_a_container_of_its_image_and_commits_that(
+def test_a_save_checkpoints_the_paused_filesystem_and_tags_the_original_image(
     monkeypatch, tmp_path
 ):
-    """Its processes but the first end as a machine's do as it shuts down; what the Sandbox
-    wrote is in gVisor's overlay alone: paused, it is applied to a container of the image it
-    booted from that never runs, which is committed once the Sandbox is stopped and gone and
-    its volumes' layers are the store's; the container goes whatever happens."""
     ran, saved, raised = _save(monkeypatch, tmp_path)
     assert ran == [
-        "create", "inspect", "inspect", "kill", "exec", "pause", "keep", "unpause", "stop", "rm",
-        "handover", "commit", "rm",
+        "inspect", "inspect", "kill", "exec", "pause", "keep", "unpause", "stop", "rm",
+        "handover", "tag",
     ]  # fmt: skip
-    volumes = {"/out": {"kind": "candidate", "layers": ["x", "o"], "fill": True}}
-    assert saved == {"image": "abc", "layers": 1, "volumes": volumes}
+    assert saved == {"image": "abc", "volumes": {"/": {"kind": "root", "layers": ["new"]}}}
     assert raised is None
-    # Unpaused and its container gone, a save that could not apply the overlay records none.
+    # No snapshot tag or mount record is published on failure.
     ran, saved, raised = _save(monkeypatch, tmp_path, keep=RuntimeError("no disk"))
-    assert ran == ["create", "inspect", "inspect", "kill", "exec", "pause", "keep", "unpause", "rm"]
+    assert ran == ["inspect", "inspect", "kill", "exec", "pause", "keep", "unpause"]
     assert saved is None and str(raised) == "no disk"
 
 
 def test_a_v1_snapshot_resumes_runsc_even_if_export_fails(monkeypatch, tmp_path):
     ran, saved, raised = _save(monkeypatch, tmp_path, legacy=True, keep=RuntimeError("disk"))
-    assert ran[-4:] == ["pause", "keep", "resume", "rm"]
+    assert ran[-3:] == ["pause", "keep", "resume"]
     assert saved is None and str(raised) == "disk"
 
 
@@ -2034,7 +2029,7 @@ def test_an_archive_reaches_nothing_past_the_root_it_is_applied_to(tmp_path, ent
     assert sorted(os.listdir(tmp_path)) == ["root"]
 
 
-def _lay(monkeypatch, tmp_path, *, stacks=None, free=1 << 50, fill=None):
+def _lay(monkeypatch, tmp_path, *, stacks=None, free=1 << 50, fill=None, restore_mb=0):
     """Lay a node's disk with Podman, du, mount and ptq faked, in a store whose image holds
     ``/out``, ``/srv/vol``, its VOLUME, and a link at ``/link``: what was run, ptq's command
     line, and the result."""
@@ -2066,7 +2061,7 @@ def _lay(monkeypatch, tmp_path, *, stacks=None, free=1 << 50, fill=None):
     request = dict(
         id="1.0", image="i", fill=fill, ptq="/gvisor/ptq", disk_mb=1000, share=32,
         reserve_mb=10240, full="{path} has {free_mb} MB", volumes=["/out", "/link", "/none"],
-        engines=["/var/lib/docker"], stacks=stacks,
+        engines=["/var/lib/docker"], stacks=stacks, restore_mb=restore_mb,
     )  # fmt: skip
     return ran, servers, worker.lay_disk(str(store), request)
 
@@ -2135,38 +2130,79 @@ def test_a_host_short_of_its_reserve_starts_no_disk(monkeypatch, tmp_path):
     assert not (tmp_path / "store" / worker.DISKS).exists()
 
 
-def test_a_save_stacks_each_volumes_new_layer_and_moves_an_engines(monkeypatch, tmp_path):
-    """An overlaid volume's upper layer, written out as it was saved, goes on its stack, or,
-    where the stack would pass the limit, what the volume held is copied into one layer; an
-    engine's storage is moved into the store, uncopied."""
+def test_restoring_a_checkpoint_keeps_the_host_reserve_free(monkeypatch, tmp_path):
+    with pytest.raises(RuntimeError, match="cannot restore 101 MiB"):
+        _lay(monkeypatch, tmp_path, free=(10240 + 100) << 20, restore_mb=101)
+    assert not (tmp_path / "store" / worker.DISKS).exists()
+
+
+def test_a_save_keeps_one_writable_checkpoint_and_independent_artifact_views(monkeypatch, tmp_path):
+    """Every save is self-contained over the image. Candidate volumes have an
+    extra read-only export for separate verifiers. Engine data is moved once."""
     monkeypatch.chdir(tmp_path)
-    store = tmp_path / "store"
-    disk = store / worker.DISKS / "1.0"
-    prefix = tmp_path.name.removeprefix("orbit-")[:6]
-    layer = [f"{prefix}.1.0.{number}" for number in range(3)]
-    (disk / "src" / "volumes" / "2").mkdir(parents=True)
-    (disk / "src" / "volumes" / "2" / "f").write_text("engine")
-    for each in layer[:2]:
-        (store / worker.LAYERS / each).mkdir(parents=True)
+    disk = tmp_path / worker.DISKS / "1.0"
+    engine = disk / "src" / "volumes" / "2"
+    engine.mkdir(parents=True)
+    (engine / "f").write_text("engine")
     ran = []
     monkeypatch.setattr(worker.subprocess, "run", lambda argv, **_: ran.append(list(argv)))
-    monkeypatch.setattr(worker, "output", lambda *argv: "/image")
+    monkeypatch.setattr(worker, "_written_out", lambda argv, _: ran.append(argv))
     mounts = [
-        dict(path="/out", number=0, kind="candidate", layers=["o"], fill=True, image="i"),
-        dict(path="/deep", number=1, kind="volume", layers=["p", "q"], fill=True, image="i"),
+        dict(path="/out", number=0, kind="candidate", layers=["o"], fill=True),
+        dict(path="/v=1", number=1, kind="volume", layers=["p"], fill=True),
         dict(path="/var/lib/docker", number=2, kind="engine"),
     ]
-    stacks = worker.hand_over(str(store), dict(id="1.0", mounts=mounts, max_layers=3))
+    worker.keep(str(tmp_path), "1.0", "runsc", "/state", "abc", json.dumps(mounts))
+    layer = [worker.layer_id("1.0", number) for number in range(3)]
+    root = worker.layer_id("1.0", -1)
+    assert ran == [
+        [
+            "runsc", "--root", "/state", "fscheckpoint", "--leave-running",
+            f"--image-path={tmp_path}/{worker.LAYERS}/{root}",
+            "--path=fs=/", "--path=fs=/out", "--path=fs=/v=1", "abc",
+        ],
+        ["runsc", "--root", "/state", "tar", "rootfs-upper", "--mount", "/out", "abc"],
+    ]  # fmt: skip
+    stacks = worker.hand_over(str(tmp_path), dict(id="1.0", mounts=mounts))
     assert stacks == {
-        "/out": {"kind": "candidate", "layers": [layer[0], "o"], "fill": True},
-        "/deep": {"kind": "volume", "layers": [layer[1]], "fill": False},
+        "/": {"kind": "root", "layers": [root]},
+        "/out": {"kind": "candidate", "layers": [layer[0]], "fill": True},
+        "/v=1": {"kind": "volume", "layers": [], "fill": True},
         "/var/lib/docker": {"kind": "engine", "layers": [layer[2]], "fill": False},
     }
-    assert (store / worker.LAYERS / layer[2] / "f").read_text() == "engine"
-    image = os.path.relpath("/image", (store / worker.LAYERS).resolve())
-    lowers = f"ro,userxattr,lowerdir={layer[1]}.top:p:q:{image}/deep"
-    assert ["mount", "-t", "overlay", "overlay", "-o", lowers, f"{disk}/1.seen"] in ran
-    assert ["sh", "-c", worker.COPY, "sh", f"{disk}/1.seen", f"{store}/v/{layer[1]}"] in ran
+    assert (tmp_path / worker.LAYERS / layer[2] / "f").read_text() == "engine"
+
+
+def test_restored_candidate_uses_the_original_image_and_a_private_writable_copy(
+    monkeypatch, tmp_path
+):
+    stacks = {
+        "/": {"kind": "root", "layers": ["checkpoint"], "baseline": 1024},
+        "/out": {"kind": "candidate", "layers": ["view"], "fill": True},
+    }
+    assert worker.baseline(stacks) == 1024
+    ran, _, laid = _lay(monkeypatch, tmp_path, stacks=stacks)
+    store = tmp_path / "store"
+    assert laid["restore"] == f"{store}/{worker.LAYERS}/checkpoint/fs"
+    assert Path(ran[0][2]).resolve() == tmp_path / "image" / "out"
+    assert ran[0][:2] == ["mount", "--bind"] and ran[0][3] == f"{store}/q/1.0/0"
+    assert not any("view" in arg for cmd in ran for arg in cmd)
+    # Runtime flags passed to both create and start include the same bundle.
+    commands = []
+    monkeypatch.setattr(worker, "in_namespace", lambda *args: json.dumps(laid))
+    monkeypatch.setattr(worker, "output", lambda *args: "image")
+    monkeypatch.setattr(worker.subprocess, "run", lambda cmd, **_: commands.append(cmd))
+    _, subsequent, _ = worker.run_container(
+        ["podman"],
+        ["podman", "create"],
+        {"directory": str(store), "ptq": "ptq"},
+        "test",
+        "1.0",
+        {"disk": {}, "image": "image"},
+    )
+    flag = f"--runtime-flag=overlay-restore={json.dumps([laid['restore']])}"
+    assert len(commands) == 2 and all(flag in command for command in commands)
+    assert flag not in subsequent
 
 
 def test_gvisors_archive_of_a_volumes_upper_is_kept_as_an_overlays_layer(tmp_path):

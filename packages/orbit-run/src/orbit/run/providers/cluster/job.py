@@ -491,9 +491,8 @@ class Allocation:
     async def save(
         self, index: str, *, nodes: int, timeout: int = 1800
     ) -> list[tuple[str, dict[str, dict[str, object]]]]:
-        """Stop a Sandbox and commit the root of each of its ``nodes`` to that node's store,
-        which keeps its volumes' layers; return, for each by its number, the image and each
-        volume's stack of layers, by path."""
+        """Stop a Sandbox and checkpoint each node in its own store. Return the
+        original image, filesystem checkpoint and volumes of each, in rank order."""
         box = self.directory / "sandboxes" / index
         (box / "stop").write_text("save")
         deadline = asyncio.get_running_loop().time() + timeout

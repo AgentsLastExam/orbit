@@ -34,7 +34,9 @@ directly.
 - **Without `/dev/fuse` and `/dev/net/tun`**, set `[sandbox.podman].deviceless = true`.
   This requires `unshare` and `passt`. The memory scope requirements below still apply.
   A Pod without a working systemd user manager fails preflight even in this mode.
-  gVisor limits each overlay backed by the store (`overlay2=...,size=`). Nested
+  gVisor limits one writable root overlay (`overlay2=...,size=`), including
+  image `VOLUME` paths and artifact directories. A separate verifier receives
+  copied artifacts. Nested
   container storage needs the ptq disk and is unavailable in this mode. The worker
   connects two network namespaces with a veth pair. To seal the Sandbox it takes the
   outer end down. When open, a bridge carries ARP, public IPv4 traffic and DNS queries
@@ -60,8 +62,10 @@ directly.
 - **Retention.** Nothing of Orbit's holds a running Sandbox, so a kept one outlives the
   process that made it. Its handle `podman:orbit-<id>` lets another `orbit` on the machine
   continue it, list it or destroy it. The user's systemd manager must stay up for a
-  retained Sandbox to keep running. A snapshot, `podman:snapshot:<id>`, is an image of the store and
-  its volumes' layers there.
+  retained Sandbox to keep running. A snapshot, `podman:snapshot:<id>`, pins the
+  prepared image and keeps a [filesystem checkpoint](../cluster/README.md#slurm-writable-storage)
+  of the writable changes. Each restore gets a private writable disk. Removing a
+  saved file releases space even when another Sandbox is still using the snapshot.
 - **A shared file system.** `[sandbox.podman].shared_fs_dir`, unset by default, names a
   directory that other machines share, as a cluster's nodes share a home. Each image the
   store prepares, and each snapshot a Run may keep, which a validation round's is not, is

@@ -309,15 +309,18 @@ gVisor's overlays hold, so `podman commit` alone saves nothing the Sandbox wrote
 
 **Decision.** A save ends the Sandbox's processes as a shutdown does. Rootless
 Podman rejects pause on v1, so there the worker calls runsc pause and resume in
-Podman's namespace. Paused, gVisor writes
-out the upper layer of each overlay: the root's into a never-started container of the image,
-which is committed, so the snapshot is image layers that cost the Sentry nothing; each
-volume's as a new layer of the store over its stack. A stack that would pass `MAX_LAYERS`,
-200, the longest chain of commits each booted from the one before that was measured, is
-copied into one layer. An engine's storage is moved into the store uncopied, and a Sandbox
-booted from the snapshot gets a copy, as an overlay would hide an engine's own whiteouts.
-gVisor gives the disk a removed file's blocks back within seconds, so a save reads what the
-disk holds once that settles.
+Podman's namespace. While paused, `runsc fscheckpoint` saves all the overlays on
+disk in one bundle per node. A new container restores that bundle on a private
+writable disk over the same prepared image. Its charge is what it holds over
+the original boot baseline after the guest releases its reserve and the disk
+settles. A save that stacked read-only layers instead would have to keep and pay
+for obsolete copies of files on every overwrite.
+
+A separate verifier uses another image. Each candidate therefore also gets a
+read-only export for that verifier's private overlay. Restoring the solver uses
+the checkpoint alone, so unlinking a restored file can reclaim its space. An
+engine's storage moves into the store and is copied on restore because an
+overlay would hide the engine's own whiteouts.
 
 ## Sandboxes of several nodes run under gVisor
 
@@ -348,9 +351,9 @@ other accounts' jobs share a node and any account reads `/proc/<pid>/cmdline`.
 - pasta gives the router namespace a copy of the node's address, so two routers on one node
   could not reach each other; a Sandbox's nodes are always distinct.
 - The nodes' variables (`ORBIT_NODES`, `ORBIT_NODE_RANK`, NCCL's and Gloo's) are given to
-  every command, never set on the container: `podman commit` keeps a container's
-  environment, so a Sandbox of one node, or on nodes without InfiniBand, booted from the
-  snapshot would inherit `NCCL_NET=IB` and an interface it lacks.
+  every command from the current allocation. A restored Sandbox can have fewer
+  nodes or no InfiniBand, so it must never inherit `NCCL_NET=IB` or an interface
+  from the previous job.
 
 ## An agent reaches the other nodes with ssh
 

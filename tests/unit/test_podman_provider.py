@@ -417,10 +417,13 @@ async def test_a_listing_skips_a_sandbox_another_process_destroys_as_it_lists(
 
 # --- A shared file system ---------------------------------------------------------------
 
-#: A snapshot of the store ``a`` whose one volume layer that store made.
+#: A snapshot of store ``a`` with its writable bundle and a separate verifier view.
 KEPT = {
     "image": "sha256:" + "f" * 64,
-    "volumes": {"/out": {"kind": "candidate", "layers": ["a.aaa.0"]}},
+    "volumes": {
+        "/": {"kind": "root", "layers": ["a.aaa.-1"], "baseline": 1024},
+        "/out": {"kind": "candidate", "layers": ["a.aaa.0"], "fill": True},
+    },
     "written": 0,
     "prepared_identity": "sha256:" + "a" * 64,
     "episode": "e1",
@@ -480,6 +483,7 @@ async def test_a_snapshot_written_out_is_loaded_on_another_machine_and_destroyed
     await here.write_out("aaa", KEPT)
     shared = tmp_path / "shared" / "snapshots"
     assert sorted(path.name for path in shared.iterdir()) == [
+        "aaa.a.aaa.-1.tar",
         "aaa.a.aaa.0.tar",
         "aaa.json",
         "aaa.tar",
@@ -499,6 +503,8 @@ async def test_a_snapshot_written_out_is_loaded_on_another_machine_and_destroyed
             str(shared / "aaa.tar"),
             "f" * 64,
             "localhost/orbit-snapshot:aaa",
+            "a.aaa.-1",
+            str(shared / "aaa.a.aaa.-1.tar"),
             "a.aaa.0",
             str(shared / "aaa.a.aaa.0.tar"),
         )
