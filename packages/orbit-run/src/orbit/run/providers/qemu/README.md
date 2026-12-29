@@ -27,6 +27,11 @@ stays whole when the Orbit cache moves, and a chain in which a layer sits on ano
 than its record names is refused before it boots. A cached disk is made again when it is
 damaged or no longer matches its record, and is never replaced while a layer sits on it.
 
+A VM booted from a snapshot gets its own writable copy. At the next save QEMU rebases that
+copy onto the prepared disk and the VM builder trims free clusters. Deleting inherited files
+therefore returns room on the next boot, up to the Task's full disk budget. The earlier
+snapshot remains usable independently.
+
 - **Linux** is framed by `virt-customize`, whose setup script runs inside libguestfs's
   appliance VM. A Linux Task image is built the same way: the build VM's overlay is framed
   before it boots, `build.sh` runs as root in `/opt/orbit/environment`, and the overlay,

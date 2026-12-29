@@ -77,6 +77,35 @@ class TestQemuProvider(ProviderConformance):
         return await super().request(**overrides)
 
     @pytest.mark.asyncio
+    async def test_deleting_a_checkpoint_returns_space_on_the_next_boot(self) -> None:
+        request = await self.request(
+            retention="snapshot", resources=Resources(cpus=2, memory_mb=4096, storage_mb=1024)
+        )
+        snapshots: list[str] = []
+        rooms: list[int] = []
+        try:
+            for command in (
+                "dd if=/dev/urandom of=/home/user/checkpoint bs=1M count=400",
+                "rm /home/user/checkpoint",
+                "test ! -e /home/user/checkpoint",
+            ):
+                boot = (
+                    request.model_copy(update={"snapshot": snapshots[-1]}) if snapshots else request
+                )
+                async with await self.provider.create(boot) as sandbox:
+                    rooms.append(sandbox.allocation.storage_mb)
+                    result = await sandbox.exec(["sh", "-ec", command])
+                    assert result.ok, result.stderr
+                    if len(snapshots) < 2:
+                        saved = await sandbox.snapshot(roles=("solver",), reason="disk")
+                        snapshots.append(saved.handle)
+            # A desktop also writes on each boot.
+            assert rooms[0] - rooms[1] > 300 and rooms[2] - rooms[1] > 300, rooms
+        finally:
+            for snapshot in reversed(snapshots):
+                await self.provider.destroy_retained(snapshot)
+
+    @pytest.mark.asyncio
     async def test_ubuntu_gnome_session_and_fresh_overlay(self) -> None:
         assert all(
             p.network_modes == frozenset(NetworkMode) for p in await self.provider.profiles()

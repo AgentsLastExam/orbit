@@ -96,7 +96,7 @@ from orbit.run.providers.gce.setup import (
 )
 from orbit.run.providers.privileges import set_and_prove_elevation
 from orbit.run.providers.runner import Console, connect_guest, issue_guest_token, read_guest_token
-from orbit.run.providers.storage import disk_mb
+from orbit.run.providers.storage import disk_mb, room_mb
 from orbit.run.providers.tunnel import (
     EGRESS_PROBE,
     PROXY_PORT,
@@ -2089,7 +2089,7 @@ def _written_mb(boot: _Boot) -> int:
 def _room_mb(request: SandboxRequest, boot: _Boot) -> int:
     """What a Sandbox may write over its image: its ``storage_mb``, less what the snapshot it
     boots from holds of that."""
-    return max(0, request.resources.storage_mb - _written_mb(boot))
+    return room_mb(request.resources.storage_mb, _written_mb(boot))
 
 
 def _labels(request: SandboxRequest) -> dict[str, str]:

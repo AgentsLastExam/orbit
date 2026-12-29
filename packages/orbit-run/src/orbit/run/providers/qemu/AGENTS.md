@@ -106,6 +106,14 @@ is short, and Orbit's reserve holds what the agent may not use. Sized by what is
 image's own free space, such as a build's 64 GiB, is counted once, and only the guest can
 say what an image holds.
 
+**Problem.** Rebasing a VM overlay copies clusters from the preceding snapshot, even if the
+guest has deleted the files they held. Charging only growth between boot and save also kept
+the deleted data in the next guest's quota.
+
+**Decision.** After a rebase, trim the private overlay with the offline build tools before
+recording its identity. Apply the guest's signed change in disk use to the inherited charge,
+with a floor of zero. A smaller disk budget must cover the snapshot before a VM starts.
+
 ## A Host's disk that fills pauses its VMs
 
 **Decision.** A Host whose filesystem has less than `HOST_RESERVE_MB` free refuses a new

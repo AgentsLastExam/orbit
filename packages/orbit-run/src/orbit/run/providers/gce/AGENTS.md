@@ -228,7 +228,10 @@ version there.
 ([QEMU](../qemu/AGENTS.md#a-vms-disk-is-made-for-what-its-image-holds)), from what the root
 of its image or snapshot held as it was saved (the image's `orbit-run-used-mb` label, the
 snapshot record's `used_mb`) and the room, in whole GiB, as GCE sizes disks; no disk grows
-while it runs, and Orbit's reserve holds the rest.
+while it runs, and Orbit's reserve holds the rest. A clone's filesystem can shrink as well as
+grow between boot and save. As on QEMU, the next clone pays for the change in either
+direction, down to zero, and a request too small for the current snapshot fails before any
+disk is cloned.
 
 ## Deleting a VM takes a minute
 

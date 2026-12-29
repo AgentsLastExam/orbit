@@ -2039,6 +2039,14 @@ async def test_what_a_snapshot_holds_over_its_image_counts_against_storage_mb(ma
     verifier = await provider.create(larger)
     assert fake.created[-1]["diskSize"] == 78 and fake.guests[verifier.sandbox_id].grows == 1
     assert verifier.allocation.storage_mb == 32768 - 10 * 1024 + READY_MARGIN_MB
+    # Deleting files from the solver clone changes only its next snapshot.
+    guest.held -= 6 * 1024 * MIB
+    second = await booted.snapshot(roles=("solver",), reason="deleted")
+    resumed = await provider.create(await request(provider, snapshot=second.handle))
+    assert resumed.allocation.storage_mb == 16384 - 4 * 1024 + READY_MARGIN_MB
+    assert json.loads(fake.images[image][orchard._STORAGE_RECORD]) == {"written_mb": 10 * 1024}
+    await resumed.destroy()
+    await provider.destroy_retained(second.handle)
     await booted.destroy()
     await verifier.destroy()
     await provider.destroy_retained(saved.handle)

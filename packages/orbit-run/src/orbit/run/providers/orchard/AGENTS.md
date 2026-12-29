@@ -81,8 +81,9 @@ holds up to 2.8 GB more by ready than framing measured.
 `storage_mb` and measures what the image holds; a VM's disk adds its `storage_mb`, the
 reserve and 8 GiB, grows at start only beyond that, and fails if short at ready. The sparse
 excess goes to the reserve, which guestd holds open, since APFS frees a closed file's
-preallocated blocks. A snapshot records what it wrote since ready in
-`/opt/orbit/storage.json`.
+preallocated blocks. A snapshot records the MiB still in use over the image in
+`/opt/orbit/storage.json`. A private APFS clone can delete inherited files, so its next save
+applies both increases and decreases in usage, down to zero.
 
 ## macOS downloads updates by itself
 

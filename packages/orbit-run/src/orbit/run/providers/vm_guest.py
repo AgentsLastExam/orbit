@@ -40,6 +40,7 @@ __all__ = [
     "root_held",
     "root_path",
     "root_usage_mb",
+    "root_writes_mb",
     "verify_windows_privileges",
 ]
 
@@ -159,12 +160,20 @@ async def fit_root(
     return await client.reserve(room_mb)
 
 
+def root_writes_mb(*, inherited: int, ready: int, used: int) -> int:
+    """MiB still in use over the image on a private, writable VM disk.
+
+    The ready reading includes both the guest's own files and the inherited writes.
+    Subtract the former only. Deletions can release the inherited space, down to zero.
+    """
+    return max(0, used - max(0, ready - inherited))
+
+
 async def root_held(
     client: GuestClient, operating_system: OperatingSystem, storage: Path, *, name: str
 ) -> tuple[int, int]:
-    """What the root of the VM ``name`` holds, in MiB: over its Task's image, what it gained
-    since it was ready and what the snapshot it booted from held, and in all, from which a
-    disk made over it is sized. Orbit's reserve is freed first, as no layer keeps it."""
+    """What the root of the VM ``name`` holds over its Task's image and in all, in MiB.
+    The latter sizes a disk made over it. Both exclude Orbit's reserve."""
     try:
         ready = json.loads((storage / STORAGE_RECORD).read_text())
         held_mb, ready_mb = int(ready["written_mb"]), int(ready["used_mb"])
@@ -172,7 +181,7 @@ async def root_held(
         raise ProviderStartError(f"{name} has no record of its storage at ready: {exc}") from exc
     await client.release_reserve()
     used_mb, _ = await root_usage_mb(client, operating_system)
-    return held_mb + max(0, used_mb - ready_mb), used_mb
+    return root_writes_mb(inherited=held_mb, ready=ready_mb, used=used_mb), used_mb
 
 
 async def verify_windows_privileges(

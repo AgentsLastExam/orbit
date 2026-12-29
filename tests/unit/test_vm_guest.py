@@ -109,6 +109,20 @@ def test_a_root_short_of_the_room_and_orbits_reserve_fails_the_start(tmp_path: P
         asyncio.run(vm_guest.fit_root(guest, OperatingSystem.LINUX, 2048, tmp_path, 0))  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    ("ready_mb", "expected_mb"), [(3000, 500), (3400, 100), (3500, 0), (3700, 0)]
+)
+def test_deleting_inherited_files_returns_at_most_the_space_the_snapshot_held(
+    tmp_path: Path, ready_mb: int, expected_mb: int
+) -> None:
+    (tmp_path / vm_guest.STORAGE_RECORD).write_text(
+        json.dumps({"written_mb": 500, "used_mb": ready_mb})
+    )
+    guest = _Guest(free_mb=9000, extended_mb=9000)
+    held = asyncio.run(vm_guest.root_held(guest, OperatingSystem.WINDOWS, tmp_path, name="vm"))  # type: ignore[arg-type]
+    assert held == (expected_mb, 3000)
+
+
 def test_a_root_holds_what_it_gained_since_ready_over_what_its_snapshot_held(
     tmp_path: Path,
 ) -> None:

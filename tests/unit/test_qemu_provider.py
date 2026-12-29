@@ -556,6 +556,9 @@ async def test_a_snapshot_of_a_forked_sandbox_sits_on_the_prepared_disk_too(
     # prepared disk, so destroying the earlier snapshot never breaks this one.
     (rebase,) = [command for command in commands if command[:2] == ("qemu-img", "rebase")]
     assert "-u" not in rebase and rebase[-1] == str(fork.storage / "data.qcow2")
+    (trim,) = [command for command in commands if "virt-sparsify" in command]
+    assert commands.index(trim) > commands.index(rebase)
+    assert trim[-1] == rebase[-1]
     assert Path(rebase[rebase.index("-b") + 1]).resolve() == Path(first.resolved_image.observed_ref)
     disk = tmp_path / "cache/qemu-snapshots/e2-123456/disk.qcow2"
     assert FakeQemuImg.backing(disk) == "../../vm-builds/base.qcow2"
@@ -1065,15 +1068,17 @@ async def test_a_snapshot_that_fills_storage_mb_boots_as_full_as_it_was_left(
     monkeypatch.setattr(QemuProvider, "preflight", nothing)
     monkeypatch.setattr(QemuProvider, "_boot", boot)
     provider = QemuProvider(overlay_dir=tmp_path / "overlays", snapshot_dir=snapshots)
-    # As a disk of storage_mb holding what the snapshot holds would be: full, which the
-    # agent finds as a machine's full disk, not refused.
-    with pytest.raises(Booted):
-        await provider.create(
-            request(
-                snapshot="qemu:snapshot:e1-abcdef",
-                resources=Resources(cpus=2, memory_mb=2048, storage_mb=4096),
-            )
+
+    def resume(storage_mb: int) -> SandboxRequest:
+        return request(
+            snapshot="qemu:snapshot:e1-abcdef",
+            resources=Resources(cpus=2, memory_mb=2048, storage_mb=storage_mb),
         )
+
+    with pytest.raises(ProviderStartError, match=r"requires 5000 MiB.*storage_mb is 4096"):
+        await provider.create(resume(4096))
+    with pytest.raises(Booted):
+        await provider.create(resume(5000))
     assert booted == [True]
     # Its overlay is the snapshot's disk and Orbit's reserve, with the margins, and no room.
     ((*_, made, size),) = [call for call in qemu_img.calls if call[1] == "create"]
