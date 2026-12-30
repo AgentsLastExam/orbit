@@ -91,6 +91,7 @@ from orbit.run.sources import cache_root, fetched
 
 __all__ = [
     "CUA_DRIVER_VERSION",
+    "IMAGE_WORKDIR",
     "KEEP_ALIVE",
     "LABEL",
     "MACOS_DRIVER",
@@ -123,6 +124,8 @@ LABEL = "orbit.framework"
 #: What Harbor runs in every Task container in place of its image's command; the image's
 #: entrypoint, if any, still runs it.
 KEEP_ALIVE = ("sh", "-c", "sleep infinity")
+# Capture the inherited WORKDIR even for a prebuilt image or a multi-stage build.
+IMAGE_WORKDIR = "/opt/orbit/image-workdir"
 #: Where a prepared Linux image, or a framed macOS disk, records the framework identity it
 #: carries.
 MARKER = "/opt/orbit/framework"
@@ -420,12 +423,20 @@ async def with_framework(
 
     def carries(config: dict) -> bool:
         framed = (config.get("Labels") or {}).get(LABEL) == identity
-        return framed and (not keep_alive or config.get("Cmd") == list(KEEP_ALIVE))
+        return framed and (
+            not keep_alive
+            or (
+                config.get("Cmd") == list(KEEP_ALIVE)
+                and config["Labels"].get("orbit.workdir") == IMAGE_WORKDIR
+            )
+        )
 
     config = await _inspect(image)
     if carries(config):
         return config["Id"]
-    built_from = f"{config['Id']}\n{identity}" + ("\nkeep-alive" if keep_alive else "")
+    built_from = f"{config['Id']}\n{identity}" + (
+        f"\nkeep-alive:{IMAGE_WORKDIR}" if keep_alive else ""
+    )
     digest = hashlib.sha256(built_from.encode()).hexdigest()[:32]
     tag = f"orbit-framework:{digest}"
     root = cache_root() / "framework"
@@ -678,6 +689,9 @@ def container_framework(
         "RUN --mount=type=bind,from=python,target=/tmp/python "
         + json.dumps(["/bin/sh", "/opt/orbit/setup.sh", user, identity, "/tmp/python"]),
     ]
+    if keep_alive:
+        body.append("RUN " + json.dumps(["/bin/sh", "-c", f"pwd -P > {IMAGE_WORKDIR}"]))
+        body.append(f"LABEL orbit.workdir={IMAGE_WORKDIR}")
     tail = [f"CMD {json.dumps(list(KEEP_ALIVE))}"] if keep_alive else []
     return body, [*tail, f"LABEL {LABEL}={json.dumps(identity)}"]
 

@@ -310,6 +310,7 @@ class TestDeclaration:
             state_dir=tmp_path,
             docker_disk_dir="/disks",
             gpus=(0, 1),
+            share_gpus=True,
             gpu_memory_margin_mb=2048,
         )
         declaration, lent = await probe(settings)

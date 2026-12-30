@@ -88,22 +88,34 @@ async def test_solver_and_snapshot_verifier_on_batch_cluster(
             'CMD ["sleep", "infinity"]\n'
         ),
         config={
-            "environment": {"cpus": 2, "memory_mb": 2048, "gpus": gpus},
+            "environment": {
+                "cpus": 2,
+                "memory_mb": 2048,
+                "gpus": gpus,
+                "mounts": [{"source": "assets/train", "target": "/data"}],
+            },
             "agent": {"user": "researcher"},
             "verifier": {"environment_mode": "snapshot", "environment": {"gpus": gpus}},
         },
-        solve=stage + 'test "$(id -un)" = researcher\nprintf solved > "$ORBIT_HOME/answer"\n',
+        solve=stage
+        + 'test "$(id -un)" = researcher\n'
+        + 'grep " /data " /proc/self/mountinfo | grep " ro[, ]"\n'
+        + 'cat /data/input > "$ORBIT_HOME/answer"\n',
         test=stage
         + """\
 exec "$ORBIT_VERIFY_PYTHON" - <<'PYTHON'
 import os
 from pathlib import Path
 from orbit_verify import write
-assert (Path(os.environ["ORBIT_HOME"]) / "answer").read_text() == "solved"
+answer = (Path(os.environ["ORBIT_HOME"]) / "answer").read_text()
+assert answer == Path("/data/input").read_text() == "solved"
 write({"reward": 1.0})
 PYTHON
 """,
     )
+    train = task_dir / "environment/assets/train"
+    train.mkdir(parents=True)
+    (train / "input").write_text("solved")
     (task,) = load_tasks(task_dir)
     registry = ProviderRegistry(config)
     provider = provider_in_job(config.sandbox.pbs if scheduler == "pbs" else config.sandbox.lsf)

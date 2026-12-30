@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 
+from orbit.core.trajectory import ORBIT, AtifTrajectory
 from orbit.run.providers.docker import DockerProvider
 from orbit.run.scaffold import scaffold_task
 from tests.support import edit_task_config
@@ -177,7 +178,9 @@ def test_a_cli_continues_its_native_session_in_a_later_episode(
     finally:
         asyncio.run(_destroy_kept(runs))
 
-    before = _read(first, "trajectory.json")
+    before = AtifTrajectory.from_jsonl((first / "trajectory.jsonl").read_bytes()).root.model_dump(
+        exclude_none=True
+    )
     for episode, result in zip(seconds, continued, strict=True):
         # One native session across the episodes; each continuation records its source.
         assert result["continuation"] == started["continuation"]
@@ -186,10 +189,11 @@ def test_a_cli_continues_its_native_session_in_a_later_episode(
         assert [item["outcome"] for item in result["sandboxes"]] == ["destroyed"]
 
         # Each continuation's trajectory is only its own part of the session.
-        after = _read(episode, "trajectory.json")
-        assert after["schema_version"] == "ATIF-v1.8"
+        after = AtifTrajectory.from_jsonl(
+            (episode / "trajectory.jsonl").read_bytes()
+        ).root.model_dump(exclude_none=True)
         assert after["session_id"] == before["session_id"]
-        orbit = after["extra"]["orbit"]
+        orbit = after["trajectory"]["extensions"][ORBIT]
         issues = [issue["reason"] for issue in orbit.get("parse_issues", ())]
         assert "continuation_boundary_not_found" not in issues, orbit["parse_issues"]
         assert orbit["resumed_from"] == {
@@ -197,7 +201,7 @@ def test_a_cli_continues_its_native_session_in_a_later_episode(
             "trajectory_id": before["trajectory_id"],
             "native_steps": len(before["steps"]),
         }
-        users = [step["message"] for step in after["steps"] if step["source"] == "user"]
+        users = [step["content"] for step in after["steps"] if step["source"] == "user"]
         assert any("code word I gave you earlier" in str(message) for message in users), users
         assert not any(
             word in json.dumps(step) for step in after["steps"] if step["source"] == "user"

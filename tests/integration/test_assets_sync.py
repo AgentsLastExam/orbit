@@ -17,7 +17,7 @@ pytestmark = pytest.mark.integration
 @pytest.fixture(autouse=True)
 def tree_without_executables(monkeypatch: pytest.MonkeyPatch) -> None:
     """The fake datasets' Git trees record no executable file."""
-    monkeypatch.setattr("orbit.run.asset_git.committed_executables", lambda *args: set())
+    monkeypatch.setattr("orbit.run.asset_git.committed_tree", lambda *args: {})
 
 
 class FakeApi:
@@ -45,12 +45,16 @@ def test_pull_replaces_only_selected_subtrees_and_records_commit(
     monkeypatch.setenv("ORBIT_HF_TOKEN", "hf-checkout-token")
     monkeypatch.setattr("huggingface_hub.HfApi", lambda *, token: tokens.append(token) or api)
 
+    downloaded_inodes = []
+
     def snapshot_download(**kwargs: object) -> str:
         assert kwargs["revision"] == "a" * 40
         assert kwargs["token"] == "hf-checkout-token"
         target = Path(str(kwargs["local_dir"])) / "tasks/one/environment/assets"
         target.mkdir(parents=True)
         (target / "remote.txt").write_text("remote")
+        assert target.is_relative_to(repository / ".orbit-cache")
+        downloaded_inodes.append((target / "remote.txt").stat().st_ino)
         return str(target)
 
     monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
@@ -59,6 +63,9 @@ def test_pull_replaces_only_selected_subtrees_and_records_commit(
     assert tokens == ["hf-checkout-token"]
     assert api.revision == "a" * 40
     assert (repository / "tasks/one/environment/assets/remote.txt").read_text() == "remote"
+    assert (
+        repository / "tasks/one/environment/assets/remote.txt"
+    ).stat().st_ino == downloaded_inodes[0]
     assert preserved.read_text() == "keep"
     assert all(not item.dirty for item in asset_status([repository / "tasks/one"]))
 
@@ -133,17 +140,17 @@ def test_pull_rolls_back_every_selected_root_when_replacement_fails(
         return str(downloaded)
 
     monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
-    original_copytree = shutil.copytree
+    original_move = shutil.move
     calls = 0
 
-    def fail_second_copy(source: Path, destination: Path) -> str:
+    def fail_second_move(source: Path, destination: Path) -> str:
         nonlocal calls
         calls += 1
         if calls == 2:
             raise OSError("simulated replacement failure")
-        return str(original_copytree(source, destination))
+        return str(original_move(source, destination))
 
-    monkeypatch.setattr("orbit.run.assets.shutil.copytree", fail_second_copy)
+    monkeypatch.setattr("orbit.run.assets.shutil.move", fail_second_move)
 
     with pytest.raises(AssetError, match="simulated replacement failure"):
         pull_assets([task], force=True)

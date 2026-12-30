@@ -108,23 +108,36 @@ def tail(path: Path, size: int = 2000) -> str:
         return ""
 
 
-def podman(config: ClusterProviderConfig) -> tuple[Path, Path | None] | None:
-    """The Podman a job runs, and the static build that holds it where it is Orbit's: the one
-    ``podman`` names, else Orbit's static build for the nodes in the cache; none of Orbit's
-    for a Kubernetes Pod, whose worker image carries Podman and configures it."""
-    if config.podman is not None:
-        return Path(config.podman), None
-    if config.workload_manager == "kubernetes":
-        return None
-    tree = static_podman.location(cache(config) / PODMAN, config.architecture)
-    return static_podman.program(tree), tree
+def podman_versions(config: ClusterProviderConfig) -> tuple[str, ...]:
+    """Stage both versions for Slurm. Only the compute node knows its cgroup layout."""
+    if config.podman is not None or config.workload_manager == "kubernetes":
+        return ()
+    if config.workload_manager == "slurm":
+        return static_podman.VERSION, static_podman.LEGACY_VERSION
+    return (static_podman.VERSION,)
 
 
 def fetch_podman(config: ClusterProviderConfig) -> None:
-    """Put Orbit's static build of Podman in the cache where a job runs it, as the login node
-    does before it submits one (``engine``)."""
-    if (found := podman(config)) is not None and found[1] is not None:
-        static_podman.build(cache(config) / PODMAN, config.architecture)
+    """Populate the shared cache on the submitter before any offline jobs start."""
+    for version in podman_versions(config):
+        try:
+            static_podman.build(cache(config) / PODMAN, config.architecture, version)
+        except ProviderStartError as error:
+            if version != static_podman.LEGACY_VERSION:
+                raise
+            # An existing v2 cache can still serve a disconnected submitter.
+            logging.getLogger("orbit.execution").warning(
+                "Slurm cgroup v1 nodes will need Podman %s: %s", version, error
+            )
+
+
+def stage_podman(directory: Path, program: Path, tree: Path | None) -> None:
+    containers = directory / "containers"
+    containers.mkdir(parents=True)
+    for file, text in static_podman.configuration(program, tree).items():
+        (containers / file).write_text(text + "\n")
+    given = {"program": str(program), "environment": static_podman.environment(containers)}
+    write(directory / "podman.json", json.dumps(given).encode())
 
 
 def stage(
@@ -145,14 +158,14 @@ def stage(
     (directory / "stop").touch()
     for module in ("worker.py", *helpers):
         shutil.copyfile(Path(__file__).with_name(module), directory / module)
-    if (found := podman(config)) is not None:
-        program, tree = found
-        containers = directory / "containers"
-        containers.mkdir()
-        for file, text in static_podman.configuration(program, tree).items():
-            (containers / file).write_text(text + "\n")
-        given = {"program": str(program), "environment": static_podman.environment(containers)}
-        write(directory / "podman.json", json.dumps(given).encode())
+    if config.podman is not None:
+        stage_podman(directory, Path(config.podman), None)
+    for version in podman_versions(config):
+        tree = static_podman.location(cache(config) / PODMAN, config.architecture, version)
+        target = (
+            directory / "v1" / ".config" if version == static_podman.LEGACY_VERSION else directory
+        )
+        stage_podman(target, static_podman.program(tree), tree)
     if spec is not None:
         spec = {**spec, "node_local_dir": config.node_local_dir}
         write(directory / name, json.dumps(spec).encode())

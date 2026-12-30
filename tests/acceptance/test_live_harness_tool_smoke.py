@@ -6,6 +6,8 @@ from typing import Any
 
 import pytest
 
+from orbit.core.trajectory import AtifTrajectory
+
 from .trajectory import (
     LIVE,
     MODELS,
@@ -49,20 +51,13 @@ def _compact(value: object, limit: int) -> str:
 def _tool_evidence(trajectory: dict[str, Any]) -> list[dict[str, object]]:
     evidence = []
     for step in trajectory["steps"]:
-        results = {
-            result.get("source_call_id"): result
-            for result in (step.get("observation") or {}).get("results", [])
-        }
-        for call in step.get("tool_calls") or ():
-            result = results.get(call["tool_call_id"])
+        for call in step.get("actions", []):
             evidence.append(
                 {
-                    "tool": call["function_name"],
+                    "tool": call["name"],
                     "arguments": _compact(call["arguments"], 300),
-                    "result": _compact((result or {}).get("content"), 500),
-                    "is_error": bool(
-                        ((result or {}).get("extra") or {}).get("orbit", {}).get("is_error")
-                    ),
+                    "result": _compact(call.get("output"), 500),
+                    "is_error": bool(call.get("errored")),
                 }
             )
     return evidence
@@ -94,7 +89,9 @@ def test_real_harness_exercises_its_visible_tool_surface(
     )
     result = json.loads((episode / "result.json").read_text())
     lock = json.loads((episode / "lock.json").read_text())
-    trajectory = json.loads((episode / "trajectory.json").read_text())
+    trajectory = AtifTrajectory.from_jsonl(
+        (episode / "trajectory.jsonl").read_bytes()
+    ).root.model_dump(mode="json", exclude_none=True)
     transport = jsonl(episode / "trace.transport.jsonl")
     execution = jsonl(episode / "trace.execution.jsonl")
     native = native_session_events(episode / "logs" / harness, harness, trajectory["session_id"])
@@ -118,7 +115,7 @@ def test_real_harness_exercises_its_visible_tool_surface(
     assert lock["agent"]["version"] == version
     assert native
 
-    calls = [call for step in trajectory["steps"] for call in step.get("tool_calls") or ()]
+    calls = [call for step in trajectory["steps"] for call in step.get("actions") or ()]
     assert len(calls) >= tested
     assert [record for record in transport if record["kind"] == "call"]
     verify = [

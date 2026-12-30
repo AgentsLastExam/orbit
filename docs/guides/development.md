@@ -79,14 +79,15 @@ providers = ["podman:gvisor", "qemu", "orchard"]  # the default
 
 [sandbox.podman]
 gpus = [0, 1]  # Host GPU indices Podman may lease, all by default
-gpu_memory_margin_mb = 4096  # free beyond a shared Sandbox's gpu_memory_mb; default 4096
+# share_gpus = true          # opt in only when interference is acceptable
+# gpu_memory_margin_mb = 4096 # margin for sharing
 ```
 
-A Task that names `gpu_memory_mb` shares each of its GPUs with other such Sandboxes under
-`podman:gvisor` or `docker:gvisor`, which limit each to its share, and under `docker:runc`, which only watches
-it and kills a process past it; the Run names each Task it watches at its start. On a Host
-whose GPUs other users' jobs share, raise the margin to what their jobs grow by after they
-start ([GPU memory](../../packages/orbit-run/src/orbit/run/providers/README.md#gpu-memory)).
+By default, local Runs wait for idle GPUs and hold each one whole. A Task that
+names `gpu_memory_mb` can share only when the operator sets `share_gpus = true`
+under the selected leaf's `[sandbox.podman]` or `[sandbox.docker]` table.
+Keep sharing off for scoring. CUDA managed memory can exhaust a neighbour's GPU
+despite the [GPU memory limit](../../packages/orbit-run/src/orbit/run/providers/README.md#gpu-memory).
 
 A rootful Docker daemon's Sandbox takes a sparse disk of its own on the Host's disk, which
 takes the Host's blocks as it is written. Its backing file must not be on ZFS.

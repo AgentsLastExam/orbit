@@ -77,6 +77,11 @@ forwards only calls it records:
   than a quiet rewrite, makes a changed CLI default or an agent using its token directly
   visible in the trace. A Judge's calls are exempt: a Judge evaluates the agent and is not
   evaluated. The RunLock records the decision as `agent.provider_web_tools`.
+- **The built-in web-search server** also requires an open Task network because the
+  external service fetches pages and follows redirects outside the egress proxy. A Run
+  selecting it turns off model-provider web tools for the agent so the same search
+  service and allowance apply across Harnesses. Only an active agent session with
+  this resource may spend the allowance. The service key stays on the Host.
 
 A policy refusal is a `refused` call naming the policy and, unlike a limit, does not end
 the episode. Each dialect's routes, authentication and policies are in the
@@ -158,8 +163,9 @@ only, reaches only the commands its table names or the agent's MCP configuration
 redacted from every record, and can neither refer to an `ORBIT_` variable nor equal a Host
 credential, so no model or Judge key leaves the Gateway this way. An MCP header is the
 Task's or the Run's own credential for that one server, so the agent's MCP client sends it
-directly; the Gateway relays model calls only. What the agent receives it can read and, with
-network, send anywhere, so give it only keys scoped to the experiment.
+directly. The built-in search server receives only the same episode token the model
+Gateway uses. What the agent receives it can read and, with network, send anywhere, so
+give it only keys scoped to the experiment.
 
 ## 4. The agent cannot change what it is measured under
 

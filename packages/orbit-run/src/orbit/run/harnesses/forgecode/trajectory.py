@@ -9,19 +9,22 @@ import re
 from pathlib import PurePosixPath
 from typing import Any
 
+from atif.v2 import (
+    Action,
+    ContentPart,
+    StepMetrics,
+)
+
 from orbit.core.harness import TrajectoryParseContext
 from orbit.core.trajectory import (
-    AtifAgent,
-    AtifContentPart,
-    AtifImageSource,
-    AtifMetrics,
-    AtifObservation,
-    AtifObservationResult,
-    AtifSubagentTrajectoryRef,
-    AtifToolCall,
+    ORBIT,
+    ActionResult,
     AtifTrajectory,
     TrajectoryBuilder,
+    agent_metadata,
+    media_source,
 )
+from orbit.run.harnesses._actions import ToolResults, cli_action
 from orbit.run.harnesses.base import (
     NativeResult,
     call_metrics,
@@ -80,7 +83,7 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
     builder = TrajectoryBuilder(
         trajectory_id=context.trajectory_id,
         session_id=expected,
-        agent=AtifAgent(
+        agent=agent_metadata(
             name="forgecode", version=context.agent_version, model_name=context.model or None
         ),
     )
@@ -96,20 +99,20 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
             issues.append({"reason": "prompt_not_in_native_session", "invocation": turns + 1})
     # Without an export, each turn is its prompt and how its stdout says it ended.
     for item, failure in zip(recorded[turns:], failures[turns:], strict=True):
-        builder.add(source="user", message=item.prompt)
+        builder.add(source="user", content=item.prompt)
         if failure:
-            builder.add(source="system", message=failure)
+            builder.add(source="system", content=failure)
     if not recorded and not builder.steps:
-        builder.add(source="user", message=context.instruction)
+        builder.add(source="user", content=context.instruction)
     if not any(step.source == "agent" for step in builder.steps) and context.final_message:
-        builder.add(source="agent", message=context.final_message)
+        builder.add(source="agent", content=context.final_message)
     issues.extend(
         {"reason": "unlinked_subagent", "session_id": child_id}
         for child_id in sorted(set(related) - claimed)
     )
-    trajectory = builder.build(subagent_trajectories=children or None)
+    trajectory = builder.build(children=children or None)
     extra = _extra(context, issues, native=isinstance(root, dict))
-    return trajectory.model_copy(update={"extra": extra}) if extra else trajectory
+    return trajectory.with_metadata(extensions=extra) if extra else trajectory
 
 
 def _latest_dump(
@@ -163,17 +166,24 @@ def _convert(
 ) -> int:
     """Add a conversation's steps; the number of prompts it holds."""
     messages = (conversation.get("context") or {}).get("messages") or []
-    results: dict[str, dict[str, Any]] = {}
+    results = ToolResults[dict[str, Any]]()
     for message in messages:
-        tool = message.get("tool") if isinstance(message, dict) else None
+        if not isinstance(message, dict):
+            continue
+        text = message.get("text")
+        if isinstance(text, dict) and text.get("role") == "Assistant":
+            for call in text.get("tool_calls") or ():
+                if isinstance(call, dict):
+                    results.call(str(call.get("call_id") or ""))
+        tool = message.get("tool")
         if isinstance(tool, dict):
-            results[str(tool.get("call_id") or "")] = tool
+            results.result(str(tool.get("call_id") or ""), tool)
     prompts = 0
     for index, message in enumerate(messages):
         if not isinstance(message, dict):
             continue
         if isinstance(message.get("image"), dict):
-            builder.add(source="system", message=_image(message["image"], context))
+            builder.add(source="system", content=_image(message["image"], context))
             continue
         text = message.get("text")
         if not isinstance(text, dict):
@@ -184,30 +194,30 @@ def _convert(
             if isinstance(raw, str):
                 _failure(builder, failures, prompts)
                 prompts += 1
-                builder.add(source="user", message=raw)
+                builder.add(source="user", content=raw)
             else:
                 # Content forge adds under the user role, such as a reminder.
-                builder.add(source="system", message=str(text.get("content") or ""))
+                builder.add(source="system", content=str(text.get("content") or ""))
         elif role == "Assistant":
-            calls: list[AtifToolCall] = []
-            observed: list[AtifObservationResult] = []
+            calls: list[Action] = []
+            observed: list[ActionResult] = []
             for call in text.get("tool_calls") or ():
                 if not isinstance(call, dict):
                     continue
                 call_id = str(call.get("call_id") or "")
                 name = str(call.get("name") or "")
                 calls.append(
-                    AtifToolCall(
-                        tool_call_id=call_id,
-                        function_name=name,
+                    cli_action(
+                        action_id=call_id,
+                        name=name,
                         arguments=_arguments(call.get("arguments")),
-                        extra=_mcp_extra(name, servers),
+                        extensions=_mcp_extra(name, servers),
                     )
                 )
-                if call_id in results:
+                if result := results.take(call_id):
                     observed.append(
                         _result(
-                            results[call_id],
+                            result,
                             builder.trajectory_id,
                             context,
                             servers,
@@ -235,11 +245,11 @@ def _convert(
                 )
             builder.add(
                 source="agent",
-                message=str(text.get("content") or ""),
+                content=str(text.get("content") or ""),
                 model_name=text.get("model") if isinstance(text.get("model"), str) else None,
-                reasoning_content=reasoning or None,
-                tool_calls=calls or None,
-                observation=AtifObservation(results=observed) if observed else None,
+                reasoning=reasoning or None,
+                actions=calls or None,
+                results=observed,
                 metrics=metrics,
             )
     _failure(builder, failures, prompts)
@@ -249,7 +259,7 @@ def _convert(
 def _failure(builder: TrajectoryBuilder, failures: list[str | None], turn: int) -> None:
     """How a turn ended when only its stdout says so, after the turn's own steps."""
     if 0 < turn <= len(failures) and (failure := failures[turn - 1]):
-        builder.add(source="system", message=failure)
+        builder.add(source="system", content=failure)
 
 
 def _result(
@@ -261,43 +271,39 @@ def _result(
     children: list[AtifTrajectory],
     claimed: set[str],
     issues: list[dict[str, Any]],
-) -> AtifObservationResult:
+) -> ActionResult:
     """A tool result; a ``task`` result names the child conversation it delegated to,
     which embeds in the ``spawner`` trajectory."""
     output = tool.get("output") if isinstance(tool.get("output"), dict) else {}
-    parts: list[AtifContentPart] = []
-    refs: list[AtifSubagentTrajectoryRef] = []
+    parts: list[ContentPart] = []
+    refs: list[str] = []
     for value in output.get("values") or ():
         if not isinstance(value, dict):
             continue
         if isinstance(value.get("text"), str):
-            parts.append(AtifContentPart(type="text", text=value["text"]))
+            parts.append(ContentPart(type="text", text=value["text"]))
         elif isinstance(value.get("aI"), dict):
             delegated = value["aI"]
-            parts.append(AtifContentPart(type="text", text=str(delegated.get("value") or "")))
+            parts.append(ContentPart(type="text", text=str(delegated.get("value") or "")))
             child_id = str(delegated.get("conversation_id") or "")
             if child_id in related and child_id not in claimed:
                 claimed.add(child_id)
                 child = _child(spawner, child_id, related, context, servers, claimed, issues)
                 children.append(child)
-                refs.append(
-                    AtifSubagentTrajectoryRef(
-                        trajectory_id=child.trajectory_id, session_id=child_id
-                    )
-                )
+                refs.append(child.root.trajectory_id)
         elif isinstance(value.get("image"), dict):
             image = _image(value["image"], context)
             parts.extend(image if isinstance(image, list) else [])
-    content: str | list[AtifContentPart] = (
+    content: str | list[ContentPart] = (
         "".join(part.text or "" for part in parts)
         if all(part.type == "text" for part in parts)
         else parts
     )
-    return AtifObservationResult(
-        source_call_id=str(tool.get("call_id") or ""),
-        content=content,
-        subagent_trajectory_ref=refs or None,
-        extra={"orbit": {"is_error": True}} if output.get("is_error") else None,
+    return ActionResult(
+        action_id=str(tool.get("call_id") or ""),
+        output=content,
+        children=refs or None,
+        errored=bool(output.get("is_error")),
     )
 
 
@@ -315,7 +321,7 @@ def _child(
     builder = TrajectoryBuilder(
         trajectory_id=f"{spawner}-subagent-{child_id}",
         session_id=child_id,
-        agent=AtifAgent(
+        agent=agent_metadata(
             name="forgecode", version=context.agent_version, model_name=context.model or None
         ),
     )
@@ -324,8 +330,8 @@ def _child(
         builder, related[child_id], context, servers, related, nested, claimed, issues, failures=[]
     )
     if not builder.steps:
-        builder.add(source="user", message=str(related[child_id].get("title") or ""))
-    return builder.build(subagent_trajectories=nested or None)
+        builder.add(source="user", content=str(related[child_id].get("title") or ""))
+    return builder.build(children=nested or None)
 
 
 def _stdout_error(stdout: str) -> str | None:
@@ -340,7 +346,7 @@ def _stdout_error(stdout: str) -> str | None:
     return errors[-1][:1600] if errors else None
 
 
-def _image(image: dict[str, Any], context: TrajectoryParseContext) -> str | list[AtifContentPart]:
+def _image(image: dict[str, Any], context: TrajectoryParseContext) -> str | list[ContentPart]:
     match = _IMAGE_URL.fullmatch(str(image.get("url") or ""))
     if not match:
         return f"[image {image.get('mime_type') or ''} {image.get('url') or ''}]".strip()
@@ -350,14 +356,14 @@ def _image(image: dict[str, Any], context: TrajectoryParseContext) -> str | list
         return "[image with invalid base64]"
     blob = context.blobs.put(data, media_type=match.group(1))
     return [
-        AtifContentPart(
+        ContentPart(
             type="image",
-            source=AtifImageSource(media_type=match.group(1), path=blob.path),  # type: ignore[arg-type]
+            source=media_source(blob),
         )
     ]
 
 
-def _metrics(usage: Any) -> AtifMetrics | None:
+def _metrics(usage: Any) -> StepMetrics | None:
     """A message's usage. Forge gives each count as ``{"actual": n}``, or as ``{"approx": n}``
     when it estimated the count itself, which is not the model's usage: only actual prompt
     and completion counts report usage. The prompt already counts the cache reads and writes,
@@ -396,11 +402,11 @@ def _mcp_extra(name: str, servers: dict[str, str]) -> dict[str, Any] | None:
     for sanitized in sorted(servers, key=len, reverse=True):
         prefix = f"mcp_{sanitized}_tool_"
         if name.startswith(prefix) and len(name) > len(prefix):
-            return {"orbit": {"mcp": {"server": servers[sanitized], "tool": name[len(prefix) :]}}}
+            return {ORBIT: {"mcp": {"server": servers[sanitized], "tool": name[len(prefix) :]}}}
     server, separator, tool = name[4:].partition("_tool_")
     if not separator or not server or not tool:
         return None
-    return {"orbit": {"mcp": {"server": server, "tool": tool}}}
+    return {ORBIT: {"mcp": {"server": server, "tool": tool}}}
 
 
 def _sanitized(name: str) -> str:
@@ -421,4 +427,4 @@ def _extra(
     if context.incomplete:
         data["incomplete"] = True
         data["incomplete_reason"] = context.incomplete_reason or "interrupted"
-    return {"orbit": data} if data else None
+    return {ORBIT: data} if data else None

@@ -16,6 +16,7 @@ from orbit.core.errors import AgentError, AgentUnsupportedError, ConfigError
 from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, TrajectoryParseContext
 from orbit.core.taskspec import StreamableHttpMcpServer
 from orbit.core.testkit import AutonomousHarnessConformance
+from orbit.core.trajectory import ORBIT, text_of
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.base import INVOCATIONS_PATH, STDOUT_PATH
 from orbit.run.harnesses.dsh import DshHarness, DshSettings
@@ -561,8 +562,8 @@ def test_the_session_converts_in_native_order(tmp_path: Path) -> None:
     AutonomousHarnessConformance.check_parser_is_pure(DshHarness(), parse)
     trajectory = DshHarness().parse_trajectory(parse)
 
-    assert trajectory.session_id == SESSION_ID
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert trajectory.root.session_id == SESSION_ID
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "Run echo hi with the bash tool and report the output."),
         ("system", "<system-reminder>\nCurrent working directory.\n</system-reminder>"),
         ("agent", "Running the command."),
@@ -571,27 +572,25 @@ def test_the_session_converts_in_native_order(tmp_path: Path) -> None:
         ("agent", "Continued without tools."),
         ("system", "dsh turn failed: INVALID_REQUEST: 400: mock 400 failure"),
     ]
-    first = trajectory.steps[2]
-    assert first.timestamp == "2026-11-30T01:54:52.013000Z"
-    assert first.reasoning_content == "I should run echo hi."
-    (call,) = first.tool_calls or ()
-    assert (call.tool_call_id, call.function_name, call.arguments) == (
+    first = trajectory.root.steps[2]
+    assert first.start_time == "2026-11-30T01:54:52.013000Z"
+    assert first.content[0].reasoning.text == "I should run echo hi."
+    (call,) = first.actions
+    assert (call.action_id, call.name, call.arguments) == (
         "call_mock_1",
         "bash",
         {"description": "Print hi", "command": "echo hi"},
     )
-    assert first.observation is not None and first.observation.results[0].content == "hi\n"
+    assert first.actions and first.actions[0].output[0].text == "hi\n"
     # dsh's input leaves out the cache reads the Gateway counts as input.
     assert first.metrics is not None
-    assert (first.metrics.prompt_tokens, first.metrics.cached_tokens) == (104, 64)
-    assert first.metrics.completion_tokens == 20
-    assert first.extra == {"orbit": {"native_event_ids": ["message-13", "chatcmpl-mock-4"]}}
-    assert trajectory.steps[3].extra == {"orbit": {"native_event_ids": ["message-20"]}}
-    assert trajectory.steps[5].metrics is None
-    assert trajectory.extra == {
-        "orbit": {
-            "parse_issues": [{"reason": "invalid_token_usage", "seq": 30, "response_id": None}]
-        }
+    assert (first.metrics.input_tokens, first.metrics.cache_read_tokens) == (104, 64)
+    assert first.metrics.output_tokens == 20
+    assert first.event_ids == ["message-13", "chatcmpl-mock-4"]
+    assert trajectory.root.steps[3].event_ids == ["message-20"]
+    assert trajectory.root.steps[5].metrics is None
+    assert trajectory.root.trajectory.extensions == {
+        ORBIT: {"parse_issues": [{"reason": "invalid_token_usage", "seq": 30, "response_id": None}]}
     }
 
 
@@ -623,19 +622,19 @@ def test_a_turn_the_session_lacks_comes_from_its_json_events(tmp_path: Path) -> 
     )
     trajectory = DshHarness().parse_trajectory(parse_context(tmp_path))
 
-    assert [(step.source, step.message) for step in trajectory.steps[-3:]] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps[-3:]] == [
         ("user", "Once more."),
         ("agent", ""),
         ("system", "dsh turn ended: aborted"),
     ]
-    rebuilt = trajectory.steps[-2]
-    assert rebuilt.timestamp is None and rebuilt.reasoning_content == "Third turn."
-    (call,) = rebuilt.tool_calls or ()
-    assert call.extra == {"orbit": {"mcp": {"server": "proof", "tool": "echo"}}}
-    assert rebuilt.observation is not None
-    assert rebuilt.observation.results[0].extra == {"orbit": {"is_error": True}}
-    assert rebuilt.metrics is not None and rebuilt.metrics.prompt_tokens == 104
-    assert trajectory.extra["orbit"]["parse_issues"][1:] == [  # type: ignore[index]
+    rebuilt = trajectory.root.steps[-2]
+    assert rebuilt.start_time is None and rebuilt.content[0].reasoning.text == "Third turn."
+    (call,) = rebuilt.actions
+    assert (call.canonical.mcp.server_name, call.canonical.mcp.tool_name) == ("proof", "echo")
+    assert rebuilt.actions
+    assert rebuilt.actions[0].errored
+    assert rebuilt.metrics is not None and rebuilt.metrics.input_tokens == 104
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"][1:] == [  # type: ignore[index]
         {"reason": "prompt_not_in_native_session", "invocation": 3},
         {"reason": "truncated_json_event", "invocation": 3, "type": "tool_result"},
     ]
@@ -655,16 +654,16 @@ def test_without_the_session_each_turn_comes_from_stdout(tmp_path: Path) -> None
     record(tmp_path, "Do the task.", "Again.", stdout=[launch, unknown])
     trajectory = DshHarness().parse_trajectory(parse_context(tmp_path, session_id=None))
 
-    assert trajectory.session_id == SESSION_ID
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert trajectory.root.session_id == SESSION_ID
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "Do the task."),
         ("agent", "Running."),
         ("user", "Again."),
         ("system", "session does not exist"),
     ]
-    assert trajectory.steps[1].observation.results[0].content == "ok"  # type: ignore[union-attr]
-    assert trajectory.extra == {
-        "orbit": {
+    assert trajectory.root.steps[1].actions[0].output[0].text == "ok"  # type: ignore[union-attr]
+    assert trajectory.root.trajectory.extensions == {
+        ORBIT: {
             "parse_issues": [{"reason": "native_session_unavailable", "session_id": SESSION_ID}],
             "limitations": [
                 "Only the CLI's JSON events are available; the native session is absent."
@@ -697,13 +696,16 @@ def test_reused_call_id_keeps_each_steps_own_result(tmp_path: Path, native: bool
     record(tmp_path, "Use both tools.", stdout=[events(*stream)])
     if native:
         write_session(tmp_path, SESSION_ID, *session_events)
-    _, first, second = DshHarness().parse_trajectory(parse_context(tmp_path)).steps
+    _, first, second = DshHarness().parse_trajectory(parse_context(tmp_path)).root.steps
     for step, command in ((first, "first"), (second, "next")):
-        (call,) = step.tool_calls or []
+        (call,) = step.actions
         assert call.arguments == {"command": command}
-        assert step.observation is not None
-        (observed,) = step.observation.results
-        assert (observed.source_call_id, observed.content) == ("call-1", command)
+        assert step.actions is not None
+        (observed,) = step.actions
+        assert observed.output[0].text == command
+    assert first.actions[0].action_id == "call-1"
+    assert second.actions[0].action_id == "3-call-1"
+    assert second.actions[0].extensions[ORBIT]["native_action_id"] == "call-1"
 
 
 @pytest.mark.parametrize("cut", [0, 1, 2, 3, 4, 5])
@@ -748,26 +750,26 @@ def test_stdout_completes_a_mirrored_prefix_without_repeating_steps(
         *prefix[:cut],
     )
     traj = DshHarness().parse_trajectory(parse_context(tmp_path))
-    assert [(s.source, s.message) for s in traj.steps] == [
+    assert [(s.source, text_of(s)) for s in traj.root.steps] == [
         ("user", "First"),
         ("agent", "Earlier."),
         ("user", "Again"),
         ("agent", "Checking."),
         ("agent", "Final answer."),
     ]
-    checked, answer = traj.steps[-2:]
-    (call,) = checked.tool_calls or []
+    checked, answer = traj.root.steps[-2:]
+    (call,) = checked.actions
     assert call.arguments == args
-    assert checked.observation is not None
-    (observation,) = checked.observation.results
-    assert observation.content == "found"
-    assert not answer.tool_calls
-    assert [s.metrics.prompt_tokens for s in (checked, answer) if s.metrics] == [104, 104]
+    assert checked.actions
+    (observation,) = checked.actions
+    assert observation.output[0].text == "found"
+    assert not answer.actions
+    assert [s.metrics.input_tokens for s in (checked, answer) if s.metrics] == [104, 104]
     if cut >= 1:
-        assert checked.extra == {"orbit": {"native_event_ids": ["message-22", "resp-1"]}}
-        assert checked.timestamp
+        assert checked.event_ids == ["message-22", "resp-1"]
+        assert checked.start_time
     if cut >= 4:
-        assert answer.extra == {"orbit": {"native_event_ids": ["message-26", "resp-2"]}}
+        assert answer.event_ids == ["message-26", "resp-2"]
 
 
 def test_stdout_uses_the_unbounded_final_for_the_last_step_with_text(tmp_path: Path) -> None:
@@ -783,10 +785,10 @@ def test_stdout_uses_the_unbounded_final_for_the_last_step_with_text(tmp_path: P
         final({"kind": "completed"}, full),
     )
     record(tmp_path, "Task", stdout=[stream])
-    _, answer, tool = DshHarness().parse_trajectory(parse_context(tmp_path)).steps
-    assert answer.message == full
+    _, answer, tool = DshHarness().parse_trajectory(parse_context(tmp_path)).root.steps
+    assert text_of(answer) == full
     assert answer.metrics and tool.metrics
-    assert tool.message == "" and len(tool.tool_calls or []) == 1
+    assert text_of(tool) == "" and len(tool.actions) == 1
 
 
 def test_a_started_subagent_embeds_in_the_call_that_started_it(tmp_path: Path) -> None:
@@ -831,28 +833,26 @@ def test_a_started_subagent_embeds_in_the_call_that_started_it(tmp_path: Path) -
     AutonomousHarnessConformance.check_parser_is_pure(DshHarness(), parse)
     trajectory = DshHarness().parse_trajectory(parse)
 
-    (child,) = trajectory.subagent_trajectories or ()
+    (child,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
     assert (child.trajectory_id, child.session_id) == (
         f"dsh-trajectory-subagent-{CHILD_ID}",
         CHILD_ID,
     )
-    assert [(step.source, step.message) for step in child.steps] == [
+    assert [(step.source, text_of(step)) for step in child.steps] == [
         ("user", "Greet."),
         ("agent", "Hello."),
     ]
-    spawn = trajectory.steps[1]
-    (spawned,) = spawn.observation.results  # type: ignore[union-attr]
-    assert [ref.trajectory_id for ref in spawned.subagent_trajectory_ref or ()] == [
-        child.trajectory_id
-    ]
-    assert [(step.source, step.message) for step in trajectory.steps[2:]] == [
+    spawn = trajectory.root.steps[1]
+    (spawned,) = spawn.actions
+    assert [spawned.canonical.subagent.trajectory_id] == [child.trajectory_id]
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps[2:]] == [
         ("agent", "Delegated."),
         ("system", "Background subagent helper finished."),
         ("agent", "The child greeted."),
     ]
     source = f"{PROJECT}/{fork}/session.v4.jsonl"
-    assert trajectory.extra == {
-        "orbit": {
+    assert trajectory.root.trajectory.extensions == {
+        ORBIT: {
             "parse_issues": [
                 {"reason": "unlinked_subagent", "source": source},
                 {"reason": "unconverted_native_sessions", "count": 1, "sources": [source]},
@@ -883,14 +883,14 @@ def test_two_delegations_can_reuse_the_same_tool_call_id(tmp_path: Path) -> None
         )
     write_session(tmp_path, SESSION_ID, *parent)
     trajectory = DshHarness().parse_trajectory(parse_context(tmp_path))
-    assert [c.session_id for c in trajectory.subagent_trajectories or ()] == [
+    assert [c.session_id for c in trajectory.children_of(trajectory.root.trajectory_id) or ()] == [
         child_id for _, child_id in children
     ]
-    for step, (_, child_id) in zip(trajectory.steps[1:], children, strict=True):
-        assert step.observation is not None
-        (observed,) = step.observation.results
-        (ref,) = observed.subagent_trajectory_ref or []
-        assert ref.session_id == child_id
+    for step, (_, child_id) in zip(trajectory.root.steps[1:], children, strict=True):
+        assert step.actions is not None
+        (observed,) = step.actions
+        ref = observed.canonical.subagent
+        assert trajectory.get_trajectory(ref.trajectory_id).session_id == child_id
 
 
 def test_a_forked_child_embeds_without_the_history_it_inherited(tmp_path: Path) -> None:
@@ -943,20 +943,16 @@ def test_a_forked_child_embeds_without_the_history_it_inherited(tmp_path: Path) 
     )
     trajectory = DshHarness().parse_trajectory(parse_context(tmp_path))
 
-    (child,) = trajectory.subagent_trajectories or ()
-    assert [(step.source, step.message) for step in child.steps] == [
+    (child,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
+    assert [(step.source, text_of(step)) for step in child.steps] == [
         ("user", "Greet."),
         ("agent", "Hello."),
     ]
-    assert child.steps[1].extra == {
-        "orbit": {"native_event_ids": ["message-35", "chatcmpl-mock-5"]}
-    }
-    spawn = trajectory.steps[-2]
-    (spawned,) = spawn.observation.results  # type: ignore[union-attr]
-    assert [ref.trajectory_id for ref in spawned.subagent_trajectory_ref or ()] == [
-        child.trajectory_id
-    ]
-    assert "parse_issues" not in (trajectory.extra or {}).get("orbit", {})
+    assert child.steps[1].event_ids == ["message-35", "chatcmpl-mock-5"]
+    spawn = trajectory.root.steps[-2]
+    (spawned,) = spawn.actions
+    assert [spawned.canonical.subagent.trajectory_id] == [child.trajectory_id]
+    assert "parse_issues" not in (trajectory.root.trajectory.extensions or {}).get(ORBIT, {})
 
 
 def test_mcp_calls_name_their_server_and_tool_unless_dsh_hashed_the_name(
@@ -979,9 +975,14 @@ def test_mcp_calls_name_their_server_and_tool_unless_dsh_hashed_the_name(
     )
     trajectory = DshHarness().parse_trajectory(parse_context(tmp_path))
 
-    calls = trajectory.steps[1].tool_calls or []
-    assert [call.extra for call in calls] == [
-        {"orbit": {"mcp": {"server": "proof", "tool": "echo"}}},
+    calls = trajectory.root.steps[1].actions
+    assert [
+        (call.canonical.mcp.server_name, call.canonical.mcp.tool_name)
+        if call.canonical and call.canonical.mcp
+        else None
+        for call in calls
+    ] == [
+        ("proof", "echo"),
         None,
         None,
         None,
@@ -1023,8 +1024,8 @@ def test_an_attachment_id_names_no_file_outside_the_store(
     trajectory = DshHarness().parse_trajectory(parse_context(logs))
 
     assert not [path for path in read if path.resolve() == outside or "attachments" in str(path)]
-    assert trajectory.extra == {
-        "orbit": {
+    assert trajectory.root.trajectory.extensions == {
+        ORBIT: {
             "parse_issues": [
                 {"reason": "attachment_unavailable", "attachment": identifier},
                 {"reason": "attachment_unavailable", "attachment": long[:200]},
@@ -1060,15 +1061,15 @@ def test_a_tool_image_comes_from_the_attachment_store(tmp_path: Path) -> None:
     )
     trajectory = DshHarness().parse_trajectory(parse_context(tmp_path))
 
-    found, missing = trajectory.steps[1].observation.results  # type: ignore[union-attr]
-    assert isinstance(found.content, list)
-    assert [part.type for part in found.content] == ["text", "image"]
-    assert found.content[1].source is not None
-    assert (tmp_path / "episode" / found.content[1].source.path).read_bytes() == image
-    assert missing.content == "[image unavailable: shot.png]"
-    assert missing.extra == {"orbit": {"is_error": True}}
-    assert trajectory.extra == {
-        "orbit": {
+    found, missing = trajectory.root.steps[1].actions
+    assert isinstance(found.output, list)
+    assert [part.type for part in found.output] == ["text", "image"]
+    assert found.output[1].source is not None
+    assert (tmp_path / "episode" / found.output[1].source.uri).read_bytes() == image
+    assert missing.output[0].text == "[image unavailable: shot.png]"
+    assert missing.errored
+    assert trajectory.root.trajectory.extensions == {
+        ORBIT: {
             "parse_issues": [
                 {"reason": "attachment_unavailable", "attachment": "sha256:" + "0" * 64}
             ]

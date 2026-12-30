@@ -11,7 +11,7 @@ from orbit.core.capability import Arch
 from orbit.core.ids import content_hash
 from orbit.core.sandbox import PreparedTaskImage
 from orbit.core.taskspec import BuildSecret
-from orbit.run.framework import KEEP_ALIVE, framework_identity
+from orbit.run.framework import IMAGE_WORKDIR, KEEP_ALIVE, framework_identity
 from orbit.run.oci import Reference, Registry, api, qualified
 
 
@@ -31,6 +31,12 @@ class Recipe:
     multinode: bool = False
     timeout_sec: float = 3600.0
     build_secrets: tuple[BuildSecret, ...] = ()
+
+    def ignore(self, directory: str, names: list[str]) -> list[str]:
+        """copytree filter, including exclusions nested under assets/."""
+        assert self.context is not None
+        relative = Path(directory).relative_to(self.context)
+        return [name for name in names if str(relative / name) in self.exclude]
 
 
 @runtime_checkable
@@ -80,7 +86,7 @@ def key(
             "context": context,
             "framework": framework_identity(user=user, vm=False, multinode=multinode, arch=arch),
             # Only when set, so every other image keeps its key.
-            **({"command": KEEP_ALIVE} if keep_alive else {}),
+            **({"command": KEEP_ALIVE, "workdir": IMAGE_WORKDIR} if keep_alive else {}),
             **({"build_secrets": build_secrets} if build_secrets else {}),
         }
     )

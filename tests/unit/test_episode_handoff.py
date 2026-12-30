@@ -31,7 +31,10 @@ from orbit.core.errors import PhaseTimeoutError, SandboxHandOff
 from orbit.core.harness import AgentRun, HarnessSession
 from orbit.core.sandbox import PreparedTaskImage, SandboxRequest, SandboxRole
 from orbit.core.trace import read_jsonl
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import (
+    ORBIT,
+    AtifTrajectory,
+)
 from orbit.core.verdict import Status
 from orbit.run.episode import EpisodeResult, run_episode
 from orbit.run.gateway.session import LimitReached, Limits, SessionRegistry
@@ -218,12 +221,10 @@ async def _job(
 
 
 def _marked(result: EpisodeResult, key: str) -> list[Any]:
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
     return [
-        ((step.extra or {}).get("orbit") or {}).get(key)
-        for step in trajectory.steps
+        ((step.extensions or {}).get(ORBIT) or {}).get(key)
+        for step in trajectory.root.steps
         if step.source == "user"
     ]
 
@@ -270,7 +271,7 @@ async def test_a_move_the_job_cannot_hold_hands_the_episode_off(
     ]
     # The native logs copied so far stay for the next job to extend.
     assert (episode / "logs" / "turns" / ".turns" / "session.jsonl").is_file()
-    assert not (episode / "trajectory.json").exists()
+    assert not (episode / "trajectory.jsonl").exists()
 
 
 @pytest.mark.asyncio
@@ -308,8 +309,8 @@ async def test_the_next_job_continues_the_same_episode(
     ]
     assert sum(item.agent_sec for item in segments) == pytest.approx(90.0)
     # One trajectory, the prompt that resumed it marked where the moved segment began.
-    trajectory = json.loads((result.run_dir / "trajectory.json").read_text())
-    assert trajectory["trajectory_id"] == record.trajectory_id
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes()).root
+    assert trajectory.trajectory_id == record.trajectory_id
     assert _marked(result, "moved") == [None, 2]
     phases = [(item.phase, item.outcome) for item in result.record.phases]
     assert [outcome for phase, outcome in phases if phase == "agent"] == ["moved", "succeeded"]
@@ -689,6 +690,8 @@ async def test_a_collected_round_runs_only_the_verifier_then_returns_to_the_solv
     record = await _job(tmp_path, task, first, JobHarness(30.0, 5.0))
     assert isinstance(record, EpisodeContinuation)
     assert record.turn.verifier_ready and record.turn.began == "validating"
+    used_before_validation = record.agent_time.used
+    assert used_before_validation == pytest.approx(30.0)
     record = await _job(
         tmp_path,
         task,
@@ -699,7 +702,7 @@ async def test_a_collected_round_runs_only_the_verifier_then_returns_to_the_solv
     assert isinstance(record, EpisodeContinuation)
     assert len(middle.sandboxes) == 1 and middle.sandboxes[0].request.role == SandboxRole.VERIFIER
     assert record.turn.began == "round" and len(record.validation_rounds) == 1
-    assert record.agent_time.used == 30.0
+    assert record.agent_time.used == used_before_validation
     harness = JobHarness(30.0, 5.0)
     result = await _job(tmp_path, task, last, harness, record)
     assert isinstance(result, EpisodeResult)

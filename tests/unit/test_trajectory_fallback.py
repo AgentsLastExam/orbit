@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,7 +9,11 @@ import pytest
 
 from orbit.core.config import LoggingPolicy
 from orbit.core.harness import AgentRun, AutonomousHarness, TrajectoryParseContext
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import (
+    ORBIT,
+    AtifTrajectory,
+    text_of,
+)
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
 from orbit.run.recording import EpisodeRecording
 
@@ -58,16 +61,16 @@ def test_conversion_failure_keeps_a_minimal_trajectory_and_the_native_logs(
     EpisodeProtocol(BrokenParserHarness())._parse_harness_trajectory(ctx)  # type: ignore[arg-type]
 
     assert ctx.trajectory_written
-    trajectory = json.loads((tmp_path / "trajectory.json").read_text())
+    trajectory = AtifTrajectory.from_jsonl((tmp_path / "trajectory.jsonl").read_bytes()).root
     # The first prompt as it was sent, with the terms stated below the instruction.
-    assert [step["message"] for step in trajectory["steps"]] == [
+    assert [text_of(step) for step in trajectory.steps] == [
         "Write the report.\n\n---\n\nYour time limit is 30 minutes. Ending your turn submits "
         "your work as final: it is scored as you leave it, and you cannot change it afterwards. "
         "If your time runs out first, you are stopped at once and your work is scored as it is "
         "at that moment.\n",
         "Report written.",
     ]
-    orbit = trajectory["extra"]["orbit"]
+    orbit = trajectory.trajectory.extensions[ORBIT]
     assert orbit["incomplete"] is True
     assert orbit["incomplete_reason"] == "conversion_failed"
     (issue,) = orbit["parse_issues"]

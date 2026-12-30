@@ -1,7 +1,8 @@
 """How a leaf on the Host, Docker's or rootless Podman's, leases the Host's GPUs to its
 Sandboxes and shares them by device memory.
 
-A Sandbox without ``gpu_memory_mb`` takes its GPUs whole. One with it shares each GPU with
+A Sandbox takes idle GPUs whole unless the operator enables sharing and the Task
+names ``gpu_memory_mb``. Then it shares each GPU with
 others that name it too: the Provider admits it where the memory free on the GPU, less what
 Orbit's Sandboxes there reserved and do not use yet, leaves its need and a margin for other
 tenants' growth, and watches what it uses while a Run holds it, since under runc nothing holds
@@ -30,7 +31,7 @@ from orbit.core.capability import GpuModel, accepts_model
 from orbit.core.errors import ProviderCapabilityError, ProviderCapacityError, ProviderStartError
 from orbit.core.sandbox import GpuDevice
 from orbit.core.taskspec import Resources
-from orbit.run.gpu import normalize_nvidia_uuid, parse_nvidia_smi
+from orbit.run.gpu import GpusBusy, normalize_nvidia_uuid, parse_nvidia_smi
 from orbit.run.process import run
 
 __all__ = [
@@ -43,6 +44,7 @@ __all__ = [
     "Watchdog",
     "Watched",
     "admit",
+    "busy_gpus",
     "compute_apps",
     "eligible",
     "host_gpus",
@@ -53,6 +55,7 @@ __all__ = [
     "overruns",
     "parse_host_gpus",
     "read_processes",
+    "reserve",
 ]
 
 _log = logging.getLogger(__name__)
@@ -139,15 +142,20 @@ def _mib(value: str) -> int | None:
     return int(value) if value.isdigit() else None
 
 
-def parse_host_gpus(output: str) -> dict[int, GpuDevice]:
+def parse_host_gpus(output: str, *, recovery: bool = False) -> dict[int, GpuDevice]:
     """The Host's GPUs by index, from ``nvidia-smi`` reporting :data:`HOST_QUERY`."""
     devices: dict[int, GpuDevice] = {}
+    unavailable: dict[int, str] = {}
     for line in output.splitlines():
         if not line.strip():
             continue
         try:
             raw_index, device_row = line.split(",", 1)
             index = int(raw_index.strip())
+            if recovery:
+                device_row, action = device_row.rsplit(",", 1)
+                if action.strip() not in {"None", "[N/A]", "N/A"}:
+                    unavailable[index] = action.strip()
             device_row, total, reserved, free = device_row.rsplit(",", 3)
         except ValueError as exc:
             raise ProviderCapabilityError(
@@ -164,23 +172,46 @@ def parse_host_gpus(output: str) -> dict[int, GpuDevice]:
         )
     if not devices:
         raise ProviderCapabilityError("nvidia-smi reported no physical GPUs")
+    for index, action in unavailable.items():
+        device = devices.pop(index)
+        _log.warning("Skipping GPU %s (%s), recovery action: %s", index, device.id, action)
+    if not devices:
+        raise ProviderCapabilityError(f"all GPUs require recovery: {unavailable}")
     return devices
 
 
-async def host_gpus() -> dict[int, GpuDevice]:
+async def host_gpus(*, healthy_only: bool = False) -> dict[int, GpuDevice]:
     """The Host's GPUs by index, as its ``nvidia-smi`` reports them now."""
     if shutil.which("nvidia-smi") is None:
         raise ProviderCapabilityError("nvidia-smi is not installed on the Host")
-    code, stdout, stderr = await run(
-        "nvidia-smi", f"--query-gpu={HOST_QUERY}", "--format=csv,noheader,nounits", timeout=30
-    )
-    if code != 0:
-        raise ProviderCapabilityError(f"host nvidia-smi failed: {stderr.strip()}")
-    return parse_host_gpus(stdout)
+
+    async def query(fields: str) -> tuple[int, str, str]:
+        return await run(
+            "nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits", timeout=30
+        )
+
+    fields = HOST_QUERY + ",gpu_recovery_action" if healthy_only else HOST_QUERY
+    code, stdout, stderr = await query(fields)
+    if (
+        code
+        and healthy_only
+        and 'Field "gpu_recovery_action" is not a valid field' in stdout + stderr
+    ):
+        # Older drivers can still prove readiness by computing inside the Sandbox.
+        healthy_only = False
+        code, stdout, stderr = await query(HOST_QUERY)
+    if code:
+        raise ProviderCapabilityError(f"host nvidia-smi failed: {(stderr or stdout).strip()}")
+    return parse_host_gpus(stdout, recovery=healthy_only)
 
 
 def eligible(
-    host: Mapping[int, GpuDevice], configured: Sequence[int], resources: Resources, *, leaf: str
+    host: Mapping[int, GpuDevice],
+    configured: Sequence[int],
+    resources: Resources,
+    *,
+    leaf: str,
+    margin_mb: int = 0,
 ) -> tuple[str, ...]:
     """The UUIDs of the ``host`` GPUs the Task accepts, among the ``configured`` indices the
     ``leaf`` may lease or, when none are configured, among all of them."""
@@ -192,25 +223,34 @@ def eligible(
             + ", ".join(str(index) for index in unknown)
         )
     found = tuple(
-        host[index].id for index in indices if accepts_model(resources.gpu_types, host[index].model)
+        host[index].id
+        for index in indices
+        if accepts_model(resources.gpu_types, host[index].model)
+        and (
+            resources.gpu_memory_mb is None
+            or (capacity := most(host[index], margin_mb)) is None
+            or capacity >= resources.gpu_memory_mb
+        )
     )
-    if resources.gpu_types and len(found) < resources.gpus:
+    if len(found) < resources.gpus:
         usable = Counter(host[index].model for index in indices)
+        kind = f" of gpu_types {list(resources.gpu_types)}" if resources.gpu_types else ""
+        size = f" with {resources.gpu_memory_mb} MiB each" if resources.gpu_memory_mb else ""
         raise ProviderCapabilityError(
-            f"the Task needs {resources.gpus} GPUs of gpu_types {list(resources.gpu_types)}; "
+            f"the Task needs {resources.gpus} GPUs{kind}{size}; "
             f"{leaf} may use " + ", ".join(f"{count} {model}" for model, count in usable.items())
         )
     return found
 
 
 def most(device: GpuDevice, margin_mb: int) -> int | None:
-    """The most a shared Sandbox is admitted with on ``device`` when nothing else uses it: its
-    total less what the driver reserves and the margin; None where nvidia-smi does not report
-    its memory."""
+    """The most a Sandbox is admitted with on ``device`` when nothing else uses it: its
+    total less any reported driver reserve and the sharing margin, if enabled.
+    None where nvidia-smi does not report the total."""
     total, reserved = device.memory_total_mb, device.memory_reserved_mb
-    if total is None or reserved is None:
+    if total is None:
         return None
-    return max(total - reserved - margin_mb, 1)
+    return max(total - (reserved or 0) - margin_mb, 1)
 
 
 def models(
@@ -253,6 +293,19 @@ def host_process(pid: int, gpu: str, used_mb: int, proc: Path = PROC) -> GpuProc
         inner_pid=int(namespaced[0][-1]),
         name=name,
     )
+
+
+async def busy_gpus() -> frozenset[str]:
+    """Include compute contexts with no reported memory or locally visible PID."""
+    code, output, stderr = await run(
+        "nvidia-smi", "--query-compute-apps=gpu_uuid", "--format=csv,noheader", timeout=30
+    )
+    if code:
+        raise ProviderStartError(f"could not check for idle GPUs: {stderr.strip()}")
+    try:
+        return frozenset(normalize_nvidia_uuid(row) for row in output.splitlines() if row.strip())
+    except ValueError as error:
+        raise ProviderStartError(f"could not check for idle GPUs: {error}") from error
 
 
 async def compute_apps() -> list[tuple[int, int, str]]:
@@ -325,6 +378,21 @@ def _open_lock(path: Path) -> int:
         return descriptor
 
 
+async def reserve(
+    check: Callable[[], Awaitable[tuple[GpuDevice, ...]]],
+    *,
+    whole: bool,
+    candidates: tuple[str, ...],
+) -> tuple[GpuDevice, ...]:
+    """Called under the admission lock. Leave a read-only probe for the local queue."""
+    try:
+        return await check()
+    except ProviderCapacityError as error:
+        if not whole:
+            raise
+        raise GpusBusy(str(error), check, candidates) from error
+
+
 def admit(
     devices: Sequence[tuple[int, GpuDevice]],
     holders: Sequence[Holder],
@@ -333,17 +401,22 @@ def admit(
     count: int,
     memory_mb: int | None,
     margin_mb: int,
+    busy: frozenset[str] = frozenset(),
 ) -> tuple[GpuDevice, ...]:
     """The ``count`` GPUs of ``devices``, each given by index as ``nvidia-smi`` reports it
     now, that a Sandbox needing ``memory_mb`` on each takes, those with the most headroom
     first.
 
-    A Sandbox that needs no memory takes a GPU no Orbit Sandbox holds. One that does takes a GPU
+    A whole lease needs a GPU with no Orbit holder or compute process. A share takes a GPU
     no Orbit Sandbox holds whole, whose headroom leaves it ``memory_mb`` and ``margin_mb``: the
     memory free there less what each Orbit Sandbox sharing it reserved and does not use yet,
     ``in_use`` by its holder's container and the GPU, as what it uses is no longer free. Too
     few refuses the Sandbox, naming each GPU and why.
     """
+    if len(devices) < count:
+        raise ProviderCapabilityError(
+            f"the Sandbox needs {count} GPUs but only {len(devices)} candidates are still visible"
+        )
     admissible: list[tuple[int | None, int, GpuDevice]] = []
     considered: list[str] = []
     for index, device in devices:
@@ -360,6 +433,8 @@ def admit(
             considered.append(f"{label}: {', '.join(whole)} holds it whole")
         elif memory_mb is None and sharing:
             considered.append(f"{label}: {', '.join(held.name for held in sharing)} share it")
+        elif device.id in busy:
+            considered.append(f"{label}: active compute process")
         elif memory_mb is not None and headroom is None:
             considered.append(f"{label}: nvidia-smi reports no free memory")
         elif memory_mb is not None and headroom is not None and headroom < memory_mb + margin_mb:

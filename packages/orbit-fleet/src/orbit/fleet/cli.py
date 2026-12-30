@@ -119,6 +119,9 @@ def node(
         list[int] | None,
         typer.Option(help="A Host GPU index container leaves may lease (repeat). Default: all."),
     ] = None,
+    share_gpus: Annotated[
+        bool, typer.Option("--share-gpus", help="Allow GPU sharing despite interference risk.")
+    ] = False,
     gpu_memory_margin_mb: Annotated[
         int,
         typer.Option(help="Memory a GPU must have free beyond a shared Sandbox's gpu_memory_mb."),
@@ -158,6 +161,7 @@ def node(
         podman_store_dir=podman_store_dir,
         docker_disk_dir=docker_disk_dir,
         gpus=tuple(gpu or ()),
+        share_gpus=share_gpus,
         gpu_memory_margin_mb=gpu_memory_margin_mb,
     )
 

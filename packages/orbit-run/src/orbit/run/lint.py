@@ -11,6 +11,7 @@ from typing import Literal
 from orbit.core.errors import TaskDefinitionError
 from orbit.core.task import CALIBRATION_DIR, SOLUTION_DIR, Stage, case_entry, case_path
 from orbit.core.taskspec import SOLUTION_CASE, OperatingSystem, env_problem
+from orbit.run.tasksets import harbor
 from orbit.run.tasksets.manifest import (
     BUILD_SCRIPTS,
     ENVIRONMENT_DIR,
@@ -19,7 +20,7 @@ from orbit.run.tasksets.manifest import (
     TASK_CONFIG,
     TaskFolder,
     discover_task_folders,
-    load_tasks,
+    inspect_tasks,
 )
 
 __all__ = ["Finding", "lint_repository"]
@@ -40,8 +41,6 @@ _TOP_LEVEL = {
     CALIBRATION_DIR,
     ".orbit-cache",
 }
-#: Harbor's way to run sidecars. Orbit has one machine per role, so these would silently do nothing.
-_COMPOSE_FILE = "docker-compose.yaml"
 
 
 @dataclass(frozen=True)
@@ -58,7 +57,7 @@ class Finding:
         return f"{self.path}: {warning}{self.message}"
 
 
-def lint_repository(path: Path) -> list[Finding]:
+def lint_repository(path: Path, *, force_build: bool = False) -> list[Finding]:
     findings: list[Finding] = []
     source = path.expanduser().resolve()
     if not (source / TASK_CONFIG).is_file():
@@ -81,16 +80,12 @@ def lint_repository(path: Path) -> list[Finding]:
 
     for folder in folders:
         findings.extend(_check_folder(folder))
-    try:
-        tasks = load_tasks(source)
-    except TaskDefinitionError as error:
-        findings.append(Finding(source / TASK_CONFIG, str(error)))
-    else:
-        findings.extend(
-            Finding(task.folder.root, warning, "warning")
-            for task in tasks
-            for warning in task.warnings
-        )
+    tasks, errors = inspect_tasks(folders, force_build=force_build)
+    path = source / TASK_CONFIG if (source / TASK_CONFIG).is_file() else source
+    findings.extend(Finding(path, error) for error in errors)
+    findings.extend(
+        Finding(task.folder.root, warning, "warning") for task in tasks for warning in task.warnings
+    )
     return findings
 
 
@@ -106,8 +101,12 @@ def _check_folder(folder: TaskFolder) -> list[Finding]:
                 )
             )
 
+    config = _read_config(folder.root / TASK_CONFIG)
+    imported = harbor.is_import(config)
     for entry in folder.root.iterdir():
-        if entry.name not in _TOP_LEVEL:
+        if entry.name not in _TOP_LEVEL and not (
+            imported and entry.name in {".gitignore", "trajectory.json"}
+        ):
             findings.append(
                 Finding(entry, "unsupported top-level Task entry; move it into its owning stage")
             )
@@ -129,16 +128,6 @@ def _check_folder(folder: TaskFolder) -> list[Finding]:
                     )
                 )
 
-    for directory in (folder.environment_dir, folder.root / Stage.TESTS):
-        if (directory / _COMPOSE_FILE).is_file():
-            findings.append(
-                Finding(
-                    directory / _COMPOSE_FILE,
-                    "compose sidecars are not supported; run services in the Task's own image",
-                )
-            )
-
-    config = _read_config(folder.root / TASK_CONFIG)
     environment = config.get("environment")
     try:
         operating_system = OperatingSystem(
@@ -151,7 +140,10 @@ def _check_folder(folder: TaskFolder) -> list[Finding]:
         f"{case_path(SOLUTION_CASE)}/{case_entry(operating_system)}",
     ):
         if not (folder.root / entry).is_file():
-            findings.append(Finding(folder.root, f"no {entry}"))
+            if entry.startswith("solution/"):
+                findings.append(Finding(folder.root, f"no {entry}", "warning"))
+            elif not imported:
+                findings.append(Finding(folder.root, f"no {entry}"))
     if not (folder.root / INSTRUCTION).is_file():
         findings.append(Finding(folder.root, f"no {INSTRUCTION}"))
 

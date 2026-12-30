@@ -527,3 +527,72 @@ command = "{command}"
 
     with pytest.raises(AgentResourceConflictError, match="duplicate"):
         resolve_descriptors(first, second)
+
+
+def test_web_search_is_an_explicit_public_network_resource(monkeypatch):
+    from orbit.core.config import RunConfig
+    from orbit.run.gateway.web_search import bind_search
+    from orbit.run.harnesses.codex_cli import CodexCliHarness
+    from orbit.run.provenance import agent_provenance
+
+    def configured(policy, **options):
+        settings = RunConfig.model_validate(
+            {"agent": {"mcp_servers": [{"builtin": "web-search", **options}]}}
+        )
+        return resolve_agent_resources(
+            task=ToolProvision(),
+            agent_mcp_servers=settings.agent.mcp_servers,
+            task_source=source(),
+            network=policy,
+        )
+
+    public = NetworkPolicy(mode=NetworkMode.OPEN)
+    monkeypatch.delenv("ORBIT_SERPER_API_KEY", raising=False)
+    with pytest.raises(AgentResourceError, match="ORBIT_SERPER_API_KEY"):
+        configured(public)
+    monkeypatch.setenv("ORBIT_SERPER_API_KEY", "serper-secret")
+    monkeypatch.setenv("ORBIT_TAVILY_API_KEY", "tavily-secret")
+    for network in (
+        NetworkPolicy(),
+        NetworkPolicy(mode=NetworkMode.ALLOWLIST, allowed_hosts=("example.org",)),
+        NetworkPolicy(mode=NetworkMode.BLOCKLIST, blocked_hosts=("example.org",)),
+    ):
+        with pytest.raises(AgentResourceError, match="public"):
+            configured(network)
+    resources = configured(public)
+    (item,) = resources.mcp_servers
+    assert item.web_search.provider == "serper" and item.web_search.max_calls == 100
+    monkeypatch.setenv("ORBIT_SERPER_API_KEY", "other-secret")
+    assert configured(public, provider="serper", max_calls=100).digest == resources.digest
+    assert configured(public, max_calls=1).digest != resources.digest
+    assert configured(public, provider="tavily").digest != resources.digest
+    assert not item.headers
+    bound = bind_search(item, "http://gateway.test:42/", "episode-token")
+    assert bound.server.url == "http://gateway.test:42/mcp/web-search"
+    assert bound.headers == {"Authorization": "Bearer episode-token"}
+    assert "episode-token" not in bound.model_dump_json()
+    assert not item.headers
+    provenance = agent_provenance(CodexCliHarness(), "model", resources=resources)
+    assert provenance.resources[0].web_search == item.web_search
+    assert "secret" not in provenance.model_dump_json()
+    ordinary = resolve_agent_resources(
+        task=ToolProvision(mcp_servers=(remote("web-search"),)),
+        task_source=source(),
+        network=public,
+    )
+    assert ordinary.mcp_servers[0].web_search is None
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"builtin": "web-search", "provider": "unknown"},
+        {"builtin": "web-search", "max_calls": 0},
+        {"builtin": "web-search", "max_calls": True},
+        {"builtin": "cua-desktop", "provider": "serper"},
+        {"path": "some.toml", "max_calls": 1},
+    ],
+)
+def test_web_search_options_belong_only_to_the_builtin(options):
+    with pytest.raises(ValueError):
+        McpSource.model_validate(options)

@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import ORBIT, AtifTrajectory
 from orbit.core.verdict import Status
 from orbit.run.episode import run_episode
 from orbit.run.protocol.episode_protocol import MOVED_PROMPT, EpisodeProtocol
@@ -135,11 +135,9 @@ async def test_an_episode_longer_than_its_allocation_completes_across_allocation
     assert all(gap > 0 for gap in gaps)
     progress = json.loads((result.run_dir / "progress.json").read_text())
     assert progress["agent_used_sec"] == pytest.approx(spent, abs=1)
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
-    users = [step for step in trajectory.steps if step.source == "user"]
-    marks = [((step.extra or {}).get("orbit") or {}).get("moved") for step in users]
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
+    users = [step for step in trajectory.root.steps if step.source == "user"]
+    marks = [((step.extensions or {}).get(ORBIT) or {}).get("moved") for step in users]
     assert marks == [None, *(item.index for item in moved)]
     agent = [timing.outcome for timing in result.record.phases if timing.phase == "agent"]
     assert agent == ["moved"] * len(moved) + ["succeeded"]

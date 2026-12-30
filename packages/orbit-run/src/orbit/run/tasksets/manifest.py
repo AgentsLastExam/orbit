@@ -32,6 +32,7 @@ from orbit.core.taskspec import (
     ImageSpec,
     OperatingSystem,
     TaskConfig,
+    TaskInputs,
     TaskSpec,
     TaskVariables,
     ToolProvision,
@@ -43,6 +44,7 @@ from orbit.core.taskspec import (
 from orbit.core.verdict import Rewards
 from orbit.run.assets import asset_roots
 from orbit.run.content import tree_digest
+from orbit.run.tasksets import harbor
 
 __all__ = [
     "INSTRUCTION",
@@ -52,6 +54,7 @@ __all__ = [
     "TaskFolder",
     "describe",
     "discover_task_folders",
+    "inspect_tasks",
     "load_task_folder",
     "load_tasks",
 ]
@@ -178,8 +181,8 @@ class TaskFolder:
         retained solver reverifiable, unless ``tests/`` validated its agent's rounds, which
         reverification checks itself. ``validation/`` stays in, since the agent receives its
         results, and so does ``tests/`` where the agent has a copy of it in place of a
-        ``validation/``. Asset bytes are left to their own commit identity rather than hashed
-        on every load; reverification compares that commit separately.
+        ``validation/``. Reverification compares asset contents separately through their
+        recorded Git identities without hashing large files on every load.
         """
         own = config.verifier.validation
         shown = own is not None and own.visibility and self.stage_dir(Stage.VALIDATION) is None
@@ -303,30 +306,45 @@ def discover_task_folders(path: Path) -> tuple[TaskFolder, ...]:
     return tuple(TaskFolder(config.parent) for config in configs)
 
 
-def load_tasks(path: Path) -> list[ManifestTask]:
+def load_tasks(path: Path, *, force_build: bool = False) -> list[ManifestTask]:
+    tasks, errors = inspect_tasks(discover_task_folders(path), force_build=force_build)
+    if errors:
+        raise TaskDefinitionError("\n".join(errors))
+    return tasks
+
+
+def inspect_tasks(
+    folders: tuple[TaskFolder, ...], *, force_build: bool
+) -> tuple[list[ManifestTask], list[str]]:
+    """Inspect a whole selection for lint. Only load_tasks admits it for execution."""
     tasks: list[ManifestTask] = []
     seen: dict[str, Path] = {}
     repositories: dict[str, Path] = {}
-    for folder in discover_task_folders(path):
+    errors: list[str] = []
+    for folder in folders:
         source = folder.source
         if source.repository_name and source.repository_root:
             previous_root = repositories.get(source.repository_name)
             if previous_root is not None and previous_root != source.repository_root:
-                raise TaskDefinitionError(
+                errors.append(
                     f"ambiguous Task repository name {source.repository_name!r}: "
                     f"{previous_root} and {source.repository_root}"
                 )
             repositories[source.repository_name] = source.repository_root
-        task = _load_folder(folder)
+        try:
+            task = _load_folder(folder, force_build=force_build)
+        except TaskDefinitionError as exc:
+            errors.append(str(exc))
+            continue
         previous = seen.get(str(task.spec.name))
         if previous is not None:
-            raise TaskDefinitionError(
+            errors.append(
                 f"duplicate Task name {task.spec.name!r}: {previous} and {folder.root}; "
                 "give each its own [task].name"
             )
         seen[str(task.spec.name)] = folder.root
         tasks.append(task)
-    return tasks
+    return tasks, errors
 
 
 def load_task_folder(path: Path) -> ManifestTask:
@@ -336,15 +354,65 @@ def load_task_folder(path: Path) -> ManifestTask:
     return tasks[0]
 
 
-def _load_folder(folder: TaskFolder) -> ManifestTask:
+def _load_folder(folder: TaskFolder, *, force_build: bool) -> ManifestTask:
     path = folder.root / TASK_CONFIG
     try:
-        config = TaskConfig.model_validate(_read_toml(path))
+        raw = harbor.convert(_read_toml(path))
+        config = TaskConfig.model_validate(raw)
+        changed = False
+        if force_build:
+            # Only discard a reference once the authored fields and their aliases
+            # have passed validation. A build script's VM base is never optional.
+            verifier = raw.get("verifier", {})
+            tables = (
+                (folder.dockerfile, raw.get("environment")),
+                (folder.verifier_dockerfile, verifier.get("environment")),
+                (folder.validation_dockerfile, verifier.get("validation", {}).get("environment")),
+            )
+            for dockerfile, table in tables:
+                if dockerfile and table:
+                    for field in ("image", "docker_image"):
+                        if field in table:
+                            if PurePosixPath(table.pop(field)).is_absolute():
+                                raise TaskDefinitionError("a Dockerfile cannot accompany a VM path")
+                            changed = True
+        if (
+            config.harbor
+            and (force_build or not config.environment.image)
+            and folder.dockerfile
+            and "user" not in config.agent.model_fields_set
+            and (account := _image_user(folder.dockerfile))
+        ):
+            raw.setdefault("agent", {})["user"] = account
+            changed = True
+        if changed:
+            config = TaskConfig.model_validate(raw)
+    except TaskDefinitionError as exc:
+        raise TaskDefinitionError(f"{path}: {exc}") from exc
     except ValidationError as exc:
         raise TaskDefinitionError(f"invalid {path}: {describe(exc)}") from exc
-    _require_files(folder, config)
+    for directory in (folder.environment_dir, folder.root / Stage.TESTS):
+        for filename in (
+            "docker-compose.yaml",
+            "docker-compose.yml",
+            "compose.yaml",
+            "compose.yml",
+        ):
+            if (directory / filename).is_file():
+                raise TaskDefinitionError(
+                    f"{directory / filename}: compose sidecars are not supported"
+                )
     try:
-        spec = _spec(config, folder, config.task.name or _folder_name(folder))
+        inputs = None
+        if config.harbor:
+            own = config.verifier.environment
+            bundled = config.verifier.mode is VerificationMode.SEPARATE and bool(
+                (own and own.image) or folder.verifier_dockerfile
+            )
+            inputs = TaskInputs(tests_source="image" if bundled else "upload")
+            harbor.check_files(folder.root, bundled=bundled)
+        _require_files(folder, config, inputs)
+        spec = _spec(config, folder, config.task.name or _folder_name(folder), inputs)
     except ValidationError as exc:
         raise TaskDefinitionError(f"invalid Task {folder.root}: {describe(exc)}") from exc
     except TaskDefinitionError as exc:
@@ -393,20 +461,15 @@ def _warnings(config: TaskConfig, folder: TaskFolder, name: TaskId) -> tuple[str
         "image is prepared and records its digest; name an exact version"
         for path, image in _moving_images(config, folder)
     )
-    account = _image_user(folder.dockerfile) if folder.dockerfile else None
-    defaulted = "user" not in config.agent.model_fields_set
-    if account is not None and defaulted and config.agent_user == HARBOR_ACCOUNT:
-        found.append(
-            f"{ENVIRONMENT_DIR}/Dockerfile: its image runs as USER {account}, which Harbor's "
-            f"agent runs as; Orbit's runs as {HARBOR_ACCOUNT} unless [agent].user names {account}"
-        )
+    if config.harbor and config.agent.network_mode is None and config.environment.network is None:
+        found.append("agent network defaults to no-network in Orbit. Harbor defaults to public.")
     return tuple(found)
 
 
 def _harbor_defaults(config: TaskConfig) -> str:
     """What Harbor's defaults gave a Harbor Task, as the end of its warning."""
     if "user" not in config.agent.model_fields_set and config.agent_user == HARBOR_ACCOUNT:
-        return f"; as in Harbor, its agent runs as {HARBOR_ACCOUNT}"
+        return f"; its agent defaults to {HARBOR_ACCOUNT}. Set [agent].user for a non-root account."
     return ""
 
 
@@ -414,14 +477,22 @@ def _moving_images(config: TaskConfig, folder: TaskFolder) -> list[tuple[str, st
     """Every image the Task names, built on or used directly, that names no exact version,
     with the file naming it."""
     named: list[tuple[str, str]] = []
-    for dockerfile in (folder.dockerfile, folder.verifier_dockerfile, folder.validation_dockerfile):
+    validation = config.verifier.validation
+    for dockerfile in (
+        None if config.environment.image else folder.dockerfile,
+        None
+        if config.verifier.environment and config.verifier.environment.image
+        else folder.verifier_dockerfile,
+        None
+        if validation and validation.environment and validation.environment.image
+        else folder.validation_dockerfile,
+    ):
         if dockerfile is None:
             continue
         stages = _FROM.findall(dockerfile.read_text(encoding="utf-8", errors="replace"))
         aliases = {alias.lower() for _, alias in stages} | {"scratch"}
         path = dockerfile.relative_to(folder.root).as_posix()
         named += [(path, base) for base, _ in stages if base.lower() not in aliases]
-    validation = config.verifier.validation
     tables = (config.verifier.environment, validation.environment if validation else None)
     for image in (config.environment.image, *(table.image if table else None for table in tables)):
         if image is not None:
@@ -448,13 +519,21 @@ def _image_user(dockerfile: Path) -> str | None:
     return None if account in (None, HARBOR_ACCOUNT, "0") else account
 
 
-def _spec(config: TaskConfig, folder: TaskFolder, name: TaskId) -> TaskSpec:
+def _spec(
+    config: TaskConfig, folder: TaskFolder, name: TaskId, inputs: TaskInputs | None
+) -> TaskSpec:
     """The runtime specification: ``task.toml`` with the folder's build definitions."""
+    text = (folder.root / INSTRUCTION).read_text(encoding="utf-8")
+    cases = config.calibration_cases
+    if not (folder.root / SOLUTION_DIR / case_entry(config.environment.os)).is_file():
+        cases = ()
     return TaskSpec(
         name=name,
+        inputs=inputs,
         os=config.environment.os,
         image=_solver_image(config, folder),
-        instruction=(folder.root / INSTRUCTION).read_text(encoding="utf-8"),
+        mounts=config.environment.mounts,
+        instruction=harbor.instruction(text) if inputs else text,
         resources={
             "cpus": config.environment.cpus,
             "memory_mb": config.environment.memory_mb,
@@ -509,7 +588,7 @@ def _spec(config: TaskConfig, folder: TaskFolder, name: TaskId) -> TaskSpec:
                 if server.headers
             },
         ),
-        calibration=config.calibration_cases,
+        calibration=cases,
         metadata=config.metadata,
     )
 
@@ -535,12 +614,11 @@ def _solver_image(config: TaskConfig, folder: TaskFolder) -> ImageSpec:
             raise TaskDefinitionError(
                 f"a {label} Task builds environment/{script}, not a Dockerfile"
             )
-        if image is not None:
-            raise TaskDefinitionError(
-                "environment/Dockerfile names its base in FROM; remove [environment].image"
-            )
+        if image is not None and (environment.build_secrets or PurePosixPath(image).is_absolute()):
+            raise TaskDefinitionError("a prebuilt container cannot use build_secrets or a VM path")
         return ImageSpec(
             kind=ImageKind.CONTAINER,
+            ref=image,
             user=user,
             keep_alive=config.harbor,
             multinode=_multinode(config),
@@ -549,6 +627,16 @@ def _solver_image(config: TaskConfig, folder: TaskFolder) -> ImageSpec:
         )
     if environment.build_secrets:
         raise TaskDefinitionError("[environment].build_secrets requires environment/Dockerfile")
+    if (
+        config.harbor
+        and image
+        and folder.environment_dir.is_dir()
+        and any(entry.name != ".gitkeep" for entry in folder.environment_dir.iterdir())
+    ):
+        raise TaskDefinitionError(
+            "environment/ upload without a Dockerfile is unsupported. "
+            "Include these files in the image and remove the local inputs."
+        )
     if folder.build_script(operating_system) is not None:
         if image is None:
             raise TaskDefinitionError(
@@ -558,7 +646,7 @@ def _solver_image(config: TaskConfig, folder: TaskFolder) -> ImageSpec:
     if image is None:
         needed = "environment/Dockerfile or [environment].image" if linux else "[environment].image"
         raise TaskDefinitionError(f"a {label} Task requires {needed}")
-    kind = _named_kind(image, operating_system)
+    kind = _named_kind(image, operating_system, harbor=config.harbor)
     return ImageSpec(
         kind=kind,
         ref=image,
@@ -579,12 +667,16 @@ def _multinode(config: TaskConfig) -> bool:
     return any(table is not None and table.nodes > 1 for table in tables)
 
 
-def _named_kind(image: str, operating_system: OperatingSystem) -> ImageKind | None:
+def _named_kind(image: str, operating_system: OperatingSystem, *, harbor: bool) -> ImageKind | None:
     """What an image named alone is, as far as the Task decides it.
 
     Windows and macOS run only VMs, and an absolute path is a local VM disk. A Linux
     registry reference is either kind, so the registry decides it before preparation.
     """
+    if harbor:
+        if PurePosixPath(image).is_absolute():
+            raise TaskDefinitionError("Harbor requires a container image, not a VM path")
+        return ImageKind.CONTAINER
     if operating_system is not OperatingSystem.LINUX or PurePosixPath(image).is_absolute():
         return ImageKind.VM
     return None
@@ -605,11 +697,15 @@ def _verification(
     # Harbor's working directory: a verifier's own environment's, else the agent's.
     own = verifier.environment.workdir if verifier.environment is not None else None
     workdir = own or config.environment.workdir
+    if config.harbor and mode is VerificationMode.SHARED:
+        dockerfile = None
     if mode is not VerificationMode.SEPARATE and dockerfile is not None:
         raise TaskDefinitionError(f"{stage}/Dockerfile requires separate verification in [{table}]")
     account = None if verifier.user is None else str(verifier.user)
     network = config.network_of(verifier)
     if mode is VerificationMode.SHARED:
+        if verifier.environment and verifier.environment.mounts:
+            raise TaskDefinitionError("verifier mounts require separate or snapshot verification")
         return VerifySpec(workdir=workdir, user=account, network=network)
     operating_system = config.environment.os
     if dockerfile is not None and operating_system is not OperatingSystem.LINUX:
@@ -630,15 +726,16 @@ def _verification(
             f"[{table}.environment].build_secrets requires {stage}/Dockerfile"
         )
     named = environment.image if environment is not None else None
-    user = config.agent_user
+    # A dedicated grading image need not have the solver account. The stage
+    # still drops to the explicitly requested verifier user.
+    user = HARBOR_ACCOUNT if config.harbor else config.agent_user
     image: ImageSpec | None = None
     if dockerfile is not None:
-        if named is not None:
-            raise TaskDefinitionError(
-                f"{stage}/Dockerfile names its base in FROM; remove [{table}.environment].image"
-            )
+        if named is not None and (secrets or PurePosixPath(named).is_absolute()):
+            raise TaskDefinitionError("a prebuilt container cannot use build_secrets or a VM path")
         image = ImageSpec(
             kind=ImageKind.CONTAINER,
+            ref=named,
             user=user,
             keep_alive=config.harbor,
             multinode=_multinode(config),
@@ -646,7 +743,7 @@ def _verification(
             build_secrets=secrets,
         )
     elif named is not None:
-        kind = _named_kind(named, operating_system)
+        kind = _named_kind(named, operating_system, harbor=config.harbor)
         image = ImageSpec(
             kind=kind,
             ref=named,
@@ -667,6 +764,7 @@ def _verification(
     )
     return VerifySpec(
         environment_mode=mode,
+        mounts=owner.environment.mounts if owner and owner.environment else (),
         image=image,
         resources=resources,
         workdir=workdir,
@@ -705,11 +803,11 @@ def _validation(config: TaskConfig, folder: TaskFolder, verify: VerifySpec) -> V
     return placed.model_copy(update={"image": verify.image}) if inherits else placed
 
 
-def _require_files(folder: TaskFolder, config: TaskConfig) -> None:
+def _require_files(folder: TaskFolder, config: TaskConfig, inputs: TaskInputs | None) -> None:
     """The stage entries a Task runs, and one directory per calibration case.
 
     A calibration case runs as the oracle, so its directory holds ``solve.sh``, or
-    ``solve.ps1`` on Windows. ``solution/`` is the reference solution every Task has; every
+    ``solve.ps1`` on Windows. ``solution/`` holds the reference solution when present. Every
     further case is a directory of ``calibration/`` with a ``[[calibration]]`` entry.
     ``validation/`` is optional, and has the entry ``tests/`` has when it exists; a case's
     ``expect_validation`` needs it, since without it only ``tests/`` can validate, and
@@ -723,12 +821,16 @@ def _require_files(folder: TaskFolder, config: TaskConfig) -> None:
         )
     operating_system = config.environment.os
     solve = case_entry(operating_system)
-    cases = [case.name for case in config.calibration_cases]
+    cases = [case.name for case in config.calibration_cases] if config.calibration else []
     validation = folder.stage_dir(Stage.VALIDATION) is not None
     required = (
         folder.root / TASK_CONFIG,
         folder.root / INSTRUCTION,
-        folder.root / Stage.TESTS / Stage.TESTS.entry(operating_system),
+        *(
+            (folder.root / Stage.TESTS / Stage.TESTS.entry(operating_system),)
+            if inputs is None or inputs.tests_source == "upload"
+            else ()
+        ),
         *(
             (folder.root / Stage.VALIDATION / Stage.VALIDATION.entry(operating_system),)
             if validation

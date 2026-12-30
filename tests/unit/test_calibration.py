@@ -303,7 +303,7 @@ def test_declared_cases_follow_the_solution_which_needs_no_entry(tmp_path: Path)
             r"calibration/nop/ needs a \[\[calibration\]\] entry",
         ),
         (
-            lambda task: shutil.rmtree(task / "solution"),
+            lambda task: (_declare(task, "solution"), shutil.rmtree(task / "solution")),
             r"missing required Task file\(s\): solution/solve\.sh",
         ),
     ],

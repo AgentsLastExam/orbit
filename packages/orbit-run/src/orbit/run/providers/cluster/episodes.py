@@ -115,9 +115,9 @@ def credentials(
     the credentials set in this process's environment, which win over it as they do here."""
     lines = env_file.read_text().splitlines() if env_file is not None else []
     lines += [f"{name}={value}" for name, value in sorted(names.items())]
-    # Episodes run prepared images. Leave the grant and build credentials behind
-    # unless the Run explicitly chose one as a provider key too.
-    skip = BUILD_ENV.difference(required)
+    # Episodes run prepared images. Keep build and search keys off the compute
+    # node unless the Run explicitly needs them.
+    skip = (BUILD_ENV | {"ORBIT_SERPER_API_KEY", "ORBIT_TAVILY_API_KEY"}).difference(required)
     return "".join(line + "\n" for line in lines if line.partition("=")[0].strip() not in skip)
 
 

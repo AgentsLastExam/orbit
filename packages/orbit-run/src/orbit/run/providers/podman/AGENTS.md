@@ -197,7 +197,9 @@ which stops the Sandbox, drops them. Admission is the Docker leaf's
 (`docker/gpu_sharing.py`). What a sharing Sandbox uses is its Sentry's row in the machine's
 `nvidia-smi`: the `gvisor_sentry` process listed there has the PID `podman inspect` gives as
 the container's, which the record keeps. Other stores and Docker leaves on the machine see
-those leases only as memory no longer free.
+only active compute contexts and memory usage. An idle reservation in another store is
+invisible. Keep one store per GPU pool and use whole leases by default because CUDA
+managed memory can interfere across Sandboxes.
 
 ## GPUs attach as on a cluster's node
 
@@ -219,3 +221,9 @@ preflight of a Sandbox that asks for GPUs, and its creation, check that a CDI sp
 directories the store's configuration gives Podman names each of them, and that runsc lists
 their driver, and name what is missing; Podman's own default directories, `/etc/cdi` and
 `/var/run/cdi`, are written out so that the check and Podman read the same specs.
+
+## Runtime inputs
+
+Rootless Podman stages a build context just as the cluster builder does. Use the same
+recipe filter and read-only worker binds so running locally sees the same inputs as on
+Slurm.

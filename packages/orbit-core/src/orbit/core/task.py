@@ -67,6 +67,8 @@ class TaskAssetObservation:
     task_path: str
     commit: str | None
     dirty: bool
+    digest: str | None = None
+    shared_commits: dict[str, str] = field(default_factory=dict)
 
 
 #: The directory of a Task folder holding one directory per further calibration case, each
@@ -169,6 +171,7 @@ class Task(ABC):
         self.prepared_image: PreparedTaskImage | None = None
         self.prepared_verifier_image: PreparedTaskImage | None = None
         self.prepared_validation_image: PreparedTaskImage | None = None
+        self.shared_inputs: dict[str, Path] = {}
         self.asset_observation: TaskAssetObservation | None = None
         self.variables: ResolvedVariables | None = None
         self.validations: int = 0

@@ -12,6 +12,7 @@ import pytest
 from orbit.core.config import LoggingPolicy
 from orbit.core.sandbox import Identity, SandboxRequest
 from orbit.core.taskspec import NetworkPolicy, OperatingSystem, Resources
+from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import Status
 from orbit.run.episode import run_episode
 from orbit.run.gateway.server import Gateway
@@ -149,7 +150,7 @@ async def test_windows_task_image_installs_software_and_reuses_cache(
     built = await prepare_task_image_result(task, provider)
     cached = await prepare_task_image_result(task, provider)
     assert built.image == cached.image
-    assert built.steps[2].outcome == "executed"
+    assert built.root.steps[2].outcome == "executed"
     assert cached.steps[2].outcome == "reused"
     sandbox = await QemuProvider(overlay_dir=tmp_path / "restarted").create(
         SandboxRequest(
@@ -435,25 +436,27 @@ async def test_real_llm_reads_and_edits_the_windows_desktop(tmp_path: Path) -> N
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
     assert result.verdict.rewards == {"reward": 1.0}
-    trajectory = json.loads((result.run_dir / "trajectory.json").read_text())
+    trajectory = AtifTrajectory.from_jsonl(
+        (result.run_dir / "trajectory.jsonl").read_bytes()
+    ).root.model_dump(mode="json", exclude_none=True)
     transport = [
         json.loads(line)
         for line in (result.run_dir / "trace.transport.jsonl").read_text().splitlines()
     ]
     kinds = desktop_action_types(trajectory["steps"])
-    assert "screenshot" in kinds
-    assert kinds & {"type", "key"}
+    assert "screenshot" in kinds and kinds & {"key", "type"}
     screenshots = [
-        content
+        part
         for step in trajectory["steps"]
-        for result_item in (step.get("observation") or {}).get("results", ())
-        for content in (
-            result_item.get("content") if isinstance(result_item.get("content"), list) else ()
+        for parts in (
+            step.get("content", []),
+            *(a.get("output", []) for a in step.get("actions", [])),
         )
-        if content.get("type") == "image"
+        for part in parts
+        if part["type"] == "image"
     ]
     assert screenshots
-    assert all((result.run_dir / item["source"]["path"]).is_file() for item in screenshots)
+    assert all((result.run_dir / item["source"]["uri"]).is_file() for item in screenshots)
     assert any(
         record.get("kind") == "call" and record.get("model") == model for record in transport
     )

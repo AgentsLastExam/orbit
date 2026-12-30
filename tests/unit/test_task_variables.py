@@ -346,7 +346,9 @@ def _context(tmp_path: Path, variables: TaskVariables, *, secrets: tuple[str, ..
         episode_id="episode",
         home="/home/user",
         session=SimpleNamespace(token="episode-token"),
+        image_workdir=None,
         spec=SimpleNamespace(
+            inputs=None,
             reward_decimals=3,
             os=OperatingSystem.LINUX,
             verify=VerifySpec(

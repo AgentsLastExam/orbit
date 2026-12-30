@@ -193,6 +193,7 @@ def agent_provenance(
                 source_layers=server.source_layers,
                 resolved_source=", ".join(server.declared_sources),
                 digest=server.digest,
+                web_search=server.web_search,
                 source_version=server.source_version,
                 reportable=server.reportable,
                 reportability_reason=server.reportability_reason,
@@ -290,9 +291,11 @@ def build_lock(
         ),
         image=_image_provenance(spec.image, resolved_image, allocation, prepared_image),
         resources=ResourceProvenance(requested=spec.resources, effective=allocation),
-        # The Harness and the Gateway turn them off unless the Task's network is open.
         agent=inputs.agent.model_copy(
-            update={"provider_web_tools": spec.network.mode is NetworkMode.OPEN}
+            update={
+                "provider_web_tools": spec.network.mode is NetworkMode.OPEN
+                and not any(item.web_search for item in inputs.agent.resources)
+            }
         ),
         framework=inputs.framework,
         gateway=inputs.gateway,

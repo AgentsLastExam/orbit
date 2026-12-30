@@ -94,6 +94,16 @@ async def test_agent_transcript_and_judge_provenance_are_collected_after_exit(
     tmp_path: Path,
 ) -> None:
     task_root = repository(tmp_path / "repo", "recording")
+    # Task assets may have the same names as Orbit's inputs and logs.
+    assets = (
+        "config.json",
+        "instruction.md",
+        "trajectory.jsonl",
+        "agent-judge.jsonl",
+        "llm-judge.jsonl",
+    )
+    for name in assets:
+        (task_root / "tests" / name).write_text("task-owned")
     invocation = JudgeInvocation(
         id="judge-1",
         kind="agent",
@@ -121,11 +131,16 @@ async def test_agent_transcript_and_judge_provenance_are_collected_after_exit(
         f"""
         import json, os
         from pathlib import Path
+        from orbit_verify import load_trajectory
+        stage = Path(os.environ["ORBIT_STAGE_DIR"])
+        assert all((stage / name).read_text() == "task-owned" for name in {assets!r})
+        assert load_trajectory().document["trajectories"][0]["steps"]
         record = {{"event":"completed", "invocation":{asdict(invocation)!r}}}
         transcript = {{"event":"response", "attempt":1,"stdout":"sanitized","stderr":""}}
         Path(os.environ["ORBIT_AGENT_JUDGE_LOG_PATH"]).write_text(
             json.dumps(transcript)+"\\n"+json.dumps(record)+"\\n"
         )
+        assert (stage / "agent-judge.jsonl").read_text() == "task-owned"
         Path("/logs/verifier/reward.json").write_text(json.dumps({{"reward":1.0}}))
         """
     ).strip()

@@ -156,10 +156,8 @@ async def test_traces_and_artifacts_are_written(
     task_root = write_repo(tmp_path / "repo")
     result = await run_one(task_root, tmp_path / "runs", OracleHarness())
 
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
-    assert trajectory.steps[0].source == "user"
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
+    assert trajectory.root.steps[0].source == "user"
     execution = read_jsonl(result.run_dir / "trace.execution.jsonl").records
     assert {"phase_started", "command_started", "command_finished", "phase_finished"} <= {
         record["kind"] for record in execution
@@ -236,3 +234,48 @@ async def test_failed_episode_retries_in_a_new_sandbox_and_preserves_records(
             text=True,
         )
         assert not listed.stdout.strip()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["snapshot", "separate"])
+async def test_runtime_assets_stay_out_of_the_image(tmp_path: Path, mode: str) -> None:
+    root = write_task(
+        tmp_path / "task",
+        config={
+            "environment": {"mounts": [{"source": "assets/train", "target": "/data/train"}]},
+            "verifier": {
+                "environment_mode": mode,
+                "environment": {"mounts": [{"source": "shared/hidden", "target": "/data/hidden"}]},
+            },
+        },
+        dockerfile=(
+            f"FROM {CONTAINER_BASE}\nCOPY . /build\n"
+            "RUN test -f /build/assets/small && test ! -e /build/assets/train\n"
+        ),
+        solve=(
+            "#!/bin/sh\nset -eu\ntest ! -e /data/hidden/answer\n"
+            "grep -qx training /data/train/input\n"
+            "grep ' /data/train ' /proc/self/mountinfo | grep ' ro[, ]'\n"
+        ),
+        test=(
+            "#!/bin/sh\nset -eu\n"
+            + "grep -qx secret /data/hidden/answer\n"
+            + (
+                "grep -qx training /data/train/input\n"
+                if mode == "snapshot"
+                else "test ! -e /data/train/input\n"
+            )
+            + """echo '{"reward": 1}' > /logs/verifier/reward.json\n"""
+        ),
+    )
+    hidden = tmp_path / "shared/hidden"
+    hidden.mkdir(parents=True)
+    (hidden / "answer").write_text("secret")
+    assets = root / "environment/assets"
+    (assets / "train").mkdir(parents=True)
+    (assets / "train/input").write_text("training\n")
+    (assets / "small").write_text("small")
+    (root / "environment/.dockerignore").write_text("!assets/train/**\n")
+    result = await run_one(root, tmp_path / "runs", OracleHarness())
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert result.verdict.rewards == {"reward": 1.0}

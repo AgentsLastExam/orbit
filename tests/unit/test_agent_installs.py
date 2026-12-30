@@ -24,7 +24,6 @@ import pytest
 from orbit.core.config import AgentJudgeConfig, VerificationConfig
 from orbit.core.errors import AgentError, AgentUnsupportedError, VerificationInfrastructureError
 from orbit.core.sandbox import ExecResult, Identity
-from orbit.core.task import Stage
 from orbit.core.taskspec import OperatingSystem
 from orbit.run import guestd
 from orbit.run.harnesses import _install
@@ -617,11 +616,13 @@ async def test_the_agent_judge_gets_its_own_copy_as_the_framework(
         sandbox,  # type: ignore[arg-type]
         "codex-cli",
         "0.146.0",
-        "/opt/orbit/judge",
+        "/opt/orbit/verification/judge",
         fetch=False,
     )
-    assert executable == f"/opt/orbit/judge/{CODEX}"
-    assert sandbox.uploads == [(["0"], "/opt/orbit/judge/.orbit-unpack", Identity.FRAMEWORK)]
+    assert executable == f"/opt/orbit/verification/judge/{CODEX}"
+    assert sandbox.uploads == [
+        (["0"], "/opt/orbit/verification/judge/.orbit-unpack", Identity.FRAMEWORK)
+    ]
     ((argv, identity, _),) = sandbox.unpacked
     assert argv[0] == guestd.PYTHON["linux"] and identity is Identity.FRAMEWORK
     assert "/home/user/.local/bin/codex" not in sandbox.files  # orbit_verify runs it itself
@@ -632,7 +633,7 @@ async def test_the_agent_judge_gets_its_own_copy_as_the_framework(
         installed,  # type: ignore[arg-type]
         "codex-cli",
         "0.146.0",
-        "/opt/orbit/judge",
+        "/opt/orbit/verification/judge",
         fetch=True,
     )
     assert codex_archives == [] and not installed.unpacked
@@ -669,14 +670,14 @@ async def test_a_verifier_stage_gets_the_judge_program_only_when_it_calls_the_ju
         (stage / "verify.py").write_text(source)
 
     def staged() -> dict:
-        return json.loads(sandbox.files["/opt/orbit/tests/config.json"])["agent"]
+        return json.loads(sandbox.files["/opt/orbit/verification/config.json"])["agent"]
 
     stage = protocol._stage_verification_config
-    await stage(ctx, sandbox, Stage.TESTS, plain, fetch=False)  # type: ignore[arg-type]
+    await stage(ctx, sandbox, plain, fetch=False)  # type: ignore[arg-type]
     assert installed == [] and "executable" not in staged()
-    await stage(ctx, sandbox, Stage.TESTS, calling, fetch=True)  # type: ignore[arg-type]
-    assert installed == [("codex-cli", "0.146.0", "/opt/orbit/judge", True)]
-    assert staged()["executable"] == "/opt/orbit/judge/codex/0.146.0/codex"
+    await stage(ctx, sandbox, calling, fetch=True)  # type: ignore[arg-type]
+    assert installed == [("codex-cli", "0.146.0", "/opt/orbit/verification/judge", True)]
+    assert staged()["executable"] == "/opt/orbit/verification/judge/codex/0.146.0/codex"
 
     async def unreachable(*args: object, **kwargs: object) -> str:
         raise AgentError("could not read @openai/codex@0.146.0 from the registry")
@@ -684,7 +685,7 @@ async def test_a_verifier_stage_gets_the_judge_program_only_when_it_calls_the_ju
     # The Judge's program is the verification's to provide, never the agent's fault.
     monkeypatch.setattr(episode_protocol, "install_agent_judge", unreachable)
     with pytest.raises(VerificationInfrastructureError, match="Agent Judge's codex-cli"):
-        await stage(ctx, sandbox, Stage.TESTS, calling, fetch=False)  # type: ignore[arg-type]
+        await stage(ctx, sandbox, calling, fetch=False)  # type: ignore[arg-type]
 
 
 async def test_a_release_binary_goes_into_the_agent_bin_or_where_its_program_looks(

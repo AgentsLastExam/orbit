@@ -8,6 +8,7 @@ budgets are enforced) hold by construction rather than by review.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -206,12 +207,12 @@ class ModelUsage(BaseModel):
 
 
 class GatewayAccounting(BaseModel):
-    """What the limits of the agent's Gateway session count, across the episode: its
-    ``usage``, and the first limit that refused one of its calls."""
+    """Model usage, dispatched web tools and the first model limit reached across turns."""
 
     model_config = _STRICT
 
     usage: ModelUsage = ModelUsage()
+    web_calls: int = Field(default=0, ge=0)
     refusal: LimitTermination | None = None
 
 
@@ -364,8 +365,13 @@ class EpisodeContext:
     """Gateway address plus this episode's bearer token — never a provider credential."""
     agent_resources: EffectiveAgentResources = field(default_factory=EffectiveAgentResources)
     task_source: TaskSourceContext = field(default_factory=TaskSourceContext)
+    shared_inputs: dict[str, Path] = field(default_factory=dict)
     variables: ResolvedVariables = field(default_factory=ResolvedVariables)
     """The Task's variables as its commands receive them."""
+    staged_inputs: dict[str, set[str]] = field(default_factory=dict)
+    """Top-level upload directories created by this episode, by Sandbox."""
+    image_workdir: str | None = None
+    """The solver container's working directory for imported Tasks."""
     trajectory_id: str = ""
     transport: EventSink | None = None
     execution: EventSink | None = None
@@ -459,6 +465,7 @@ class EpisodeContext:
     phase_callback: Callable[[Phase], None] | None = None
     failure_phase: Phase | None = None
     phase_timeout_sec: float | None = None
+    phase_timer: asyncio.Timeout | None = None
     phase_deadline: float | None = None
     """Monotonic time by which the current phase must finish, when it is bounded."""
 

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 
+from atif.v2 import ContentPart
+
 from orbit.core.env import Observation
 from orbit.core.env import PolicyCall as Call
 from orbit.core.errors import AgentError
 from orbit.core.trace import DesktopAction
 
 from .actions import actions
-from .common import Body, Decision, chord
+from .common import Body, Decision, chord, reasoning
 from .conversation import Conversation
 
 
@@ -97,14 +99,7 @@ class Responses(Conversation):
         if reply.get("status", "completed") != "completed":
             raise AgentError("incomplete Responses turn")
         output = reply["output"]
-        text = "".join(
-            b["text"]
-            for item in output
-            if item["type"] == "message"
-            for b in item["content"]
-            if b["type"] == "output_text"
-        )
-        calls = []
+        parts: list[ContentPart | Call] = []
         self.native_compacted = False
         for item in output:
             kind = item["type"]
@@ -112,6 +107,20 @@ class Responses(Conversation):
                 self.native_boundary()
             if kind != "reasoning" or item.get("encrypted_content"):
                 self.history.append(item)
+            if kind == "message":
+                parts.extend(
+                    ContentPart(type="text", text=b["text"])
+                    for b in item["content"]
+                    if b["type"] == "output_text"
+                )
+            if kind == "reasoning":
+                summary = "".join(b["text"] for b in item.get("summary") or () if b.get("text"))
+                if summary or item.get("encrypted_content"):
+                    parts.append(
+                        reasoning(
+                            summary or None, item.get("encrypted_content"), summarized=bool(summary)
+                        )
+                    )
             if kind in ("message", "reasoning", "compaction", "configuration_update"):
                 continue
             if item.get("pending_safety_checks"):
@@ -119,14 +128,14 @@ class Responses(Conversation):
             if self.size is None:
                 raise AgentError("missing screenshot")
             if kind == "computer_call" and self.native:
-                if any(c.name == "computer" for c in calls):
+                if any(isinstance(c, Call) and c.name == "computer" for c in parts):
                     raise AgentError(
                         "multiple native computer outputs require separate screenshots"
                     )
                 batch = item["actions"] if "actions" in item else [item["action"]]
                 if not isinstance(batch, list) or not batch:
                     raise AgentError("empty computer action batch")
-                calls.append(
+                parts.append(
                     Call(
                         "computer",
                         item["call_id"],
@@ -137,7 +146,7 @@ class Responses(Conversation):
                 )
             elif kind == "function_call":
                 name = item["name"]
-                calls.append(self.function(name, item["call_id"], json.loads(item["arguments"])))
+                parts.append(self.function(name, item["call_id"], json.loads(item["arguments"])))
             else:
                 raise AgentError("unexpected Responses output")
-        return self.decide(calls, text, reply.get("id"))
+        return self.decide(parts, reply.get("id"))

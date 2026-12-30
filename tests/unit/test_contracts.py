@@ -244,7 +244,6 @@ def test_task_config_requires_no_key() -> None:
         (None, True),
         ("1.0", True),
         ("1.4", True),
-        ("1.12", True),
     ],
 )
 def test_harbor_s_versions_or_none_make_a_harbor_task(version: str | None, harbor: bool) -> None:
@@ -255,7 +254,7 @@ def test_harbor_s_versions_or_none_make_a_harbor_task(version: str | None, harbo
 
 
 # Orbit's earlier label among them: only Orbit's current format and Harbor's are read.
-@pytest.mark.parametrize("version", ["1.4+orbit.1", "1.4.0", "0.1.1", "2.0"])
+@pytest.mark.parametrize("version", ["1.4+orbit.1", "1.4.0", "0.1.1", "1.12", "2.0"])
 def test_any_other_format_is_refused(version: str) -> None:
     with pytest.raises(ValidationError, match=f'"{re.escape(version)}" is neither Orbit'):
         config({"schema_version": version})

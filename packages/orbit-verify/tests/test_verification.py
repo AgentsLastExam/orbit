@@ -267,7 +267,7 @@ def test_an_agent_judge_config_names_its_program_only_where_the_engine_installed
     agent = {**config["llm"], "adapter": "codex-cli", "version": "1.2.3"}
     for section, accepted in (
         (agent, True),
-        ({**agent, "executable": "/opt/orbit/judge/codex/1.2.3/codex"}, True),
+        ({**agent, "executable": "/opt/orbit/verification/judge/codex/1.2.3/codex"}, True),
         ({**agent, "binary": "/usr/bin/codex"}, False),
     ):
         config_path.write_text(json.dumps({"agent": section}))

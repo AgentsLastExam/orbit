@@ -30,9 +30,13 @@ runroot and shared one lock among every Podman of the account
 **Decision.** The login node downloads the static build the Podman Provider runs
 (`static_podman.py`) into the cache with the engine, and every job runs it with Orbit's own
 configuration of it, which the job's directory holds (`podman.json`): a node then needs only
-the ID mappers and the account's subordinate IDs, which no download gives, and every
-node runs the one Podman Orbit is tested with. A site that must run its own names it
+the ID mappers and the account's subordinate IDs, which no download gives, and each
+node runs a pinned Podman build. A site that must run its own names it
 (`podman`), and a Kubernetes Pod runs the one its worker image carries and configures.
+- Podman 6 dropped cgroup v1. Slurm stages both builds because a login node can
+  differ from its compute nodes, which may be offline. Select by the memory
+  controller inside each worker. Podman 5 looks for policy.json under HOME, so
+  scope its private home to Podman commands and preserve Docker registry lookup.
 - Static Podman looks up an account in `/etc/passwd`, which can omit SSSD accounts.
   Where only the numeric UID names both subordinate ranges, the worker gives Podman
   that UID as `USER` for Podman alone. Each node still expands `$USER` in storage paths
@@ -57,7 +61,9 @@ Outside Kubernetes the job's worker is a child process of Orbit's. It changes it
 environment and its signal handling, blocks as it waits, and alone holds the stores until
 Orbit closes the job's allocation. Orbit keeps the Host's credentials out of the environment
 of every process it starts on the cluster. Both `sbatch` and `srun` hand the environment
-they are given to the job's processes.
+they are given to the job's processes. The checkout may hold credentials for several
+search services. Include only explicitly selected search keys in the private episode
+credential file, since the job runs the Gateway for just that Run.
 
 ## Scheduler and resource boundaries
 
@@ -198,6 +204,16 @@ through cleanup, so concurrent jobs of one account end independently. A guest se
 on another node is unbuffered, as `srun` otherwise passes output on at newlines, which a
 binary protocol's frames need not hold.
 
+On v1, verify the exact Slurm step's local RAM limit and the task's effective
+limit. With a child task cgroup, require hierarchical accounting. Read usage
+across the step but reclaimable file cache from the task, since v1 reports
+`active_file` and `inactive_file` locally and we launch one task per node.
+The combined memory and swap limit cannot prohibit swapping, so require zero
+host swap. Private symlinks in the store give runsc live access to
+`memory.usage_in_bytes`, `memory.stat` and `memory.limit_in_bytes` under its
+existing names. Slurm still owns the cgroup. Read `oom_kill` from
+`memory.oom_control`, since a charge failure alone does not imply a kill.
+
 ## A job's store outlives it
 
 **Problem.** Jobs' stores on a node's own disk outlived them, 88 on two nodes: Podman sets
@@ -293,7 +309,9 @@ container engine's storage is a plain directory of the disk, as an inner engine 
 named another process's pid in the Sandbox booted from it. And Podman sees none of the files
 gVisor's overlays hold, so `podman commit` alone saves nothing the Sandbox wrote.
 
-**Decision.** A save ends the Sandbox's processes as a shutdown does. Paused, gVisor writes
+**Decision.** A save ends the Sandbox's processes as a shutdown does. Rootless
+Podman rejects pause on v1, so there the worker calls runsc pause and resume in
+Podman's namespace. Paused, gVisor writes
 out the upper layer of each overlay: the root's into a never-started container of the image,
 which is committed, so the snapshot is image layers that cost the Sentry nothing; each
 volume's as a new layer of the store over its stack. A stack that would pass `MAX_LAYERS`,
@@ -469,3 +487,17 @@ worker reuses Podman's overlay and link, seals the link on a failed open and cle
 the bridge even if the step dies. The Worker checks its own CPU, memory and swap limits
 without pinning. On Kubernetes use one size-limited root overlay for every writable
 image path so a second volume cannot multiply the storage allowance.
+
+## Check CUDA inside the allocation
+
+A driver version match and a successful device listing can still leave a Sandbox
+unable to compute. Run a tiny CUDA kernel on each assigned GPU during startup.
+The login machine may have a different driver or no GPU at all.
+
+## Runtime inputs
+
+Copying the entire context to the builder duplicates training data. All cluster managers
+use the same build exclusions and read-only worker binds. Batch sites can share several
+filesystems. A Kubernetes Pod sees the configured claim, so check the Task and resolved
+inputs against that mount before submission. Each worker still checks its own paths
+before creating the container.

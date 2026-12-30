@@ -26,15 +26,16 @@ from orbit.run.sources import fetched
 
 #: podman-static's release, and each architecture's asset with its published SHA-256.
 VERSION = "6.2.1"
-_ASSETS = {
-    Arch.X86_64: (
-        "podman-linux-amd64.tar.gz",
-        "e95435d3ad37be41ec00a6b10ea5063563c9f8b485da47fbb1cbc21eb102464f",
-    ),
-    Arch.ARM64: (
-        "podman-linux-arm64.tar.gz",
-        "8379c337701ec827bc86916478ba8953aca9992d0a08bc6b85a9de72e352f857",
-    ),
+LEGACY_VERSION = "5.8.11"
+_CHECKSUMS = {
+    VERSION: {
+        Arch.X86_64: "e95435d3ad37be41ec00a6b10ea5063563c9f8b485da47fbb1cbc21eb102464f",
+        Arch.ARM64: "8379c337701ec827bc86916478ba8953aca9992d0a08bc6b85a9de72e352f857",
+    },
+    LEGACY_VERSION: {
+        Arch.X86_64: "52803062a9669ac11c2ab4666bc9ec84c53b940e0228c8a651ecf9926ec16486",
+        Arch.ARM64: "22cc129e8dc29d0c6b27fe546beb1819d5af7b7f31de94f141c9c8fe74bff5ea",
+    },
 }
 #: Where Podman finds the CDI specs that name the devices a container is given, as the NVIDIA
 #: Container Toolkit writes them: Podman's own default, which Orbit's configuration names.
@@ -43,11 +44,11 @@ CDI_SPEC_DIRS = ("/etc/cdi", "/var/run/cdi")
 FILES = ("containers.conf", "storage.conf", "registries.conf", "policy.json")
 
 
-def location(directory: Path, arch: Arch) -> Path:
+def location(directory: Path, arch: Arch, version: str = VERSION) -> Path:
     """Where :func:`build` puts the build for ``arch`` below ``directory``: the directory that
     holds its ``usr``."""
-    asset, _ = _ASSETS[arch]
-    return directory / VERSION / arch.value / asset.removesuffix(".tar.gz")
+    platform = {Arch.X86_64: "amd64", Arch.ARM64: "arm64"}[arch]
+    return directory / version / arch.value / f"podman-linux-{platform}"
 
 
 def program(tree: Path) -> Path:
@@ -55,11 +56,11 @@ def program(tree: Path) -> Path:
     return tree / "usr/local/bin/podman"
 
 
-def build(directory: Path, arch: Arch) -> Path:
+def build(directory: Path, arch: Arch, version: str = VERSION) -> Path:
     """The build for ``arch``, downloaded once below ``directory`` and checked against its
     published SHA-256: :func:`location`."""
-    asset, sha256 = _ASSETS[arch]
-    tree = location(directory, arch)
+    tree = location(directory, arch, version)
+    asset = tree.name + ".tar.gz"
 
     def unpack(payload: bytes, into: Path) -> None:
         with tarfile.open(fileobj=io.BytesIO(payload)) as bundle:
@@ -69,8 +70,8 @@ def build(directory: Path, arch: Arch) -> Path:
 
     fetched(
         tree.parent,
-        f"https://github.com/mgoltzsche/podman-static/releases/download/v{VERSION}/{asset}",
-        sha256,
+        f"https://github.com/mgoltzsche/podman-static/releases/download/v{version}/{asset}",
+        _CHECKSUMS[version][arch],
         unpack,
         what="Podman",
     )

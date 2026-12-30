@@ -10,18 +10,39 @@ import pytest
 from orbit_verify import Trajectory, load_trajectory
 
 
-def document(**extra: Any) -> dict[str, Any]:
+def document(**metadata: Any) -> dict[str, Any]:
     return {
-        "schema_version": "ATIF-v1.8",
-        "agent": {"name": "scripted", "version": "1"},
-        "steps": [{"step_id": 1, "source": "user", "message": "Solve it."}],
-        **extra,
+        "meta": {"schema_version": "ATIF-v2.0", "document_type": "trajectories"},
+        "sessions": [],
+        "extensions": [],
+        "trajectories": [
+            {
+                "type": "trajectory",
+                "trajectory_id": "root",
+                "trajectory": {"agent": {"name": "scripted", "version": "1"}, **metadata},
+                "steps": [
+                    {
+                        "step_id": 1,
+                        "source": "user",
+                        "content": [{"type": "text", "text": "Solve it."}],
+                    }
+                ],
+            }
+        ],
     }
 
 
-def staged(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: object) -> None:
-    path = tmp_path / "trajectory.json"
-    path.write_text(json.dumps(value))
+def staged(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: Any) -> None:
+    path = tmp_path / "trajectory.jsonl"
+    records = [{"type": "meta", "meta": value["meta"]}] if isinstance(value, dict) else [value]
+    if isinstance(value, dict):
+        for entry in value["trajectories"]:
+            records.append({k: v for k, v in entry.items() if k != "steps"})
+            records.extend(
+                {"type": "step", "trajectory_id": entry["trajectory_id"], "step": step}
+                for step in entry["steps"]
+            )
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
     monkeypatch.setenv("ORBIT_TRAJECTORY_PATH", str(path))
 
 
@@ -41,7 +62,7 @@ def test_a_complete_trajectory_is_its_document(
 def test_an_incomplete_trajectory_says_why(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reason: str
 ) -> None:
-    marked = document(extra={"orbit": {"incomplete": True, "incomplete_reason": reason}})
+    marked = document(extensions={"orbit:trace": {"incomplete": True, "incomplete_reason": reason}})
     staged(monkeypatch, tmp_path, marked)
     trajectory = load_trajectory()
     assert trajectory is not None
@@ -77,25 +98,28 @@ def test_expansion_is_local_to_referenced_fields_and_does_not_rescan_text(
     quoted, other = text_attachment(tmp_path, f"Literal: {marker}".encode())
     parts = [None, {"type": "image"}, {"type": "text", "text": None}]
     result = {
-        "content": [*parts, {"type": "text", "text": marker + quoted}],
-        "extra": {"orbit": {"attachments": [None, {}, {"path": None}, ref]}},
+        "output": [*parts, {"type": "text", "text": marker + quoted}],
+        "extensions": {"orbit:trace": {"attachments": [None, {}, {"path": None}, ref]}},
     }
-    child = document()
+    child = document(parent_trajectory_id="root")["trajectories"][0]
+    child["trajectory_id"] = "child"
     child["steps"][0].update(
-        message=quoted + marker * 2,
-        extra={"orbit": {"attachments": [other, ref, ref]}},
-        tool_calls=[{"arguments": {"q": marker}}],
-        observation={"results": [result]},
+        content=[{"type": "text", "text": quoted + marker * 2}],
+        extensions={"orbit:trace": {"attachments": [other, ref, ref]}},
+        actions=[result],
     )
-    raw = document(subagent_trajectories=[child])
-    raw["steps"][0].update(message=marker, observation={"results": None})
+    result["arguments"] = {"q": marker}
+    raw = document()
+    raw["trajectories"].append(child)
+    raw["trajectories"][0]["steps"][0].update(content=[{"type": "text", "text": marker}])
     staged(monkeypatch, tmp_path, raw)
 
+    before = (tmp_path / "trajectory.jsonl").read_bytes()
     loaded = load_trajectory()
-    assert json.loads((tmp_path / "trajectory.json").read_bytes()) == raw
+    assert (tmp_path / "trajectory.jsonl").read_bytes() == before
     # Only the referenced message and result change. Quoted markers stay literal.
-    child["steps"][0]["message"] = f"Literal: {marker}{text}{text}"
-    result["content"][-1]["text"] = text + quoted
+    child["steps"][0]["content"][0]["text"] = f"Literal: {marker}{text}{text}"
+    result["output"][-1]["text"] = text + quoted
     assert loaded == Trajectory(raw, None)
 
 
@@ -116,13 +140,18 @@ def test_unresolved_text_preserves_the_marker_and_any_prior_reason(
     reason = "agent_interrupted" if defect == "interrupted" else None
     raw = document()
     if reason:
-        raw["extra"] = {"orbit": {"incomplete": True, "incomplete_reason": reason}}
-    raw["steps"][0].update(message=marker, extra={"orbit": {"attachments": [ref]}})
+        raw["trajectories"][0]["trajectory"]["extensions"] = {
+            "orbit:trace": {"incomplete": True, "incomplete_reason": reason}
+        }
+    raw["trajectories"][0]["steps"][0].update(
+        content=[{"type": "text", "text": marker}],
+        extensions={"orbit:trace": {"attachments": [ref]}},
+    )
     staged(monkeypatch, tmp_path, raw)
 
     loaded = load_trajectory()
     assert loaded is not None and loaded.incomplete == (reason or "unresolved_text_blob")
-    assert loaded.document["steps"][0]["message"] == marker
+    assert loaded.document["trajectories"][0]["steps"][0]["content"][0]["text"] == marker
 
 
 @pytest.mark.parametrize("defect", ["outside", "changed"])
@@ -138,7 +167,10 @@ def test_untrusted_retained_text_is_refused(
     else:
         path.write_bytes(b"modified")
     raw = document()
-    raw["steps"][0].update(message=marker, extra={"orbit": {"attachments": [ref]}})
+    raw["trajectories"][0]["steps"][0].update(
+        content=[{"type": "text", "text": marker}],
+        extensions={"orbit:trace": {"attachments": [ref]}},
+    )
     staged(monkeypatch, root, raw)
     with pytest.raises(ValueError, match="trajectory text blob"):
         load_trajectory()

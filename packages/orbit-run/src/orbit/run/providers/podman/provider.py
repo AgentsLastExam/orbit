@@ -17,7 +17,7 @@ Each Sandbox runs on as many of Orbit's CPUs as it asks for, with its own memory
 in a scope of the user's systemd manager. The Sentry reads that limit from the scope.
 
 A Sandbox that asks for GPUs leases them as a Docker leaf's does (``docker/gpu_sharing.py``):
-whole, or shared by ``gpu_memory_mb``, which gVisor's nvproxy limits it to. Its record holds
+whole by default, or shared by ``gpu_memory_mb`` with operator opt-in. Its record holds
 the lease, written under the store's lock before it starts, and with it its Sentry's PID, by
 which the machine's ``nvidia-smi`` shows what it uses; destroying it ends the lease.
 """
@@ -69,6 +69,7 @@ from orbit.core.sandbox import (
 from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem, Resources
 from orbit.run import guestd, image_recipes
 from orbit.run.framework import container_framework, stage_container_framework
+from orbit.run.gpu import check_cuda
 from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.image_recipes import Recipe
 from orbit.run.images import acquire_lock
@@ -364,6 +365,7 @@ class PodmanProvider(Provider):
     """Rootless Podman under Orbit's gVisor on this machine."""
 
     name = "podman"
+    supports_asset_mounts = True
 
     def __init__(self, config: PodmanProviderConfig = PodmanProviderConfig()) -> None:
         self.config = config
@@ -405,7 +407,7 @@ class PodmanProvider(Provider):
                 max_memory_mb=_machine_memory_mb(),
                 gpus=bool(models),
                 gpu_models=models,
-                gpu_hold=GpuHold.LIMIT if models else GpuHold.WHOLE,
+                gpu_hold=GpuHold.LIMIT if models and self.config.share_gpus else GpuHold.WHOLE,
                 container_features=features,
                 volumes=True,
             )
@@ -421,8 +423,8 @@ class PodmanProvider(Provider):
             return ("runs only on Linux",)
         return await super().unserved(needs, user=user, role=role)
 
-    async def _host_gpus(self) -> dict[int, GpuDevice]:
-        return await gpu_sharing.host_gpus()
+    async def _host_gpus(self, *, healthy_only: bool = False) -> dict[int, GpuDevice]:
+        return await gpu_sharing.host_gpus(healthy_only=healthy_only)
 
     async def _models(self) -> tuple[GpuModel, ...]:
         """The models of the machine's GPUs it may lease, read once: a machine's GPUs are a
@@ -435,7 +437,9 @@ class PodmanProvider(Provider):
             except ProviderCapabilityError:
                 devices = {}
             self._gpu_models = gpu_sharing.models(
-                devices, self.config.gpus, self.config.gpu_memory_margin_mb
+                devices,
+                self.config.gpus,
+                self.config.gpu_memory_margin_mb if self.config.share_gpus else 0,
             )
         return self._gpu_models
 
@@ -661,17 +665,12 @@ class PodmanProvider(Provider):
                 ),
             )
             if recipe.context is not None:
-                excluded = set(recipe.exclude)
                 await asyncio.to_thread(
                     shutil.copytree,
                     recipe.context,
                     work / "context",
                     symlinks=True,
-                    ignore=lambda directory, names: (
-                        [name for name in names if name in excluded]
-                        if Path(directory) == recipe.context
-                        else []
-                    ),
+                    ignore=recipe.ignore,
                 )
             try:
                 # Its build's own limit, and time for its base's pull and the framework.
@@ -695,12 +694,16 @@ class PodmanProvider(Provider):
         store = self.store
         resources = request.resources
         #: What it reserves on each GPU, which it shares; None when it takes them whole.
-        shared = resources.gpu_memory_mb if resources.gpus else None
+        shared = resources.gpu_memory_mb if resources.gpus and self.config.share_gpus else None
         candidates: tuple[str, ...] = ()
         if resources.gpus:
             await self._attachable(runtime)
             candidates = gpu_sharing.eligible(
-                await self._host_gpus(), self.config.gpus, resources, leaf="Podman"
+                await self._host_gpus(),
+                self.config.gpus,
+                resources,
+                leaf="Podman",
+                margin_mb=self.config.gpu_memory_margin_mb if self.config.share_gpus else 0,
             )
         written = 0
         stacks: dict[str, object] | None = None
@@ -790,6 +793,7 @@ class PodmanProvider(Provider):
             runtime_args=runtime_args,
             memory_mb=memory_mb,
             cpus=record["cpus"],
+            asset_mounts=[asset.model_dump() for asset in request.asset_mounts],
             sealed=request.network.mode is not NetworkMode.OPEN,
             deviceless=deviceless,
             disk=dict(
@@ -824,7 +828,9 @@ class PodmanProvider(Provider):
             await gvisor.hold_tasks(client, SANDBOX_PIDS_LIMIT)
             await set_and_prove_elevation(client, request, request.user)
             health = await client.health(timeout_sec=90)
-            gpu = await _gpu_allocation(client, admitted, resources) if admitted else None
+            gpu = (
+                await _gpu_allocation(client, admitted, shared, request.user) if admitted else None
+            )
             desktop = None
             if health.get("gui") and request.role is not SandboxRole.VERIFIER:
                 async with asyncio.timeout(120):
@@ -926,43 +932,52 @@ class PodmanProvider(Provider):
         folder = self.store.path / SANDBOXES
         folder.mkdir(parents=True, exist_ok=True)
         async with gpu_sharing.locked(folder / GPU_LOCK):
-            host = await self._host_gpus()
-            holders: list[gpu_sharing.Holder] = []
-            sentries: dict[int, str] = {}
-            for each in folder.glob("*.json"):
-                held = _read(each) or {}
-                if gpus := held.get("gpus"):
-                    memory_mb = held.get("gpu_memory_mb")
-                    holders.append(
-                        gpu_sharing.Holder(
-                            str(held["id"]),
-                            str(held["name"]),
-                            tuple(gpus),  # type: ignore[arg-type]
-                            int(memory_mb) if memory_mb else None,  # type: ignore[call-overload]
-                        )
-                    )
-                    if memory_mb and held.get("pid"):
-                        sentries[int(held["pid"])] = str(held["id"])  # type: ignore[call-overload]
-            in_use: Counter[tuple[str, str]] = Counter()
-            for pid, used, gpu in await gpu_sharing.compute_apps() if sentries else ():
-                if pid in sentries:
-                    in_use[sentries[pid], gpu] += used
-            admitted = gpu_sharing.admit(
-                [
-                    (index, device)
-                    for index, device in sorted(host.items())
-                    if device.id in candidates
-                ],
-                holders,
-                in_use,
-                count=resources.gpus,
-                memory_mb=resources.gpu_memory_mb,
-                margin_mb=self.config.gpu_memory_margin_mb,
+            shared = resources.gpu_memory_mb if self.config.share_gpus else None
+            admitted = await gpu_sharing.reserve(
+                lambda: self._admit(resources, candidates),
+                whole=shared is None,
+                candidates=candidates,
             )
             record["gpus"] = [device.id for device in admitted]
-            record["gpu_memory_mb"] = resources.gpu_memory_mb
+            record["gpu_memory_mb"] = shared
             self.keep_record(record)
         return admitted
+
+    async def _admit(
+        self, resources: Resources, candidates: tuple[str, ...]
+    ) -> tuple[GpuDevice, ...]:
+        folder = self.store.path / SANDBOXES
+        host = await self._host_gpus(healthy_only=True)
+        holders: list[gpu_sharing.Holder] = []
+        sentries: dict[int, str] = {}
+        for each in folder.glob("*.json"):
+            held = _read(each) or {}
+            if gpus := held.get("gpus"):
+                memory_mb = held.get("gpu_memory_mb")
+                holders.append(
+                    gpu_sharing.Holder(
+                        str(held["id"]),
+                        str(held["name"]),
+                        tuple(gpus),  # type: ignore[arg-type]
+                        int(memory_mb) if memory_mb else None,  # type: ignore[call-overload]
+                    )
+                )
+                if memory_mb and held.get("pid"):
+                    sentries[int(held["pid"])] = str(held["id"])  # type: ignore[call-overload]
+        shared = resources.gpu_memory_mb if self.config.share_gpus else None
+        in_use: Counter[tuple[str, str]] = Counter()
+        for pid, used, gpu in await gpu_sharing.compute_apps() if shared and sentries else ():
+            if pid in sentries:
+                in_use[sentries[pid], gpu] += used
+        return gpu_sharing.admit(
+            [(index, device) for index, device in sorted(host.items()) if device.id in candidates],
+            holders,
+            in_use,
+            count=resources.gpus,
+            memory_mb=shared,
+            busy=await gpu_sharing.busy_gpus() if shared is None else frozenset(),
+            margin_mb=self.config.gpu_memory_margin_mb,
+        )
 
     def keep_record(self, record: dict[str, object]) -> None:
         _write(self.store.path / SANDBOXES / f"{record['id']}.json", record)
@@ -1354,7 +1369,7 @@ def _layers(record: dict[str, object]) -> set[str]:
 
 
 async def _gpu_allocation(
-    client: GuestClient, admitted: tuple[GpuDevice, ...], resources: Resources
+    client: GuestClient, admitted: tuple[GpuDevice, ...], shared: int | None, user: str
 ) -> GpuAllocation:
     """The Sandbox's GPUs, once it shows exactly ``admitted``, by UUID, the driver's libraries
     registered: nvproxy reports no PCI address to nvidia-smi in it, so each is recorded as the
@@ -1372,9 +1387,9 @@ async def _gpu_allocation(
             f"the Sandbox leased the GPUs {', '.join(ids)} and shows {', '.join(shown) or 'none'}"
             + (f": {err.strip()}" if err.strip() else "")
         )
-    shared = resources.gpu_memory_mb
+    await check_cuda(client, admitted, user)
     return GpuAllocation(
-        requested_count=resources.gpus,
+        requested_count=len(admitted),
         provider_addresses=ids,
         lease_keys=ids,
         observed_devices=admitted,

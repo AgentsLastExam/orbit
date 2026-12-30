@@ -13,6 +13,7 @@ from orbit.core.config import load_run_config
 from orbit.core.errors import AgentError, ConfigError
 from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, TrajectoryParseContext
 from orbit.core.taskspec import StreamableHttpMcpServer
+from orbit.core.trajectory import ORBIT, text_of
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.base import INVOCATIONS_PATH, STDOUT_PATH
 from orbit.run.harnesses.pi_cli import PiCliHarness
@@ -323,19 +324,22 @@ def test_the_active_branch_converts_with_mcp_results_and_failures(tmp_path: Path
     )
     trajectory = PiCliHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "Use the server."),
         ("agent", ""),
         ("system", "Earlier work."),
         ("system", "pi stopped (error): Connection error."),
     ]
-    agent = trajectory.steps[1]
-    assert agent.reasoning_content == "plan"
-    (call,) = agent.tool_calls or ()
-    assert call.extra == {"orbit": {"mcp": {"server": "task-proof", "tool": "derive"}}}
-    assert agent.observation.results[0].content == "fragment"  # type: ignore[union-attr]
-    assert agent.metrics is not None and agent.metrics.cached_tokens == 1
-    assert not trajectory.extra
+    agent = trajectory.root.steps[1]
+    assert agent.content[0].reasoning.text == "plan"
+    (call,) = agent.actions
+    assert (call.canonical.mcp.server_name, call.canonical.mcp.tool_name) == (
+        "task-proof",
+        "derive",
+    )
+    assert agent.actions[0].output[0].text == "fragment"  # type: ignore[union-attr]
+    assert agent.metrics is not None and agent.metrics.cache_read_tokens == 1
+    assert not trajectory.root.trajectory.extensions
 
 
 RESUMED_PROMPTS = ["Write the file.", "Write it again."]
@@ -377,15 +381,15 @@ def test_a_launch_and_its_resume_convert_in_native_order(tmp_path: Path) -> None
     write_resumed_run(tmp_path)
     trajectory = PiCliHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert trajectory.session_id == SESSION_ID
-    assert not trajectory.extra
-    assert [(step.source, step.message) for step in trajectory.steps] == RESUMED_STEPS
-    for turn, step in enumerate(trajectory.steps[1::3], 1):
-        (call,) = step.tool_calls or ()
-        assert (call.tool_call_id, call.function_name) == (f"call-{turn}", "bash")
-        (result,) = step.observation.results  # type: ignore[union-attr]
-        assert (result.source_call_id, result.content) == (call.tool_call_id, "ok")
-        assert step.metrics is not None and step.metrics.prompt_tokens == 10 * turn
+    assert trajectory.root.session_id == SESSION_ID
+    assert not trajectory.root.trajectory.extensions
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == RESUMED_STEPS
+    for turn, step in enumerate(trajectory.root.steps[1::3], 1):
+        (call,) = step.actions
+        assert (call.action_id, call.name) == (f"call-{turn}", "bash")
+        (result,) = step.actions
+        assert (result.action_id, result.output[0].text) == (call.action_id, "ok")
+        assert step.metrics is not None and step.metrics.input_tokens == 10 * turn
 
 
 def test_without_the_session_each_turn_comes_from_its_json_events(tmp_path: Path) -> None:
@@ -393,14 +397,14 @@ def test_without_the_session_each_turn_comes_from_its_json_events(tmp_path: Path
     shutil.rmtree(tmp_path / ".pi-orbit")
     trajectory = PiCliHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "native_session_unavailable", "session_id": SESSION_ID}
     ]
-    assert [(step.source, step.message) for step in trajectory.steps] == RESUMED_STEPS
-    for turn, step in enumerate(trajectory.steps[1::3], 1):
-        (call,) = step.tool_calls or ()
-        assert call.tool_call_id == f"call-{turn}"
-        assert step.observation.results[0].source_call_id == call.tool_call_id  # type: ignore[union-attr]
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == RESUMED_STEPS
+    for turn, step in enumerate(trajectory.root.steps[1::3], 1):
+        (call,) = step.actions
+        assert call.action_id == f"call-{turn}"
+        assert step.actions[0].action_id == call.action_id  # type: ignore[union-attr]
 
 
 def call_message(call: str, **fields: object) -> dict[str, object]:
@@ -431,8 +435,8 @@ def test_each_model_call_carries_its_time_usage_and_response(tmp_path: Path) -> 
     write_session(tmp_path, *entries)
     trajectory = PiCliHarness().parse_trajectory(recorded_context(tmp_path))
 
-    steps = trajectory.steps
-    assert [step.timestamp for step in steps] == [
+    steps = trajectory.root.steps
+    assert [step.start_time for step in steps] == [
         "2026-10-26T00:00:01.000Z",
         "2026-10-26T00:00:02.500Z",
         None,
@@ -442,12 +446,12 @@ def test_each_model_call_carries_its_time_usage_and_response(tmp_path: Path) -> 
     ]
     # Pi's input leaves out the cache reads and writes the Gateway counts as input.
     assert [
-        (step.metrics.prompt_tokens, step.metrics.cached_tokens, step.metrics.completion_tokens)
+        (step.metrics.input_tokens, step.metrics.cache_read_tokens, step.metrics.output_tokens)
         if step.metrics
         else None
         for step in steps
     ] == [None, (93, 40, 7), (4, 0, 1), None, None, None]
-    assert [step.extra["orbit"]["native_event_ids"] for step in steps] == [  # type: ignore[index]
+    assert [step.event_ids for step in steps] == [  # type: ignore[index]
         ["u"],
         ["a1", "resp-first"],
         ["a2"],
@@ -455,7 +459,7 @@ def test_each_model_call_carries_its_time_usage_and_response(tmp_path: Path) -> 
         ["a4"],
         ["a5", "resp-last"],
     ]
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "invalid_token_usage", "entry_id": "a5", "response_id": "resp-last"}
     ]
 
@@ -475,17 +479,48 @@ def test_a_turn_from_json_events_times_its_prompt_only(tmp_path: Path) -> None:
     )
     trajectory = PiCliHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert [step.timestamp for step in trajectory.steps] == [
+    assert [step.start_time for step in trajectory.root.steps] == [
         "2026-11-18T11:06:40.000000Z",
         None,
         None,
     ]
-    assert [(step.extra or {}).get("orbit") for step in trajectory.steps[1:]] == [
-        {"native_event_ids": ["resp-first"]},
+    assert [step.event_ids or None for step in trajectory.root.steps[1:]] == [
+        ["resp-first"],
         None,
     ]
-    assert trajectory.steps[1].metrics is not None
-    assert trajectory.steps[1].metrics.prompt_tokens == 8
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.root.steps[1].metrics is not None
+    assert trajectory.root.steps[1].metrics.input_tokens == 8
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "native_session_unavailable", "session_id": SESSION_ID}
     ]
+
+
+def test_reused_native_ids_never_borrow_a_later_result(tmp_path: Path) -> None:
+    record(tmp_path, "Do it")
+    call = {
+        "role": "assistant",
+        "content": [{"type": "toolCall", "id": "same", "name": "read", "arguments": {}}],
+    }
+    write_session(
+        tmp_path,
+        entry("u", None, {"role": "user", "content": "Do it"}),
+        entry("a", "u", call),
+        entry("b", "a", call),
+        entry(
+            "c",
+            "b",
+            {
+                "role": "toolResult",
+                "toolCallId": "same",
+                "content": "returned",
+                "details": {"server": "task", "tool": "read"},
+            },
+        ),
+    )
+    steps = PiCliHarness().parse_trajectory(recorded_context(tmp_path)).root.steps
+    first, second = (s.actions[0] for s in steps if s.actions)
+    assert not first.output and first.errored is None
+    assert first.canonical is None or first.canonical.mcp is None
+    assert second.output[0].text == "returned"
+    assert second.canonical.mcp.server_name == "task"
+    assert second.extensions[ORBIT]["native_action_id"] == "same"

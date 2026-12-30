@@ -5,13 +5,18 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 import yaml
+from atif.v2 import TrajectoryWithSteps
 from tests.unit.test_cli_harnesses import FakeSandbox, resources, session
 
 from orbit.core.config import load_run_config
 from orbit.core.errors import AgentError, ConfigError, HarnessLimitError
 from orbit.core.harness import EffectiveAgentResources, TrajectoryParseContext
 from orbit.core.taskspec import OperatingSystem
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import (
+    ORBIT,
+    AtifTrajectory,
+    text_of,
+)
 from orbit.run import guestd
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.base import INVOCATIONS_PATH, STDOUT_PATH
@@ -285,13 +290,14 @@ def parse(
     return HermesHarness().parse_trajectory(recorded_context(tmp_path))
 
 
-def refs(trajectory: AtifTrajectory) -> list[str]:
+def refs(trajectory: TrajectoryWithSteps) -> list[str]:
     return [
-        ref.trajectory_id
+        action.canonical.subagent.trajectory_id
         for step in trajectory.steps
-        if step.observation
-        for result in step.observation.results
-        for ref in result.subagent_trajectory_ref or ()
+        for action in step.actions
+        if action.canonical
+        and action.canonical.subagent
+        and action.canonical.subagent.trajectory_id
     ]
 
 
@@ -323,22 +329,28 @@ def test_delegation_mcp_names_and_failures_convert(tmp_path: Path) -> None:
         stdout=events(result(exit_code=1, text="Something failed")),
     )
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "Delegate."),
         ("agent", ""),
         ("system", "hermes ended the turn with exit code 1: Something failed"),
     ]
-    step = trajectory.steps[1]
-    assert step.reasoning_content == "plan"
-    _, derive = step.tool_calls or ()
-    assert derive.extra == {"orbit": {"mcp": {"server": "task-proof", "tool": "derive"}}}
-    delegated, mcp = step.observation.results  # type: ignore[union-attr]
-    (ref,) = delegated.subagent_trajectory_ref or ()
-    assert (ref.session_id, ref.trajectory_id) == ("child", "hermes-trajectory-subagent-child")
-    (embedded,) = trajectory.subagent_trajectories or ()
-    assert [step.message for step in embedded.steps] == ["Sum.", "Summed."]
-    assert mcp.content == "fragment"
-    assert not trajectory.extra
+    step = trajectory.root.steps[1]
+    assert step.content[0].reasoning.text == "plan"
+    _, derive = step.actions
+    assert (derive.canonical.mcp.server_name, derive.canonical.mcp.tool_name) == (
+        "task-proof",
+        "derive",
+    )
+    delegated, mcp = step.actions
+    ref = delegated.canonical.subagent
+    assert (trajectory.get_trajectory(ref.trajectory_id).session_id, ref.trajectory_id) == (
+        "child",
+        "hermes-trajectory-subagent-child",
+    )
+    (embedded,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
+    assert [text_of(step) for step in embedded.steps] == ["Sum.", "Summed."]
+    assert mcp.output[0].text == "fragment"
+    assert not trajectory.root.trajectory.extensions
 
 
 def test_one_deferred_call_is_the_call_it_made(tmp_path: Path) -> None:
@@ -367,16 +379,20 @@ def test_one_deferred_call_is_the_call_it_made(tmp_path: Path) -> None:
         },
     )
 
-    single, batch = trajectory.steps[1].tool_calls or ()
-    assert (single.function_name, single.arguments, single.extra) == (
+    single, batch = trajectory.root.steps[1].actions
+    assert (single.name, single.arguments, single.extensions) == (
         "mcp__task_proof__derive",
         {"n": 1},
-        {"orbit": {"native_tool": "tool_call", "mcp": {"server": "task-proof", "tool": "derive"}}},
+        {ORBIT: {"native_tool": "tool_call"}},
     )
-    assert (batch.function_name, batch.extra) == ("tool_call", None)
-    results = trajectory.steps[1].observation.results  # type: ignore[union-attr]
-    assert [result.content for result in results] == ["fragment", "both"]
-    assert not trajectory.extra
+    assert (single.canonical.mcp.server_name, single.canonical.mcp.tool_name) == (
+        "task-proof",
+        "derive",
+    )
+    assert (batch.name, batch.extensions) == ("tool_call", None)
+    results = trajectory.root.steps[1].actions
+    assert [result.output[0].text for result in results] == ["fragment", "both"]
+    assert not trajectory.root.trajectory.extensions
 
 
 def test_an_image_a_result_names_is_the_results_image(tmp_path: Path) -> None:
@@ -401,11 +417,11 @@ def test_an_image_a_result_names_is_the_results_image(tmp_path: Path) -> None:
         },
     )
 
-    (result,) = trajectory.steps[1].observation.results  # type: ignore[union-attr]
-    text, image = result.content  # type: ignore[misc]
+    (result,) = trajectory.root.steps[1].actions
+    text, image = result.output  # type: ignore[misc]
     assert text.text.startswith('{"result": "Screenshot captured')
     assert image.source.media_type == "image/png"
-    assert (tmp_path / image.source.path).read_bytes() == b"\x89PNG shot"
+    assert (tmp_path / image.source.uri).read_bytes() == b"\x89PNG shot"
 
 
 def test_nested_delegations_embed_in_their_spawners(tmp_path: Path) -> None:
@@ -444,14 +460,14 @@ def test_nested_delegations_embed_in_their_spawners(tmp_path: Path) -> None:
         child("elsewhere", "another-root", user("Plan.")),
     )
 
-    (plan,) = trajectory.subagent_trajectories or ()
+    (plan,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
     assert plan.trajectory_id == "hermes-trajectory-subagent-plan"
-    assert refs(trajectory) == [plan.trajectory_id]
-    (leaf,) = plan.subagent_trajectories or ()
+    assert refs(trajectory.root) == [plan.trajectory_id]
+    (leaf,) = trajectory.children_of(plan.trajectory_id) or ()
     assert leaf.trajectory_id == "hermes-trajectory-subagent-plan-subagent-leaf"
     assert refs(plan) == [leaf.trajectory_id]
-    assert [step.message for step in leaf.steps] == ["Leaf.", "Leafed."]
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert [text_of(step) for step in leaf.steps] == ["Leaf.", "Leafed."]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "unlinked_subagent", "session_id": "twin-a"},
         {"reason": "unlinked_subagent", "session_id": "twin-b"},
         {"reason": "unlinked_subagent", "session_id": "twin-leaf"},
@@ -491,7 +507,7 @@ def test_compression_continuations_continue_the_conversation(tmp_path: Path) -> 
         child("late-helper", "head", user("Help later.")),
     )
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "One."),
         ("agent", "Did one."),
         ("user", "Two."),
@@ -501,9 +517,9 @@ def test_compression_continuations_continue_the_conversation(tmp_path: Path) -> 
         ("agent", "Did three."),
         ("user", "Four."),
     ]
-    assert refs(trajectory) == ["hermes-trajectory-subagent-helper"]
+    assert refs(trajectory.root) == ["hermes-trajectory-subagent-helper"]
     # All four prompts are in the conversation; only the delegated child is a subagent.
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "unlinked_subagent", "session_id": "late-helper"}
     ]
 
@@ -543,7 +559,7 @@ def test_in_place_compaction_shows_each_message_once(tmp_path: Path) -> None:
         },
     )
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "One."),
         ("agent", "Did one."),
         ("system", "Context: Summary. Two."),
@@ -551,7 +567,7 @@ def test_in_place_compaction_shows_each_message_once(tmp_path: Path) -> None:
         ("agent", "Did two."),
         ("user", "Three."),
     ]
-    assert not trajectory.extra
+    assert not trajectory.root.trajectory.extensions
 
 
 def test_without_an_export_each_turn_comes_from_its_events(tmp_path: Path) -> None:
@@ -574,15 +590,18 @@ def test_without_an_export_each_turn_comes_from_its_events(tmp_path: Path) -> No
     )
     trajectory = HermesHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "Go."),
         ("agent", ""),
         ("agent", "Done"),
     ]
-    assert trajectory.steps[1].observation.results[0].content == "a"  # type: ignore[union-attr]
-    assert trajectory.final_metrics is not None
-    assert trajectory.final_metrics.total_prompt_tokens == 22
-    assert trajectory.extra["orbit"]["parse_issues"][0]["reason"] == "native_session_unavailable"  # type: ignore[index]
+    assert trajectory.root.steps[1].actions[0].output[0].text == "a"  # type: ignore[union-attr]
+    assert trajectory.root.trajectory.final_metrics is not None
+    assert trajectory.root.trajectory.final_metrics.total_input_tokens == 22
+    assert (
+        trajectory.root.trajectory.extensions[ORBIT]["parse_issues"][0]["reason"]
+        == "native_session_unavailable"
+    )  # type: ignore[index]
 
 
 def test_a_launch_and_its_resume_convert_in_native_order(tmp_path: Path) -> None:
@@ -607,18 +626,18 @@ def test_a_launch_and_its_resume_convert_in_native_order(tmp_path: Path) -> None
         stdout=[events(result(tokens={"input": 10 * turn, "output": turn})) for turn in (1, 2)],
     )
 
-    assert trajectory.session_id == SESSION_ID
-    assert not trajectory.extra
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert trajectory.root.session_id == SESSION_ID
+    assert not trajectory.root.trajectory.extensions
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         step for prompt in prompts for step in [("user", prompt), ("agent", ""), ("agent", "Done.")]
     ]
-    for turn, step in enumerate(trajectory.steps[1::3], 1):
-        (tool_call,) = step.tool_calls or ()
-        assert (tool_call.tool_call_id, tool_call.function_name) == (f"call-{turn}", "terminal")
-        (output,) = step.observation.results  # type: ignore[union-attr]
-        assert (output.source_call_id, output.content) == (tool_call.tool_call_id, "ok")
-    assert trajectory.final_metrics is not None
-    assert trajectory.final_metrics.total_prompt_tokens == 20
+    for turn, step in enumerate(trajectory.root.steps[1::3], 1):
+        (tool_call,) = step.actions
+        assert (tool_call.action_id, tool_call.name) == (f"call-{turn}", "terminal")
+        (output,) = step.actions
+        assert (output.action_id, output.output[0].text) == (tool_call.action_id, "ok")
+    assert trajectory.root.trajectory.final_metrics is not None
+    assert trajectory.root.trajectory.final_metrics.total_input_tokens == 20
 
 
 def test_a_delegation_links_the_child_by_its_goal(tmp_path: Path) -> None:
@@ -644,18 +663,18 @@ def test_a_delegation_links_the_child_by_its_goal(tmp_path: Path) -> None:
         ),
     )
 
-    assert not trajectory.extra
-    (embedded,) = trajectory.subagent_trajectories or ()
+    assert not trajectory.root.trajectory.extensions
+    (embedded,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
     assert embedded.session_id == "child"
     assert embedded.trajectory_id == "hermes-trajectory-subagent-child"
-    assert refs(trajectory) == [embedded.trajectory_id]
-    assert [(step.source, step.message) for step in embedded.steps] == [
+    assert refs(trajectory.root) == [embedded.trajectory_id]
+    assert [(step.source, text_of(step)) for step in embedded.steps] == [
         ("user", "Child."),
         ("agent", ""),
     ]
-    (tool_call,) = embedded.steps[1].tool_calls or ()
-    assert (tool_call.tool_call_id, tool_call.function_name) == ("cc", "terminal")
-    assert embedded.steps[1].observation.results[0].content == "ok"  # type: ignore[union-attr]
+    (tool_call,) = embedded.steps[1].actions
+    assert (tool_call.action_id, tool_call.name) == ("cc", "terminal")
+    assert embedded.steps[1].actions[0].output[0].text == "ok"  # type: ignore[union-attr]
 
 
 def test_compactions_keep_each_call_once(tmp_path: Path) -> None:
@@ -694,7 +713,7 @@ def test_compactions_keep_each_call_once(tmp_path: Path) -> None:
         },
     )
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "One."),
         ("agent", ""),
         ("agent", "Did one."),
@@ -704,15 +723,13 @@ def test_compactions_keep_each_call_once(tmp_path: Path) -> None:
         ("system", "Summary two."),
         ("agent", "Did two."),
     ]
-    calls = [call.tool_call_id for step in trajectory.steps for call in step.tool_calls or ()]
-    results = [
-        result.source_call_id
-        for step in trajectory.steps
-        if step.observation
-        for result in step.observation.results
+    calls = [call for step in trajectory.root.steps for call in step.actions]
+    assert [(call.action_id, call.output[0].text) for call in calls] == [("c1", "ok"), ("c2", "ok")]
+    assert [step.compaction.summary for step in trajectory.root.steps if step.compaction] == [
+        "Summary one.",
+        "Summary two.",
     ]
-    assert calls == results == ["c1", "c2"]
-    assert not trajectory.extra
+    assert not trajectory.root.trajectory.extensions
 
 
 async def test_windows_runs_the_launcher_the_installer_publishes() -> None:
@@ -750,13 +767,13 @@ def test_each_step_takes_the_time_hermes_stored_it(tmp_path: Path) -> None:
         },
     )
 
-    assert [step.timestamp for step in trajectory.steps] == [
+    assert [step.start_time for step in trajectory.root.steps] == [
         "2026-11-18T11:06:40.500000Z",
         "2026-11-18T11:06:42.250000Z",
         None,
     ]
     # Hermes stores no model call's usage or response ID.
-    assert all(step.metrics is None and step.extra is None for step in trajectory.steps)
+    assert all(step.metrics is None and step.extensions is None for step in trajectory.root.steps)
 
 
 def test_a_turn_from_its_events_takes_the_time_each_was_printed(tmp_path: Path) -> None:
@@ -781,14 +798,14 @@ def test_a_turn_from_its_events_takes_the_time_each_was_printed(tmp_path: Path) 
     )
     trajectory = HermesHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert [(step.message, step.timestamp) for step in trajectory.steps] == [
+    assert [(text_of(step), step.start_time) for step in trajectory.root.steps] == [
         ("Go.", None),
         ("Looking.", "2026-11-18T11:06:41.500000Z"),
         ("", "2026-11-18T11:06:42.000000Z"),
         ("Done", None),
     ]
-    assert trajectory.final_metrics is None
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.root.trajectory.final_metrics is None
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "native_session_unavailable", "session_id": SESSION_ID},
         {"reason": "invalid_token_usage", "invocation": 1},
     ]

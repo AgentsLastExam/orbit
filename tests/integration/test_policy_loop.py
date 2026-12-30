@@ -19,7 +19,7 @@ from aiohttp import web
 from orbit.core.config import LoggingPolicy
 from orbit.core.errors import AgentError, IncompleteTrainingDataError
 from orbit.core.trace import DesktopAction
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import ORBIT, AtifTrajectory, text_of
 from orbit.core.verdict import Status
 from orbit.run.episode import run_episode
 from orbit.run.exporters import computer_use_samples
@@ -75,31 +75,21 @@ async def test_every_step_is_witnessed_by_the_framework(
     )
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
-    agent_steps = [step for step in trajectory.steps if step.source == "agent"]
-    calls = [call for step in agent_steps for call in step.tool_calls or ()]
-    results = [
-        item
-        for step in agent_steps
-        for item in (step.observation.results if step.observation else ())
-    ]
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
+    agent_steps = [step for step in trajectory.root.steps if step.source == "agent"]
+    results = [item for step in agent_steps for item in step.actions]
 
     # One observation: the one step that asked to see. The other step acted without
     # looking, which is now a thing an agent can choose and the trace can show.
     assert len(agent_steps) == 3
-    assert agent_steps[-1].message.startswith("scripted harness ran 2 step")
-    assert len(calls) == len(results) == 4
+    assert text_of(agent_steps[-1]).startswith("scripted harness ran 2 step")
+    assert len(results) == 4
+    assert all(item.output or item.errored is not None for item in results)
 
     # Screenshots are files referenced by path, never inlined into the trace.
-    screenshot = next(
-        item
-        for item in results
-        if isinstance(item.content, list) and item.content[0].type == "image"
-    )
-    assert screenshot.content[0].source is not None
-    assert (result.run_dir / screenshot.content[0].source.path).is_file()
+    screenshot = next(item for item in results if item.output and item.output[0].type == "image")
+    assert screenshot.output[0].source is not None
+    assert (result.run_dir / screenshot.output[0].source.uri).is_file()
 
     # The harness saw the instruction exactly once, on the first step, between the Run's
     # prefix and suffix, as the trajectory records it.
@@ -107,7 +97,7 @@ async def test_every_step_is_witnessed_by_the_framework(
     given = f"First.\n\n{instruction}" + ("\n" if instruction.endswith("\n") else "\n\n") + "Last."
     assert harness.observations[0].instruction == given
     assert all(o.instruction is None for o in harness.observations[1:])
-    assert trajectory.steps[0].source == "user" and trajectory.steps[0].message == given
+    assert trajectory.root.steps[0].source == "user" and text_of(trajectory.root.steps[0]) == given
 
 
 @pytest.mark.asyncio
@@ -137,10 +127,10 @@ async def test_interruption_preserves_the_witnessed_prefix(tmp_path, write_repo)
     result = await run_policy(
         gui_repo(write_repo, tmp_path / "repo"), tmp_path / "runs", Interrupted()
     )
-    record = AtifTrajectory.model_validate_json((result.run_dir / "trajectory.json").read_text())
-    assert record.extra["orbit"]["incomplete_reason"] == "agent_interrupted"
-    assert record.steps[-1].tool_calls[0].arguments["type"] == "click"
-    assert record.steps[-1].observation.results[-1].content[0].type == "image"
+    record = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes()).root
+    assert record.trajectory.extensions[ORBIT]["incomplete_reason"] == "agent_interrupted"
+    assert record.steps[-1].actions[0].arguments["type"] == "click"
+    assert record.steps[-1].actions[-1].output[0].type == "image"
 
 
 async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_path, write_repo):
@@ -238,12 +228,26 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
     assert [r["model"] for r in requests] == ["imposed"] * 3
     assert requests[1]["tool_choice"] == "none"
     assert "Checked user and clicked" in requests[2]["messages"][0]["content"][0]["text"]
-    record = AtifTrajectory.model_validate_json((result.run_dir / "trajectory.json").read_text())
-    prompt, initial, click, summary, copy, final = record.steps
-    assert prompt.message == requests[0]["messages"][0]["content"][0]["text"]
-    assert record.agent.tool_definitions == requests[0]["tools"]
-    assert initial.llm_call_count == 0
-    assert click.tool_calls[0].function_name == "shell"
+    record = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes()).root
+    prompt, initial, click, summary, final = record.steps
+    assert text_of(prompt) == requests[0]["messages"][0]["content"][0]["text"]
+    assert [(t.name, t.input_schema) for t in record.trajectory.agent.tools] == [
+        (t["function"]["name"], t["function"]["parameters"]) for t in requests[0]["tools"]
+    ]
+    assert initial.source == "system" and not initial.actions
+    assert [(a.name, a.arguments) for a in click.actions] == operations
+    assert [a.canonical.type if a.canonical else None for a in click.actions] == [
+        "shell_command",
+        "file_write",
+        "file_write",
+        "file_read",
+        "file_list",
+        "file_search",
+        None,
+        "extension",
+        "extension",
+    ]
+    assert "+after" in click.actions[2].canonical.file_write.diff
     before = requests[1]["messages"][2:-1]
     assert requests[2]["messages"][2:] == before
     assert [r["tool_call_id"] for r in before] == [name for name, _ in operations]
@@ -253,45 +257,43 @@ async def test_chat_policy_returns_the_recorded_screen_through_the_gateway(tmp_p
     assert "policy.txt" in outputs[4]
     assert "policy.txt:1:after" in outputs[5]
     assert json.loads(outputs[6].split("stdout: ", 1)[1]) == operations[6][1]
-    assert click.tool_calls[-2].arguments == {"x": 500, "y": 500}
-    assert click.tool_calls[-2].extra["orbit"]["normalized_action"]["coordinate"] == [500, 500]
-    assert click.tool_calls[-1].function_name == "zoom"
-    assert click.tool_calls[-1].extra["orbit"]["normalized_action"]["coordinate"] == [500, 0]
-    assert all(c.extra["orbit"]["accepted"] for c in click.tool_calls)
-    assert final.message == "done"
-    assert summary.source == "system" and summary.llm_call_count == 1
-    assert summary.extra["context_management"] == {"type": "compaction", "boundary": "replace"}
-    assert (
-        summary.observation.results[0].content == requests[2]["messages"][0]["content"][0]["text"]
-    )
-    assert copy.is_copied_context and not copy.metrics and not copy.extra
-    assert copy.observation == click.observation
-    assert final.llm_call_count == 1 and "model_input" not in final.extra["orbit"]
-    for request, step in zip([requests[0], requests[2]], [initial, click], strict=True):
+    assert [a.output[0].text for a in click.actions] == outputs
+    assert click.actions[-2].canonical.extension.data["coordinate"] == [500, 500]
+    assert click.actions[-1].canonical.extension.data["coordinate"] == [500, 0]
+    assert all(c.errored is False for c in click.actions)
+    assert text_of(final) == "done"
+    assert summary.source == "system" and summary.compaction.boundary == "replace"
+    assert summary.compaction.summary == requests[2]["messages"][0]["content"][0]["text"]
+    assert summary.metrics.response_id == "turn-2"
+    assert summary.metrics.input_tokens == 100 and summary.metrics.output_tokens == 10
+    assert summary.metrics.prompt_token_ids == [2]
+    assert "model_input" not in final.extensions[ORBIT]
+    for request, parts in zip(
+        [requests[0], requests[2]], [initial.content, click.actions[-1].output], strict=True
+    ):
         image = request["messages"][-1]["content"][-1]["image_url"]["url"]
-        path = step.observation.results[-1].content[-1].source.path
+        path = parts[-1].source.uri
         assert base64.b64decode(image.split(",", 1)[1]) == (result.run_dir / path).read_bytes()
     from PIL import Image
 
-    original = initial.observation.results[-1].content[-1].source.path
+    original = initial.content[-1].source.uri
     with Image.open(result.run_dir / original) as full, Image.open(result.run_dir / path) as crop:
         assert crop.size == (full.width - round(full.width / 2), full.height)
     trace = (result.run_dir / "trace.transport.jsonl").read_text().splitlines()
     calls = [record["call_id"] for line in trace if (record := json.loads(line))["kind"] == "call"]
-    assert [step.extra["orbit"]["transport_call_ids"] for step in [click, summary, final]] == [
+    assert [step.extensions[ORBIT]["transport_call_ids"] for step in [click, summary, final]] == [
         [call] for call in calls
     ]
     assert final.metrics.prompt_token_ids == [3]
     tokens = result.run_dir / "logs/gateway/tokens"
-    assert [p.stem for p in tokens.glob("*.json")] == [calls[1]]
-    assert json.loads((tokens / f"{calls[1]}.json").read_bytes())["prompt_token_ids"] == [2]
+    assert not list(tokens.glob("*.json"))
     assert not list(result.run_dir.glob("logs/gateway/*.request.json"))
     samples = list(computer_use_samples(result.run_dir))
     assert [s.target.step_id for s in samples] == [click.step_id, final.step_id]
     assert samples[0].context == (prompt, initial)
-    assert samples[0].target.observation is None
-    assert samples[-1].context == (summary, copy)
-    assert samples[-1].target.message == "done"
+    assert all(not a.output and a.errored is None for a in samples[0].target.actions)
+    assert samples[-1].context == (summary, click)
+    assert text_of(samples[-1].target) == "done"
     (result.run_dir / path).unlink()
     with pytest.raises(IncompleteTrainingDataError, match="missing screenshot"):
         list(computer_use_samples(result.run_dir))
@@ -317,7 +319,7 @@ async def test_held_input_survives_guest_calls_and_releases_on_close(tmp_path: P
     """Query X11 independently, including across observation and command boundaries."""
     from orbit.core.sandbox import Identity, SandboxRequest
     from orbit.core.taskspec import NetworkPolicy, Resources
-    from orbit.core.trajectory import AtifAgent, TrajectoryBuilder
+    from orbit.core.trajectory import TrajectoryBuilder, agent_metadata
     from orbit.run import guestd
     from orbit.run.envs import SandboxEnv
     from orbit.run.recording import BlobStore
@@ -352,7 +354,9 @@ print(args[-1].value & 0x105)  # Shift, Control, button 1
             assert result.ok, result.stderr
             return int(result.stdout)
 
-        builder = TrajectoryBuilder(agent=AtifAgent(name="test", version="1"), trajectory_id="held")
+        builder = TrajectoryBuilder(
+            agent=agent_metadata(name="test", version="1"), trajectory_id="held"
+        )
         async with SandboxEnv(
             sandbox, instruction="drag", trajectory=builder, blobs=BlobStore(tmp_path)
         ) as env:

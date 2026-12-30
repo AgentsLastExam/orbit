@@ -12,6 +12,7 @@ from orbit.core.errors import AgentError, ConfigError, HarnessLimitError
 from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, TrajectoryParseContext
 from orbit.core.taskspec import StreamableHttpMcpServer
 from orbit.core.testkit import AutonomousHarnessConformance
+from orbit.core.trajectory import ORBIT, text_of
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.qwen_code import QwenCodeHarness
 from orbit.run.recording import BlobStore
@@ -388,36 +389,36 @@ def test_parser_follows_the_session_and_embeds_its_subagent(tmp_path: Path) -> N
     AutonomousHarnessConformance.check_parser_is_pure(QwenCodeHarness(), parse)
     trajectory = QwenCodeHarness().parse_trajectory(parse)
 
-    assert trajectory.session_id == SESSION_ID
-    assert trajectory.extra is None
+    assert trajectory.root.session_id == SESSION_ID
+    assert trajectory.root.trajectory.extensions is None
     # Qwen appends a blank line to a prompt read from stdin; the turn is the prompt sent.
-    assert [(step.source, step.message) for step in trajectory.steps if not step.tool_calls] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps if not step.actions] == [
         ("user", "delegate"),
         ("agent", "PARENT-DONE"),
         ("user", "second"),
         ("agent", "SECOND-DONE"),
     ]
-    spawn = trajectory.steps[1]
-    (call,) = spawn.tool_calls or ()
-    assert call.function_name == "agent"
-    assert call.extra == {"orbit": {"native_tool": "tool_call"}}
+    spawn = trajectory.root.steps[1]
+    (call,) = spawn.actions
+    assert call.name == "agent"
+    assert call.extensions == {ORBIT: {"native_tool": "tool_call"}}
     assert call.arguments == {"prompt": "run child"}
-    (result,) = spawn.observation.results  # type: ignore[union-attr]
-    assert result.content == "CHILD-DONE"
-    assert result.subagent_trajectory_ref is not None
-    (child,) = trajectory.subagent_trajectories or ()
-    assert result.subagent_trajectory_ref[0].trajectory_id == child.trajectory_id
+    (result,) = spawn.actions
+    assert result.output[0].text == "CHILD-DONE"
+    assert result.canonical.subagent is not None
+    (child,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
+    assert result.canonical.subagent.trajectory_id == child.trajectory_id
     assert child.trajectory_id == "trajectory-subagent-child-1"
     assert [step.source for step in child.steps] == ["user", "agent"]
-    assert child.steps[1].observation.results[0].content == "hi"  # type: ignore[union-attr]
+    assert child.steps[1].actions[0].output[0].text == "hi"  # type: ignore[union-attr]
 
-    (image_result,) = trajectory.steps[2].observation.results  # type: ignore[union-attr]
-    assert isinstance(image_result.content, list)
-    image = image_result.content[1]
+    (image_result,) = trajectory.root.steps[2].actions
+    assert isinstance(image_result.output, list)
+    image = image_result.output[1]
     assert image.type == "image" and image.source is not None
-    assert (tmp_path / "episode" / image.source.path).is_file()
-    assert trajectory.final_metrics is not None
-    assert trajectory.final_metrics.total_prompt_tokens == 5
+    assert (tmp_path / "episode" / image.source.uri).is_file()
+    assert trajectory.root.trajectory.final_metrics is not None
+    assert trajectory.root.trajectory.final_metrics.total_input_tokens == 5
 
 
 def test_mcp_calls_through_the_deferred_tool_wrapper_keep_server_and_tool(
@@ -462,15 +463,14 @@ def test_mcp_calls_through_the_deferred_tool_wrapper_keep_server_and_tool(
 
     trajectory = QwenCodeHarness().parse_trajectory(context(logs, tmp_path, instruction="go"))
 
-    (call,) = trajectory.steps[1].tool_calls or ()
-    assert call.function_name == "mcp__proof__echo"
+    (call,) = trajectory.root.steps[1].actions
+    assert call.name == "mcp__proof__echo"
     assert call.arguments == {"text": "hi"}
-    assert call.extra == {
-        "orbit": {"native_tool": "tool_call", "mcp": {"server": "proof", "tool": "echo"}}
-    }
-    (result,) = trajectory.steps[1].observation.results  # type: ignore[union-attr]
-    assert result.content == "server unavailable"
-    assert result.extra == {"orbit": {"is_error": True}}
+    assert (call.canonical.mcp.server_name, call.canonical.mcp.tool_name) == ("proof", "echo")
+    assert call.extensions == {ORBIT: {"native_tool": "tool_call"}}
+    (result,) = trajectory.root.steps[1].actions
+    assert result.output[0].text == "server unavailable"
+    assert result.errored
 
 
 def test_a_subagent_spawned_by_a_subagent_is_embedded_in_it(tmp_path: Path) -> None:
@@ -482,21 +482,21 @@ def test_a_subagent_spawned_by_a_subagent_is_embedded_in_it(tmp_path: Path) -> N
 
     trajectory = QwenCodeHarness().parse_trajectory(context(logs, tmp_path, incomplete=True))
 
-    assert "parse_issues" not in trajectory.extra["orbit"]  # type: ignore[index]
-    (helper,) = trajectory.subagent_trajectories or ()
-    (inner,) = helper.subagent_trajectories or ()
+    assert "parse_issues" not in trajectory.root.trajectory.extensions[ORBIT]  # type: ignore[index]
+    (helper,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
+    (inner,) = trajectory.children_of(helper.trajectory_id) or ()
     assert inner.trajectory_id == "trajectory-subagent-child-1-subagent-child-2"
     spawned = next(
-        step
-        for step in helper.steps
-        if [call.tool_call_id for call in step.tool_calls or ()] == ["call-9"]
+        step for step in helper.steps if [call.action_id for call in step.actions] == ["call-9"]
     )
-    (result,) = spawned.observation.results  # type: ignore[union-attr]
-    assert result.subagent_trajectory_ref is not None
-    assert result.subagent_trajectory_ref[0].trajectory_id == inner.trajectory_id
+    (result,) = spawned.actions
+    assert result.canonical.subagent is not None
+    assert result.canonical.subagent.trajectory_id == inner.trajectory_id
     # An interrupted run leaves every agent in it incomplete.
     for subagent in (helper, inner):
-        assert subagent.extra == {"orbit": {"incomplete": True, "incomplete_reason": "interrupted"}}
+        assert subagent.trajectory.extensions == {
+            ORBIT: {"incomplete": True, "incomplete_reason": "interrupted"}
+        }
 
 
 def test_unlinked_subagents_are_reported(tmp_path: Path) -> None:
@@ -505,8 +505,8 @@ def test_unlinked_subagents_are_reported(tmp_path: Path) -> None:
 
     trajectory = QwenCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert trajectory.subagent_trajectories is None
-    issues = trajectory.extra["orbit"]["parse_issues"]  # type: ignore[index]
+    assert trajectory.children_of(trajectory.root.trajectory_id) == []
+    issues = trajectory.root.trajectory.extensions[ORBIT]["parse_issues"]  # type: ignore[index]
     assert {"reason": "unlinked_subagent", "source": f"{CHILD}.jsonl"} in issues
     assert any(
         issue["reason"] == "unconverted_native_sessions" and f"{CHILD}.jsonl" in issue["sources"]
@@ -526,7 +526,7 @@ def test_a_failed_turn_is_recorded_at_its_end(tmp_path: Path) -> None:
 
     trajectory = QwenCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert (trajectory.steps[-1].source, trajectory.steps[-1].message) == (
+    assert (trajectory.root.steps[-1].source, text_of(trajectory.root.steps[-1])) == (
         "system",
         "[API Error: 400 refused]",
     )
@@ -538,13 +538,13 @@ def test_without_the_session_each_turn_comes_from_its_prompt_and_stdout(tmp_path
 
     trajectory = QwenCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "delegate"),
         ("agent", "PARENT-DONE"),
         ("user", "second"),
         ("agent", "SECOND-DONE"),
     ]
-    orbit = trajectory.extra["orbit"]  # type: ignore[index]
+    orbit = trajectory.root.trajectory.extensions[ORBIT]  # type: ignore[index]
     assert {"reason": "native_session_unavailable", "session_id": SESSION_ID} in orbit[
         "parse_issues"
     ]
@@ -603,8 +603,8 @@ def test_each_model_call_carries_its_time_usage_and_response(tmp_path: Path) -> 
 
     trajectory = QwenCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    steps = trajectory.steps
-    assert [step.timestamp for step in steps] == [
+    steps = trajectory.root.steps
+    assert [step.start_time for step in steps] == [
         "2026-10-26T00:00:01.000Z",
         "2026-10-26T00:00:02.500Z",
         None,
@@ -614,23 +614,23 @@ def test_each_model_call_carries_its_time_usage_and_response(tmp_path: Path) -> 
         "2026-10-26T00:00:04Z",
     ]
     metrics = [
-        (step.metrics.prompt_tokens, step.metrics.cached_tokens, step.metrics.completion_tokens)
+        (step.metrics.input_tokens, step.metrics.cache_read_tokens, step.metrics.output_tokens)
         if step.metrics
         else None
         for step in steps
     ]
     assert metrics == [None, (90, 40, 7), (95, 0, 2), None, None, None, None]
-    assert [(step.extra or {}).get("orbit") for step in steps] == [
+    assert [step.event_ids or None for step in steps] == [
         None,
-        {"native_event_ids": ["resp-first"]},
+        ["resp-first"],
         None,
         None,
         None,
-        {"native_event_ids": ["resp-second"]},
+        ["resp-second"],
         None,
     ]
-    assert trajectory.final_metrics is not None
-    assert trajectory.final_metrics.total_prompt_tokens == 185
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.root.trajectory.final_metrics is not None
+    assert trajectory.root.trajectory.final_metrics.total_input_tokens == 185
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "invalid_token_usage", "uuid": "record-3"}
     ]

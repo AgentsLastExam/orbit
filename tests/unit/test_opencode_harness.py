@@ -22,6 +22,7 @@ from orbit.core.harness import (
 )
 from orbit.core.sandbox import ExecResult
 from orbit.core.taskspec import OperatingSystem, StdioMcpServer, StreamableHttpMcpServer
+from orbit.core.trajectory import ORBIT, text_of
 from orbit.run import guestd
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses import _install
@@ -626,32 +627,41 @@ def test_an_export_converts_in_native_order(tmp_path: Path) -> None:
     trajectory = harness.parse_trajectory(context(tmp_path))
 
     assert trajectory == harness.parse_trajectory(context(tmp_path))
-    assert not trajectory.extra
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert not trajectory.root.trajectory.extensions
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "Use the tools."),
         ("agent", "Running."),
         ("system", "<notice/>"),
         ("agent", "Done."),
     ]
-    step = trajectory.steps[1]
-    assert step.timestamp == "2026-11-21T06:18:44.550000Z"
-    assert step.model_name == "scripted-model" and step.reasoning_content == "plan"
+    step = trajectory.root.steps[1]
+    assert step.start_time == "2026-11-21T06:18:44.550000Z"
+    assert (
+        step.model or trajectory.root.trajectory.agent.model
+    ).name == "scripted-model" and step.content[0].reasoning.text == "plan"
     assert step.metrics is not None
     # OpenCode counts cached input and reasoning apart from input and output.
-    assert (step.metrics.prompt_tokens, step.metrics.completion_tokens) == (16, 11)
-    assert step.metrics.cached_tokens == 3
-    calls = {call.tool_call_id: call for call in step.tool_calls or ()}
+    assert (step.metrics.input_tokens, step.metrics.output_tokens) == (16, 11)
+    assert step.metrics.cache_read_tokens == 3
+    calls = {call.action_id: call for call in step.actions}
     assert list(calls) == ["call_shell", "call_mcp", "call_bad", "call_open"]
-    assert calls["call_mcp"].extra == {"orbit": {"mcp": {"server": "task.proof", "tool": "shot"}}}
-    assert calls["call_shell"].extra is None
-    results = {result.source_call_id: result for result in step.observation.results}  # type: ignore[union-attr]
+    assert (
+        calls["call_mcp"].canonical.mcp.server_name,
+        calls["call_mcp"].canonical.mcp.tool_name,
+    ) == ("task.proof", "shot")
+    assert calls["call_shell"].extensions is None
+    results = {
+        result.action_id: result
+        for result in step.actions
+        if result.output or result.errored is not None
+    }  # type: ignore[union-attr]
     # A call that never settled has no result.
     assert list(results) == ["call_shell", "call_mcp", "call_bad"]
-    assert results["call_shell"].content == "a.txt\n"
-    (picture,) = results["call_mcp"].content  # type: ignore[misc]
+    assert results["call_shell"].output[0].text == "a.txt\n"
+    (picture,) = results["call_mcp"].output  # type: ignore[misc]
     assert picture.type == "image" and picture.source.media_type == "image/png"  # type: ignore[union-attr]
-    assert results["call_bad"].content == "no file; unknown"
-    assert results["call_bad"].extra == {"orbit": {"is_error": True}}
+    assert results["call_bad"].output[0].text == "no file; unknown"
+    assert results["call_bad"].errored
 
 
 def test_a_launch_and_its_resume_convert_with_their_failures(tmp_path: Path) -> None:
@@ -692,7 +702,7 @@ def test_a_launch_and_its_resume_convert_with_their_failures(tmp_path: Path) -> 
     trajectory = OpenCodeHarness().parse_trajectory(context(tmp_path))
 
     # A turn's own record of its failure stands in for stdout's.
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "First."),
         ("agent", "One."),
         ("system", "Cancelled a request for input; unknown"),
@@ -700,7 +710,7 @@ def test_a_launch_and_its_resume_convert_with_their_failures(tmp_path: Path) -> 
         ("agent", ""),
         ("system", "upstream 500; provider"),
     ]
-    assert not trajectory.extra
+    assert not trajectory.root.trajectory.extensions
 
 
 def spawn(call_id: str, child: str) -> dict[str, object]:
@@ -747,24 +757,22 @@ def test_subagents_embed_in_their_spawners_and_strays_are_named(tmp_path: Path) 
     (other / "ses_other.json").write_text('{"info": {}, "messages": []}')
     trajectory = OpenCodeHarness().parse_trajectory(context(tmp_path))
 
-    (child,) = trajectory.subagent_trajectories or ()
+    (child,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
     assert child.trajectory_id == f"opencode-trajectory-subagent-{CHILD_ID}"
     assert child.session_id == CHILD_ID
-    assert [step.message for step in child.steps] == ["Child task.", "", "Child done."]
-    (grandchild,) = child.subagent_trajectories or ()
+    assert [text_of(step) for step in child.steps] == ["Child task.", "", "Child done."]
+    (grandchild,) = trajectory.children_of(child.trajectory_id) or ()
     assert grandchild.trajectory_id == f"{child.trajectory_id}-subagent-ses_grand"
-    assert [step.message for step in grandchild.steps] == ["Grandchild task."]
-    (grand_result,) = child.steps[1].observation.results  # type: ignore[union-attr]
-    assert [ref.trajectory_id for ref in grand_result.subagent_trajectory_ref or ()] == [
-        grandchild.trajectory_id
-    ]
-    spawned, stray = trajectory.steps[1].observation.results  # type: ignore[union-attr]
-    assert [ref.trajectory_id for ref in spawned.subagent_trajectory_ref or ()] == [
-        child.trajectory_id
-    ]
-    assert stray.subagent_trajectory_ref is None
-    assert trajectory.extra == {
-        "orbit": {
+    assert [text_of(step) for step in grandchild.steps] == ["Grandchild task."]
+    (grand_result,) = child.steps[1].actions
+    assert [grand_result.canonical.subagent.trajectory_id] == [grandchild.trajectory_id]
+    spawned, stray = trajectory.root.steps[1].actions
+    assert [spawned.canonical.subagent.trajectory_id] == [child.trajectory_id]
+    assert not (
+        stray.canonical and stray.canonical.subagent and stray.canonical.subagent.trajectory_id
+    )
+    assert trajectory.root.trajectory.extensions == {
+        ORBIT: {
             "parse_issues": [
                 {"reason": "unlinked_subagent", "session_id": "ses_stray"},
                 {
@@ -812,7 +820,7 @@ def test_every_kind_of_native_message_has_its_step(tmp_path: Path) -> None:
     )
     trajectory = OpenCodeHarness().parse_trajectory(context(tmp_path))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "Go."),
         ("system", "Skill body."),
         ("system", "Updated."),
@@ -821,8 +829,8 @@ def test_every_kind_of_native_message_has_its_step(tmp_path: Path) -> None:
         ("system", "compaction failed: too long; x"),
         ("system", "turn interrupted"),
     ]
-    assert trajectory.extra == {
-        "orbit": {
+    assert trajectory.root.trajectory.extensions == {
+        ORBIT: {
             "parse_issues": [{"reason": "unknown_message_type", "type": "hologram", "count": 1}]
         }
     }
@@ -838,8 +846,8 @@ def test_a_malformed_export_falls_back_to_the_previous_one(tmp_path: Path) -> No
     export(tmp_path, "20261121T000100000000Z", raw='{"info": ')
     trajectory = OpenCodeHarness().parse_trajectory(context(tmp_path))
 
-    assert [step.message for step in trajectory.steps] == ["First."]
-    (issue,) = trajectory.extra["orbit"]["parse_issues"]  # type: ignore[index]
+    assert [text_of(step) for step in trajectory.root.steps] == ["First."]
+    (issue,) = trajectory.root.trajectory.extensions[ORBIT]["parse_issues"]  # type: ignore[index]
     assert issue["reason"] == "malformed_json"
     assert issue["source"].endswith(f"20261121T000100000000Z/{SESSION_ID}.json")
 
@@ -883,20 +891,20 @@ def test_a_turn_the_export_lacks_comes_from_its_json_events(tmp_path: Path) -> N
     )
     trajectory = OpenCodeHarness().parse_trajectory(context(tmp_path))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "First."),
         ("user", "Second."),
         ("agent", ""),
         ("agent", "All done."),
     ]
-    call, failed = trajectory.steps[2].tool_calls or ()
-    assert (call.tool_call_id, call.arguments) == ("call_1", {"command": "ls"})
-    ran, refused = trajectory.steps[2].observation.results  # type: ignore[union-attr]
-    assert ran.content == "a.txt"
-    assert (refused.source_call_id, refused.content) == (failed.tool_call_id, "no file")
-    assert refused.extra == {"orbit": {"is_error": True}}
-    assert trajectory.steps[2].metrics.prompt_tokens == 4  # type: ignore[union-attr]
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    call, failed = trajectory.root.steps[2].actions
+    assert (call.action_id, call.arguments) == ("call_1", {"command": "ls"})
+    ran, refused = trajectory.root.steps[2].actions
+    assert ran.output[0].text == "a.txt"
+    assert (refused.action_id, refused.output[0].text) == (failed.action_id, "no file")
+    assert refused.errored
+    assert trajectory.root.steps[2].metrics.input_tokens == 4  # type: ignore[union-attr]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "prompt_not_in_native_session", "invocation": 2},
         {
             "invocation": 2,
@@ -911,14 +919,14 @@ def test_without_an_export_each_turn_is_its_prompt_and_events(tmp_path: Path) ->
     record(tmp_path, "First.", stdout=[events(text("m", "p", "Answer."))])
     trajectory = OpenCodeHarness().parse_trajectory(context(tmp_path))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "First."),
         ("agent", "Answer."),
     ]
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "native_session_unavailable", "session_id": SESSION_ID}
     ]
-    assert trajectory.extra["orbit"]["limitations"]  # type: ignore[index]
+    assert trajectory.root.trajectory.extensions[ORBIT]["limitations"]  # type: ignore[index]
 
 
 def test_a_prompt_that_never_reached_the_session_keeps_its_place(tmp_path: Path) -> None:
@@ -945,7 +953,7 @@ def test_a_prompt_that_never_reached_the_session_keeps_its_place(tmp_path: Path)
     )
     trajectory = OpenCodeHarness().parse_trajectory(context(tmp_path))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "First."),
         ("agent", "One."),
         ("user", "Second."),
@@ -953,7 +961,7 @@ def test_a_prompt_that_never_reached_the_session_keeps_its_place(tmp_path: Path)
         ("user", "Third."),
         ("agent", "Three."),
     ]
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "prompt_not_in_native_session", "invocation": 2}
     ]
 
@@ -992,15 +1000,19 @@ def test_malformed_native_records_become_issues_not_failures(tmp_path: Path) -> 
     )
     trajectory = OpenCodeHarness().parse_trajectory(context(tmp_path))
 
-    step = trajectory.steps[-1]
-    assert [call.tool_call_id for call in step.tool_calls or ()] == [
+    step = trajectory.root.steps[-1]
+    assert [call.action_id for call in step.actions] == [
         "call_a",
         "call_b",
         "call_gone",
     ]
-    results = {result.source_call_id: result for result in step.observation.results}  # type: ignore[union-attr]
-    assert results["call_b"].content == "[file data:image/svg+xml]"
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    results = {
+        result.action_id: result
+        for result in step.actions
+        if result.output or result.errored is not None
+    }  # type: ignore[union-attr]
+    assert results["call_b"].output[0].text == "[file data:image/svg+xml]"
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "duplicate_tool_call", "session_id": SESSION_ID, "id": "call_a"},
         {"reason": "subagent_session_unavailable", "session_id": "ses_gone"},
         {"reason": "unknown_message_type", "type": "", "count": 1},
@@ -1080,8 +1092,8 @@ def test_each_model_call_takes_the_time_its_response_streamed_and_its_usage(
     )
     trajectory = OpenCodeHarness().parse_trajectory(context(tmp_path))
 
-    steps = trajectory.steps
-    assert [(step.source, step.message, step.timestamp) for step in steps[1:]] == [
+    steps = trajectory.root.steps
+    assert [(step.source, text_of(step), step.start_time) for step in steps[1:]] == [
         ("agent", "Streamed.", "1970-01-01T00:00:02.000000Z"),
         ("agent", "Cut off.", "1970-01-01T00:00:05.000000Z"),
         ("system", "stream failed; unknown", "1970-01-01T00:00:05.000000Z"),
@@ -1090,13 +1102,13 @@ def test_each_model_call_takes_the_time_its_response_streamed_and_its_usage(
         ("agent", "Unreadable.", None),
     ]
     assert [
-        (step.metrics.prompt_tokens, step.metrics.cached_tokens, step.metrics.completion_tokens)
+        (step.metrics.input_tokens, step.metrics.cache_read_tokens, step.metrics.output_tokens)
         if step.metrics
         else None
         for step in steps[1:]
     ] == [(93, 40, 7), None, None, (4, 0, 1), None, None]
     # The session records no response ID, so no step names one.
-    assert all(step.extra is None for step in steps)
-    assert trajectory.extra == {
-        "orbit": {"parse_issues": [{"reason": "invalid_token_usage", "message_id": "msg_bad"}]}
+    assert all(step.extensions is None for step in steps)
+    assert trajectory.root.trajectory.extensions == {
+        ORBIT: {"parse_issues": [{"reason": "invalid_token_usage", "message_id": "msg_bad"}]}
     }

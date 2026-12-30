@@ -180,8 +180,11 @@ and that `runsc flags` lists `-nvproxy-gpu-memory-limit` whenever a Sandbox may 
 Where `runsc nvproxy list-supported-drivers` does not list the Host's NVIDIA driver, its
 profiles offer no GPUs, as its log says: CPU Tasks still run there and GPU Tasks elsewhere.
 The first Sandbox of the leaf, a probe of its features or one started for this alone, must
-log `Starting gVisor`. A Run with no Task that asks for a container feature starts that
-Sandbox for the check alone, about 15 s with the container base.
+log `Starting gVisor`. For a GPU Run the probe checks a CUDA computation on every
+GPU it leases. Leave `[sandbox.docker].share_gpus` off to hold each GPU whole.
+On older Linux Hosts a mount failure mentioning `function not implemented` can mean
+`openat2` is unavailable. Check the daemon's installed Orbit build and repeat the
+probe with the same mounts. A missing network namespace can follow early exit.
 
 What differs from runc, as a Task sees it ([`docker/AGENTS.md`](AGENTS.md) records
 why):

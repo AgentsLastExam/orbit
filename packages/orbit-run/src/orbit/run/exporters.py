@@ -4,19 +4,25 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from atif.v2 import (
+    Action,
+    ContentPart,
+    Step,
+)
 from pydantic import BaseModel, ConfigDict
 
+from orbit.core.context_replay import apply_context_step
 from orbit.core.errors import IncompleteTrainingDataError
 from orbit.core.result import ResultRecord
 from orbit.core.trajectory import (
-    AtifContentPart,
-    AtifStep,
+    ORBIT,
     AtifTrajectory,
 )
 from orbit.core.verdict import FINAL_STATUSES, Status
@@ -37,97 +43,98 @@ class ComputerUseSample(BaseModel):
     """Public ATIF context and the next decision. Media remain episode-relative."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
-    context: tuple[AtifStep, ...]
-    target: AtifStep
+    context: tuple[Step, ...]
+    target: Step
 
 
-def _without_image(step: AtifStep) -> AtifStep:
-    if step.observation is None:
-        raise IncompleteTrainingDataError("missing observation at image eviction")
-    results = []
-    for result in step.observation.results:
-        if isinstance(result.content, list):
-            parts = [p for p in result.content if p.type != "image"]
-            result = result.model_copy(update={"content": parts})
-        results.append(result)
-    if results == step.observation.results:
-        raise IncompleteTrainingDataError("missing image at eviction")
+def _check_screenshot(episode: Path, part: ContentPart, checked: set[tuple[str, int]]) -> None:
+    source = part.source
+    if not source or not source.uri or source.media_type != "image/png":
+        raise IncompleteTrainingDataError("invalid screenshot reference")
+    match = re.fullmatch(r"blobs/image/sha256-([0-9a-f]{64})\.png", source.uri)
+    if not match or source.digest != f"urn:sha256:{match[1]}" or source.size_bytes is None:
+        raise IncompleteTrainingDataError("invalid screenshot reference")
+    key = (source.uri, source.size_bytes)
+    if key in checked:
+        return
+    try:
+        path = (episode / source.uri).resolve(strict=True)
+        if not path.is_relative_to(episode):
+            raise IncompleteTrainingDataError("invalid screenshot reference")
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != match[1] or path.stat().st_size != source.size_bytes:
+            raise IncompleteTrainingDataError("corrupt screenshot")
+    except OSError as exc:
+        raise IncompleteTrainingDataError("missing screenshot") from exc
+    checked.add(key)
+
+
+def _native_ids(step: Step) -> Step:
+    """Undo trajectory-local scoping consistently for action markers and results."""
+    ids = {
+        a.action_id: native
+        for a in step.actions
+        if (native := (a.extensions or {}).get(ORBIT, {}).get("native_action_id"))
+    }
+    if not ids:
+        return step
     return step.model_copy(
-        update={"observation": step.observation.model_copy(update={"results": results})}
+        update={
+            "content": [
+                p.model_copy(update={"action_id": ids[p.action_id]}) if p.action_id in ids else p
+                for p in step.content
+            ],
+            "actions": [
+                a.model_copy(update={"action_id": ids[a.action_id]}) if a.action_id in ids else a
+                for a in step.actions
+            ],
+        }
+    )
+
+
+def _decision(step: Step) -> Step:
+    return Step(
+        step_id=step.step_id,
+        source="agent",
+        content=step.content,
+        actions=[
+            Action(type=a.type, action_id=a.action_id, name=a.name, arguments=a.arguments)
+            for a in step.actions
+        ],
     )
 
 
 def computer_use_samples(episode: Path) -> Iterator[ComputerUseSample]:
-    """Project an ATIF trajectory into decision prefixes without reading transport logs.
+    """Replay decisions from the root ATIF trajectory and its image blobs alone.
 
-    The tools belong to trajectory.agent.tool_definitions. A native replacement
-    arrives inside the response, so only the *next* input can include it.
+    Tool declarations are shared in trajectory.agent.tools. A decision cannot
+    include its own outputs or a provider boundary delivered with its response.
     """
-    trajectory = AtifTrajectory.model_validate_json((episode / "trajectory.json").read_bytes())
-    if trajectory.agent.name != "computer-use" or not trajectory.agent.tool_definitions:
+    episode = episode.resolve()
+    entry = AtifTrajectory.from_jsonl((episode / "trajectory.jsonl").read_bytes()).root
+    agent = entry.trajectory.agent
+    if agent.name != "computer-use" or not agent.tools:
         raise IncompleteTrainingDataError(
             "expected a computer-use trajectory with tool definitions"
         )
-    context: dict[int, AtifStep] = {}
-    checked: set[str] = set()
-    opaque = False
-    for step in trajectory.steps:
-        extra = step.extra or {}
-        orbit = extra.get("orbit", {})
-        change = extra.get("context_management")
-        if step.source == "system" and change:
-            if change == {"type": "pruning", "boundary": "truncate"}:
-                removed = orbit.get("removed_image_steps")
-                if not isinstance(removed, list) or not removed:
-                    raise IncompleteTrainingDataError("missing image eviction evidence")
-                for sid in removed:
-                    if type(sid) is not int or sid not in context:
-                        raise IncompleteTrainingDataError("unknown image eviction step")
-                    pruned = _without_image(context[sid])
-                    if pruned.llm_call_count == 0 and not pruned.is_copied_context:
-                        # The automatic reset contributed only the initial screenshot.
-                        del context[sid]
-                    else:
-                        context[sid] = pruned
-                continue
-            if change != {"type": "compaction", "boundary": "replace"}:
-                raise IncompleteTrainingDataError("unknown context transformation")
-            opaque = bool(orbit.get("opaque")) or not (
-                step.observation and any(result.content for result in step.observation.results)
-            )
-            context.clear()
-        if step.source == "agent" and step.llm_call_count != 0 and not step.is_copied_context:
-            if opaque:
-                raise IncompleteTrainingDataError("missing or opaque replacement context")
-            yield ComputerUseSample(
-                context=tuple(context.values()),
-                target=AtifStep(
-                    source="agent",
-                    step_id=step.step_id,
-                    message=step.message,
-                    tool_calls=[c.model_copy(update={"extra": None}) for c in step.tool_calls or ()]
-                    or None,
-                ),
-            )
-        for result in step.observation.results if step.observation else ():
-            for part in result.content if isinstance(result.content, list) else ():
-                if part.type != "image" or part.source is None:
-                    continue
-                path = part.source.path
-                if path in checked:
-                    continue
-                match = re.fullmatch(r"blobs/image/sha256-([0-9a-f]{64})\.png", path)
-                if match is None or part.source.media_type != "image/png":
-                    raise IncompleteTrainingDataError("invalid screenshot reference")
-                try:
-                    with (episode / path).open("rb") as stream:
-                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                except OSError as exc:
-                    raise IncompleteTrainingDataError("missing screenshot") from exc
-                if digest != match[1]:
-                    raise IncompleteTrainingDataError("corrupt screenshot")
-                checked.add(path)
-        context[step.step_id] = step
+    history: list[Step] = []
+    checked: set[tuple[str, int]] = set()
+    for recorded in entry.steps:
+        step = _native_ids(recorded)
+        if step.source == "agent" and not step.compaction and not step.original_trajectory_id:
+            yield ComputerUseSample(context=tuple(history), target=_decision(step))
+        if recorded is entry.steps[-1]:
+            # No later decision consumes this observation or provider boundary.
+            return
+        for parts in (step.content, *(a.output for a in step.actions)):
+            for part in parts:
+                if part.type == "image":
+                    _check_screenshot(episode, part, checked)
+        try:
+            apply_context_step(history, step)
+        except ValueError as exc:
+            raise IncompleteTrainingDataError(str(exc)) from exc
 
 
 class PrimeRlSample(BaseModel):
@@ -144,9 +151,9 @@ class PrimeRlSample(BaseModel):
     mm_token_type_ids: list[int] | None = None
 
 
-def harbor_trajectory(trajectory: AtifTrajectory) -> dict[str, Any]:
+def harbor_trajectory(trajectory: AtifTrajectory) -> bytes:
     """Harbor consumes the canonical ATIF document directly."""
-    return trajectory.model_dump(mode="json", exclude_none=True)
+    return trajectory.to_jsonl()
 
 
 def harbor_result(result: ResultRecord) -> dict[str, Any]:
@@ -181,34 +188,20 @@ def prime_verifiers_record(
 ) -> dict[str, Any]:
     """Build a Prime Verifiers v1 wire record without importing that optional project."""
     nodes: list[dict[str, Any]] = []
-    step_nodes: dict[int, int] = {}
-    parent: int | None = None
-    for step in trajectory.steps:
-        parent, step_node = _append_step(nodes, step, parent)
-        step_nodes[step.step_id] = step_node
-
-    embedded = {
-        item.trajectory_id: item
-        for item in trajectory.subagent_trajectories or ()
-        if item.trajectory_id is not None
-    }
-    for step in trajectory.steps:
-        branch_parent = step_nodes[step.step_id]
-        refs = [
-            ref
-            for observation in (step.observation.results if step.observation else ())
-            for ref in observation.subagent_trajectory_ref or ()
-        ]
-        for ref in refs:
-            subagent = embedded.get(ref.trajectory_id)
-            if subagent is None:
-                continue
-            sub_parent = branch_parent
-            for sub_step in subagent.steps:
-                sub_parent, _ = _append_step(nodes, sub_step, sub_parent)
-
+    step_nodes: dict[tuple[str, int], int] = {}
+    for entry in trajectory.trajectories:
+        meta = entry.trajectory
+        parent = None
+        if meta.parent_trajectory_id and meta.parent_step_id:
+            parent = step_nodes[meta.parent_trajectory_id, meta.parent_step_id]
+        for step in entry.steps:
+            parent, step_node = _append_step(nodes, step, parent)
+            step_nodes[entry.trajectory_id, step.step_id] = step_node
     links = {
-        record["call_id"]: record["step_id"]
+        record["call_id"]: (
+            record.get("trajectory_id", trajectory.root.trajectory_id),
+            record["step_id"],
+        )
         for record in transport
         if record.get("kind") == "trajectory_link"
     }
@@ -219,18 +212,20 @@ def prime_verifiers_record(
         if record.get("kind") == "call" and record.get("purpose", "agent") == "agent"
     ]
     prompt = next(
-        (_text(step.message) for step in trajectory.steps if step.source == "user"),
+        (_text(step.content) for step in trajectory.root.steps if step.source == "user"),
         "",
     )
     return {
-        "id": trajectory.trajectory_id or result.episode_id,
+        "id": trajectory.root.trajectory_id or result.episode_id,
         "task": {
             "type": "OrbitTask",
             "data": {"name": result.episode_id, "prompt": prompt},
         },
         "agent": {
-            "model": trajectory.agent.model_name or "",
-            "name": trajectory.agent.name,
+            "model": trajectory.root.trajectory.agent.model.name
+            if trajectory.root.trajectory.agent.model
+            else "",
+            "name": trajectory.root.trajectory.agent.name,
         },
         "nodes": nodes,
         "calls": calls,
@@ -238,7 +233,7 @@ def prime_verifiers_record(
         "metrics": dict(result.metrics),
         "info": {
             "orbit": {
-                "trajectory_id": trajectory.trajectory_id,
+                "trajectory_id": trajectory.root.trajectory_id,
                 # Its empty rewards are no score: nothing checked the episode.
                 **({"verification_skipped": True} if result.verification_skipped else {}),
                 "phases": [
@@ -269,22 +264,17 @@ def prime_rl_samples(
 ) -> list[PrimeRlSample]:
     """Export exact observed training evidence; never retokenize ATIF text."""
     samples: list[PrimeRlSample] = []
-    context_has_media = False
-    for step in trajectory.steps:
-        context_has_media = context_has_media or _has_media(step)
-        if step.source != "agent" or step.is_copied_context or step.metrics is None:
-            continue
+    for step, context_has_media in _training_steps(trajectory):
         metrics = step.metrics
+        assert metrics is not None
         prompt = metrics.prompt_token_ids
         completion = metrics.completion_token_ids
         logprobs = metrics.logprobs
-        orbit = (metrics.extra or {}).get("orbit") or {}
+        orbit = (metrics.extensions or {}).get(ORBIT) or {}
         mask = orbit.get("sampled_mask")
         temperatures = orbit.get("temperatures")
-        if temperatures is None and isinstance(orbit.get("temperature"), int | float):
-            temperatures = [float(orbit["temperature"])] * (
-                len(prompt or ()) + len(completion or ())
-            )
+        if temperatures is None and "temperature" in orbit:
+            temperatures = [orbit["temperature"]] * (len(prompt) + len(completion))
         missing = [
             name
             for name, value in (
@@ -294,15 +284,16 @@ def prime_rl_samples(
                 ("sampled_mask", mask),
                 ("temperatures", temperatures),
             )
-            if value is None
+            if not value
         ]
         if missing:
             raise IncompleteTrainingDataError(
                 f"step {step.step_id} lacks exact {', '.join(missing)}"
             )
-        assert prompt is not None and completion is not None and logprobs is not None
         token_ids = [*prompt, *completion]
-        if len(logprobs) != len(completion):
+        if any(token < 0 for token in token_ids):
+            raise IncompleteTrainingDataError(f"step {step.step_id} has invalid token IDs")
+        if len(logprobs) != len(completion) or not all(map(math.isfinite, logprobs)):
             raise IncompleteTrainingDataError(
                 f"step {step.step_id} logprobs do not align with completion tokens"
             )
@@ -310,11 +301,20 @@ def prime_rl_samples(
             raise IncompleteTrainingDataError(
                 f"step {step.step_id} sampled_mask does not align with token IDs"
             )
-        if sum(bool(value) for value in mask) != len(completion):
+        if any(
+            not isinstance(value, int) or value != (index >= len(prompt))
+            for index, value in enumerate(mask)
+        ):
             raise IncompleteTrainingDataError(
                 f"step {step.step_id} sampled_mask does not identify the completion"
             )
-        if not isinstance(temperatures, list) or len(temperatures) != len(token_ids):
+        if (
+            not isinstance(temperatures, list)
+            or len(temperatures) != len(token_ids)
+            or any(
+                type(t) not in (float, int) or not math.isfinite(t) or t < 0 for t in temperatures
+            )
+        ):
             raise IncompleteTrainingDataError(
                 f"step {step.step_id} temperatures do not align with token IDs"
             )
@@ -324,7 +324,13 @@ def prime_rl_samples(
             raise IncompleteTrainingDataError(
                 f"step {step.step_id} lacks exact multimodal processor data"
             )
-        if mm_token_type_ids is not None and len(mm_token_type_ids) != len(token_ids):
+        if mm_kwargs is not None and not isinstance(mm_kwargs, dict):
+            raise IncompleteTrainingDataError(f"step {step.step_id} has invalid multimodal data")
+        if mm_token_type_ids is not None and (
+            not isinstance(mm_token_type_ids, list)
+            or len(mm_token_type_ids) != len(token_ids)
+            or any(type(item) is not int for item in mm_token_type_ids)
+        ):
             raise IncompleteTrainingDataError(
                 f"step {step.step_id} multimodal token types do not align"
             )
@@ -344,51 +350,84 @@ def prime_rl_samples(
     return samples
 
 
+def _training_steps(trajectory: AtifTrajectory) -> Iterator[tuple[Step, bool]]:
+    for entry in trajectory.trajectories:
+        has_media = False
+        history: list[Step] = []
+        decisions = {
+            step.step_id
+            for step in entry.steps
+            if step.source == "agent"
+            and not step.original_trajectory_id
+            and not step.compaction
+            and step.metrics
+        }
+        for step in entry.steps:
+            if not decisions:
+                break
+            if step.step_id in decisions:
+                # Action outputs and trailing summaries affect only later inputs.
+                yield step, has_media
+                decisions.remove(step.step_id)
+            try:
+                apply_context_step(history, step)
+            except ValueError as exc:
+                raise IncompleteTrainingDataError(str(exc)) from exc
+            if step.compaction:
+                has_media = any(_has_media(item) for item in history)
+            else:
+                has_media = has_media or _has_media(step)
+
+
 def _append_step(
     nodes: list[dict[str, Any]],
-    step: AtifStep,
+    step: Step,
     parent: int | None,
 ) -> tuple[int, int]:
-    role = "assistant" if step.source == "agent" else step.source
-    message: dict[str, Any] = {"role": role, "content": _prime_content(step.message)}
-    if step.source == "agent":
-        message["content"] = _text(step.message) or None
-        if step.reasoning_content is not None:
-            message["reasoning_content"] = step.reasoning_content
-        if step.tool_calls:
+    role = "assistant" if step.source == "agent" or step.actions else step.source
+    content = _prime_content(step.content)
+    if step.compaction and not content:
+        content = step.compaction.summary or ""
+    message: dict[str, Any] = {"role": role, "content": content}
+    if role == "assistant":
+        message["content"] = content or None
+        reasoning = "".join(part.reasoning.text or "" for part in step.content if part.reasoning)
+        if reasoning:
+            message["reasoning_content"] = reasoning
+        if step.actions:
             message["tool_calls"] = [
                 {
-                    "id": call.tool_call_id,
-                    "name": call.function_name,
+                    "id": call.action_id,
+                    "name": call.name,
                     "arguments": json.dumps(call.arguments, ensure_ascii=False, sort_keys=True),
                 }
-                for call in step.tool_calls
+                for call in step.actions
             ]
     nodes.append(
         {
             "parent": parent,
             "message": message,
             "sampled": step.source == "agent"
-            and step.llm_call_count != 0
-            and not step.is_copied_context,
-            "timestamp": _timestamp(step.timestamp),
+            and not step.original_trajectory_id
+            and not step.compaction,
+            "timestamp": _timestamp(step.start_time),
         }
     )
     step_node = parent = len(nodes) - 1
-    for observation in step.observation.results if step.observation else ():
-        content = _prime_content(observation.content or "")
-        if observation.source_call_id is None:
+    for action in step.actions:
+        content = _prime_content(action.output)
+        if not action.output and action.errored is None:
             continue
         nodes.append(
             {
                 "parent": parent,
                 "message": {
                     "role": "tool",
-                    "tool_call_id": observation.source_call_id,
+                    "tool_call_id": action.action_id,
                     "content": content,
                 },
                 "sampled": False,
-                "timestamp": _timestamp(step.timestamp),
+                "timestamp": _timestamp(step.start_time),
             }
         )
         parent = len(nodes) - 1
@@ -431,25 +470,29 @@ def _prime_call(record: dict[str, Any], node: int | None) -> dict[str, Any]:
     }
 
 
-def _prime_content(value: str | list[AtifContentPart]) -> Any:
+def _prime_content(value: str | list[ContentPart]) -> Any:
     if isinstance(value, str):
         return value
-    if any(part.type == "audio" for part in value):
-        raise ValueError("Prime Verifiers v1 cannot represent ATIF audio content")
+    value = [part for part in value if part.type not in {"reasoning", "action"}]
+    if all(part.type == "text" for part in value):
+        return _text(value)
+    for part in value:
+        if part.type not in {"text", "image"}:
+            raise ValueError(f"Prime Verifiers v1 cannot represent ATIF {part.type} content")
     return [
         (
             {"type": "text", "text": part.text or ""}
             if part.type == "text"
             else {
                 "type": "image_url",
-                "image_url": {"url": part.source.path},
+                "image_url": {"url": part.source.uri},
             }
         )
         for part in value
     ]
 
 
-def _text(value: str | list[AtifContentPart]) -> str:
+def _text(value: str | list[ContentPart]) -> str:
     if isinstance(value, str):
         return value
     return "\n".join(part.text or "" for part in value if part.type == "text")
@@ -464,14 +507,9 @@ def _timestamp(value: Any) -> float:
         return 0.0
 
 
-def _has_media(step: AtifStep) -> bool:
-    values = [step.message]
-    values.extend(
-        result.content
-        for result in (step.observation.results if step.observation else ())
-        if result.content is not None
-    )
+def _has_media(step: Step) -> bool:
     return any(
-        isinstance(value, list) and any(part.type in {"image", "audio"} for part in value)
-        for value in values
+        part.source is not None
+        for parts in [step.content, *(a.output for a in step.actions)]
+        for part in parts
     )

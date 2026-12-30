@@ -299,7 +299,15 @@ async def test_runtime_records_and_cleans_up_once_on_failure(
             raise asyncio.CancelledError
         if failure == "blob":
             missing = "blobs/text/sha256-" + "a" * 64
-            atomic_write_json(ctx.run_dir / "trajectory.json", {"path": missing})
+            from orbit.core.trajectory import ORBIT, TrajectoryBuilder, agent_metadata
+
+            builder = TrajectoryBuilder(
+                trajectory_id="t", agent=agent_metadata(name="x", version="1")
+            )
+            builder.add(
+                source="user", content="x", extensions={ORBIT: {"attachments": [{"path": missing}]}}
+            )
+            ctx.trajectory.write_trajectory(builder.build())
         return Verdict.completed({"quality": 1.0})
 
     def fail_lock(*args, **kwargs):  # type: ignore[no-untyped-def]
@@ -496,7 +504,10 @@ async def test_reverification_retries_only_with_fresh_verifiers(
     verifier = {"shared": None, "separate": "podman:gvisor", "snapshot": "docker:runc"}[mode]
     assert chosen == [("docker:runc", verifier)] * calls
     ((checked,), options) = host_checks.await_args
-    assert ([task.spec.name for task in checked], options) == ([task.spec.name], {"solvers": False})
+    assert ([task.spec.name for task in checked], options) == (
+        [task.spec.name],
+        {"solvers": False, "reattaching": not snapshot},
+    )
     assert host_checks.await_count == 1
     assert (source.run_dir / "result.json").read_bytes() == original
     assert len(list((tmp_path / "runs").glob("*/*/result.json"))) == 1

@@ -357,7 +357,7 @@ KEY_MAP = {
 }
 
 
-def _normalize_key(key: str) -> str:
+def normalize_key(key: str) -> str:
     return KEY_MAP.get(key, key.lower())
 
 
@@ -406,19 +406,23 @@ def _validate(arguments: Any, schema: dict[str, Any]) -> dict[str, Any]:
     return arguments
 
 
-def _call(name: str, arguments: Any) -> dict[str, Any]:
+def validate_arguments(name: str, arguments: Any) -> dict[str, Any]:
     tool = _TOOLS_BY_NAME.get(name)
     if tool is None:
         raise ValueError(f"no such tool: {name}")
-    args = _validate(arguments, tool["inputSchema"])
+    return _validate(arguments, tool["inputSchema"])
+
+
+def _call(name: str, arguments: Any) -> dict[str, Any]:
+    args = validate_arguments(name, arguments)
 
     if name == "key":
-        keys = [_normalize_key(key) for key in args["keys"]]
+        keys = [normalize_key(key) for key in args["keys"]]
         _inputs.dispatch_actions([{"type": "key", "keys": keys}])
         return _text(f"Pressed: {'+'.join(keys)}")
 
     if name in {"key_down", "key_up"}:
-        keys = [_normalize_key(key) for key in args["keys"]]
+        keys = [normalize_key(key) for key in args["keys"]]
         _inputs.dispatch_actions([{"type": name, "keys": keys}])
         return _text(f"{'Key down' if name == 'key_down' else 'Key up'}: {'+'.join(keys)}")
 
@@ -429,7 +433,7 @@ def _call(name: str, arguments: Any) -> dict[str, Any]:
         return _text(f'Typed: "{preview}"')
 
     if name == "hold_key":
-        keys = [_normalize_key(key) for key in args["keys"]]
+        keys = [normalize_key(key) for key in args["keys"]]
         _inputs.dispatch_actions(
             [{"type": "hold_key", "keys": keys, "duration_ms": round(args["duration"] * 1000)}]
         )
