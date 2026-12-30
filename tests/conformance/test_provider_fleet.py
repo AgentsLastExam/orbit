@@ -29,7 +29,9 @@ from orbit.run.providers import missing_features
 from orbit.run.providers.fleet import FleetClient, FleetProvider
 from orbit.run.sources import cache_root
 
-pytestmark = pytest.mark.conformance
+# A placement can wait for capacity indefinitely. Allow for the shared suite's
+# longest pair of guest commands (600 + 900 seconds) and still bound each case.
+pytestmark = [pytest.mark.conformance, pytest.mark.timeout(1800)]
 
 
 def _free_port() -> int:
@@ -138,7 +140,9 @@ class TestFleetProvider(ProviderConformance):
 
     async def request(self, **overrides: object) -> SandboxRequest:
         if self.leaf == "podman:gvisor":
-            overrides.setdefault("resources", Resources(cpus=2, memory_mb=2048))
+            # Snapshot forks and volume views hold two Sandboxes at once. A four-core
+            # runner lends three CPUs after the Node's reservation.
+            overrides.setdefault("resources", Resources(cpus=1, memory_mb=2048))
         return await super().request(**overrides)
 
     @pytest.mark.asyncio
