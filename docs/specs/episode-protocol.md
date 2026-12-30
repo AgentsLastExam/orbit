@@ -52,6 +52,11 @@ on every exit path, and SIGTERM cancels a command as Ctrl-C does, so a superviso
 
 ### Provision
 
+When a local Run can satisfy a whole GPU request but all suitable devices are busy, it
+waits for capacity. Queue time counts toward elapsed wall time and is excluded from
+the verifier's deadline so another episode cannot consume the scoring budget.
+An impossible device count or model fails before waiting.
+
 Each Sandbox comes from the Provider the Run selected for its Task and role; a
 continuation continues on the Provider that kept its solver. The Provider admits the
 requested resources, creates the sandbox, and returns the image and allocation it actually
@@ -166,9 +171,11 @@ budget covers only booting the verifier and its tests. A failure here is the sol
 
 Shared verification uploads `tests/` into the completed solver. Separate verification
 releases or retains the solver per run policy, provisions a fresh verifier, restores the
-captured artifacts to their original absolute paths and uploads `tests/`; it never reruns
-setup or copies the solver's filesystem. Where the solver's leaf serves it, the verifier
-mounts views of the solver's volumes from its snapshot instead of copies; where the leaf
+captured artifacts to their original absolute paths and uploads `tests/`. A dedicated
+[Harbor verifier image](../guides/harbor.md) supplies its own tests, which Orbit leaves
+intact. Separate verification never reruns setup or copies the solver's filesystem.
+Where the solver's leaf serves it, the verifier mounts views of the solver's volumes
+from its snapshot instead of copies. Where the leaf
 then refuses that verifier, Orbit copies the volumes and starts one without views, since
 views only spare a copy. Snapshot verification boots the verifier from the solver's
 snapshot, on the leaf that saved it, with the verifier's resources and the solver's
@@ -186,11 +193,11 @@ elevated identity unless the Task names a `[verifier].user`, and with the verifi
 ([Task authoring](task-authoring.md#resources-and-network)), which Orbit applies just before
 `tests/` or `validation/` runs and records in the trace. In a shared solver it replaces the
 agent's, which is why such a solver is created able to apply both
-([Security](security.md#1-a-sandbox-has-only-declared-ways-out)). Orbit stages
-`orbit_verify`, the instruction, the optional solver trajectory and the episode's
-[Judge configuration](verification.md#judge-tools), empties the verifier directory and runs
-the OS entry. [Task authoring](task-authoring.md#tests) describes the entry, its Python
-and its [result](verification.md#result).
+([Security](security.md#1-a-sandbox-has-only-declared-ways-out)). Before each attempt Orbit
+clears the [verification runtime](verification.md#runtime) and the result directory,
+stages the Task and its inputs, and runs the OS entry.
+[Task authoring](task-authoring.md#tests) describes the entry, its Python and its
+[result](verification.md#result).
 
 A Run with nothing to check, such as one that collects trajectories or a continuation's
 intermediate turns, sets `verification.skip` (`orbit run --skip-verification`). Its agent
@@ -208,10 +215,10 @@ and requested as a verifying Run's, so one it kept as the Task's verification ne
 running; the solver may instead ask for `snapshot`, which saves its disk once the episode is
 scored and destroys it, so any number of later Sandboxes can boot from it. A snapshot holds
 files, not processes, memory or a desktop session. Before either, Orbit removes the stages
-it staged (setup, `tests/` and the oracle's calibration case), the verifier directory and
-known credentials, so a kept solver or a snapshot holds only what the agent had, and under
-shared verification what verification then left; a failure of required sanitation forces
-destruction.
+it staged (setup, `validation/`, `tests/` and the oracle's calibration case), verification
+data, the result directory and known credentials. A kept solver or snapshot holds only
+what the agent had and, under shared verification, what verification then left in the
+workspace. A failure of required sanitation forces destruction.
 
 A setting that cannot hold is refused before anything is prepared. Under snapshot
 verification the solver is saved whatever its retention, and the snapshot it keeps is the
@@ -318,7 +325,8 @@ agent's time and limits spent, and the episode's progress so far. A later proces
 the same episode from that record, and its result, RunLock and trajectory describe the
 whole episode, so it stays one sample however long its agent works. The result records each
 solver Sandbox the agent worked in as a [segment](trace.md#result-and-run-status), and the
-trajectory marks each resuming prompt with `extra.orbit.moved`.
+trajectory marks each resuming prompt with `moved` in the
+[Orbit extension](trace.md#atif-trajectory).
 
 ## Reverification
 

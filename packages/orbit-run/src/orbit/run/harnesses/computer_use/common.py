@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from typing import Any
 
+from atif.v2 import ContentPart, ReasoningContent
 from PIL import Image
 
 from orbit.core.env import PolicyAction, PolicyCall, is_capture
@@ -22,16 +23,18 @@ type Body = dict[str, Any]
 @dataclass(frozen=True)
 class Decision:
     calls: list[PolicyCall]
-    text: str
+    content: list[ContentPart]
     response_id: str | None
+
+    @property
+    def text(self) -> str:
+        return "".join(part.text or "" for part in self.content if part.type == "text")
 
     @property
     def actions(self) -> list[PolicyAction]:
         return [action for call in self.calls for action in call.actions]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.text, str):
-            raise AgentError("invalid computer-use text")
         if self.response_id is not None and not isinstance(self.response_id, str):
             raise AgentError("invalid computer-use response ID")
         if not self.calls and not self.text.strip():
@@ -45,6 +48,15 @@ class Decision:
                 raise AgentError("invalid scroll")
         if any(is_capture(a) for a in self.actions[:-1]):
             raise AgentError("only the final screen of a batch is observable")
+
+
+def reasoning(
+    text: str | None, signature: str | None = None, *, summarized: bool = False
+) -> ContentPart:
+    return ContentPart(
+        type="reasoning",
+        reasoning=ReasoningContent(text=text, signature=signature, summarized=summarized or None),
+    )
 
 
 def frame(png: bytes | None, mime: str = "image/png") -> tuple[str, tuple[int, int]]:

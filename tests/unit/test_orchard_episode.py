@@ -519,7 +519,7 @@ async def test_orchard_episode_scores_and_captures_before_verify(
         "reward": float(oracle),
         "result": float(oracle),
     }
-    assert (result.run_dir / "trajectory.json").is_file()
+    assert (result.run_dir / "trajectory.jsonl").is_file()
     assert controller.deleted == controller.created
     assert controller.vm is None and controller.closed and guest.closed
     assert len(controller.connections) == 2

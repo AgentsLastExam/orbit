@@ -12,19 +12,22 @@ from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from atif.v2 import (
+    Action,
+    ContentPart,
+    StepMetrics,
+)
+
 from orbit.core.harness import TrajectoryParseContext
 from orbit.core.trajectory import (
-    AtifAgent,
-    AtifContentPart,
-    AtifImageSource,
-    AtifMetrics,
-    AtifObservation,
-    AtifObservationResult,
-    AtifSubagentTrajectoryRef,
-    AtifToolCall,
+    ORBIT,
+    ActionResult,
     AtifTrajectory,
     TrajectoryBuilder,
+    agent_metadata,
+    media_source,
 )
+from orbit.run.harnesses._actions import ToolResults, cli_action
 from orbit.run.harnesses.base import (
     LOG_ROOT,
     NativeResult,
@@ -104,7 +107,7 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
     builder = TrajectoryBuilder(
         trajectory_id=context.trajectory_id,
         session_id=expected,
-        agent=AtifAgent(
+        agent=agent_metadata(
             name="openhands-cli", version=context.agent_version, model_name=context.model or None
         ),
     )
@@ -115,18 +118,18 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
     # A turn the conversation lacks is rebuilt from its own JSON events.
     for item, stream in zip(recorded[turns:], streams[turns:], strict=True):
         if not any(e.get("kind") == "MessageEvent" and e.get("source") == "user" for e in stream):
-            builder.add(source="user", message=item.prompt)
+            builder.add(source="user", content=item.prompt)
         _convert(builder, stream, context, None, recorded_prompts=True)
     if not recorded and not builder.steps:
-        builder.add(source="user", message=context.instruction)
+        builder.add(source="user", content=context.instruction)
     if not any(step.source == "agent" for step in builder.steps) and context.final_message:
-        builder.add(source="agent", message=context.final_message)
+        builder.add(source="agent", content=context.final_message)
     if events:
         tree.report_unlinked()
     children = tree.children
-    trajectory = builder.build(subagent_trajectories=children or None)
+    trajectory = builder.build(children=children or None)
     extra = _extra(context, issues, native=bool(events))
-    return trajectory.model_copy(update={"extra": extra}) if extra else trajectory
+    return trajectory.with_metadata(extensions=extra) if extra else trajectory
 
 
 def _json_only(stdout: str) -> str:
@@ -203,9 +206,9 @@ class _Tree:
         return usage if isinstance(usage, dict) else {}
 
     @cached_property
-    def usage(self) -> dict[str, AtifMetrics]:
+    def usage(self) -> dict[str, StepMetrics]:
         """The usage of each model call this conversation's own LLMs made, by response ID."""
-        found: dict[str, AtifMetrics] = {}
+        found: dict[str, StepMetrics] = {}
         for key, metrics in self.recorded_usage.items():
             if str(key).startswith("task:") or not isinstance(metrics, dict):
                 continue
@@ -264,7 +267,7 @@ class _Tree:
         if len(matches) != 1:
             return None
         name = matches[0]
-        linked = next((child for child in self.children if child.session_id == name), None)
+        linked = next((child for child in self.children if child.root.session_id == name), None)
         if linked is not None:
             # A resumed task continues the same conversation.
             return linked
@@ -278,7 +281,7 @@ class _Tree:
         builder = TrajectoryBuilder(
             trajectory_id=tree.trajectory_id,
             session_id=name,
-            agent=AtifAgent(
+            agent=agent_metadata(
                 name="openhands-cli",
                 version=self.context.agent_version,
                 model_name=self.context.model or None,
@@ -286,13 +289,13 @@ class _Tree:
         )
         _convert(builder, self.events(name), self.context, tree, recorded_prompts=False)
         tree.report_unlinked()
-        child = builder.build(subagent_trajectories=tree.children or None)
+        child = builder.build(children=tree.children or None)
         self.children.append(child)
         return child
 
     def report_unlinked(self) -> None:
         """One issue on the root per delegated conversation no call identified."""
-        linked = {child.session_id for child in self.children}
+        linked = {child.root.session_id for child in self.children}
         self.issues.extend(
             {
                 "reason": "unlinked_subagent",
@@ -330,51 +333,58 @@ def _convert(
         named = [response_id]
         if provider := _provider_response_id(response_id):
             named.append(provider)
-        fields: dict[str, Any] = {"extra": {"orbit": {"native_event_ids": named}}}
+        fields: dict[str, Any] = {"event_ids": named}
         if response_id not in charged:
             charged.add(response_id)
             fields["metrics"] = usage.get(response_id)
         return fields
 
-    results = {
-        str(event.get("tool_call_id") or ""): event
-        for event in events
-        if event.get("kind") in {"ObservationEvent", "AgentErrorEvent", "UserRejectObservation"}
-    }
+    def action_id(event: dict[str, Any]) -> str:
+        raw = event.get("tool_call")
+        return str(
+            event.get("tool_call_id") or (raw.get("id") if isinstance(raw, dict) else "") or ""
+        )
+
+    results = ToolResults[dict[str, Any]]()
+    for event in events:
+        if event.get("kind") == "ActionEvent":
+            results.call(action_id(event))
+        elif event.get("kind") in {"ObservationEvent", "AgentErrorEvent", "UserRejectObservation"}:
+            results.result(str(event.get("tool_call_id") or ""), event)
     prompts = 0
     pending: list[dict[str, Any]] = []
 
     def flush() -> None:
         if not pending:
             return
-        calls: list[AtifToolCall] = []
-        observed: list[AtifObservationResult] = []
+        calls: list[Action] = []
+        observed: list[ActionResult] = []
         reasoning: list[str] = []
         for action in pending:
             call = action.get("tool_call") if isinstance(action.get("tool_call"), dict) else {}
-            call_id = str(action.get("tool_call_id") or call.get("id") or "")
+            call_id = action_id(action)
             name = str(action.get("tool_name") or call.get("name") or "")
             arguments = _arguments(call.get("arguments"))
             if not arguments and isinstance(action.get("action"), dict):
                 arguments = {k: v for k, v in action["action"].items() if k != "kind"}
             calls.append(
-                AtifToolCall(
-                    tool_call_id=call_id,
-                    function_name=name,
+                cli_action(
+                    action_id=call_id,
+                    name=name,
                     arguments=arguments,
-                    extra=_mcp_extra(action, servers),
+                    extensions=_mcp_extra(action, servers),
                 )
             )
             reasoning.extend(_thought(action))
-            if call_id in results:
-                observed.append(_result(results[call_id], action, context, tree))
+            if observation := results.take(call_id):
+                observed.append(_result(observation, action, context, tree))
         builder.add(
             source="agent",
-            message="",
-            timestamp=_timestamp(pending[0].get("timestamp"), zone),
-            reasoning_content="\n".join(reasoning) or None,
-            tool_calls=calls,
-            observation=AtifObservation(results=observed) if observed else None,
+            content="",
+            start_time=_timestamp(pending[0].get("timestamp"), zone),
+            reasoning="\n".join(reasoning) or None,
+            actions=calls,
+            results=observed,
             **produced_by(pending[0]),
         )
         pending.clear()
@@ -396,24 +406,27 @@ def _convert(
                 if recorded_prompts and isinstance(message, str):
                     framed = _FILE_PROMPT.match(message)
                     message = framed.group(1) if framed else message
-                builder.add(source="user", message=message, timestamp=timestamp)
+                builder.add(source="user", content=message, start_time=timestamp)
             else:
                 message = (event.get("llm_message") or {}).get("reasoning_content")
                 builder.add(
                     source="agent",
-                    message=_content(content, context),
-                    timestamp=timestamp,
-                    reasoning_content=message if isinstance(message, str) and message else None,
+                    content=_content(content, context),
+                    start_time=timestamp,
+                    reasoning=message if isinstance(message, str) and message else None,
                     **produced_by(event),
                 )
         elif kind == "ConversationErrorEvent":
             builder.add(
                 source="system",
-                message=f"{event.get('code') or 'error'}: {event.get('detail') or ''}".strip(),
-                timestamp=timestamp,
+                content=f"{event.get('code') or 'error'}: {event.get('detail') or ''}".strip(),
+                start_time=timestamp,
             )
         elif kind == "CondensationSummaryEvent" and isinstance(event.get("summary"), str):
-            builder.add(source="system", message=event["summary"], timestamp=timestamp)
+            fields = produced_by(event)
+            if isinstance(event.get("id"), str):
+                fields.setdefault("event_ids", []).append(event["id"])
+            builder.compact(summary=event["summary"], start_time=timestamp, **fields)
     flush()
     return prompts
 
@@ -423,35 +436,31 @@ def _result(
     action: dict[str, Any],
     context: TrajectoryParseContext,
     tree: _Tree | None,
-) -> AtifObservationResult:
+) -> ActionResult:
     call_id = str(event.get("tool_call_id") or "")
     if event.get("kind") == "AgentErrorEvent":
-        return AtifObservationResult(
-            source_call_id=call_id,
-            content=str(event.get("error") or ""),
-            extra={"orbit": {"is_error": True}},
+        return ActionResult(
+            action_id=call_id,
+            output=str(event.get("error") or ""),
+            errored=True,
         )
     if event.get("kind") == "UserRejectObservation":
-        return AtifObservationResult(
-            source_call_id=call_id,
-            content=str(event.get("rejection_reason") or "rejected"),
-            extra={"orbit": {"is_error": True}},
+        return ActionResult(
+            action_id=call_id,
+            output=str(event.get("rejection_reason") or "rejected"),
+            errored=True,
         )
     observation = event.get("observation") if isinstance(event.get("observation"), dict) else {}
     refs = None
     if tree is not None and observation.get("kind") == "TaskObservation":
         child = tree.link(action, event)
         if child is not None:
-            refs = [
-                AtifSubagentTrajectoryRef(
-                    trajectory_id=child.trajectory_id, session_id=child.session_id
-                )
-            ]
-    return AtifObservationResult(
-        source_call_id=call_id,
-        content=_content(observation.get("content"), context),
-        subagent_trajectory_ref=refs,
-        extra={"orbit": {"is_error": True}} if observation.get("is_error") else None,
+            refs = [child.root.trajectory_id]
+    return ActionResult(
+        action_id=call_id,
+        output=_content(observation.get("content"), context),
+        children=refs,
+        errored=bool(observation.get("is_error")),
     )
 
 
@@ -488,13 +497,14 @@ def _provider_response_id(response_id: str) -> str | None:
     return decoded.partition(";response_id:")[2] or None
 
 
-def _metrics(usage: dict[str, Any]) -> AtifMetrics | None:
+def _metrics(usage: dict[str, Any]) -> StepMetrics | None:
     """One call's ``token_usages`` entry: its ``prompt_tokens`` already count the cache
     reads and writes, and its ``completion_tokens`` the reasoning, as the Gateway does."""
     return call_metrics(
         token_count(usage.get("prompt_tokens")),
         token_count(usage.get("completion_tokens")),
         token_count(usage.get("cache_read_tokens"), optional=True),
+        written=token_count(usage.get("cache_write_tokens"), optional=True) or None,
     )
 
 
@@ -533,38 +543,38 @@ def _mcp_extra(action: dict[str, Any], servers: list[str]) -> dict[str, Any] | N
         return None
     name = str(action.get("tool_name") or "")
     if len(servers) == 1:
-        return {"orbit": {"mcp": {"server": servers[0], "tool": name}}}
+        return {ORBIT: {"mcp": {"server": servers[0], "tool": name}}}
     for server in sorted(servers, key=len, reverse=True):
         if name.startswith(f"{server}_") and len(name) > len(server) + 1:
-            return {"orbit": {"mcp": {"server": server, "tool": name[len(server) + 1 :]}}}
+            return {ORBIT: {"mcp": {"server": server, "tool": name[len(server) + 1 :]}}}
     return None
 
 
-def _content(value: Any, context: TrajectoryParseContext) -> str | list[AtifContentPart]:
+def _content(value: Any, context: TrajectoryParseContext) -> str | list[ContentPart]:
     if isinstance(value, str):
         return value
-    parts: list[AtifContentPart] = []
+    parts: list[ContentPart] = []
     for block in value if isinstance(value, list) else ():
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text":
-            parts.append(AtifContentPart(type="text", text=str(block.get("text") or "")))
+            parts.append(ContentPart(type="text", text=str(block.get("text") or "")))
         elif block.get("type") == "image":
             for url in block.get("image_urls") or ():
                 match = _DATA_URL.fullmatch(str(url))
                 if not match:
-                    parts.append(AtifContentPart(type="text", text=f"[image {url}]"))
+                    parts.append(ContentPart(type="text", text=f"[image {url}]"))
                     continue
                 try:
                     data = base64.b64decode(match.group(2), validate=True)
                 except (binascii.Error, ValueError):
-                    parts.append(AtifContentPart(type="text", text="[image with invalid base64]"))
+                    parts.append(ContentPart(type="text", text="[image with invalid base64]"))
                     continue
                 blob = context.blobs.put(data, media_type=match.group(1))
                 parts.append(
-                    AtifContentPart(
+                    ContentPart(
                         type="image",
-                        source=AtifImageSource(media_type=match.group(1), path=blob.path),  # type: ignore[arg-type]
+                        source=media_source(blob),
                     )
                 )
     if all(part.type == "text" for part in parts):
@@ -607,4 +617,4 @@ def _extra(
     if context.incomplete:
         data["incomplete"] = True
         data["incomplete_reason"] = context.incomplete_reason or "interrupted"
-    return {"orbit": data} if data else None
+    return {ORBIT: data} if data else None

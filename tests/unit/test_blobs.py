@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import Barrier
 
 import pytest
+from atif.v2 import Action, ContentPart
 from pydantic import ValidationError
 
 from orbit.core.blob import BlobRef, InlineText, MediaClass
+from orbit.core.trajectory import ORBIT, TrajectoryBuilder, agent_metadata, media_source
 from orbit.run import recording
 from orbit.run.recording import (
     INLINE_TEXT_LIMIT,
@@ -153,22 +154,7 @@ def test_media_classes_cover_large_payload_families() -> None:
 def test_recording_verifies_referenced_blob_bytes(tmp_path: Path) -> None:
     recording = EpisodeRecording(tmp_path)
     ref = recording.blobs.put(b"payload", media_type="application/octet-stream")
-    recording.trajectory_path.write_text(
-        json.dumps(
-            {
-                "schema_version": "ATIF-v1.8",
-                "agent": {"name": "x", "version": "1"},
-                "steps": [
-                    {
-                        "step_id": 1,
-                        "source": "user",
-                        "message": "x",
-                        "extra": {"orbit": {"attachments": [ref.model_dump()]}},
-                    }
-                ],
-            }
-        )
-    )
+    recording.trajectory_path.write_text(_trajectory(_attached(ref)))
     recording.verify_blob_references()
     (tmp_path / ref.path).write_bytes(b"changed")
     with pytest.raises(ValueError, match=r"size mismatch|digest mismatch"):
@@ -176,9 +162,10 @@ def test_recording_verifies_referenced_blob_bytes(tmp_path: Path) -> None:
 
 
 def _trajectory(*steps: dict) -> str:
-    return json.dumps(
-        {"schema_version": "ATIF-v1.8", "agent": {"name": "x", "version": "1"}, "steps": steps}
-    )
+    builder = TrajectoryBuilder(trajectory_id="t", agent=agent_metadata(name="x", version="1"))
+    for step in steps:
+        builder.add(**{"source": "user", "content": "x", **step})
+    return builder.build().to_jsonl().decode()
 
 
 def test_copied_trajectory_brings_the_blobs_it_references(tmp_path: Path) -> None:
@@ -190,12 +177,9 @@ def test_copied_trajectory_brings_the_blobs_it_references(tmp_path: Path) -> Non
     source.trajectory_path.write_text(
         _trajectory(
             {
-                "step_id": 1,
                 "source": "user",
-                "message": [
-                    {"type": "image", "source": {"media_type": "image/png", "path": image.path}}
-                ],
-                "extra": {"orbit": {"attachments": [output.model_dump()]}},
+                "content": [ContentPart(type="image", source=media_source(image))],
+                "extensions": {ORBIT: {"attachments": [output.model_dump()]}},
             }
         )
     )
@@ -210,6 +194,29 @@ def test_copied_trajectory_brings_the_blobs_it_references(tmp_path: Path) -> Non
     assert copied == {image.path, output.path}
 
 
+def test_reverification_publishes_the_exact_bytes_it_validated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = EpisodeRecording(tmp_path / "source")
+    copy = EpisodeRecording(tmp_path / "copy")
+    image = source.blobs.put(b"frame", media_type="image/png")
+    current = _trajectory({"content": [ContentPart(type="image", source=media_source(image))]})
+    source.trajectory_path.write_text(current)
+    previous = _trajectory({"content": "prior"})
+    copy.trajectory_path.write_text(previous)
+    publish = BlobStore._publish
+
+    def replace_source(store: BlobStore, relative: PurePosixPath, data: bytes) -> None:
+        assert copy.trajectory_path.read_text() == previous
+        source.trajectory_path.write_text(_trajectory({"content": "changed"}))
+        publish(store, relative, data)
+
+    monkeypatch.setattr(BlobStore, "_publish", replace_source)
+    copy_trajectory(source.directory, copy.directory)
+    assert copy.trajectory_path.read_text() == current
+    copy.verify_blob_references()
+
+
 def test_agent_paths_under_blobs_are_not_blob_references(tmp_path: Path) -> None:
     source = EpisodeRecording(tmp_path / "run" / "source")
     image = source.blobs.put(b"\x89PNG", media_type="image/png")
@@ -217,27 +224,17 @@ def test_agent_paths_under_blobs_are_not_blob_references(tmp_path: Path) -> None
     source.trajectory_path.write_text(
         _trajectory(
             {
-                "step_id": 1,
                 "source": "user",
-                "message": [
-                    {"type": "image", "source": {"media_type": "image/png", "path": image.path}}
-                ],
+                "content": [ContentPart(type="image", source=media_source(image))],
             },
             {
-                "step_id": 2,
                 "source": "agent",
-                "message": "",
-                "tool_calls": [
-                    {
-                        "tool_call_id": "write",
-                        "function_name": "write",
-                        "arguments": {"path": "blobs/notes.txt"},
-                    },
-                    {
-                        "tool_call_id": "read",
-                        "function_name": "read",
-                        "arguments": {"path": "blobs/../../outside.txt"},
-                    },
+                "content": "",
+                "actions": [
+                    Action(action_id="write", name="write", arguments={"path": "blobs/notes.txt"}),
+                    Action(
+                        action_id="read", name="read", arguments={"path": "blobs/../../outside.txt"}
+                    ),
                 ],
             },
         )
@@ -255,7 +252,7 @@ def test_agent_paths_under_blobs_are_not_blob_references(tmp_path: Path) -> None
 
 
 def _attached(*refs: BlobRef) -> dict:
-    return {"extra": {"orbit": {"attachments": [ref.model_dump() for ref in refs]}}}
+    return {"extensions": {ORBIT: {"attachments": [ref.model_dump() for ref in refs]}}}
 
 
 def test_verifier_stages_only_referenced_text_once_including_subagents(tmp_path: Path) -> None:
@@ -265,12 +262,20 @@ def test_verifier_stages_only_referenced_text_once_including_subagents(tmp_path:
     image = store.put(b"image", media_type="image/png")
     unrelated = store.put(b"ignored", media_type="text/plain")
     step = _attached(log, image)
-    step["extra"]["orbit"]["attachments"].extend([None, {}, {"path": 1}])
-    step["tool_calls"] = [{"arguments": unrelated.model_dump()}]
-    step["observation"] = {"results": [_attached(log)]}
-    child = {**_attached(report), "observation": {"results": None}}
-    doc = {"steps": [step], "subagent_trajectories": [{"steps": [child]}]}
-    assert list(trajectory_text_blobs(json.dumps(doc).encode(), tmp_path)) == [
+    step["extensions"][ORBIT]["attachments"].extend([None, {}, {"path": 1}])
+    child = TrajectoryBuilder(trajectory_id="sub", agent=agent_metadata(name="x", version="1"))
+    child.add(source="user", content="sub", **_attached(report))
+    builder = TrajectoryBuilder(trajectory_id="t", agent=agent_metadata(name="x", version="1"))
+    builder.add(
+        source="agent",
+        actions=[
+            Action(action_id="a", name="Agent", arguments=unrelated.model_dump(), **_attached(log))
+        ],
+        **step,
+    )
+    builder.link_child("sub", 1, "a")
+    doc = builder.build(children=[child.build()])
+    assert list(trajectory_text_blobs(doc.to_jsonl(), tmp_path)) == [
         (log.path, tmp_path / log.path),
         (report.path, tmp_path / report.path),
     ]
@@ -312,3 +317,34 @@ def test_verifier_refuses_missing_changed_or_external_text_blobs(
 
     with pytest.raises(ValueError, match="trajectory text blob"):
         list(trajectory_text_blobs(_trajectory(_attached(output)).encode(), episode))
+
+
+def test_only_typed_media_and_attachments_are_blob_references(tmp_path: Path) -> None:
+    source = EpisodeRecording(tmp_path / "source")
+    payload = source.blobs.put(b"image", media_type="image/png")
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"image")
+    fake = "blobs/image/sha256-" + "a" * 64 + ".png"
+    source.trajectory_path.write_text(
+        _trajectory(
+            {
+                "source": "agent",
+                "actions": [
+                    Action(
+                        action_id="a",
+                        name="read",
+                        arguments={"uri": fake, "path": fake, "media_type": "image/png"},
+                        output=[ContentPart(type="image", source=media_source(payload))],
+                    )
+                ],
+            }
+        )
+    )
+    source.verify_blob_references()
+    path = source.directory / payload.path
+    path.unlink()
+    path.symlink_to(outside)
+    with pytest.raises(ValueError, match="outside episode"):
+        source.verify_blob_references()
+    with pytest.raises(ValueError, match="outside episode"):
+        copy_trajectory(source.directory, tmp_path / "copy")

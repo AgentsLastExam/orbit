@@ -11,20 +11,24 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from atif.v2 import (
+    Action,
+    AgentMetadata,
+    ContentPart,
+    FinalMetrics,
+    StepMetrics,
+)
+
 from orbit.core.harness import TrajectoryParseContext
 from orbit.core.trajectory import (
-    AtifAgent,
-    AtifContentPart,
-    AtifFinalMetrics,
-    AtifImageSource,
-    AtifMetrics,
-    AtifObservation,
-    AtifObservationResult,
-    AtifSubagentTrajectoryRef,
-    AtifToolCall,
+    ORBIT,
+    ActionResult,
     AtifTrajectory,
     TrajectoryBuilder,
+    agent_metadata,
+    media_source,
 )
+from orbit.run.harnesses._actions import cli_action
 from orbit.run.harnesses._diagnostics import error_text
 from orbit.run.harnesses.base import (
     NativeResult,
@@ -86,7 +90,7 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
     builder = TrajectoryBuilder(
         trajectory_id=context.trajectory_id, session_id=expected, agent=_agent(context)
     )
-    totals = {"input": 0, "output": 0, "cached": 0}
+    totals = {"input": 0, "output": 0, "cached": 0, "written": 0, "reasoning": 0}
     subagents: list[AtifTrajectory] = []
     messages = store.messages.get(expected or "", []) if store else []
     if store is not None and expected in store.parents and store.parents[expected] is None:
@@ -107,27 +111,29 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
     if messages and native_turns < len(recorded):
         issues.append({"reason": "prompt_not_in_native_session", "invocation": native_turns + 1})
     for item, stream in zip(recorded[native_turns:], turns[native_turns:], strict=True):
-        builder.add(source="user", message=item.prompt)
+        builder.add(source="user", content=item.prompt)
         result = _result(stream)
         if result and isinstance(result.get("response"), str) and result["response"]:
-            builder.add(source="agent", message=result["response"])
+            builder.add(source="agent", content=result["response"])
         if error := _turn_error(stream):
-            builder.add(source="system", message=error)
+            builder.add(source="system", content=error)
     if not any(step.source == "agent" for step in builder.steps) and context.final_message:
-        builder.add(source="agent", message=context.final_message)
+        builder.add(source="agent", content=context.final_message)
     final_metrics = (
-        AtifFinalMetrics(
-            total_prompt_tokens=totals["input"],
-            total_completion_tokens=totals["output"],
-            total_cached_tokens=totals["cached"],
+        FinalMetrics(
+            total_input_tokens=totals["input"],
+            total_output_tokens=totals["output"],
+            total_cache_read_tokens=totals["cached"],
+            total_cache_write_tokens=totals["written"] or None,
+            total_reasoning_tokens=totals["reasoning"] or None,
             total_steps=len(builder.steps),
         )
         if any(totals.values())
         else None
     )
-    trajectory = builder.build(final_metrics=final_metrics, subagent_trajectories=subagents or None)
+    trajectory = builder.build(final_metrics=final_metrics, children=subagents or None)
     extra = _extra(context, issues, has_session=bool(messages))
-    return trajectory.model_copy(update={"extra": extra}) if extra else trajectory
+    return trajectory.with_metadata(extensions=extra) if extra else trajectory
 
 
 def _descends(parents: dict[str, str | None], session: str, root: str) -> bool:
@@ -202,9 +208,9 @@ class _Step:
     message: str = ""
     timestamp: str | None = None
     reasoning: list[str] = field(default_factory=list)
-    calls: list[AtifToolCall] = field(default_factory=list)
-    results: list[AtifObservationResult] = field(default_factory=list)
-    metrics: AtifMetrics | None = None
+    calls: list[Action] = field(default_factory=list)
+    results: list[ActionResult] = field(default_factory=list)
+    metrics: StepMetrics | None = None
 
 
 @dataclass
@@ -280,8 +286,8 @@ class _Conversation:
         self,
         part: dict[str, Any],
         session_id: str,
-        refs: dict[str, list[AtifSubagentTrajectoryRef]],
-    ) -> tuple[AtifToolCall, AtifObservationResult | None]:
+        refs: dict[str, list[str]],
+    ) -> tuple[Action, ActionResult | None]:
         state = part.get("state") if isinstance(part.get("state"), dict) else {}
         call_id = str(part.get("callID") or "")
         name = str(part.get("tool") or "")
@@ -290,15 +296,15 @@ class _Conversation:
         extra = None
         if display.get("kind") == "mcp_tool":
             extra = {
-                "orbit": {
+                ORBIT: {
                     "mcp": {"server": display.get("serverName"), "tool": display.get("toolName")}
                 }
             }
-        call = AtifToolCall(
-            tool_call_id=call_id,
-            function_name=name,
+        call = cli_action(
+            action_id=call_id,
+            name=name,
             arguments=arguments if isinstance(arguments, dict) else {"value": arguments},
-            extra=extra,
+            extensions=extra,
         )
         status = state.get("status")
         if status not in ("completed", "error"):
@@ -306,22 +312,22 @@ class _Conversation:
             return call, None
         output = state.get("output")
         text = output if isinstance(output, str) else error_text(state.get("error"))
-        content: str | list[AtifContentPart] = text or ""
+        content: str | list[ContentPart] = text or ""
         media = [
             self._attachment(item, session_id)
             for item in state.get("attachments") or ()
             if isinstance(item, dict)
         ]
         if media:
-            content = [AtifContentPart(type="text", text=text or ""), *media]
-        return call, AtifObservationResult(
-            source_call_id=call_id,
-            content=content,
-            subagent_trajectory_ref=refs.get(call_id),
-            extra={"orbit": {"is_error": True}} if status == "error" else None,
+            content = [ContentPart(type="text", text=text or ""), *media]
+        return call, ActionResult(
+            action_id=call_id,
+            output=content,
+            children=refs.get(call_id),
+            errored=bool(status == "error"),
         )
 
-    def _attachment(self, item: dict[str, Any], session_id: str) -> AtifContentPart:
+    def _attachment(self, item: dict[str, Any], session_id: str) -> ContentPart:
         """An attachment ZCode keeps as a data URL in the session's artifacts directory."""
         url = str(item.get("url") or "")
         name = url.removeprefix(f"zcode-artifact://{session_id}/")
@@ -342,15 +348,13 @@ class _Conversation:
                 data = None
         if data is None or media_type not in _IMAGE_TYPES:
             self.issues.append({"reason": "missing_attachment", "reference": url[:200]})
-            return AtifContentPart(type="text", text=f"[attachment unavailable: {url[:200]}]")
+            return ContentPart(type="text", text=f"[attachment unavailable: {url[:200]}]")
         stored = self.context.blobs.put(data, media_type=media_type)
-        return AtifContentPart(
-            type="image", source=AtifImageSource(media_type=media_type, path=stored.path)
-        )
+        return ContentPart(type="image", source=media_source(stored))
 
     def _children(
         self, trajectory_id: str, session_id: str, messages: list[_Message]
-    ) -> tuple[list[AtifTrajectory], dict[str, list[AtifSubagentTrajectoryRef]]]:
+    ) -> tuple[list[AtifTrajectory], dict[str, list[str]]]:
         """Subagents a session spawned, keyed by the spawning call.
 
         Each subagent's ``metadata.json`` names its parent session, the spawning call and
@@ -366,7 +370,7 @@ class _Conversation:
         }
         directory = self.context.logs_dir / AGENTS / session_id
         embedded: list[AtifTrajectory] = []
-        refs: dict[str, list[AtifSubagentTrajectoryRef]] = {}
+        refs: dict[str, list[str]] = {}
         for path in sorted(directory.glob("*/metadata.json")) if directory.is_dir() else ():
             try:
                 meta = json.loads(path.read_text(encoding="utf-8"))
@@ -389,33 +393,31 @@ class _Conversation:
                 trajectory_id=f"{trajectory_id}-subagent-{child_id}",
                 session_id=child_id,
                 agent=_agent(self.context),
-                extra=_extra(self.context, [], has_session=True),
+                extensions=_extra(self.context, [], has_session=True),
             )
             nested = self.walk(child, child_id)
             if not child.steps:
                 self.linked.discard(child_id)
                 continue
-            embedded.append(child.build(subagent_trajectories=nested or None))
-            refs.setdefault(call_id, []).append(
-                AtifSubagentTrajectoryRef(trajectory_id=child.trajectory_id, session_id=child_id)
-            )
+            embedded.append(child.build(children=nested or None))
+            refs.setdefault(call_id, []).append(child.trajectory_id)
         return embedded, refs
 
 
 def _emit(builder: TrajectoryBuilder, step: _Step) -> None:
     if step.source != "agent":
-        builder.add(source=step.source, message=step.message, timestamp=step.timestamp)
+        builder.add(source=step.source, content=step.message, start_time=step.timestamp)
         return
     reasoning = "".join(step.reasoning).strip() or None
     if not (step.message or reasoning or step.calls):
         return
     builder.add(
         source="agent",
-        message=step.message,
-        timestamp=step.timestamp,
-        reasoning_content=reasoning,
-        tool_calls=step.calls or None,
-        observation=AtifObservation(results=step.results) if step.results else None,
+        content=step.message,
+        start_time=step.timestamp,
+        reasoning=reasoning,
+        actions=step.calls or None,
+        results=step.results,
         metrics=step.metrics,
     )
 
@@ -438,7 +440,7 @@ def _text(parts: list[dict[str, Any]]) -> str:
     return "".join(str(part.get("text") or "") for part in parts if part.get("type") == "text")
 
 
-def _metrics(tokens: object, totals: dict[str, int] | None) -> AtifMetrics | None:
+def _metrics(tokens: object, totals: dict[str, int] | None) -> StepMetrics | None:
     """A model call's usage. ZCode keeps the AI SDK's totals: ``input`` already counts the
     cache reads and writes, and ``output`` the reasoning, as the Gateway does."""
     cache = tokens.get("cache") or {} if isinstance(tokens, dict) else None
@@ -446,11 +448,17 @@ def _metrics(tokens: object, totals: dict[str, int] | None) -> AtifMetrics | Non
         raise ValueError(f"not a usage: {tokens!r}")
     prompt, output = token_count(tokens.get("input")), token_count(tokens.get("output"))
     cached = token_count(cache.get("read"), optional=True)
+    written = token_count(cache.get("write"), optional=True)
+    reasoning = token_count(tokens.get("reasoning"), optional=True)
     if totals is not None:
         totals["input"] += prompt
         totals["output"] += output
         totals["cached"] += cached
-    return call_metrics(prompt, output, cached)
+        totals["written"] += written
+        totals["reasoning"] += reasoning
+    return call_metrics(
+        prompt, output, cached, written=written or None, reasoning=reasoning or None
+    )
 
 
 def _json(value: Any) -> dict[str, Any]:
@@ -485,8 +493,10 @@ def _turn_error(events: list[dict[str, Any]]) -> str | None:
     return None
 
 
-def _agent(context: TrajectoryParseContext) -> AtifAgent:
-    return AtifAgent(name="zcode", version=context.agent_version, model_name=context.model or None)
+def _agent(context: TrajectoryParseContext) -> AgentMetadata:
+    return agent_metadata(
+        name="zcode", version=context.agent_version, model_name=context.model or None
+    )
 
 
 def _extra(
@@ -502,4 +512,4 @@ def _extra(
         data["limitations"] = [
             "Native tool and conversation records are unavailable; stdout text only."
         ]
-    return {"orbit": data} if data else None
+    return {ORBIT: data} if data else None

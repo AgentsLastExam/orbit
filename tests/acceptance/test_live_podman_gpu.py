@@ -46,10 +46,11 @@ pytestmark = [
 ]
 
 
-def _leaf() -> PodmanProvider:
+def _leaf(*, share: bool = False) -> PodmanProvider:
     indices = os.environ.get("ORBIT_TEST_PODMAN_GPUS", "0,1")
     return PodmanProvider(
         PodmanProviderConfig(
+            share_gpus=share,
             store_dir=os.environ.get("ORBIT_TEST_PODMAN_STORE_DIR", ""),
             gpus=tuple(int(index) for index in indices.split(",")),
         )
@@ -136,7 +137,7 @@ async def test_a_shared_sandbox_is_held_to_its_share_and_its_use_counted_by_its_
     """Past its share an allocation fails as out of memory and the Sandbox goes on; while it
     holds memory, the machine's nvidia-smi shows it as its Sentry's, by the PID its record
     keeps, which admission subtracts from what it reserved."""
-    leaf = _leaf()
+    leaf = _leaf(share=True)
     prepared = await prepare_reference(leaf, CONTAINER_BASE)
     sandbox = await leaf.create(_request(prepared, "live-podman-gpu-shared", memory_mb=2048))
     try:

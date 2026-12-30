@@ -157,7 +157,11 @@ async def _run_one(
         cleanup.push_async_callback(providers.close)
         try:
             resolved = resolve(reference)
-            tasks = _load(resolved.task_dir)
+            tasks = _load(
+                resolved.task_dir,
+                force_build=settings.force_build,
+                oracle=settings.agent.name == "oracle",
+            )
             for task in tasks:
                 harness.validate_os(task.spec.os)
                 # Its Sandboxes plan for every round.
@@ -171,6 +175,9 @@ async def _run_one(
             agent_env, agent_mcp_headers = resolve_variables(
                 tasks, settings, oracle=oracle, agent=not oracle
             ) or (None, ())
+            resources = [task_agent_resources(task, settings, resolved.source) for task in tasks]
+            for resource in resources:
+                harness.validate_resources(resource)
             await preflight_judges(tasks, settings.verification)
             continued = (
                 load_continued_episode(
@@ -185,7 +192,9 @@ async def _run_one(
                 if continued is not None
                 else None
             )
-            await providers.preflight(tasks)
+            await providers.preflight(
+                tasks, reattaching=resume is not None and resume.attach is not None
+            )
             services = await start_episode_services(settings, authentication, subscription, tasks)
         except OrbitError as error:
             typer.echo(f"{error}", err=True)
@@ -260,9 +269,7 @@ async def _run_one(
                     if marker is not None and marker.is_file():
                         interrupted[row.identity].append(row.episode_id)
         pending = []
-        for task in tasks:
-            agent_resources = task_agent_resources(task, settings, resolved.source)
-            harness.validate_resources(agent_resources)
+        for task, agent_resources in zip(tasks, resources, strict=True):
             inputs = ProvenanceInputs(
                 source=resolved.source,
                 agent=agent_provenance(
@@ -351,7 +358,7 @@ async def _reverify(
             authentication = resolve_authentication(settings.agent)
             harness = build_harness(settings)
             resolved = resolve(reference)
-            tasks = _load(resolved.task_dir)
+            tasks = _load(resolved.task_dir, force_build=settings.force_build)
             by_name = {str(task.spec.name): task for task in tasks}
             sources = retained_source_episodes(source_run)
             # A kept solver can hold what its agent received, so the Run's [agent.env] and MCP
@@ -560,7 +567,11 @@ async def _reverify(
             )
             planned.append((task, source, episode_id, inputs))
         try:
-            await providers.preflight([task for task, *_ in planned], solvers=False)
+            await providers.preflight(
+                [task for task, *_ in planned],
+                solvers=False,
+                reattaching=any(source.solver.outcome == "retained" for _, source, *_ in planned),
+            )
         except OrbitError as error:
             typer.echo(str(error), err=True)
             return EXIT_BAD_REFERENCE
@@ -612,19 +623,20 @@ async def _reused_solver_image(
 
 
 def _same_assets(recorded: AssetProvenance | None, current: TaskAssetObservation | None) -> bool:
-    """Whether a Task's assets are provably the committed version a source run used.
-
-    Asset bytes are identified by their commit rather than hashed, so any asset change,
-    even one only below tests/assets, needs a fresh solver run.
-    """
+    """Match clean Task inputs even when another Task advanced the dataset."""
     if recorded is None or current is None:
         return recorded is None and current is None
     return (
         not recorded.dirty
         and not current.dirty
         and recorded.commit is not None
-        and (recorded.repository, recorded.task_path, recorded.commit)
-        == (current.repository, current.task_path, current.commit)
+        and current.commit is not None
+        and (recorded.repository, recorded.task_path) == (current.repository, current.task_path)
+        and (
+            recorded.digest == current.digest
+            if recorded.digest and current.digest
+            else recorded.digest == current.digest and recorded.commit == current.commit
+        )
     )
 
 
@@ -677,7 +689,7 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
             authentication = resolve_authentication(settings.agent)
             harness = build_harness(settings)
             resolved = resolve(reference)
-            tasks = _load(resolved.task_dir)
+            tasks = _load(resolved.task_dir, force_build=settings.force_build, oracle=True)
             for task in tasks:
                 # Every case checks validation/ too, or tests/ where it validates the agent's
                 # rounds, on a snapshot of the same final state.
@@ -825,9 +837,9 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
 async def _prepare_only(reference: str, settings: RunConfig) -> int:
     try:
         resolved = resolve(reference)
-        tasks = _load(resolved.task_dir)
+        tasks = _load(resolved.task_dir, force_build=settings.force_build)
         for root in {task.folder.root for task in tasks}:
-            findings = lint_repository(root)
+            findings = lint_repository(root, force_build=settings.force_build)
             if problems := [item for item in findings if item.severity == "error"]:
                 raise TaskDefinitionError(
                     "lint: " + "; ".join(str(item) for item in problems)[:2000]
@@ -873,9 +885,16 @@ async def _prepare_only(reference: str, settings: RunConfig) -> int:
     return 0
 
 
-def _load(path: Path) -> list[ManifestTask]:
+def _load(path: Path, *, force_build: bool, oracle: bool = False) -> list[ManifestTask]:
     """The Tasks at ``path``, saying once where each departs from Orbit's form."""
-    tasks = load_tasks(path)
+    tasks = load_tasks(path, force_build=force_build)
+    if oracle:
+        missing = [str(task.folder.root) for task in tasks if not task.spec.calibration]
+        if missing:
+            raise ConfigError(
+                "Oracle and calibration require a reference solution in solution/: "
+                + ", ".join(missing)
+            )
     for task in tasks:
         for warning in task.warnings:
             typer.echo(f"warning  {task.spec.name}: {warning}", err=True)

@@ -26,6 +26,10 @@ DOCKERFILE = f"FROM {CONTAINER_BASE}\nRUN install -d -o user -g user {WORK}\n"
 #: A Harbor verifier: absolute paths, the working directory it was given, and reward.txt.
 HARBOR_TEST = f"""#!/usr/bin/env bash
 set -eu
+test -r "$ORBIT_TRAJECTORY_PATH"
+test -r "$ORBIT_VERIFY_CONFIG_PATH"
+test -r "$ORBIT_TASK_INSTRUCTION_PATH"
+test -w "$(dirname "$ORBIT_LLM_JUDGE_LOG_PATH")"
 if [ "$(id -un)" = user ] && [ "$PWD" = {WORK} ] && [ "$(cat out.txt)" = done ]; then
   echo 1 > /logs/verifier/reward.txt
 else

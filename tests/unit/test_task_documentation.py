@@ -109,6 +109,7 @@ def test_authoring_contract_names_the_current_task_shape() -> None:
         "solution/solve.sh",
         "skills_dir",
         "[[environment.mcp_servers]]",
+        "[[environment.mounts]]",
         'environment_mode = "separate"',
         "vm-ubuntu24-base",
         "network_justification",
@@ -116,7 +117,8 @@ def test_authoring_contract_names_the_current_task_shape() -> None:
     ):
         assert required in text
     for irrelevant in (
-        "assets",
+        "orbit assets pull",
+        "orbit assets push",
         "sandbox-base-",
         "ORBIT_ASSETS_COLLECTION",
         "There is no Image Tree",

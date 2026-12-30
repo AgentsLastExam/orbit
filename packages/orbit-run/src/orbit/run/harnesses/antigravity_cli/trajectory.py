@@ -11,19 +11,24 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from atif.v2 import (
+    Action,
+    AgentMetadata,
+    ContentPart,
+    ErrorInfo,
+    StepMetrics,
+)
+
 from orbit.core.harness import TrajectoryParseContext
 from orbit.core.trajectory import (
-    AtifAgent,
-    AtifContentPart,
-    AtifImageSource,
-    AtifMetrics,
-    AtifObservation,
-    AtifObservationResult,
-    AtifSubagentTrajectoryRef,
-    AtifToolCall,
+    ORBIT,
+    ActionResult,
     AtifTrajectory,
     TrajectoryBuilder,
+    agent_metadata,
+    media_source,
 )
+from orbit.run.harnesses._actions import cli_action
 from orbit.run.harnesses._diagnostics import error_text
 from orbit.run.harnesses.base import (
     Invocation,
@@ -127,9 +132,9 @@ def parse_trajectory(context: TrajectoryParseContext) -> AtifTrajectory:
     else:
         issues.extend(unconverted(context, unvisited))
     if not any(step.source == "agent" for step in builder.steps) and context.final_message:
-        builder.add(source="agent", message=context.final_message)
-    builder.extra = _parse_extra(context, records, issues)
-    return builder.build(subagent_trajectories=subagents or None)
+        builder.add(source="agent", content=context.final_message)
+    builder.extensions = _parse_extra(context, records, issues)
+    return builder.build(children=subagents or None)
 
 
 class _Conversation:
@@ -167,7 +172,7 @@ class _Conversation:
         turn = _Turn(builder)
         prompts = 0
         if records and recorded and not any(_type(record) == "USER_INPUT" for record in records):
-            builder.add(source="user", message=recorded[0].prompt)
+            builder.add(source="user", content=recorded[0].prompt)
             prompts = 1
         for record in records:
             kind = _type(record)
@@ -179,14 +184,10 @@ class _Conversation:
                 turn.flush()
                 turn.open(
                     record,
-                    timestamp=timestamp,
+                    start_time=timestamp,
                     model_name=self.context.model or None,
                     metrics=self._metrics(record, session_id),
-                    extra=(
-                        {"orbit": {"native_event_ids": [step.response_id]}}
-                        if step.response_id
-                        else None
-                    ),
+                    event_ids=[step.response_id] if step.response_id else [],
                 )
                 continue
             if turn.pending and kind not in {"USER_INPUT", "SYSTEM_MESSAGE"}:
@@ -205,7 +206,7 @@ class _Conversation:
                     if sender == parent
                 ]
                 for text in sent:
-                    builder.add(source="user", message=text, timestamp=timestamp)
+                    builder.add(source="user", content=text, start_time=timestamp)
                 if sent:
                     continue
             if kind == "USER_INPUT":
@@ -215,12 +216,12 @@ class _Conversation:
                     message = recorded[prompts].prompt
                 else:
                     message = _user_request(_text(record.get("content")))
-                builder.add(source="user", message=message, timestamp=timestamp)
+                builder.add(source="user", content=message, start_time=timestamp)
                 prompts += 1
                 continue
             message = _text(record.get("content")) or error_text(record.get("error"))
             if message:
-                builder.add(source="system", message=message, timestamp=timestamp)
+                builder.add(source="system", content=message, start_time=timestamp)
         turn.flush()
         if recorded:
             if prompts and prompts <= len(turns):
@@ -231,9 +232,9 @@ class _Conversation:
                 )
             # Without the native session, each turn is its prompt and what it reported.
             for item, events in zip(recorded[prompts:], turns[prompts:], strict=True):
-                builder.add(source="user", message=item.prompt)
+                builder.add(source="user", content=item.prompt)
                 if message := _result(events).final_message:
-                    builder.add(source="agent", message=message)
+                    builder.add(source="agent", content=message)
                 _failure(builder, events)
         return embedded
 
@@ -246,7 +247,7 @@ class _Conversation:
         tools: dict[int, dict[str, Any]],
         parent_id: str,
         session_id: str | None,
-    ) -> tuple[AtifObservationResult, list[AtifTrajectory]]:
+    ) -> tuple[ActionResult, list[AtifTrajectory]]:
         step_index = record.get("step_index")
         observed = tools.get(step_index) if isinstance(step_index, int) else None
         if observed is not None and observed.get("tool_name") not in (None, name):
@@ -259,10 +260,8 @@ class _Conversation:
                 }
             )
         orbit: dict[str, Any] = {}
-        if str(record.get("status") or "").upper() in {"ERROR", "FAILED"}:
-            orbit["is_error"] = True
-            if error := error_text(record.get("error")):
-                orbit["error"] = error
+        failed = str(record.get("status") or "").upper() in {"ERROR", "FAILED"}
+        error = error_text(record.get("error")) if failed else ""
         if session_id and isinstance(step_index, int):
             output = self.context.logs_dir / BRAIN / session_id / STEP_OUTPUT.format(step_index)
             text = _read(output) if output.is_file() else ""
@@ -271,22 +270,22 @@ class _Conversation:
                 # what the model received, and the tool's final output is kept beside it.
                 orbit["final_output"] = text
         children: list[AtifTrajectory] = []
-        refs: list[AtifSubagentTrajectoryRef] = []
+        refs: list[str] = []
         for child_id, spawn in spawned.get(step_index, ()) if isinstance(step_index, int) else ():
             child = self._subagent(parent_id, child_id, spawn, session_id)
             if child is None:
                 continue
             children.append(child)
-            refs.append(
-                AtifSubagentTrajectoryRef(trajectory_id=child.trajectory_id, session_id=child_id)
-            )
+            refs.append(child.root.trajectory_id)
         content = self._content(record)
         return (
-            AtifObservationResult(
-                source_call_id=call_id,
-                content=content if content else (orbit.get("error") or ""),
-                subagent_trajectory_ref=refs or None,
-                extra={"orbit": orbit} if orbit else None,
+            ActionResult(
+                action_id=call_id,
+                output=content or error or "",
+                children=refs or None,
+                errored=failed,
+                error=ErrorInfo(message=error) if error else None,
+                extensions={ORBIT: orbit} if orbit else None,
             ),
             children,
         )
@@ -312,7 +311,7 @@ class _Conversation:
             self.visited.discard(child_id)
             self.unlinked(transcript)
             return None
-        return builder.build(subagent_trajectories=nested or None)
+        return builder.build(children=nested or None)
 
     def _stored(self, session_id: str | None) -> dict[int, _Stored]:
         """Each step's time and response ID from ``conversations/<id>.db``, by step index.
@@ -355,7 +354,7 @@ class _Conversation:
             )
         return stored
 
-    def _metrics(self, record: dict[str, Any], session_id: str | None) -> AtifMetrics | None:
+    def _metrics(self, record: dict[str, Any], session_id: str | None) -> StepMetrics | None:
         """A planner response's usage, which agy writes on the record itself rather than in a
         usage object: a record with none of its counts has none.
 
@@ -417,9 +416,9 @@ class _Conversation:
                 spawned.setdefault(index, []).append((child, path))
         return spawned
 
-    def _content(self, record: dict[str, Any]) -> str | list[AtifContentPart]:
+    def _content(self, record: dict[str, Any]) -> str | list[ContentPart]:
         text = _text(record.get("content"))
-        images: list[AtifContentPart] = []
+        images: list[ContentPart] = []
         shown: set[bytes] = set()
         for item in record.get("media") or ():
             if not isinstance(item, dict):
@@ -432,11 +431,7 @@ class _Conversation:
                 continue
             shown.add(path.read_bytes())
             blob = self.context.blobs.put(path.read_bytes(), media_type=media_type)
-            images.append(
-                AtifContentPart(
-                    type="image", source=AtifImageSource(media_type=media_type, path=blob.path)
-                )
-            )
+            images.append(ContentPart(type="image", source=media_source(blob)))
         # An image agy saved instead of inlining is still the result: the model got its path.
         for uri in _OFFLOADED.findall(text):
             path = self._mirrored(uri)
@@ -444,14 +439,10 @@ class _Conversation:
             if path is None or media_type is None or path.read_bytes() in shown:
                 continue
             blob = self.context.blobs.put(path.read_bytes(), media_type=media_type)
-            images.append(
-                AtifContentPart(
-                    type="image", source=AtifImageSource(media_type=media_type, path=blob.path)
-                )
-            )
+            images.append(ContentPart(type="image", source=media_source(blob)))
         if not images:
             return text
-        return [*([AtifContentPart(type="text", text=text)] if text else []), *images]
+        return [*([ContentPart(type="text", text=text)] if text else []), *images]
 
     def _mirrored(self, uri: Any) -> Path | None:
         """The mirrored copy of a file agy names by its absolute in-Sandbox URI."""
@@ -474,8 +465,8 @@ class _Turn:
     def __init__(self, builder: TrajectoryBuilder) -> None:
         self.builder = builder
         self.step: dict[str, Any] | None = None
-        self.calls: list[AtifToolCall] = []
-        self.results: list[AtifObservationResult] = []
+        self.calls: list[Action] = []
+        self.results: list[ActionResult] = []
         self.pending: list[tuple[str, str]] = []
 
     def open(self, record: dict[str, Any], **data: Any) -> None:
@@ -485,21 +476,21 @@ class _Turn:
             if isinstance(raw, dict)
         ]
         self.step = {
-            "message": _text(record.get("content")),
-            "reasoning_content": _text(record.get("thinking")) or None,
+            "content": _text(record.get("content")),
+            "reasoning": _text(record.get("thinking")) or None,
             **data,
         }
         self.results = []
         # Results carry no call ID; they follow their planner response in call order.
-        self.pending = [(call.tool_call_id, _native_name(call)) for call in self.calls]
+        self.pending = [(call.action_id, _native_name(call)) for call in self.calls]
 
     def flush(self) -> None:
         if self.step is None:
             return
         self.builder.add(
             source="agent",
-            tool_calls=self.calls or None,
-            observation=AtifObservation(results=self.results) if self.results else None,
+            actions=self.calls or None,
+            results=self.results,
             **self.step,
         )
         self.step, self.calls, self.results, self.pending = None, [], [], []
@@ -571,10 +562,10 @@ def _tool_events(stream: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
 def _failure(builder: TrajectoryBuilder, events: list[dict[str, Any]]) -> None:
     """A failure only the invocation's stdout reports, at the end of its turn."""
     if any(event.get("event") == "result" for event in events) and (error := _result(events).error):
-        builder.add(source="system", message=error)
+        builder.add(source="system", content=error)
 
 
-def _call(step_index: Any, index: int, raw: dict[str, Any]) -> AtifToolCall:
+def _call(step_index: Any, index: int, raw: dict[str, Any]) -> Action:
     name = str(raw.get("name") or "")
     arguments = raw.get("args") if isinstance(raw.get("args"), dict) else {"value": raw.get("args")}
     call_id = f"step-{step_index}-call-{index}"
@@ -582,18 +573,18 @@ def _call(step_index: Any, index: int, raw: dict[str, Any]) -> AtifToolCall:
     if name == "call_mcp_tool" and isinstance(server, str) and isinstance(tool, str):
         # The lazy-MCP wrapper has no result of its own, so the call is the MCP call.
         inner = arguments.get("Arguments")
-        return AtifToolCall(
-            tool_call_id=call_id,
-            function_name=f"mcp__{server}__{tool}",
+        return cli_action(
+            action_id=call_id,
+            name=f"mcp__{server}__{tool}",
             arguments=inner if isinstance(inner, dict) else {"value": inner},
-            extra={"orbit": {"mcp": {"server": server, "tool": tool}, "native_tool": name}},
+            extensions={ORBIT: {"mcp": {"server": server, "tool": tool}, "native_tool": name}},
         )
-    return AtifToolCall(tool_call_id=call_id, function_name=name, arguments=dict(arguments))
+    return cli_action(action_id=call_id, name=name, arguments=dict(arguments))
 
 
-def _native_name(call: AtifToolCall) -> str:
-    native = ((call.extra or {}).get("orbit") or {}).get("native_tool")
-    return native if isinstance(native, str) else call.function_name
+def _native_name(call: Action) -> str:
+    native = ((call.extensions or {}).get(ORBIT) or {}).get("native_tool")
+    return native if isinstance(native, str) else call.name
 
 
 def _fields(data: bytes | None) -> dict[int, list[int | bytes]] | None:
@@ -653,8 +644,8 @@ def _proto_time(timestamp: dict[int, list[int | bytes]]) -> str | None:
     return epoch_time(seconds * 1_000_000 + nanos // 1000, 1_000_000)
 
 
-def _agent(context: TrajectoryParseContext) -> AtifAgent:
-    return AtifAgent(
+def _agent(context: TrajectoryParseContext) -> AgentMetadata:
+    return agent_metadata(
         name="antigravity-cli", version=context.agent_version, model_name=context.model or None
     )
 
@@ -699,4 +690,4 @@ def _parse_extra(
         data["limitations"] = [
             "Native step records are unavailable; prompts and stdout results only."
         ]
-    return {"orbit": data} if data else None
+    return {ORBIT: data} if data else None

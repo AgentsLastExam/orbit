@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
+
+from orbit.core.trajectory import ORBIT, AtifTrajectory
 
 from .trajectory import LIVE, MODELS, run_task
 
@@ -21,20 +22,6 @@ CASES = {
 }
 
 
-def _refs(trajectory: dict[str, Any]) -> dict[str, str]:
-    """Each referenced subagent trajectory ID and the call that spawned it."""
-    return {
-        ref["trajectory_id"]: result["source_call_id"]
-        for step in trajectory["steps"]
-        for result in (step.get("observation") or {}).get("results", [])
-        for ref in result.get("subagent_trajectory_ref") or ()
-    }
-
-
-def _calls(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
-    return [call for step in trajectory["steps"] for call in step.get("tool_calls") or ()]
-
-
 @pytest.mark.parametrize("harness", sorted(CASES))
 def test_real_subagent_work_lands_in_its_own_trajectory(tmp_path: Path, harness: str) -> None:
     model, settings = CASES[harness]
@@ -47,10 +34,9 @@ def test_real_subagent_work_lands_in_its_own_trajectory(tmp_path: Path, harness:
         settings=settings,
     )
     result = json.loads((episode / "result.json").read_text())
-    trajectory = json.loads((episode / "trajectory.json").read_text())
-    issues = ((trajectory.get("extra") or {}).get("orbit") or {}).get("parse_issues", [])
-    subagents = trajectory.get("subagent_trajectories") or []
-    refs = _refs(trajectory)
+    doc = AtifTrajectory.from_jsonl((episode / "trajectory.jsonl").read_bytes())
+    issues = (doc.root.trajectory.extensions or {}).get(ORBIT, {}).get("parse_issues", [])
+    subagents = doc.children_of(doc.root.trajectory_id)
 
     assert result["status"] == "completed", result
     assert result["rewards"] == {"reward": 1.0}, result
@@ -63,10 +49,15 @@ def test_real_subagent_work_lands_in_its_own_trajectory(tmp_path: Path, harness:
     assert subagents
     # Each is referenced from the call that spawned it; ATIF validation already
     # guarantees that call is in the referencing step.
-    assert {subagent["trajectory_id"] for subagent in subagents} <= refs.keys()
+    for entry in subagents:
+        meta = entry.trajectory
+        assert meta.parent_action_id in {
+            a.action_id for a in doc.root.steps[meta.parent_step_id - 1].actions
+        }
     # The child wrote the marker, and its trajectory holds that call.
     assert any(
-        MARKER in json.dumps(call["arguments"], ensure_ascii=False)
+        MARKER in json.dumps(call.arguments, ensure_ascii=False)
         for subagent in subagents
-        for call in _calls(subagent)
+        for step in subagent.steps
+        for call in step.actions
     ), subagents

@@ -153,9 +153,9 @@ sessions, evidence selects the root session by its exact ID.
 directories that hold the program's record of a run; the
 [episode protocol](episode-protocol.md#evidence-capture) mirrors them, and the parser reads
 the mirror, never the Sandbox. `parse_trajectory()` is pure Host-side code: identical bytes
-give an identical schema-valid ATIF trajectory. It keeps valid events before malformed or
-truncated input and reports what it could not convert as bounded parse issues; a parser
-that raises does not decide the episode, which records a minimal truthful trajectory with
+give an identical [ATIF v2 trajectory](trace.md#atif-trajectory). It keeps valid events
+before malformed or truncated input and reports bounded parse issues. A parser failure
+leaves the episode outcome intact. Orbit records a minimal truthful trajectory with
 `incomplete_reason: conversion_failed` and keeps the native logs. The logs share the
 Sandbox's disk with the agent's work and must not fill it: where a program cannot be told to
 leave out a growing record the parser never reads, the Harness empties that record in the
@@ -183,6 +183,12 @@ MCP declaration. `cua-desktop` is an opt-in built-in MCP server; its
 changing input coordinates. Its MCP-visible server metadata, ordered tool schemas and
 successful result semantics are pinned to AgentsLastExam commit
 `783b93ab969e0298014e4996c86d025302ee21ba`; its sandbox-local GUI backend may differ.
+
+The Run can add the [web-search server](../../packages/orbit-run/README.md#web-search).
+It exposes `web_search` and `web_fetch` as ordinary Streamable HTTP MCP tools. The episode
+binds the Gateway URL and token at each boot. Only a resolved built-in receives them,
+since an external server can have the same name. The RunLock records the service,
+call limit and implementation digest. The live web contents can vary.
 
 ## Limits
 

@@ -4,6 +4,7 @@ This directory is the maintained description of Orbit.
 
 | Need | Read |
 |---|---|
+| Check and adapt a Harbor Task | [Running Harbor Tasks](guides/harbor.md) |
 | Decide whether Orbit fits your experiment, including migration from Harbor | [why-orbit.md](why-orbit.md) |
 | See proposed priorities for Orbit | [Roadmap](../ROADMAP.md) |
 | Set up a new machine or guide a coding agent | [guides/setup.md](guides/setup.md) |

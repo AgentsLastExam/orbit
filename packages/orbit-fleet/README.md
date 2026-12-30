@@ -28,3 +28,10 @@ on the same few Nodes.
   a Node that returns with the same boot ID restores the lost Sandboxes it lists.
 - A machine restart ends a retained Sandbox. A snapshot survives its Node's restarts, and
   one an operator destroys is deleted once nothing boots from it.
+
+## GPU placement
+
+Nodes offer whole GPUs by default. A busy Node reports capacity to the control
+plane so it can place the Sandbox again. Enable `--share-gpus` only on Nodes where
+interference from CUDA managed memory is acceptable. Only Tasks that also specify
+`gpu_memory_mb` can then share.

@@ -117,7 +117,11 @@ class OracleHarness(AutonomousHarness):
         *,
         timeout_sec: float | None,
     ) -> AgentRun:
-        root = solution_dir(session.home, session.os)
+        root = (
+            PurePosixPath(session.solution_dir)
+            if session.solution_dir
+            else solution_dir(session.home, session.os)
+        )
         entry = root / case_entry(session.os)
         argv = (
             [
@@ -134,7 +138,7 @@ class OracleHarness(AutonomousHarness):
         )
         result = await sandbox.exec(
             argv,
-            cwd=str(root),
+            cwd=session.start_dir if session.solution_dir else str(root),
             # The oracle stands in for an agent, but it is task code and gets the same
             # environment contract a stage does — otherwise a solution that works during
             # authoring fails during calibration for reasons that have nothing to do with it.

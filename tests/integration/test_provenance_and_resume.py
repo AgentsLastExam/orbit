@@ -22,7 +22,7 @@ from orbit.core.harness import (
 )
 from orbit.core.lock import TaskSource
 from orbit.core.sandbox import Identity, Sandbox
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import AtifTrajectory, text_of
 from orbit.core.verdict import Status
 from orbit.run.episode import run_episode
 from orbit.run.harnesses.builtin import OracleHarness
@@ -235,11 +235,10 @@ async def test_evidence_is_parsed_when_artifacts_are_disabled(
     assert not (result.run_dir / "artifacts").exists()
     assert not (result.run_dir / ".artifact-spool").exists()
     assert not (result.run_dir / "logs/claude-code/stdout.log").exists()
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
     assert any(
-        step.source == "agent" and step.message in {"evidence", "done"} for step in trajectory.steps
+        step.source == "agent" and text_of(step) in {"evidence", "done"}
+        for step in trajectory.root.steps
     )
 
 

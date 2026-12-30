@@ -42,18 +42,18 @@ def test_real_claude_uses_cua_desktop_to_solve_screen_task(tmp_path) -> None:
     screenshots = [
         value
         for value in trajectory_mcp_calls(steps).values()
-        if value["mcp"] == {"server": "cua-desktop", "tool": "screenshot"}
+        if value["canonical"]["mcp"] == {"server_name": "cua-desktop", "tool_name": "screenshot"}
     ]
     assert screenshots
     screenshot = screenshots[0]
-    assert screenshot["result"] is not None
-    image = next(item for item in screenshot["result"]["content"] if item["type"] == "image")
+    assert screenshot["output"]
+    image = next(item for item in screenshot["output"] if item["type"] == "image")
     assert image["source"]["media_type"] == "image/png"
-    assert (episode / image["source"]["path"]).is_file()
+    assert (episode / image["source"]["uri"]).is_file()
 
     pairs = native_mcp_pairs(native)
-    assert "result" in pairs[screenshot["call"]["tool_call_id"]]
-    normalized = screenshot["call"]["extra"]["orbit"]["normalized_action"]
+    assert "result" in pairs[screenshot["action_id"]]
+    normalized = screenshot["canonical"]["extension"]["data"]
     assert normalized["type"] == "screenshot"
     # Only the stream-json output reports what the session loaded.
     stream = jsonl(episode / "logs/claude-code" / STDOUT_PATH)

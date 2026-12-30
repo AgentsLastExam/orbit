@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
+from atif.v2 import StepMetrics
 from tests.unit.test_cli_harnesses import FakeSandbox, resources, session
 
 from orbit.core.config import load_run_config
@@ -20,7 +21,10 @@ from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, Traje
 from orbit.core.lock import AuthenticationProvenance
 from orbit.core.taskspec import OperatingSystem, StreamableHttpMcpServer
 from orbit.core.testkit import AutonomousHarnessConformance
-from orbit.core.trajectory import AtifMetrics
+from orbit.core.trajectory import (
+    ORBIT,
+    text_of,
+)
 from orbit.run import guestd
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.framework import MACOS_PYTHON
@@ -797,9 +801,9 @@ def test_parser_follows_the_native_session_through_tools_mcp_images_and_resume(
     harness = AntigravityCliHarness()
     AutonomousHarnessConformance.check_parser_is_pure(harness, context)
     trajectory = harness.parse_trajectory(context)
-    steps = trajectory.steps
+    steps = trajectory.root.steps
 
-    assert trajectory.session_id == ROOT
+    assert trajectory.root.session_id == ROOT
     assert [step.source for step in steps] == [
         "user",
         "agent",
@@ -810,31 +814,30 @@ def test_parser_follows_the_native_session_through_tools_mcp_images_and_resume(
         "agent",
     ]
     # The prompt is the one sent, not the record's wrapped copy of it.
-    assert (steps[0].message, steps[4].message) == ("Probe.\n", "Continue.")
-    assert "Notice." in str(steps[5].message)
+    assert (text_of(steps[0]), text_of(steps[4])) == ("Probe.\n", "Continue.")
+    assert "Notice." in str(text_of(steps[5]))
 
     tools = steps[1]
-    assert (tools.message, tools.reasoning_content) == ("Running.", "Look first.")
-    assert [call.function_name for call in tools.tool_calls or ()] == ["run_command", "read_file"]
-    assert tools.tool_calls[0].arguments == {"CommandLine": "ls x"}  # type: ignore[index]
+    assert (text_of(tools), tools.content[0].reasoning.text) == ("Running.", "Look first.")
+    assert [call.name for call in tools.actions] == ["run_command", "read_file"]
+    assert tools.actions[0].arguments == {"CommandLine": "ls x"}  # type: ignore[index]
     assert tools.metrics is not None
-    assert (tools.metrics.prompt_tokens, tools.metrics.cached_tokens) == (10, 4)
-    shell, missing = tools.observation.results  # type: ignore[union-attr]
-    assert (shell.content, shell.extra) == ("Exit code 2.", None)
-    assert missing.extra == {"orbit": {"is_error": True, "error": "no such file"}}
+    assert (tools.metrics.input_tokens, tools.metrics.cache_read_tokens) == (10, 4)
+    shell, missing = tools.actions
+    assert (shell.output[0].text, shell.extensions) == ("Exit code 2.", None)
+    assert missing.errored and missing.error.message == "no such file"
 
-    echo, screenshot = steps[2].tool_calls or ()
-    assert (echo.function_name, echo.arguments) == ("mcp__probe__echo", {"text": "hi"})
-    assert echo.extra == {
-        "orbit": {"mcp": {"server": "probe", "tool": "echo"}, "native_tool": "call_mcp_tool"}
-    }
-    results = {result.source_call_id: result for result in steps[2].observation.results}  # type: ignore[union-attr]
-    assert results[echo.tool_call_id].content == "echo:hi"
-    text, picture = results[screenshot.tool_call_id].content  # type: ignore[misc]
+    echo, screenshot = steps[2].actions
+    assert (echo.name, echo.arguments) == ("mcp__probe__echo", {"text": "hi"})
+    assert (echo.canonical.mcp.server_name, echo.canonical.mcp.tool_name) == ("probe", "echo")
+    assert echo.extensions == {ORBIT: {"native_tool": "call_mcp_tool"}}
+    results = {result.action_id: result for result in steps[2].actions}  # type: ignore[union-attr]
+    assert results[echo.action_id].output[0].text == "echo:hi"
+    text, picture = results[screenshot.action_id].output  # type: ignore[misc]
     assert (text.text, picture.source.media_type) == ("a screenshot", "image/png")  # type: ignore[union-attr]
 
-    assert (steps[3].message, steps[6].message) == ("Done.", "Again.")
-    assert trajectory.extra is None
+    assert (text_of(steps[3]), text_of(steps[6])) == ("Done.", "Again.")
+    assert trajectory.root.trajectory.extensions is None
 
 
 SPAWN_RECORD = f"{BRAIN}/{ROOT}/.system_generated/subagents/{CHILD}.json"
@@ -887,43 +890,43 @@ def test_an_image_agy_saved_instead_of_inlining_is_the_results_image(tmp_path: P
     _write(_generated(context.logs_dir, ROOT) / "steps/2/media_0.png", PNG)
     trajectory = AntigravityCliHarness().parse_trajectory(context)
 
-    (result,) = trajectory.steps[1].observation.results  # type: ignore[union-attr]
-    text, image = result.content  # type: ignore[misc]
+    (result,) = trajectory.root.steps[1].actions
+    text, image = result.output  # type: ignore[misc]
     assert text.text.startswith("Screenshot captured")
-    assert (tmp_path / "blobs" / image.source.path).read_bytes() == PNG  # type: ignore[union-attr]
-    assert trajectory.extra is None
+    assert (tmp_path / "blobs" / image.source.uri).read_bytes() == PNG  # type: ignore[union-attr]
+    assert trajectory.root.trajectory.extensions is None
 
 
 def test_parser_embeds_a_subagent_where_it_was_spawned(tmp_path: Path) -> None:
     trajectory = AntigravityCliHarness().parse_trajectory(_spawning(tmp_path))
 
-    spawn = trajectory.steps[1]
-    (result,) = spawn.observation.results  # type: ignore[union-attr]
-    (ref,) = result.subagent_trajectory_ref or ()
-    (child,) = trajectory.subagent_trajectories or ()
-    assert (ref.session_id, ref.trajectory_id) == (CHILD, child.trajectory_id)
+    spawn = trajectory.root.steps[1]
+    (result,) = spawn.actions
+    ref = result.canonical.subagent
+    (child,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
+    assert (child.session_id, ref.trajectory_id) == (CHILD, child.trajectory_id)
     assert child.trajectory_id == f"trajectory-subagent-{CHILD}"
     # What the parent sent is the subagent's user turns; other senders' messages are not.
-    assert [(step.source, step.message) for step in child.steps if step.source != "system"] == [
+    assert [(step.source, text_of(step)) for step in child.steps if step.source != "system"] == [
         ("user", "Say hi."),
         ("agent", "hi"),
         ("user", "Again."),
         ("agent", "hi again"),
     ]
     (notice,) = [step for step in child.steps if step.source == "system"]
-    assert "Timer fired." in str(notice.message)
-    assert trajectory.session_id == ROOT
-    assert trajectory.extra is None
+    assert "Timer fired." in str(text_of(notice))
+    assert trajectory.root.session_id == ROOT
+    assert trajectory.root.trajectory.extensions is None
 
 
 def _subagent_issues(context: TrajectoryParseContext) -> tuple[list[str], list[dict]]:
     trajectory = AntigravityCliHarness().parse_trajectory(context)
-    issues = trajectory.extra["orbit"]["parse_issues"]  # type: ignore[index]
-    assert trajectory.subagent_trajectories is None
+    issues = trajectory.root.trajectory.extensions[ORBIT]["parse_issues"]  # type: ignore[index]
+    assert trajectory.children_of(trajectory.root.trajectory_id) == []
     assert not any(
-        result.subagent_trajectory_ref
-        for step in trajectory.steps
-        for result in (step.observation.results if step.observation else ())
+        result.canonical and result.canonical.subagent and result.canonical.subagent.trajectory_id
+        for step in trajectory.root.steps
+        for result in step.actions
     )
     unlinked = [issue["source"] for issue in issues if issue["reason"] == "unlinked_subagent"]
     return unlinked, issues
@@ -941,7 +944,11 @@ def test_without_the_root_transcript_every_conversation_is_unconverted(tmp_path:
     context = _spawning(tmp_path)
     (_generated(context.logs_dir, ROOT) / "logs/transcript_full.jsonl").unlink()
 
-    issues = AntigravityCliHarness().parse_trajectory(context).extra["orbit"]["parse_issues"]  # type: ignore[index]
+    issues = (
+        AntigravityCliHarness()
+        .parse_trajectory(context)
+        .root.trajectory.extensions[ORBIT]["parse_issues"]
+    )  # type: ignore[index]
     (unconverted,) = [issue for issue in issues if issue["reason"] == "unconverted_native_sessions"]
     assert unconverted["sources"] == [CHILD_TRANSCRIPT]
 
@@ -995,10 +1002,10 @@ def test_a_step_output_its_record_lacks_is_kept_on_the_result(tmp_path: Path) ->
     _write(_generated(context.logs_dir, ROOT) / "steps/2/output.txt", "Wait cancelled.\n")
     trajectory = AntigravityCliHarness().parse_trajectory(context)
 
-    timer = trajectory.steps[1].observation.results[0]  # type: ignore[union-attr]
-    assert timer.content == "Timer running in the background."
-    assert timer.extra == {"orbit": {"final_output": "Wait cancelled.\n"}}
-    assert trajectory.extra is None
+    timer = trajectory.root.steps[1].actions[0]
+    assert timer.output[0].text == "Timer running in the background."
+    assert timer.extensions == {ORBIT: {"final_output": "Wait cancelled.\n"}}
+    assert trajectory.root.trajectory.extensions is None
 
 
 def test_files_beside_a_converted_conversation_are_not_named(tmp_path: Path) -> None:
@@ -1008,7 +1015,7 @@ def test_files_beside_a_converted_conversation_are_not_named(tmp_path: Path) -> 
     _write(generated / "logs/transcript.jsonl", _jsonl([{**RECORDS[5], "content": "Not this."}]))
     _write(generated / "tasks/task-1.log", "Timer fired.")
 
-    assert AntigravityCliHarness().parse_trajectory(context).extra is None
+    assert AntigravityCliHarness().parse_trajectory(context).root.trajectory.extensions is None
 
 
 def _proto(*fields: tuple[int, int | float | bytes]) -> bytes:
@@ -1101,26 +1108,26 @@ def test_steps_take_their_database_times_and_each_call_its_usage_and_response(
     )
     trajectory = AntigravityCliHarness().parse_trajectory(context)
 
-    assert [(step.source, step.timestamp) for step in trajectory.steps] == [
+    assert [(step.source, step.start_time) for step in trajectory.root.steps] == [
         ("user", "2026-11-27T21:15:18.100000Z"),
         ("agent", "2026-11-27T21:15:18.200000Z"),
         ("agent", "2026-11-27T21:15:18.300000Z"),
         *[("agent", second)] * 3,
     ]
-    assert [step.metrics for step in trajectory.steps] == [
+    assert [step.metrics for step in trajectory.root.steps] == [
         None,
-        AtifMetrics(prompt_tokens=10, completion_tokens=3, cached_tokens=4),
-        AtifMetrics(prompt_tokens=2, completion_tokens=1, cached_tokens=0),
+        StepMetrics(input_tokens=10, output_tokens=3, cache_read_tokens=4),
+        StepMetrics(input_tokens=2, output_tokens=1, cache_read_tokens=0),
         *[None] * 3,
     ]
-    assert [step.extra for step in trajectory.steps] == [
+    assert [step.event_ids or None for step in trajectory.root.steps] == [
         None,
-        {"orbit": {"native_event_ids": ["resp-1"]}},
+        ["resp-1"],
         *[None] * 4,
     ]
     transcript = f"{BRAIN}/{ROOT}/.system_generated/logs/transcript_full.jsonl"
-    assert trajectory.extra == {
-        "orbit": {
+    assert trajectory.root.trajectory.extensions == {
+        ORBIT: {
             "parse_issues": [
                 {"source": transcript, "reason": "invalid_token_usage", "step_index": index}
                 for index in (4, 5)
@@ -1138,8 +1145,10 @@ def test_an_unreadable_database_or_step_metadata_is_reported(tmp_path: Path) -> 
 
     trajectory = AntigravityCliHarness().parse_trajectory(context)
 
-    assert all(step.timestamp is None and step.extra is None for step in trajectory.steps)
-    issues = trajectory.extra["orbit"]["parse_issues"]  # type: ignore[index]
+    assert all(
+        step.start_time is None and step.extensions is None for step in trajectory.root.steps
+    )
+    issues = trajectory.root.trajectory.extensions[ORBIT]["parse_issues"]  # type: ignore[index]
     assert [(issue["source"], issue["reason"]) for issue in issues] == [
         (f"{database}/{ROOT}.db", "native_store_unreadable"),
         (f"{database}/{CHILD}.db", "invalid_step_metadata"),
@@ -1151,11 +1160,11 @@ def test_a_subagent_s_steps_take_its_own_database_times_and_responses(tmp_path: 
     context = _spawning(tmp_path)
     _database(context.logs_dir, CHILD, {1: _stored(5_000, "resp-child")})
 
-    (child,) = AntigravityCliHarness().parse_trajectory(context).subagent_trajectories or ()
+    (child,) = AntigravityCliHarness().parse_trajectory(context).trajectories[1:] or ()
 
-    (hi,) = [step for step in child.steps if step.message == "hi"]
-    assert hi.timestamp == "2026-11-27T21:15:18.000005Z"
-    assert hi.extra == {"orbit": {"native_event_ids": ["resp-child"]}}
+    (hi,) = [step for step in child.steps if text_of(step) == "hi"]
+    assert hi.start_time == "2026-11-27T21:15:18.000005Z"
+    assert hi.event_ids == ["resp-child"]
 
 
 def test_parser_keeps_retries_and_the_stdout_failure(tmp_path: Path) -> None:
@@ -1171,9 +1180,9 @@ def test_parser_keeps_retries_and_the_stdout_failure(tmp_path: Path) -> None:
             ]
         },
     )
-    steps = AntigravityCliHarness().parse_trajectory(context).steps
+    steps = AntigravityCliHarness().parse_trajectory(context).root.steps
 
-    assert [(step.source, step.message) for step in steps] == [
+    assert [(step.source, text_of(step)) for step in steps] == [
         ("user", "Go."),
         ("system", "API error (attempt 1)"),
         ("system", "API error (attempt 2)"),
@@ -1185,18 +1194,25 @@ def test_without_the_native_session_each_turn_comes_from_stdout(tmp_path: Path) 
     context = _logs(tmp_path, [("First.", _turn("One.\n")), ("Second.", _turn("Two."))])
     trajectory = AntigravityCliHarness().parse_trajectory(context)
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "First."),
         ("agent", "One."),
         ("user", "Second."),
         ("agent", "Two."),
     ]
-    assert trajectory.extra["orbit"]["parse_issues"][0]["reason"] == "native_session_unavailable"  # type: ignore[index]
+    assert (
+        trajectory.root.trajectory.extensions[ORBIT]["parse_issues"][0]["reason"]
+        == "native_session_unavailable"
+    )  # type: ignore[index]
 
 
 def test_a_result_the_stdout_attributes_to_another_tool_is_an_issue(tmp_path: Path) -> None:
     context = _session(tmp_path, _tool_event(2, "x"), _tool_event(3, "define_subagent"))
-    issues = AntigravityCliHarness().parse_trajectory(context).extra["orbit"]["parse_issues"]  # type: ignore[index]
+    issues = (
+        AntigravityCliHarness()
+        .parse_trajectory(context)
+        .root.trajectory.extensions[ORBIT]["parse_issues"]
+    )  # type: ignore[index]
 
     assert issues == [
         {"reason": "tool_result_mismatch", "step_index": 2, "expected": "schedule", "observed": "x"}

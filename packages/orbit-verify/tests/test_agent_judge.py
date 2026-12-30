@@ -22,7 +22,7 @@ def agent_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Path
     config = tmp_path / "config.json"
     config.write_text(json.dumps({"agent": codex_config()}))
     monkeypatch.setenv("ORBIT_HOME", str(workspace))
-    monkeypatch.setenv("ORBIT_STAGE_DIR", str(tmp_path))
+    monkeypatch.setenv("ORBIT_STAGE_DIR", str(tmp_path / "tests"))
     monkeypatch.setenv("ORBIT_TASK_INSTRUCTION_PATH", str(instruction))
     monkeypatch.setenv("ORBIT_AGENT_JUDGE_LOG_PATH", str(log))
     monkeypatch.setenv("ORBIT_VERIFY_CONFIG_PATH", str(config))
@@ -192,8 +192,13 @@ def test_agent_receives_selected_evidence_during_initial_and_repair_calls(
     artifact = agent_env["workspace"] / "report.pdf"
     artifact.write_bytes(b"%PDF-1.7\n\xff\xfe\x00")
     # The verifier's own trajectory is no resource of the Judge's: it reads what it is given.
-    trajectory = agent_env["workspace"] / "trajectory.json"
-    trajectory.write_text('{"steps":[]}')
+    trajectory = agent_env["workspace"] / "trajectory.jsonl"
+    trajectory.write_text(
+        '{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"trajectories"}}\n'
+        '{"type":"trajectory","trajectory_id":"t","trajectory":{"agent":{"name":"x","version":"1"}}}\n'
+        '{"type":"step","trajectory_id":"t","step":{"step_id":1,"source":"user",'
+        '"content":[{"type":"text","text":"Solver only."}]}}\n'
+    )
     monkeypatch.setenv("ORBIT_TRAJECTORY_PATH", str(trajectory))
     calls = []
 
@@ -205,6 +210,7 @@ def test_agent_receives_selected_evidence_during_initial_and_repair_calls(
         assert "Create a working program." in kwargs["input"]
         assert f"file: {artifact}" in kwargs["input"]
         assert str(trajectory) not in kwargs["input"]
+        assert "Solver only." not in kwargs["input"]
         assert "ORBIT_TRAJECTORY_PATH" not in kwargs["env"]
         assert "%PDF" not in kwargs["input"]
         choice = "invalid" if len(calls) == 1 else "yes"

@@ -40,6 +40,7 @@ from orbit.run.gateway import (
     gemini,
     openai_chat_completions,
     openai_responses,
+    web_search,
 )
 from orbit.run.gateway.session import (
     CallUsage,
@@ -206,6 +207,7 @@ class Gateway:
         # Request bodies are read by _read_body, under the ceiling of each session's dialect.
         app = web.Application()
         app.router.add_get("/healthz", self._healthz)
+        app.router.add_post(web_search.PATH, self._web_search)
         app.router.add_route("*", "/v1internal:{method}", self._antigravity)
         # First, so every `v1beta` path is Gemini's, its model listing included.
         app.router.add_route("*", _GEMINI_ROUTE, self._gemini)
@@ -214,6 +216,31 @@ class Gateway:
         for path in REQUEST_PATHS.values():
             app.router.add_post(path, self._messages)
         return app
+
+    async def _web_search(self, request: web.Request) -> web.Response:
+        if "Origin" in request.headers:
+            raise web.HTTPForbidden()
+        scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+        session = self.sessions.known(token) if scheme.lower() == "bearer" else None
+        if session is None:
+            raise web.HTTPUnauthorized()
+        if session.suspended or session.purpose != "agent" or session.web_search is None:
+            raise web.HTTPForbidden()
+        version = request.headers.get("MCP-Protocol-Version")
+        if version is not None and version not in web_search.VERSIONS:
+            raise web.HTTPBadRequest()
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        body = await _read_body(request, 64 * 1024)
+        if isinstance(body, _Oversized):
+            raise web.HTTPRequestEntityTooLarge(max_size=65536, actual_size=body.size)
+        # Recheck the live session after reading the body and before spending a call.
+        if self.sessions.resolve(token) is not session or self._client is None:
+            raise web.HTTPForbidden()
+        reply = await web_search.respond(body, session, self._client, self._traces)
+        if self.sessions.resolve(token) is not session:
+            raise web.HTTPForbidden()
+        return reply
 
     async def _healthz(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True, "dialects": [self.dialect]})

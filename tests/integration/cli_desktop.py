@@ -41,13 +41,14 @@ from pathlib import Path
 from typing import Any, get_args
 
 import pytest
+from atif.v2 import ContentPart
 
 import orbit.run.harnesses
 from orbit.core.config import Dialect
 from orbit.core.errors import ConfigError
 from orbit.core.harness import EffectiveAgentResources, HarnessSession, TrajectoryParseContext
 from orbit.core.sandbox import Identity, Sandbox
-from orbit.core.trajectory import AtifContentPart, AtifTrajectory
+from orbit.core.trajectory import ORBIT, AtifTrajectory, text_of
 from orbit.run.gateway.server import REQUEST_PATHS, Gateway
 from orbit.run.gateway.session import GatewaySession, Upstream
 from orbit.run.harnesses.antigravity_cli import AntigravityCliHarness
@@ -708,52 +709,50 @@ def _webp(data: bytes) -> tuple[int, int]:
 def _recorded(
     trajectory: AtifTrajectory, case: Case, screen: tuple[int, int], work: Path
 ) -> list[str]:
-    orbit = (trajectory.extra or {}).get("orbit") or {}
+    orbit = (trajectory.root.trajectory.extensions or {}).get(ORBIT) or {}
     if orbit.get("parse_issues"):
         return [f"the trajectory has parse issues: {orbit['parse_issues']}"]
     problems = []
-    steps = trajectory.steps
-    if not any(step.source == "user" and PROMPT in _text(step.message) for step in steps):
+    steps = trajectory.root.steps
+    if not any(step.source == "user" and PROMPT in text_of(step) for step in steps):
         problems.append("the trajectory has no user step with the prompt")
-    calls = [call for step in steps for call in step.tool_calls or ()]
-    results = {
-        result.source_call_id: result
-        for step in steps
-        for result in (step.observation.results if step.observation else ())
-    }
-    names = [call.function_name for call in calls]
+    calls = [call for step in steps for call in step.actions]
+    names = [call.name for call in calls]
     if len(calls) != len(case.script):
         problems.append(f"the trajectory records {names}, not {len(case.script)} scripted calls")
     for call in calls:
-        result = results.get(call.tool_call_id)
-        if result is None:
-            problems.append(f"the trajectory records no result of {call.function_name}")
-        elif ((result.extra or {}).get("orbit") or {}).get("is_error"):
-            problems.append(f"{call.function_name} failed: {_text(result.content)[:300]}")
+        if not call.output and call.errored is None:
+            problems.append(f"the trajectory records no result of {call.name}")
+        elif call.errored:
+            problems.append(f"{call.name} failed: {_text(call.output)[:300]}")
     shots = [
         call
         for call in calls
-        if ((call.extra or {}).get("orbit") or {}).get("mcp")
-        == {"server": CUA_DESKTOP_NAME, "tool": "screenshot"}
+        if call.canonical
+        and call.canonical.mcp
+        and (call.canonical.mcp.server_name, call.canonical.mcp.tool_name)
+        == (CUA_DESKTOP_NAME, "screenshot")
     ]
     if len(shots) != 1:
         problems.append(
             f"the trajectory attributes {len(shots)} calls of {names} to the screenshot"
         )
-    replies = [step.message for step in steps if step.source == "agent"]
-    if not replies or _text(replies[-1]) != FINAL:
-        problems.append(f"the last reply is {_text(replies[-1]) if replies else None!r}")
-    last = results.get(calls[-1].tool_call_id) if calls else None
-    images = [
-        part
-        for part in (last.content if last and isinstance(last.content, list) else ())
-        if part.type == "image"
-    ]
+    elif not (
+        shots[0].canonical.extension
+        and shots[0].canonical.extension.namespace == "orbit:desktop"
+        and shots[0].canonical.extension.data == {"type": "screenshot"}
+    ):
+        problems.append("the desktop screenshot lacks canonical desktop semantics")
+    replies = [text_of(step) for step in steps if step.source == "agent"]
+    if not replies or replies[-1] != FINAL:
+        problems.append(f"the last reply is {replies[-1] if replies else None!r}")
+    last = calls[-1] if calls else None
+    images = [part for part in (last.output if last else ()) if part.type == "image"]
     if not images:
         problems.append(f"the trajectory records no image as the result of {names[-1:]}")
     for part in images:
         assert part.source is not None
-        data = (work / part.source.path).read_bytes()
+        data = (work / part.source.uri).read_bytes()
         if _media_type(data) != part.source.media_type:
             problems.append(f"the recorded {part.source.media_type} is {_media_type(data)}")
         else:
@@ -764,7 +763,7 @@ def _recorded(
     return problems
 
 
-def _text(content: str | list[AtifContentPart] | None) -> str:
+def _text(content: str | list[ContentPart] | None) -> str:
     if isinstance(content, list):
         return "".join(part.text or "" for part in content if part.type == "text")
     return content or ""

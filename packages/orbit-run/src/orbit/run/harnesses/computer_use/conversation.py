@@ -3,10 +3,15 @@
 import json
 from collections import deque
 from collections.abc import Callable, Iterator
+from dataclasses import replace
+from itertools import count
+
+from atif.v2 import ContentPart, ToolDefinition
 
 from orbit.core.env import Observation, PolicyResult, policy_results
 from orbit.core.env import PolicyCall as Call
 from orbit.core.errors import AgentError
+from orbit.core.trajectory import ORBIT
 
 from .actions import function_actions, functions
 from .common import Body, Decision, frame
@@ -22,6 +27,7 @@ class Conversation:
         self.model = model
         self.max_tokens = max_tokens
         self.pending: list[Call] = []
+        self._anonymous = count(1)
         self.history: list[Body] = []
         self._original_prompt: str | None = None
         # History indices of the retained assistant turns and their result observations.
@@ -68,7 +74,7 @@ class Conversation:
 
     def compact(self, summary: str) -> None:
         """Keep complete turns. A previously evicted screenshot never returns."""
-        start, first_step = self.turns[0]
+        start = self.turns[0][0] if self.turns else len(self.history)
         first = self.history[0]
         key = "parts" if "parts" in first else "content"
         if self._original_prompt is None:
@@ -86,7 +92,7 @@ class Conversation:
         self.turns = deque(
             ((index - start + 1, step) for index, step in self.turns), maxlen=self.turns.maxlen
         )
-        while self.frames and self.frames[0][0] < first_step:
+        while self.frames and (not self.turns or self.frames[0][0] < self.turns[0][1]):
             self.frames.popleft()
 
     def native_boundary(self) -> None:
@@ -114,6 +120,34 @@ class Conversation:
             "Use wait if needed. Reply in text when finished."
         )
 
+    @staticmethod
+    def definitions(tools: list[Body]) -> list[ToolDefinition]:
+        """Record the declarations once, including the selected native toolset."""
+        definitions = []
+        for tool in tools:
+            if "computerUse" in tool:
+                definitions.append(
+                    ToolDefinition(name="computerUse", extensions={ORBIT: tool["computerUse"]})
+                )
+                continue
+            for spec in tool.get("functionDeclarations", [tool.get("function", tool)]):
+                if "name" not in spec:
+                    definitions.append(ToolDefinition(name=spec["type"]))
+                    continue
+                definitions.append(
+                    ToolDefinition(
+                        name=spec["name"],
+                        description=spec.get("description"),
+                        input_schema=spec.get(
+                            "input_schema", spec.get("parameters", spec.get("parametersJsonSchema"))
+                        ),
+                        extensions={ORBIT: {"strict": spec["strict"]}}
+                        if "strict" in spec
+                        else None,
+                    )
+                )
+        return definitions
+
     def schemas(self) -> list[Body]:
         tools = [] if self.native else functions()
         return [*tools, *(tool.schema() for tool in self.extras.values())]
@@ -137,15 +171,30 @@ class Conversation:
         return Call(name, call_id, function_actions(name, args, size), args)
 
     def decide(
-        self, calls: list[Call], text: str, rid: str | None, *, optional_ids: bool = False
+        self, parts: list[ContentPart | Call], rid: str | None, *, optional_ids: bool = False
     ) -> Decision:
+        calls = [part for part in parts if isinstance(part, Call)]
         ids = [c.id for c in calls if not optional_ids or c.id is not None]
         if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
             raise AgentError("missing or duplicate tool call id")
         if len(calls) > 1 and any(c.terminal is not None for c in calls):
             raise AgentError("a terminal action must be the only call")
+        # A provider that omitted IDs must receive the results without synthetic IDs.
         self.pending = calls
-        return Decision(calls, text, rid)
+        recorded = []
+        content = []
+        for item in parts:
+            if isinstance(item, ContentPart):
+                content.append(item)
+                continue
+            if item.id is None:
+                ident = f"anonymous-{next(self._anonymous)}"
+                while ident in ids:
+                    ident = f"anonymous-{next(self._anonymous)}"
+                item = replace(item, id=ident)
+            recorded.append(item)
+            content.append(ContentPart(type="action", action_id=item.id))
+        return Decision(recorded, content, rid)
 
     def results(self, observation: Observation) -> Iterator[PolicyResult]:
         return policy_results(self.pending, observation.results)

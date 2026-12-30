@@ -32,9 +32,14 @@ from orbit.core.blob import BlobSink
 from orbit.core.env import Observation, PolicyCommand, StepResult, TaskEnv
 from orbit.core.errors import AgentUnsupportedError
 from orbit.core.sandbox import Sandbox
-from orbit.core.taskspec import McpServer, OperatingSystem
+from orbit.core.taskspec import McpServer, OperatingSystem, WebSearch
 from orbit.core.trace import DesktopAction
-from orbit.core.trajectory import AtifAgent, AtifTrajectory, TrajectoryBuilder
+from orbit.core.trajectory import (
+    ORBIT,
+    AtifTrajectory,
+    TrajectoryBuilder,
+    agent_metadata,
+)
 
 __all__ = [
     "AgentRun",
@@ -94,8 +99,7 @@ class HarnessSession(BaseModel):
         description=(
             "Whether the agent may use tools its model provider runs on its own side that "
             "reach the network, such as hosted web search. They act outside the Sandbox's "
-            "network policy, so only a Task whose network is open allows them, and the "
-            "harness turns them off otherwise."
+            "network policy. They require an open Task network and no built-in search server."
         ),
     )
     resources_digest: str = (
@@ -113,6 +117,9 @@ class HarnessSession(BaseModel):
     workdir: str | None = Field(
         default=None, description="Where the agent starts, when the Task names a directory."
     )
+
+    solution_dir: Literal["/solution"] | None = None
+    """Oracle-only override for a reference solution staged outside its home."""
 
     @property
     def start_dir(self) -> str:
@@ -142,6 +149,7 @@ class ResolvedMcpServer(BaseModel):
 
     name: str
     server: McpServer
+    web_search: WebSearch | None = Field(default=None, exclude_if=lambda x: x is None)
     source_layers: tuple[Literal["task", "preset", "run", "cli"], ...]
     declared_sources: tuple[str, ...]
     digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
@@ -289,14 +297,14 @@ class Harness(ABC):
         builder = TrajectoryBuilder(
             trajectory_id=context.trajectory_id,
             session_id=context.session_id,
-            agent=AtifAgent(
+            agent=agent_metadata(
                 name=self.name,
                 version=context.agent_version,
                 model_name=context.model or None,
             ),
-            extra=(
+            extensions=(
                 {
-                    "orbit": {
+                    ORBIT: {
                         "incomplete": True,
                         "incomplete_reason": context.incomplete_reason or "interrupted",
                     }
@@ -305,9 +313,9 @@ class Harness(ABC):
                 else None
             ),
         )
-        builder.add(source="user", message=context.instruction)
+        builder.add(source="user", content=context.instruction)
         if context.final_message is not None:
-            builder.add(source="agent", message=context.final_message)
+            builder.add(source="agent", content=context.final_message)
         return builder.build()
 
 

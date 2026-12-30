@@ -7,7 +7,7 @@ import json
 import os
 import re
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -19,9 +19,9 @@ _PLAIN_TEXT = "text/plain; charset=utf-8"
 
 @dataclass(frozen=True)
 class Trajectory:
-    """The agent's Harbor ATIF v1.8 trajectory, its subagents' embedded in it.
+    """The agent's ATIF v2 trajectories document, root first.
 
-    ``document`` is the ATIF JSON object, for Task code to read, condense and give a Judge
+    ``document`` is the assembled ATIF document, for Task code to read, condense and give a Judge
     as it sees fit. ``incomplete`` says why the trajectory is incomplete, or is None when
     it is complete: the agent was interrupted (``agent_interrupted``), its logs were not all
     copied (``collection_failed``), they could not be converted (``conversion_failed``),
@@ -34,38 +34,85 @@ class Trajectory:
 
 def load_trajectory() -> Trajectory | None:
     """The agent's trajectory, or None where the episode recorded none, as when its agent
-    never started. An oracle's, as in calibration, holds the instruction and its final
-    message, its agent named ``oracle``.
+    never started. An oracle trajectory names the agent ``oracle`` and holds the
+    instruction and any final message the solution produced.
 
     A validation round receives the trajectory up to the turn that ended; ``tests/``, all of
     it; ``orbit reverify``, its source episode's. Retained message and tool-result text
-    is expanded in the returned document, including in embedded subagent trajectories.
+    is expanded in the returned document, including in subagent trajectories.
     """
     path = os.environ.get("ORBIT_TRAJECTORY_PATH")
     if not path:
         return None
     trajectory = Path(path)
-    document = json.loads(trajectory.read_text(encoding="utf-8"))
-    if not isinstance(document, dict) or not isinstance(document.get("steps"), list):
-        raise ValueError(f"the trajectory is not an ATIF document: {path}")
-    orbit = (document.get("extra") or {}).get("orbit") or {}
+    with trajectory.open("rb") as stream:
+        document = _assemble(stream)
+    root = document["trajectories"][0]["trajectory"]
+    orbit = (root.get("extensions") or {}).get("orbit:trace") or {}
     if _inline_retained_text(document, trajectory.parent.resolve()):
         orbit["incomplete"] = True
         orbit["incomplete_reason"] = orbit.get("incomplete_reason") or "unresolved_text_blob"
-        document["extra"] = {**(document.get("extra") or {}), "orbit": orbit}
+        root["extensions"] = {**(root.get("extensions") or {}), "orbit:trace": orbit}
     incomplete = (
         str(orbit.get("incomplete_reason") or "incomplete") if orbit.get("incomplete") else None
     )
     return Trajectory(document, incomplete)
 
 
+def _assemble(lines: Iterable[bytes]) -> dict[str, Any]:
+    """Assemble the v2 JSONL records in the verifier without a host SDK dependency."""
+    entries: dict[str, dict[str, Any]] = {}
+    document: dict[str, Any] = {"sessions": [], "extensions": []}
+    for index, line in enumerate(lines):
+        record = json.loads(line)
+        if not isinstance(record, dict):
+            raise ValueError("expected an ATIF record")
+        kind = record.get("type")
+        if index == 0:
+            meta = record.get("meta")
+            if (
+                kind != "meta"
+                or not isinstance(meta, dict)
+                or meta.get("schema_version") != "ATIF-v2.0"
+                or meta.get("document_type") != "trajectories"
+            ):
+                raise ValueError("expected an ATIF v2 trajectories document")
+            document["meta"] = meta
+        elif kind in {"session", "extension"}:
+            document[kind + "s"].append(record)
+        elif kind == "trajectory":
+            key = record.get("trajectory_id")
+            if (
+                not isinstance(key, str)
+                or key in entries
+                or not isinstance(record.get("trajectory"), dict)
+            ):
+                raise ValueError("invalid ATIF trajectory record")
+            entries[key] = {**record, "steps": []}
+        elif kind == "step":
+            entry = entries.get(record.get("trajectory_id"))
+            step = record.get("step")
+            if (
+                not entry
+                or not isinstance(step, dict)
+                or step.get("step_id") != len(entry["steps"]) + 1
+            ):
+                raise ValueError("invalid ATIF step record")
+            entry["steps"].append(step)
+        else:
+            raise ValueError(f"unexpected ATIF record {kind!r}")
+    if not entries or any(not entry["steps"] for entry in entries.values()):
+        raise ValueError("empty ATIF trajectory")
+    document["trajectories"] = list(entries.values())
+    return document
+
+
 def _text_fields(document: dict[str, Any]) -> Iterator[tuple[dict[str, Any], str]]:
-    for step in document["steps"]:
-        yield step, "message"
-        for result in (step.get("observation") or {}).get("results") or ():
-            yield result, "content"
-    for child in document.get("subagent_trajectories") or []:
-        yield from _text_fields(child)
+    for entry in document["trajectories"]:
+        for step in entry["steps"]:
+            yield step, "content"
+            for action in step.get("actions") or ():
+                yield action, "output"
 
 
 def _inline_retained_text(document: dict[str, Any], root: Path) -> bool:
@@ -93,7 +140,7 @@ def _inline_retained_text(document: dict[str, Any], root: Path) -> bool:
             return None
 
     for node, field in _text_fields(document):
-        orbit = (node.get("extra") or {}).get("orbit") or {}
+        orbit = (node.get("extensions") or {}).get("orbit:trace") or {}
         attachments = orbit.get("attachments") or []
         references: Counter[tuple[str, str]] = Counter()
         for ref in attachments:

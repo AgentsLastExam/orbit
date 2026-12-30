@@ -131,7 +131,7 @@ async def test_the_agent_works_and_no_verifier_runs_or_scores_it(
     assert not (result.run_dir / "verification.json").exists()
     assert collected == []
     # What the agent did is recorded as in any episode.
-    assert (result.run_dir / "trajectory.json").is_file()
+    assert (result.run_dir / "trajectory.jsonl").is_file()
     assert record.continuation is not None
     # The RunLock says so, and no report accepts it.
     lock = result.lock
@@ -154,7 +154,7 @@ async def test_a_stopped_agent_keeps_its_status_without_a_score(
     assert result.record.rewards is None and result.record.verification_skipped
     assert verifiers.runs == []
     # What it left is captured all the same.
-    assert (result.run_dir / "trajectory.json").is_file()
+    assert (result.run_dir / "trajectory.jsonl").is_file()
 
 
 @pytest.mark.asyncio

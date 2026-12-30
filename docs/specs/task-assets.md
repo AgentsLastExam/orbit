@@ -7,7 +7,7 @@ stage that reads them, at these roots of a [Task folder](task-authoring.md):
 
 | Root | Read by |
 |---|---|
-| `environment/assets/` | the image build, container or VM, through its ordinary context |
+| `environment/assets/` | the image build, or the solver at a declared read-only mount |
 | `tests/assets/` | verification, and each validation round's verifier where `tests/` validates |
 | `validation/assets/` | the verifier of each [validation round](episode-protocol.md#validation-rounds) |
 | `solution/assets/` | the oracle of the reference solution |
@@ -20,7 +20,49 @@ tests, validation and calibration assets are absent while the agent works, unles
 makes the stage that validates visible. Setup has no
 asset root: large data it needs is built into the image, at a root-only location when the
 agent must not read it. Running a Task never downloads assets. Source digests leave the
-asset roots out, since assets have their own commit identity.
+asset roots out. Orbit tracks asset contents separately.
+
+## Runtime inputs
+
+A Linux container Task can [mount](task-authoring.md) a directory instead of putting a
+second copy in the image. Use `assets` or a subdirectory under `environment/assets/`
+for one Task. To share a dataset across Tasks put the directory at `shared/<name>` in
+the repository root, beside `tasks/`. Ignore `/shared/` in source Git. For example,
+two Tasks can both declare the same training data and keep an answer key for scoring.
+
+```toml
+[[environment.mounts]]
+source = "shared/training"
+target = "/data/train"
+
+[verifier]
+environment_mode = "snapshot"
+
+[[verifier.environment.mounts]]
+source = "shared/answers"
+target = "/data/answers"
+```
+
+The solver sees only its own mounts. A snapshot verifier keeps those and adds its
+own. A separate verifier sees only its own mounts. Verifier-only mounts require
+`snapshot` or `separate` and a shared source. Use `[[verifier.validation.environment.mounts]]`
+for a distinct validation environment. When validation uses the final verifier it
+inherits that verifier's inputs. Mounts control what the agent can see inside the
+container. People with access to the dataset can read the files.
+
+Name one shared directory per source. Use literal letters, digits, dots, underscores
+and hyphens with no leading dot. Targets at or below `/data` must be disjoint from
+other mounts and artifact volumes in that container. All mounts are read-only. Write
+to a work directory or use an ordinary image COPY for a writable Task-local input.
+
+Push the Task as usual to publish any declared local shared directories. To reuse
+published inputs, pull the Task without a local copy under `shared/`. By default each
+pull resolves the latest dataset once. Orbit caches identical shared inputs once per
+checkout. Pull again to refresh. A change under a shared name affects all consumers
+on their next pull. Keep the checkout and its `.orbit-cache/` together on storage
+readable at the same path on every execution node, including Slurm. Avoid editing
+inputs during a run. A [Provider](../../packages/orbit-run/src/orbit/run/providers/README.md#runtime-inputs)
+that cannot mount them is ineligible.
 
 ## Offline software
 
@@ -71,13 +113,17 @@ Dockerfiles. For a model downloaded directly from its publisher at build time, s
 [gated models](../guides/development.md#gated-models). Pulling needs Git, and checkpoints
 and uploads Git LFS too.
 
+Pull stages downloads in the repository's `.orbit-cache/` so installing a directory
+on the same filesystem only moves it. Allow space for the compressed archive during
+unpacking and for the previous version until replacement succeeds.
+
 ## Local versions
 
 Each Job's asset changes are committed locally, in a Git LFS worktree of its own, so
 concurrent Jobs never overwrite each other's files, and a checkpoint records the accepted
-commit. The worktree checks out only its Task and the files directly above it, such as
-`.gitattributes`, so checking it out and removing it do not cost what the whole dataset
-holds. A Task is dirty when its assets differ from that commit, judged by file metadata
+commit. The worktree checks out its Task, the shared inputs it declares and files in
+their parent directories, including `.gitattributes`. Other Tasks stay in the index.
+A Task is dirty when its assets differ from that commit, judged by file metadata
 rather than by hashing every file. A missing LFS object is an error, never an accepted
 pointer file.
 
@@ -116,5 +162,8 @@ whose assets changed on `main` since it was pulled or pushed is refused, so an o
 never replaces newer assets; pull it again first. `pull` refuses an existing asset root
 unless `--force` replaces it, resolves a revision to an immutable SHA first, and restores
 the executable bits the commit records. Recovery, verification and export from a recorded
-version use that SHA or the saved checkpoint, never a moving branch. The asset commit is
-part of completed-episode reuse, and dirty assets cannot reuse an episode.
+version use that SHA or the saved checkpoint, never a moving branch. The run records the commit for provenance. Reuse and reverification compare
+the Task's asset paths, modes and Git blob IDs (including LFS pointers), plus those of
+its declared shared directories. Changing another Task alone preserves reuse. A
+repacked archive with different bytes counts as a change. Dirty assets disable reuse.
+Older records without a digest still depend on their original commit.

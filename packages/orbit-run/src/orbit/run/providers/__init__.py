@@ -14,6 +14,7 @@ import uuid
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -56,6 +57,8 @@ from orbit.core.taskspec import (
     VerifySpec,
 )
 from orbit.run import capprobe, guestd
+from orbit.run.assets import mounted_assets, observe_task_assets
+from orbit.run.gpu import when_idle
 
 if TYPE_CHECKING:
     from orbit.run.providers.fleet import FleetClient
@@ -139,6 +142,7 @@ def leaf(
             return DockerProvider(
                 disk_dir=docker.disk_dir,
                 gpus=docker.gpus,
+                share_gpus=docker.share_gpus,
                 gpu_memory_margin_mb=docker.gpu_memory_margin_mb,
                 runtime=runtime,
             )
@@ -340,6 +344,7 @@ class ProviderRegistry:
         self._ready: dict[str, set[frozenset[ContainerFeature]]] = {}
         #: The leaves whose preflight's check passed in a Sandbox of theirs.
         self._shown: set[str] = set()
+        self._cuda_checked: set[str] = set()
 
     @property
     def fleet(self) -> FleetClient | None:
@@ -396,6 +401,18 @@ class ProviderRegistry:
         refused: list[str] = []
         watched: Counter[str] = Counter()
         for task in tasks:
+            if task.spec.shared_assets:
+                task.asset_observation = observe_task_assets(task)
+            if task.spec.mounts and task.folder is not None:
+                mounted_assets(task.folder.root, task.spec.mounts, task.shared_inputs)
+            if (task.spec.mounts or task.spec.shared_assets) and (
+                site := self.settings.sandbox.cluster
+            ):
+                from orbit.run.providers.cluster import ClusterProvider
+
+                cluster = self.get(site.workload_manager)
+                assert isinstance(cluster, ClusterProvider)
+                cluster.check_asset_paths(task)
             sandboxes = list(
                 _sandboxes(
                     task,
@@ -411,6 +428,10 @@ class ProviderRegistry:
                 # Its solver's snapshot is kept by the Provider that saved it, and only there.
                 assert task.provider is not None, "a reused solver names its Provider"
                 ((role, user, needs, _),) = sandboxes
+                if (task.spec.mounts or task.spec.verify.mounts) and not self.get(
+                    task.provider
+                ).supports_asset_mounts:
+                    raise ProviderCapabilityError("The snapshot provider cannot mount Task assets")
                 if why := await self.get(task.provider).unserved(needs, user=user, role=role):
                     raise ProviderCapabilityError(
                         f"{task.spec.name}: its verifier boots from the snapshot "
@@ -433,8 +454,25 @@ class ProviderRegistry:
             for group, candidates in groups:
                 reasons: list[str] = []
                 label = " and ".join(_ROLE[role] for role, *_ in group)
+                phases = {"verifier": task.spec.verify, "validation": task.spec.validation_spec}
+                needs_mounts = any(
+                    phases[image].mounts
+                    if role is SandboxRole.VERIFIER
+                    else task.spec.mounts
+                    or (
+                        task.validations
+                        and task.spec.validation_spec.environment_mode is VerificationMode.SNAPSHOT
+                        and task.spec.validation_spec.mounts
+                    )
+                    for role, _, _, image in group
+                )
                 for provider_id in candidates:
                     provider = self.get(provider_id)
+                    if needs_mounts and not provider.supports_asset_mounts:
+                        reasons.append(
+                            f"    {provider_id}: environment.mounts unsupported on this provider"
+                        )
+                        continue
                     why = await _unserved(provider, group)
                     if not why:
                         for role, _, needs, _ in group:
@@ -461,7 +499,9 @@ class ProviderRegistry:
             for leaf, count in watched.items()
         )
 
-    async def preflight(self, tasks: Sequence[Task], *, solvers: bool = True) -> None:
+    async def preflight(
+        self, tasks: Sequence[Task], *, solvers: bool = True, reattaching: bool = False
+    ) -> None:
         """Check, before any of their episodes starts, that each leaf selected for ``tasks``
         can run here and gives the container features its Sandboxes need.
 
@@ -469,17 +509,19 @@ class ProviderRegistry:
         for, again only for needs it has not passed for yet, its check and probes included,
         such as a GPU or another runtime a later Task asks for. Then, for each set of
         container features its Sandboxes ask for, it starts a throwaway Sandbox as it would
-        the first that asks for that set, omitting GPUs when the leaf can serve it that way, and
+        the first that asks for that set, keeping GPUs for the first local gVisor CUDA check, and
         :func:`missing_features` probes it: a profile says what the leaf gives, and only the
         Host shows that it does. A Sandbox is probed by its own set, since a grant one
         feature brings can make another pass. Missing features refuse the Run, naming each
         leaf and feature. A check a leaf's preflight returns runs once, in the first such
         Sandbox of it, or in one started as its first Sandbox asks when none asks for a
         feature. A scheduler's leaves run on machines it manages, so they are not checked
-        from here. ``solvers`` is as for :meth:`select`.
+        from here. ``solvers`` is as for :meth:`select`. When reattaching to a running
+        solver, never queue a CUDA probe behind its own lease.
         """
         wanted: dict[str, list[SandboxNeeds]] = {}
         first: dict[tuple[str, frozenset[ContainerFeature]], SandboxRequest] = {}
+        gpu_checks: dict[str, SandboxRequest] = {}
         for task in tasks:
             planned = _sandboxes(
                 task,
@@ -501,19 +543,26 @@ class ProviderRegistry:
                     "validation": task.prepared_validation_image,
                 }[prepared]
                 assert image is not None, "prepare before preflight"
-                first.setdefault(
-                    (provider_id, frozenset(needs.resources.container_features)),
-                    SandboxRequest(
-                        episode_id=f"preflight-{uuid.uuid4().hex[:8]}",
-                        os=needs.os,
-                        role=role,
-                        prepared_image=image,
-                        resources=needs.resources,
-                        network=NetworkPolicy(mode=NetworkMode.BLOCK),
-                        sudo=needs.resources.sudo,
-                        user=user,
-                    ),
+                request = SandboxRequest(
+                    episode_id=f"preflight-{uuid.uuid4().hex[:8]}",
+                    os=needs.os,
+                    role=role,
+                    prepared_image=image,
+                    resources=needs.resources,
+                    network=NetworkPolicy(mode=NetworkMode.BLOCK),
+                    sudo=needs.resources.sudo,
+                    user=user,
                 )
+                first.setdefault(
+                    (provider_id, frozenset(needs.resources.container_features)), request
+                )
+                if (
+                    provider_id in ("docker:gvisor", "podman:gvisor")
+                    and needs.resources.gpus
+                    and not reattaching
+                    and provider_id not in self._cuda_checked
+                ):
+                    gpu_checks.setdefault(provider_id, request)
         checks: dict[str, SandboxCheck] = {}
         preflighted: dict[str, list[SandboxNeeds]] = {}
         for provider_id, needs in wanted.items():
@@ -530,6 +579,17 @@ class ProviderRegistry:
             for (provider_id, features), request in first.items()
             if features and features not in self._ready[provider_id] and provider_id not in CLUSTERS
         }
+        # Exercise the actual GPU runtime before the first model call. The Podman
+        # leaf also needs one real boot even for an ordinary CPU-only Run.
+        for provider_id, request in gpu_checks.items():
+            probes[provider_id, frozenset(request.resources.container_features)] = request
+        if (
+            "podman:gvisor" in wanted
+            and not self._ready["podman:gvisor"]
+            and not any(leaf == "podman:gvisor" for leaf, _ in probes)
+        ):
+            key = ("podman:gvisor", frozenset())
+            probes[key] = first[key]
         for provider_id in checks:
             if provider_id in CLUSTERS:
                 continue
@@ -538,7 +598,8 @@ class ProviderRegistry:
         lacking: dict[str, dict[ContainerFeature, str]] = {}
         for (provider_id, features), request in probes.items():
             leaf = self.get(provider_id)
-            if request.resources.gpus:
+            cuda = gpu_checks.get(provider_id) is request
+            if request.resources.gpus and not cuda:
                 cpu = request.model_copy(
                     update={
                         "resources": request.resources.model_copy(
@@ -548,7 +609,10 @@ class ProviderRegistry:
                 )
                 if not await leaf.unserved(cpu.needs, user=cpu.user, role=cpu.role):
                     request = cpu
-            async with await leaf.create(request) as sandbox:
+            async with await when_idle(partial(leaf.create, request)) as sandbox:
+                if cuda:
+                    # The leaf proves CUDA readiness on every GPU Sandbox it creates.
+                    self._cuda_checked.add(provider_id)
                 if check := checks.pop(provider_id, None):
                     await check(sandbox)
                     self._shown.add(provider_id)

@@ -334,3 +334,19 @@ async def test_restarting_the_submitter_reconnects_without_a_second_create(tmp_p
     monkeypatch.setattr(KubernetesJob, "stop", stop)
     await dispatcher.attempt(spec, size, "")
     assert seen == [staged.name, staged.name]
+
+
+def test_episode_job_receives_only_the_selected_search_key(tmp_path):
+    from orbit.run.execution import _protected
+
+    env = tmp_path / ".env"
+    env.write_text("ORBIT_SERPER_API_KEY=serper\nORBIT_TAVILY_API_KEY=tavily\n")
+    names = {"ORBIT_SERPER_API_KEY": "unused"}
+    assert not episodes.credentials(env, names, required=_protected(RunConfig()))
+    settings = RunConfig.model_validate(
+        {"agent": {"mcp_servers": [{"builtin": "web-search", "provider": "tavily"}]}}
+    )
+    assert (
+        episodes.credentials(env, names, required=_protected(settings))
+        == "ORBIT_TAVILY_API_KEY=tavily\n"
+    )

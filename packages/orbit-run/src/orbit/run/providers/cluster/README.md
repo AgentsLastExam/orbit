@@ -5,6 +5,19 @@
 Orbit runs on the submitter, usually a login node or development Pod. It prepares images,
 submits episodes and collects results. Sandboxes run only on compute nodes.
 
+## Runtime inputs
+
+Slurm, PBS Professional, Spectrum LSF and Kubernetes use the same
+[read-only mounts](../../../../../../../docs/specs/task-assets.md#runtime-inputs).
+Keep the Task and its adjacent `.orbit-cache/` together through verification.
+On a batch cluster, use storage visible at the same absolute path on every assigned
+node. On Kubernetes, download inside `shared_fs_dir` on the existing shared claim.
+Orbit checks that path before submitting a Job or Pod.
+
+Each worker checks for the directories and binds only the inputs declared for that
+stage. Use paths without colons. Mounted data stays out of the image and the
+worker's local storage. A missing directory stops startup.
+
 ## Cluster comparison
 
 All four managers use a private POSIX directory visible at the same absolute path on the
@@ -17,7 +30,7 @@ Only the submitter submits jobs. An episode may need successive jobs.
 | Who chooses the pool? | Slurm picks among fitting partitions with common QoS and constraint | First fitting queue | First fitting queue | Scheduler picks a node satisfying one complete eligible label set |
 | What does the scheduler reserve? | Per node, the largest CPU, memory and GPU counts across stages plus management resources | Largest stage plus management, subject to select chunk rules | Largest stage plus management, subject to queue minima | Active Worker size plus Orbit. GPU goes only to Worker |
 | CPU isolation | Step cpuset | Delegated CPU quota or assigned CPUs | As on PBS | Container quota, no Orbit core pinning |
-| RAM isolation | Step cgroup | Per-Sandbox cgroup if delegated, else shared job limit | As on PBS | Dedicated Worker cgroup |
+| RAM isolation | Step cgroup (v2 or swap-free v1) | Per-Sandbox cgroup if delegated, else shared job limit | As on PBS | Dedicated Worker cgroup |
 | Management budget | 1 CPU and 2048 MiB for Orbit, 512 MiB for the worker | Same as Slurm | Same as Slurm | 1 CPU and 2048 MiB for Orbit. Worker helpers fit inside the Task limit |
 | Changes between stages | Reuse allocation, resize step | Reuse job, resize Sandbox where supported | As on PBS | Reuse matching Worker sequentially, transfer snapshot or output to a new Pod on CPU, RAM or GPU count change |
 | Nodes per Sandbox | Up to `max_nodes` | One | One | One |
@@ -73,6 +86,10 @@ exit and the framework leaves with the builder store. If a checksum fails, stop
 jobs using that bundle and remove only the affected cache directory before retrying.
 
 ## Sizing image builds for a Run
+
+GPU Sandboxes check the assigned UUIDs and run a small CUDA kernel on each device
+before starting work. Ask the scheduler for whole physical GPUs. The scheduler and
+device plugin determine whether another job can share a GPU.
 
 A CPU queue can prepare a collection for several GPU models. Use `orbit prepare PATH`
 with the build site's configuration. It targets Linux containers for the configured
@@ -136,10 +153,11 @@ All hits require no builder. Episodes start after image preparation and prefligh
   below the cache, readable by the account alone, with the episode and the Run's `.env`,
   submits the job and waits for its `outcome.json`: a result, a continuation, which a job
   submitted at once takes up, or an error. The job's Orbit runs the Gateway with the
-  `.env`'s credentials; nothing else Orbit starts on the cluster gets them. An attempt
-  fails as `env_error`, which `episode_retries` retries, when its job ends without an
-  outcome or its first job waits in the queue past `queue_timeout_sec`; a later job waits
-  as long as the queue takes. The Run's directory (`--runs-dir`) and its Tasks belong on
+  `.env`'s credentials. The dispatcher omits build and search keys unless explicitly
+  selected for the episode. Workers receive no Gateway credentials beyond episode tokens.
+  An attempt fails as `env_error` if its job ends without an outcome or its first job
+  waits past `queue_timeout_sec`. The Run retries it up to `episode_retries` times.
+  Later jobs wait indefinitely. The Run's directory (`--runs-dir`) and its Tasks belong on
   the shared file system. `--concurrency` is how many episodes have a job at once;
   interrupting Orbit cancels them, and `orbit run --run-id` restarts the episodes the
   ledger does not record complete.
@@ -164,12 +182,18 @@ All hits require no builder. Episodes start after image preparation and prefligh
   gVisor build `docker:gvisor` runs from GHCR into the cache. Cluster and local Podman
   Workers pull the native tag `<version>-<build>-<arch>` and verify its build label.
   A queued Run can still fill a cold cache after the version tag advances.
-- **Podman** is the static build the [Podman](../podman/README.md#podman) Provider downloads, which the login
-  node puts in the cache with the engine and every job runs with Orbit's own configuration
-  of it, so a compute node needs no Podman of its own and none of the site's configuration
-  of Podman reaches a job. A site whose jobs must run its own Podman names its absolute
-  path (`podman`), with pasta and catatonit beside it; a Kubernetes Pod runs the Podman its
-  worker image carries.
+- **Podman.** The submitter caches two checksum-pinned static builds for Slurm.
+  Each compute node selects Podman 6 for cgroup v2 or Podman 5 for a v1 memory
+  controller. This covers image builds and episodes, even when the login node
+  uses a different version of cgroups. Leave `podman` unset for automatic selection.
+  An explicit absolute path always wins and needs its own compatible helpers.
+- **On cgroup v1**, use a node without swap. Slurm must bind the requested CPUs and
+  enforce the exact RAM limit in a private `job_<id>/step_<id>` under
+  `/sys/fs/cgroup/memory`. An optional `task_<id>` below the step may inherit
+  its limit when hierarchical accounting is enabled. A job-wide limit alone
+  cannot protect the process running the episode. Orbit refuses the step if it
+  cannot verify these conditions. The
+  [local Podman Provider](../podman/README.md) still requires cgroup v2.
 - **Network.** The login node needs `uv` and the internet to install the engine; compute
   nodes need neither, but must reach the agent's model and every Judge's endpoint,
   directly or through the proxy their environment names. Blocking drops packets on the
@@ -523,10 +547,11 @@ to the mounted Run TOML. Prepare the base image from the submitter first.
 Every compute node needs, for the account that runs Orbit: Python 3.9 or newer;
 `newuidmap` and `newgidmap` (setuid root or with file capabilities), with a range of
 subordinate uids and gids of the account's own;
-iproute2; the kernel's WireGuard module for a Sandbox of several nodes; and Slurm's cgroup
-v2 task plugin holding each step to its CPUs
-(`ConstrainCores`), its memory (`ConstrainRAMSpace`) and no swap (`ConstrainSwapSpace`,
-`AllowedSwapSpace=0`). GPU nodes need the NVIDIA Container Toolkit's CDI specification and a
+iproute2; the kernel's WireGuard module for a Sandbox of several nodes; and Slurm's
+`task/cgroup` plugin holding each step to its CPUs (`ConstrainCores`) and memory
+(`ConstrainRAMSpace`). On v2 each step also needs `memory.swap.max=0`
+(`ConstrainSwapSpace`, `AllowedSwapSpace=0`). On v1 the node must have no swap
+(`SwapTotal: 0 kB` in `/proc/meminfo`). GPU nodes need the NVIDIA Container Toolkit's CDI specification and a
 driver the gVisor build supports (`runsc nvproxy list-supported-drivers`). Podman comes
 with Orbit ([Clusters](#clusters)). A site administrator installs the packages and the uid
 range once:

@@ -5,6 +5,7 @@ import json
 from pathlib import Path, PurePosixPath
 
 import pytest
+from atif.v2 import StepMetrics
 from tests.unit.test_cli_harnesses import FakeSandbox, resources, session
 
 from orbit.core.config import load_run_config
@@ -12,7 +13,10 @@ from orbit.core.errors import AgentError, ConfigError, HarnessLimitError
 from orbit.core.harness import EffectiveAgentResources, ResolvedMcpServer, TrajectoryParseContext
 from orbit.core.taskspec import OperatingSystem, StreamableHttpMcpServer
 from orbit.core.testkit import AutonomousHarnessConformance
-from orbit.core.trajectory import AtifMetrics
+from orbit.core.trajectory import (
+    ORBIT,
+    text_of,
+)
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.muse_code import MuseCodeHarness
 from orbit.run.recording import BlobStore
@@ -438,31 +442,39 @@ def test_parser_follows_the_session_log(tmp_path: Path) -> None:
     AutonomousHarnessConformance.check_parser_is_pure(MuseCodeHarness(), parse)
     trajectory = MuseCodeHarness().parse_trajectory(parse)
 
-    assert trajectory.session_id == RUN_ID
-    assert trajectory.extra is None
-    assert [(step.source, step.message) for step in trajectory.steps if not step.tool_calls] == [
+    assert trajectory.root.session_id == RUN_ID
+    assert trajectory.root.trajectory.extensions is None
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps if not step.actions] == [
         ("user", "Use the tools."),
         ("agent", "FIRST-DONE"),
         ("user", "second"),
         ("agent", "SECOND-DONE"),
     ]
-    (acting,) = [step for step in trajectory.steps if step.tool_calls]
-    assert [(call.function_name, call.extra) for call in acting.tool_calls or ()] == [
+    (acting,) = [step for step in trajectory.root.steps if step.actions]
+    assert [
+        (
+            call.name,
+            (call.canonical.mcp.server_name, call.canonical.mcp.tool_name)
+            if call.canonical and call.canonical.mcp
+            else None,
+        )
+        for call in acting.actions
+    ] == [
         ("bash", None),
-        ("mcp__task_proof__echo", {"orbit": {"mcp": {"server": "task-proof", "tool": "echo"}}}),
+        ("mcp__task_proof__echo", ("task-proof", "echo")),
         ("read_file", None),
     ]
-    shell, echo, image = acting.observation.results  # type: ignore[union-attr]
-    assert (shell.content, echo.content) == ("ok", "echo:proof")
-    assert isinstance(image.content, list)
-    text, picture = image.content
+    shell, echo, image = acting.actions
+    assert (shell.output[0].text, echo.output[0].text) == ("ok", "echo:proof")
+    assert isinstance(image.output, list)
+    text, picture = image.output
     assert text.text == "large.png"
     assert picture.type == "image" and picture.source is not None
-    assert (tmp_path / "episode" / picture.source.path).read_bytes() == b"png"
-    agent = [step for step in trajectory.steps if step.source == "agent"]
-    assert [step.metrics.prompt_tokens for step in agent] == [10, 20, 30]  # type: ignore[union-attr]
-    assert trajectory.final_metrics is not None
-    assert trajectory.final_metrics.total_prompt_tokens == 60
+    assert (tmp_path / "episode" / picture.source.uri).read_bytes() == b"png"
+    agent = [step for step in trajectory.root.steps if step.source == "agent"]
+    assert [step.metrics.input_tokens for step in agent] == [10, 20, 30]  # type: ignore[union-attr]
+    assert trajectory.root.trajectory.final_metrics is not None
+    assert trajectory.root.trajectory.final_metrics.total_input_tokens == 60
 
 
 def muse_at(second: int) -> str:
@@ -510,28 +522,29 @@ def test_steps_keep_their_times_and_each_response_its_usage_and_id(tmp_path: Pat
 
     trajectory = MuseCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert [(step.source, step.timestamp) for step in trajectory.steps] == [
+    assert [(step.source, step.start_time) for step in trajectory.root.steps] == [
         ("user", muse_at(1)),
         ("agent", muse_at(3)),
         ("agent", muse_at(9)),
         ("agent", muse_at(13)),
     ]
+    assert trajectory.root.steps[1].content[0].reasoning.summarized is True
     # Each response's usage on its step; input already includes the cached tokens.
-    assert [step.metrics for step in trajectory.steps] == [
+    assert [step.metrics for step in trajectory.root.steps] == [
         None,
-        AtifMetrics(prompt_tokens=1000, completion_tokens=30, cached_tokens=800),
+        StepMetrics(input_tokens=1000, output_tokens=30, cache_read_tokens=800),
         None,
         None,
     ]
-    assert [step.extra for step in trajectory.steps] == [
+    assert [step.event_ids or None for step in trajectory.root.steps] == [
         None,
-        {"orbit": {"native_event_ids": ["resp_1"]}},
-        {"orbit": {"native_event_ids": ["resp_2"]}},
-        {"orbit": {"native_event_ids": ["resp_4"]}},
+        ["resp_1"],
+        ["resp_2"],
+        ["resp_4"],
     ]
-    assert trajectory.final_metrics is not None
-    assert trajectory.final_metrics.total_prompt_tokens == 3500
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.root.trajectory.final_metrics is not None
+    assert trajectory.root.trajectory.final_metrics.total_input_tokens == 3500
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "invalid_token_usage", "session_id": RUN_ID, "response_id": "resp_2"}
     ]
 
@@ -542,7 +555,7 @@ def test_steps_keep_their_times_and_each_response_its_usage_and_id(tmp_path: Pat
         # A cache count Muse leaves out or gives as null: none.
         (
             {"input_tokens": 1000, "output_tokens": 30, "cached_tokens": None},
-            AtifMetrics(prompt_tokens=1000, completion_tokens=30, cached_tokens=0),
+            StepMetrics(input_tokens=1000, output_tokens=30, cache_read_tokens=0),
         ),
         # Usage that reports no tokens: none, and nothing to report.
         (muse_usage(0, 0, 0), None),
@@ -569,13 +582,13 @@ def test_a_response_s_usage_needs_its_input_and_output_counts(
     trajectory = MuseCodeHarness().parse_trajectory(context(logs, tmp_path))
 
     if metrics == "invalid":
-        assert trajectory.steps[1].metrics is None
-        assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+        assert trajectory.root.steps[1].metrics is None
+        assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
             {"reason": "invalid_token_usage", "session_id": RUN_ID, "response_id": "resp_1"}
         ]
     else:
-        assert trajectory.steps[1].metrics == metrics
-        assert trajectory.extra is None
+        assert trajectory.root.steps[1].metrics == metrics
+        assert trajectory.root.trajectory.extensions is None
 
 
 def test_provider_run_calls_take_their_own_time_and_their_response_s_usage(
@@ -614,17 +627,17 @@ def test_provider_run_calls_take_their_own_time_and_their_response_s_usage(
     trajectory = MuseCodeHarness().parse_trajectory(context(logs, tmp_path))
 
     assert [
-        (step.timestamp, [call.tool_call_id for call in step.tool_calls or ()], step.extra)
-        for step in trajectory.steps
+        (step.start_time, [call.action_id for call in step.actions], step.event_ids or None)
+        for step in trajectory.root.steps
     ] == [
         (muse_at(1), [], None),
-        (muse_at(3), ["ws-1"], {"orbit": {"native_event_ids": ["resp_1"]}}),
-        (muse_at(6), ["ws-2"], {"orbit": {"native_event_ids": ["resp_2"]}}),
+        (muse_at(3), ["ws-1"], ["resp_1"]),
+        (muse_at(6), ["ws-2"], ["resp_2"]),
     ]
-    assert [step.metrics for step in trajectory.steps] == [
+    assert [step.metrics for step in trajectory.root.steps] == [
         None,
-        AtifMetrics(prompt_tokens=1000, completion_tokens=30, cached_tokens=0),
-        AtifMetrics(prompt_tokens=1100, completion_tokens=5, cached_tokens=1000),
+        StepMetrics(input_tokens=1000, output_tokens=30, cache_read_tokens=0),
+        StepMetrics(input_tokens=1100, output_tokens=5, cache_read_tokens=1000),
     ]
 
 
@@ -650,7 +663,7 @@ def test_a_provider_s_call_after_a_result_s_media_joins_its_response(tmp_path: P
 
     trajectory = MuseCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert [call.tool_call_id for call in trajectory.steps[1].tool_calls or ()] == [
+    assert [call.action_id for call in trajectory.root.steps[1].actions] == [
         "call-1",
         "ws-1",
     ]
@@ -697,18 +710,20 @@ def test_provider_run_calls_join_the_response_that_made_them(tmp_path: Path) -> 
     )
     trajectory = MuseCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert trajectory.extra is None
-    (acting,) = [step for step in trajectory.steps if step.tool_calls]
-    assert acting.message == "Searching."
-    assert [
-        (call.tool_call_id, call.function_name, call.arguments) for call in acting.tool_calls or ()
-    ] == [("ws-1", "web_search", search), ("ws-2", "web_search", page), ("call-1", "bash", {})]
-    found, opened, shell = acting.observation.results  # type: ignore[union-attr]
-    assert json.loads(str(found.content)) == {"status": "completed", "results": hits}
-    assert found.extra is None
-    assert opened.extra == {"orbit": {"is_error": True}}
-    assert shell.content == "ok"
-    assert trajectory.steps[-1].message == "2.34.2"
+    assert trajectory.root.trajectory.extensions is None
+    (acting,) = [step for step in trajectory.root.steps if step.actions]
+    assert text_of(acting) == "Searching."
+    assert [(call.action_id, call.name, call.arguments) for call in acting.actions] == [
+        ("ws-1", "web_search", search),
+        ("ws-2", "web_search", page),
+        ("call-1", "bash", {}),
+    ]
+    found, opened, shell = acting.actions
+    assert json.loads(found.output[0].text) == {"status": "completed", "results": hits}
+    assert found.extensions is None
+    assert opened.errored
+    assert shell.output[0].text == "ok"
+    assert text_of(trajectory.root.steps[-1]) == "2.34.2"
 
 
 def test_parser_embeds_the_subagent_its_call_started(tmp_path: Path) -> None:
@@ -717,31 +732,33 @@ def test_parser_embeds_the_subagent_its_call_started(tmp_path: Path) -> None:
 
     trajectory = MuseCodeHarness().parse_trajectory(context(logs, tmp_path, session_id=None))
 
-    assert trajectory.session_id == RUN_ID
-    assert "parse_issues" not in (trajectory.extra or {}).get("orbit", {})
+    assert trajectory.root.session_id == RUN_ID
+    assert "parse_issues" not in (trajectory.root.trajectory.extensions or {}).get(ORBIT, {})
     # Muse delivers the subagent's result to the parent before the parent's next reply.
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "Spawn a helper."),
         ("agent", ""),
         ("system", "summary: helper done"),
         ("agent", "parent done"),
     ]
-    spawn = trajectory.steps[1]
-    assert [call.function_name for call in spawn.tool_calls or ()] == ["bash", "subagent_spawn"]
-    shell, spawned = spawn.observation.results  # type: ignore[union-attr]
-    (child,) = trajectory.subagent_trajectories or ()
-    assert shell.subagent_trajectory_ref is None
-    assert spawned.subagent_trajectory_ref is not None
-    assert spawned.subagent_trajectory_ref[0].trajectory_id == child.trajectory_id
+    spawn = trajectory.root.steps[1]
+    assert [call.name for call in spawn.actions] == ["bash", "subagent_spawn"]
+    shell, spawned = spawn.actions
+    (child,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
+    assert not (
+        shell.canonical and shell.canonical.subagent and shell.canonical.subagent.trajectory_id
+    )
+    assert spawned.canonical.subagent is not None
+    assert spawned.canonical.subagent.trajectory_id == child.trajectory_id
     assert child.trajectory_id == f"trajectory-subagent-{CHILD_ID}"
-    assert [(step.source, step.message) for step in child.steps] == [
+    assert [(step.source, text_of(step)) for step in child.steps] == [
         ("user", "Role: helper"),
         ("agent", ""),
         ("agent", "helper done"),
     ]
-    assert [call.function_name for call in child.steps[1].tool_calls or ()] == ["bash"]
-    (result,) = child.steps[1].observation.results  # type: ignore[union-attr]
-    assert result.content == "ok"
+    assert [call.name for call in child.steps[1].actions] == ["bash"]
+    (result,) = child.steps[1].actions
+    assert result.output[0].text == "ok"
 
 
 def test_a_subagent_spawned_by_a_subagent_is_embedded_in_it(tmp_path: Path) -> None:
@@ -753,17 +770,21 @@ def test_a_subagent_spawned_by_a_subagent_is_embedded_in_it(tmp_path: Path) -> N
         context(logs, tmp_path, session_id=None, incomplete=True)
     )
 
-    assert "parse_issues" not in trajectory.extra["orbit"]  # type: ignore[index]
-    (helper,) = trajectory.subagent_trajectories or ()
-    (nested,) = helper.subagent_trajectories or ()
+    assert "parse_issues" not in trajectory.root.trajectory.extensions[ORBIT]  # type: ignore[index]
+    (helper,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
+    (nested,) = trajectory.children_of(helper.trajectory_id) or ()
     assert nested.trajectory_id == f"trajectory-subagent-{CHILD_ID}-subagent-grandchild-1"
-    shell, spawned = helper.steps[1].observation.results  # type: ignore[union-attr]
-    assert shell.subagent_trajectory_ref is None
-    assert spawned.subagent_trajectory_ref is not None
-    assert spawned.subagent_trajectory_ref[0].trajectory_id == nested.trajectory_id
+    shell, spawned = helper.steps[1].actions
+    assert not (
+        shell.canonical and shell.canonical.subagent and shell.canonical.subagent.trajectory_id
+    )
+    assert spawned.canonical.subagent is not None
+    assert spawned.canonical.subagent.trajectory_id == nested.trajectory_id
     # An interrupted run leaves every session in it incomplete.
     for subagent in (helper, nested):
-        assert subagent.extra == {"orbit": {"incomplete": True, "incomplete_reason": "interrupted"}}
+        assert subagent.trajectory.extensions == {
+            ORBIT: {"incomplete": True, "incomplete_reason": "interrupted"}
+        }
 
 
 def test_a_subagent_without_its_start_attestation_is_unconverted(tmp_path: Path) -> None:
@@ -772,13 +793,18 @@ def test_a_subagent_without_its_start_attestation_is_unconverted(tmp_path: Path)
 
     trajectory = MuseCodeHarness().parse_trajectory(context(logs, tmp_path, session_id=None))
 
-    assert trajectory.subagent_trajectories is None
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.children_of(trajectory.root.trajectory_id) == []
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "unlinked_subagent", "source": CHILD_LOG},
         {"reason": "unconverted_native_sessions", "count": 1, "sources": [CHILD_LOG]},
     ]
-    results = trajectory.steps[1].observation.results  # type: ignore[union-attr]
-    assert [result.subagent_trajectory_ref for result in results] == [None, None]
+    results = trajectory.root.steps[1].actions
+    assert [
+        result.canonical.subagent.trajectory_id
+        if result.canonical and result.canonical.subagent
+        else None
+        for result in results
+    ] == [None, None]
 
 
 def test_reminder_agents_are_unconverted_without_being_unlinked(tmp_path: Path) -> None:
@@ -797,8 +823,8 @@ def test_reminder_agents_are_unconverted_without_being_unlinked(tmp_path: Path) 
 
     trajectory = MuseCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert trajectory.subagent_trajectories is None
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.children_of(trajectory.root.trajectory_id) == []
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "unconverted_native_sessions", "count": 1, "sources": [reminder]}
     ]
 
@@ -862,10 +888,13 @@ def test_tool_failures_and_failed_runs_are_recorded(tmp_path: Path) -> None:
         context(tmp_path / "logs", tmp_path, instruction="go")
     )
 
-    (result,) = trajectory.steps[1].observation.results  # type: ignore[union-attr]
-    assert result.content == "denied"
-    assert result.extra == {"orbit": {"is_error": True}}
-    assert (trajectory.steps[-1].source, trajectory.steps[-1].message) == ("system", "boom")
+    (result,) = trajectory.root.steps[1].actions
+    assert result.output[0].text == "denied"
+    assert result.errored
+    assert (trajectory.root.steps[-1].source, text_of(trajectory.root.steps[-1])) == (
+        "system",
+        "boom",
+    )
 
 
 def test_without_the_session_each_turn_comes_from_its_prompt_and_stdout(tmp_path: Path) -> None:
@@ -874,11 +903,11 @@ def test_without_the_session_each_turn_comes_from_its_prompt_and_stdout(tmp_path
 
     trajectory = MuseCodeHarness().parse_trajectory(context(logs, tmp_path))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "Use the tools."),
         ("agent", "FIRST-DONE"),
         ("user", "second"),
         ("agent", "SECOND-DONE"),
     ]
-    orbit = trajectory.extra["orbit"]  # type: ignore[index]
+    orbit = trajectory.root.trajectory.extensions[ORBIT]  # type: ignore[index]
     assert orbit["parse_issues"] == [{"reason": "native_session_unavailable", "session_id": RUN_ID}]

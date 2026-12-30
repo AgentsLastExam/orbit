@@ -7,13 +7,17 @@ import shutil
 from pathlib import Path, PurePosixPath
 
 import pytest
+from atif.v2 import StepMetrics
 from tests.unit.test_cli_harnesses import FakeSandbox, resources, session
 
 from orbit.core.config import load_run_config
 from orbit.core.errors import AgentError, ConfigError
 from orbit.core.harness import EffectiveAgentResources, TrajectoryParseContext
 from orbit.core.taskspec import OperatingSystem
-from orbit.core.trajectory import AtifMetrics
+from orbit.core.trajectory import (
+    ORBIT,
+    text_of,
+)
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.harnesses.base import INVOCATIONS_PATH, STDOUT_PATH
 from orbit.run.harnesses.openhands_cli import OpenHandsCliHarness
@@ -305,18 +309,21 @@ def test_mcp_names_and_errors_convert(tmp_path: Path) -> None:
     )
     trajectory = OpenHandsCliHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "Use the server."),
         ("agent", ""),
         ("system", "LLMServiceUnavailableError: x"),
     ]
-    agent = trajectory.steps[1]
-    assert agent.reasoning_content == "plan"
-    (call,) = agent.tool_calls or ()
-    assert call.extra == {"orbit": {"mcp": {"server": "task-proof", "tool": "derive"}}}
-    (failed,) = agent.observation.results  # type: ignore[union-attr]
-    assert failed.content == "bad arguments" and failed.extra == {"orbit": {"is_error": True}}
-    assert not trajectory.extra
+    agent = trajectory.root.steps[1]
+    assert agent.content[0].reasoning.text == "plan"
+    (call,) = agent.actions
+    assert (call.canonical.mcp.server_name, call.canonical.mcp.tool_name) == (
+        "task-proof",
+        "derive",
+    )
+    (failed,) = agent.actions
+    assert failed.output[0].text == "bad arguments" and failed.errored
+    assert not trajectory.root.trajectory.extensions
 
 
 def task_call(call_id: str, response: str, at: str, prompt: str) -> dict[str, object]:
@@ -372,27 +379,25 @@ def test_a_delegation_links_through_the_tasks_metrics(tmp_path: Path) -> None:
     )
     trajectory = OpenHandsCliHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert not trajectory.extra
-    assert [(step.source, step.message) for step in trajectory.steps] == [
+    assert not trajectory.root.trajectory.extensions
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == [
         ("user", "Delegate."),
         ("agent", ""),
         ("agent", ""),
     ]
-    command, task = trajectory.steps[1:]
-    (output,) = command.observation.results  # type: ignore[union-attr]
-    assert (output.content, output.subagent_trajectory_ref) == ("ok", None)
-    (child,) = trajectory.subagent_trajectories or ()
+    command, task = trajectory.root.steps[1:]
+    (output,) = command.actions
+    assert output.output[0].text == "ok" and not (output.canonical and output.canonical.subagent)
+    (child,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
     assert child.session_id == "child"
     assert child.trajectory_id == "openhands-trajectory-subagent-child"
-    (result,) = task.observation.results  # type: ignore[union-attr]
-    assert [ref.trajectory_id for ref in result.subagent_trajectory_ref or ()] == [
-        child.trajectory_id
-    ]
-    assert [(step.source, step.message) for step in child.steps] == [
+    (result,) = task.actions
+    assert [result.canonical.subagent.trajectory_id] == [child.trajectory_id]
+    assert [(step.source, text_of(step)) for step in child.steps] == [
         ("user", "Child."),
         ("agent", ""),
     ]
-    assert child.steps[1].tool_calls[0].tool_call_id == "cc"  # type: ignore[index]
+    assert child.steps[1].actions[0].action_id == "cc"  # type: ignore[index]
 
 
 def test_nested_delegations_link_by_metrics_inside_each_call(tmp_path: Path) -> None:
@@ -438,23 +443,27 @@ def test_nested_delegations_link_by_metrics_inside_each_call(tmp_path: Path) -> 
     )
     trajectory = OpenHandsCliHarness().parse_trajectory(recorded_context(tmp_path))
 
-    (child,) = trajectory.subagent_trajectories or ()
+    (child,) = trajectory.children_of(trajectory.root.trajectory_id) or ()
     assert child.trajectory_id == "openhands-trajectory-subagent-child"
-    (grandchild,) = child.subagent_trajectories or ()
+    (grandchild,) = trajectory.children_of(child.trajectory_id) or ()
     assert grandchild.trajectory_id == f"{child.trajectory_id}-subagent-grandchild"
-    assert [step.message for step in grandchild.steps] == ["Grandchild.", "Grandchild done."]
-    nested = next(step for step in child.steps if step.tool_calls)
-    assert nested.observation.results[0].subagent_trajectory_ref[0].trajectory_id == (  # type: ignore[union-attr, index]
+    assert [text_of(step) for step in grandchild.steps] == ["Grandchild.", "Grandchild done."]
+    nested = next(step for step in child.steps if step.actions)
+    assert nested.actions[0].canonical.subagent.trajectory_id == (  # type: ignore[union-attr, index]
         grandchild.trajectory_id
     )
     stale, killed = (
-        step.observation.results[0]  # type: ignore[union-attr]
-        for step in trajectory.steps
-        if step.tool_calls and step.tool_calls[0].tool_call_id in {"c2", "c3"}
+        step.actions[0]
+        for step in trajectory.root.steps
+        if step.actions and step.actions[0].action_id in {"c2", "c3"}
     )
-    assert stale.subagent_trajectory_ref is None and killed.subagent_trajectory_ref is None
+    assert not (
+        stale.canonical and stale.canonical.subagent and stale.canonical.subagent.trajectory_id
+    ) and not (
+        killed.canonical and killed.canonical.subagent and killed.canonical.subagent.trajectory_id
+    )
     root = f".openhands-orbit/conversations/{SESSION_ID}/subagents"
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "unlinked_subagent", "source": f"{root}/killed"},
         {"reason": "unlinked_subagent", "source": f"{root}/late"},
     ]
@@ -490,15 +499,15 @@ def test_a_launch_and_its_resume_convert_in_native_order(tmp_path: Path) -> None
     write_resumed_run(tmp_path)
     trajectory = OpenHandsCliHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert trajectory.session_id == SESSION_ID
-    assert not trajectory.extra
-    assert [(step.source, step.message) for step in trajectory.steps] == RESUMED_STEPS
-    for turn, step in enumerate(trajectory.steps[1::3], 1):
-        (call,) = step.tool_calls or ()
-        assert (call.tool_call_id, call.function_name) == (f"call-{turn}", "terminal")
+    assert trajectory.root.session_id == SESSION_ID
+    assert not trajectory.root.trajectory.extensions
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == RESUMED_STEPS
+    for turn, step in enumerate(trajectory.root.steps[1::3], 1):
+        (call,) = step.actions
+        assert (call.action_id, call.name) == (f"call-{turn}", "terminal")
         assert call.arguments == {"command": "ls"}
-        (result,) = step.observation.results  # type: ignore[union-attr]
-        assert (result.source_call_id, result.content) == (call.tool_call_id, "ok")
+        (result,) = step.actions
+        assert (result.action_id, result.output[0].text) == (call.action_id, "ok")
 
 
 def test_without_the_conversation_each_turn_comes_from_its_json_events(tmp_path: Path) -> None:
@@ -506,10 +515,10 @@ def test_without_the_conversation_each_turn_comes_from_its_json_events(tmp_path:
     shutil.rmtree(tmp_path / ".openhands-orbit/conversations")
     trajectory = OpenHandsCliHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "native_session_unavailable", "session_id": SESSION_ID}
     ]
-    assert [(step.source, step.message) for step in trajectory.steps] == RESUMED_STEPS
+    assert [(step.source, text_of(step)) for step in trajectory.root.steps] == RESUMED_STEPS
 
 
 def test_steps_take_the_launchs_utc_offset_and_each_model_call_its_usage_once(
@@ -561,7 +570,7 @@ def test_steps_take_the_launchs_utc_offset_and_each_model_call_its_usage_once(
 
     trajectory = OpenHandsCliHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert [step.timestamp for step in trajectory.steps] == [
+    assert [step.start_time for step in trajectory.root.steps] == [
         "2026-10-26T10:00:00.250000-05:00",
         "2026-10-26T10:00:01-05:00",
         "2026-10-26T10:00:02-05:00",
@@ -570,8 +579,8 @@ def test_steps_take_the_launchs_utc_offset_and_each_model_call_its_usage_once(
         None,
         None,
     ]
-    agent = trajectory.steps[1:]
-    assert [step.extra["orbit"]["native_event_ids"] for step in agent] == [  # type: ignore[index]
+    agent = trajectory.root.steps[1:]
+    assert [step.event_ids for step in agent] == [  # type: ignore[index]
         ["resp_one"],
         ["resp_one"],
         ["resp_two"],
@@ -580,14 +589,16 @@ def test_steps_take_the_launchs_utc_offset_and_each_model_call_its_usage_once(
         ["resp_zero"],
     ]
     assert [step.metrics for step in agent] == [
-        AtifMetrics(prompt_tokens=1300, completion_tokens=40, cached_tokens=1000),
+        StepMetrics(
+            input_tokens=1300, output_tokens=40, cache_read_tokens=1000, cache_write_tokens=298
+        ),
         None,
-        AtifMetrics(prompt_tokens=9, completion_tokens=3, cached_tokens=0),
+        StepMetrics(input_tokens=9, output_tokens=3, cache_read_tokens=0),
         None,
         None,
         None,
     ]
-    assert trajectory.extra["orbit"]["parse_issues"] == [  # type: ignore[index]
+    assert trajectory.root.trajectory.extensions[ORBIT]["parse_issues"] == [  # type: ignore[index]
         {"reason": "invalid_token_usage", "response_id": "resp_bad"}
     ]
 
@@ -599,11 +610,11 @@ def test_without_the_conversation_steps_name_their_call_but_carry_no_usage(
     shutil.rmtree(tmp_path / ".openhands-orbit/conversations")
     trajectory = OpenHandsCliHarness().parse_trajectory(recorded_context(tmp_path))
 
-    calls = [step for step in trajectory.steps if step.tool_calls]
-    assert [step.extra["orbit"]["native_event_ids"] for step in calls] == [["r1"], ["r2"]]  # type: ignore[index]
-    assert all(step.metrics is None for step in trajectory.steps)
+    calls = [step for step in trajectory.root.steps if step.actions]
+    assert [step.event_ids for step in calls] == [["r1"], ["r2"]]  # type: ignore[index]
+    assert all(step.metrics is None for step in trajectory.root.steps)
     # Without the offset the launch keeps, a time without a zone is ambiguous.
-    assert all(step.timestamp is None for step in trajectory.steps)
+    assert all(step.start_time is None for step in trajectory.root.steps)
 
 
 def test_a_responses_call_also_names_the_provider_response_litellm_wrapped(
@@ -626,8 +637,25 @@ def test_a_responses_call_also_names_the_provider_response_litellm_wrapped(
 
     trajectory = OpenHandsCliHarness().parse_trajectory(recorded_context(tmp_path))
 
-    assert [step.extra["orbit"]["native_event_ids"] for step in trajectory.steps[1:]] == [  # type: ignore[index]
+    assert [step.event_ids for step in trajectory.root.steps[1:]] == [  # type: ignore[index]
         [wrapped, "resp_provider"],
         [plain],
         ["resp_plain"],
     ]
+
+
+def test_condensation_without_a_known_range_cannot_replay_the_old_context(tmp_path: Path) -> None:
+    from orbit.core.context_replay import active_context
+
+    record(tmp_path, "Start")
+    write_events(
+        tmp_path,
+        text("user", "Start"),
+        {"kind": "CondensationSummaryEvent", "id": "digest", "summary": "work so far"},
+        text("agent", "done"),
+    )
+    steps = OpenHandsCliHarness().parse_trajectory(recorded_context(tmp_path)).root.steps
+    assert steps[1].compaction.summary == "work so far"
+    assert steps[1].event_ids == ["digest"]
+    with pytest.raises(ValueError, match="unresolved"):
+        active_context(steps)

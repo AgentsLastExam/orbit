@@ -39,7 +39,7 @@ class Settings(BaseModel):
 
     max_tokens: int = Field(default=2048, gt=0, strict=True)
     native_cua: bool = Field(default=True, strict=True)
-    compact_keep_turns: int = Field(default=1, ge=1, strict=True)
+    compact_keep_turns: int = Field(default=1, ge=0, strict=True)
     extra_tools: tuple[str | ToolDefinition, ...] = ()
     image_format: Literal["png", "webp"] = "png"
     image_window: int | None = Field(default=None, gt=0, strict=True)
@@ -107,7 +107,6 @@ async def ask(
     return reply
 
 
-_SUMMARY_VERSION = "desktop-v1"
 _SUMMARY = """Write a concise handoff for the next model continuing this desktop task.
 Return plain text under these headings. Omit empty sections.
 Goal and constraints — preserve the user's requirements and limits.
@@ -225,7 +224,7 @@ class ComputerUseHarness(PolicyHarness):
             raise ConfigError("native computer_call_output requires its screenshot")
 
     def version(self) -> str:
-        return "9"
+        return "10"
 
     def integrity(self) -> str:
         return f"builtin:{self.name}:{self.version()}"
@@ -271,7 +270,7 @@ class ComputerUseHarness(PolicyHarness):
             while True:
                 payload = await asyncio.to_thread(chat.request, observation)
                 if observation.step == 0:
-                    env.record_prompt(chat.prompt, payload["tools"])
+                    env.record_prompt(chat.prompt, chat.definitions(payload["tools"]))
                 elif chat.evicted:
                     env.prune_images(tuple(chat.evicted))
                 try:
@@ -288,7 +287,6 @@ class ComputerUseHarness(PolicyHarness):
                             chat.prompt,
                             retained=[step for _, step in chat.turns],
                             response_id=answer.response_id,
-                            prompt_version=_SUMMARY_VERSION,
                         )
                     if native:
                         payload["context_management"] = native
@@ -316,14 +314,14 @@ class ComputerUseHarness(PolicyHarness):
                     raise AgentError("malformed computer-use response") from exc
                 result = await env.step(
                     decision.actions,
-                    message=decision.text,
+                    message=decision.content,
                     response_id=decision.response_id,
                     screenshot=True,
                     calls=decision.calls,
                 )
                 if chat.native_compacted:
                     # The response that delivered the boundary used the old input. Its
-                    # post-boundary calls and results appear again in the next prefix.
+                    # post-boundary calls and results stay in the next prefix.
                     env.compact(
                         chat.native_summary,
                         retained=[result.observation.step] if decision.actions else (),

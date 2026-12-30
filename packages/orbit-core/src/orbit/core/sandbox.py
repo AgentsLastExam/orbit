@@ -272,6 +272,8 @@ class SandboxRequest(BaseModel):
     volumes_from: str | None = None
     """A snapshot whose volumes a Sandbox of another image mounts views of: a separate
     verifier of a solver that mounted some."""
+    asset_mounts: tuple[ShownDirectory, ...] = Field(default=(), exclude_if=lambda value: not value)
+    """Read-only solver inputs. A snapshot needs the same mounts as its solver."""
     shown: ShownDirectory | None = Field(default=None, exclude_if=lambda value: value is None)
     """The stage a Task shows its agent: a leaf on the Host that mounts Host directories
     mounts it read-only at its target from the start, sparing a copy of its assets, and says
@@ -705,6 +707,9 @@ class Provider(ABC):
 
     name: str
     """What its handles, records and GPU locks are named by."""
+
+    supports_asset_mounts: bool = False
+    """Whether the solver can bind Task directories read-only from the Host."""
 
     async def close(self) -> None:
         """Release connections owned by this Provider, leaving retained Sandboxes intact."""

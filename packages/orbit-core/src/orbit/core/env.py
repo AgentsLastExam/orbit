@@ -28,6 +28,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Self
 
+from atif.v2 import ContentPart, ToolDefinition
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from orbit.core.trace import DesktopAction
@@ -158,7 +159,7 @@ class TaskEnv(ABC):
     async def reset(self, *, screenshot: bool = False) -> Observation:
         """Begin with the instruction and, if requested, a frame outside the step budget."""
 
-    def record_prompt(self, text: str, tools: list[dict[str, Any]]) -> None:
+    def record_prompt(self, text: str, tools: list[ToolDefinition]) -> None:
         """Record the rendered instruction and available tools once, before inference."""
         return None
 
@@ -172,9 +173,8 @@ class TaskEnv(ABC):
         *,
         retained: Sequence[int] = (),
         response_id: str | None = None,
-        prompt_version: str | None = None,
     ) -> None:
-        """Record a context replacement and any complete turns copied after it.
+        """Record a prefix replacement while keeping the indicated complete turns.
 
         A provider-internal boundary has no separate summary prompt or inference.
         """
@@ -185,7 +185,7 @@ class TaskEnv(ABC):
         self,
         actions: Sequence[PolicyAction],
         *,
-        message: str = "",
+        message: str | list[ContentPart] = "",
         response_id: str | None = None,
         calls: Sequence[PolicyCall] = (),
         screenshot: bool = False,

@@ -343,15 +343,18 @@ def test_validation_dockerfile_builds_its_image_whatever_image_the_verifier_name
     assert task.spec.validation is not None and task.spec.validation.image is not None
     assert task.spec.validation.image.ref is None
     assert task.validation_image_source_digest is not None
-    with pytest.raises(TaskDefinitionError, match="validation/Dockerfile names its base"):
-        _folder(
-            tmp_path / "both",
-            {**_VALIDATION, "validation/Dockerfile": "FROM python:3.12\n"},
-            {
-                "environment_mode": "separate",
-                "validation": {"environment": {"image": "registry.example/val:1"}},
-            },
-        )
+    prebuilt = _folder(
+        tmp_path / "both",
+        {**_VALIDATION, "validation/Dockerfile": "FROM python:3.12\n"},
+        {
+            "environment_mode": "separate",
+            "validation": {"environment": {"image": "registry.example/val:1"}},
+        },
+    )
+    assert prebuilt.spec.validation is not None
+    assert prebuilt.spec.validation.image is not None
+    assert prebuilt.spec.validation.image.ref == "registry.example/val:1"
+    assert prebuilt.validation_image_source_digest is None
 
 
 @pytest.mark.asyncio

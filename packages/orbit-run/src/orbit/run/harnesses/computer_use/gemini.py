@@ -2,6 +2,8 @@
 
 from urllib.parse import quote
 
+from atif.v2 import ContentPart
+
 from orbit.core.env import Observation
 from orbit.core.env import PolicyCall as Call
 from orbit.core.errors import AgentError
@@ -14,6 +16,7 @@ from .common import (
     Decision,
     chord,
     point,
+    reasoning,
     wait,
 )
 from .conversation import Conversation
@@ -128,8 +131,19 @@ class Gemini(Conversation):
             raise AgentError("incomplete Gemini turn")
         turn = candidate["content"]
         self.history.append(turn)
-        calls = []
+        parts: list[ContentPart | Call] = []
         for part in turn["parts"]:
+            signature = part.get("thoughtSignature")
+            if part.get("thought") or signature:
+                parts.append(
+                    reasoning(
+                        part.get("text") if part.get("thought") else None,
+                        signature,
+                        summarized=bool(part.get("thought")),
+                    )
+                )
+            if "text" in part and not part.get("thought"):
+                parts.append(ContentPart(type="text", text=part["text"]))
             if "functionCall" not in part:
                 continue
             call = part["functionCall"]
@@ -142,8 +156,7 @@ class Gemini(Conversation):
             ):
                 raise AgentError("computer-use requires human confirmation")
             if self.native and name not in self.extras:
-                calls.append(Call(name, call.get("id"), actions(call), args))
+                parts.append(Call(name, call.get("id"), actions(call), args))
             else:
-                calls.append(self.function(name, call.get("id"), args))
-        text = "".join(p["text"] for p in turn["parts"] if "text" in p and not p.get("thought"))
-        return self.decide(calls, text, reply.get("responseId"), optional_ids=True)
+                parts.append(self.function(name, call.get("id"), args))
+        return self.decide(parts, reply.get("responseId"), optional_ids=True)

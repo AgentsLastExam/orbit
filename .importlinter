@@ -68,10 +68,11 @@ forbidden_modules =
     yaml
 
 [importlinter:contract:in-sandbox-scripts-stdlib-only]
-name = the container feature probe, the iptables writer, the program unpacker, Codex's trace pruner and a Linux VM's volume script run in the guest and import neither engine code nor third-party packages
+name = the CUDA and container feature probes, the iptables writer, the program unpacker, Codex's trace pruner and a Linux VM's volume script run in the guest and import neither engine code nor third-party packages
 type = forbidden
 source_modules =
     orbit.run.capprobe
+    orbit.run.cudaprobe
     orbit.run.iptables
     orbit.run.harnesses._unpack
     orbit.run.harnesses.codex_cli._prune_trace
