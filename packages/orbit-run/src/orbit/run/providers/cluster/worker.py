@@ -355,7 +355,8 @@ def container(index: str) -> str:
 
 def layer_id(index: str, number: int) -> str:
     """A layer's name, unique beyond its allocation, whose snapshot another may load."""
-    return f"{Path.cwd().name.removeprefix('orbit-')[:6]}.{index}.{number}"
+    name = (delegated and delegated.allocation_name) or Path.cwd().name
+    return f"{name.removeprefix('orbit-')[:6]}.{index}.{number}"
 
 
 def baseline(stacks: dict[str, dict[str, object]] | None) -> int:
@@ -2737,15 +2738,17 @@ def staged_export(destination: Path) -> Iterator[Path]:
 def export(
     command: list[str], directory: str, image: str, destination: str, layers: list[str]
 ) -> None:
-    """Write a snapshot to the shared file system, from which another allocation loads it:
-    its image, and each of its volume ``layers`` beside it, ``<destination stem>.<layer>.tar``.
-    Neither is compressed, as one gzip process is the slowest part: see this Provider's
-    AGENTS.md."""
+    """Write the volume layers and, unless already linked by the controller, the image.
+
+    An empty image means the destination already pins the prepared archive.
+    Never open that file for writing. Save new archives without compression.
+    """
     path = Path.cwd().parent / destination
     with staged_export(path) as temporary:
-        with temporary.open("wb") as file:
-            if subprocess.run([*command, "save", image], stdout=file, check=False).returncode:
-                raise RuntimeError(f"could not export {image}")
+        if image:
+            with temporary.open("wb") as file:
+                if subprocess.run([*command, "save", image], stdout=file, check=False).returncode:
+                    raise RuntimeError(f"could not export {image}")
         for layer in layers:
             archive = temporary.with_name(layer_archive(path.name, layer))
             subprocess.run(

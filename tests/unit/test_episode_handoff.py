@@ -6,7 +6,7 @@ the snapshot and the record it left, as one episode with one result."""
 from __future__ import annotations
 
 import json
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +27,7 @@ from tests.unit.test_runtime_contracts import DIGEST, make_lock
 
 from orbit.core.config import RunTimeouts
 from orbit.core.episode import EpisodeContinuation
-from orbit.core.errors import PhaseTimeoutError, SandboxHandOff
+from orbit.core.errors import PhaseTimeoutError, ProviderStartError, SandboxHandOff
 from orbit.core.harness import AgentRun, HarnessSession
 from orbit.core.sandbox import PreparedTaskImage, SandboxRequest, SandboxRole
 from orbit.core.trace import read_jsonl
@@ -36,8 +36,15 @@ from orbit.core.trajectory import (
     AtifTrajectory,
 )
 from orbit.core.verdict import Status
+from orbit.run.checkpoints import Checkpoints
 from orbit.run.episode import EpisodeResult, run_episode
-from orbit.run.gateway.session import LimitReached, Limits, SessionRegistry
+from orbit.run.gateway.session import (
+    CallUsage,
+    GatewaySession,
+    LimitReached,
+    Limits,
+    SessionRegistry,
+)
 from orbit.run.protocol import episode_protocol
 from orbit.run.protocol.episode_protocol import MOVED_PROMPT, EpisodeProtocol
 from orbit.run.provenance import ProvenanceInputs
@@ -113,6 +120,10 @@ class JobProvider(RoundsProvider):
         return sandbox
 
     async def destroy_retained(self, handle: str) -> None:
+        if handle in self.store and handle not in self.snapshots:
+            # A successor can reap a shared export without ever booting it.
+            self.store.pop(handle)
+            return
         await super().destroy_retained(handle)
         self.store.pop(handle, None)
 
@@ -754,3 +765,123 @@ async def test_final_verifier_on_another_worker_still_scores_a_timed_out_agent(
     assert result.verdict.rewards == ({"reward": 0.333} if verifier_available else None)
     assert verifiers.runs == ([("/opt/orbit/tests", "last-1")] if verifier_available else [])
     assert not store
+
+
+@pytest.mark.asyncio
+async def test_local_validation_checkpoints_can_run_on_a_fresh_worker(
+    tmp_path: Path,
+    verifiers: Verifiers,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep a copy of the first on-disk checkpoint. Resume it independently of
+    the uninterrupted episode, which must never hand off or leak its snapshots."""
+    exported: dict[str, dict[str, bytes]] = {}
+    first = JobProvider("first", {}, held=500.0, boots=None)
+    task = _snapshot_task(tmp_path, rounds=1)
+    seen = []
+
+    class Observe(Checkpoints):
+        def save(self, record):
+            super().save(record)
+            seen.append(self.recover(record.episode_id, datetime.now(UTC)))
+
+    async def export(sandbox, handle):
+        exported[handle] = dict(first.snapshots[handle])
+
+    monkeypatch.setattr(MemorySandbox, "export_snapshot", export)
+    checks = Observe(tmp_path)
+    full = await _job(tmp_path, task, first, JobHarness(20.0, 5.0), checkpoints=checks)
+    assert isinstance(full, EpisodeResult)
+    assert full.verdict.status is Status.COMPLETED, full.verdict.failure
+    assert not checks.record.exists()
+    assert [record.turn.began for record in seen] == ["validating", "round", "verifying"]
+    submitted, feedback, final = seen
+    assert submitted.snapshot == feedback.snapshot
+    assert len(exported) == 2
+    assert not submitted.validation_rounds and len(feedback.validation_rounds) == 1
+    assert final.agent_time.used == pytest.approx(25)
+    # Losing the job after final collection must not leave the previous
+    # validation export behind, even though the verifier never boots from it.
+    copies = exported.copy()
+    scored = await _job(
+        tmp_path / "final",
+        task,
+        JobProvider("final", copies, held=500.0, boots=None),
+        JobHarness(),
+        final,
+    )
+    assert isinstance(scored, EpisodeResult)
+    assert scored.verdict.rewards == full.verdict.rewards
+    assert not copies
+    other = tmp_path / "after-loss"
+    verifier = JobProvider("second", exported, held=500.0, boots=None)
+    second = await _job(other, task, verifier, JobHarness(), submitted)
+    assert isinstance(second, EpisodeContinuation)
+    assert second.turn.prompt == feedback.turn.prompt
+    assert second.agent_time.used == pytest.approx(20)
+    harness = JobHarness(20.0, 5.0)
+    result = await _job(
+        other, task, JobProvider("third", exported, held=500.0, boots=None), harness, second
+    )
+    assert isinstance(result, EpisodeResult)
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert result.verdict.rewards == full.verdict.rewards
+    assert len(result.record.validation_rounds) == 1 and len(harness.prompts) == 1
+    assert harness.prompts[0] == feedback.turn.prompt
+
+
+@pytest.mark.asyncio
+async def test_rolling_back_a_turn_keeps_time_and_gateway_debits(
+    tmp_path: Path, verifiers: Verifiers
+):
+    task = _task(tmp_path, rounds=1)
+    store = {}
+    sessions = SessionRegistry()
+    saved = await _job(
+        tmp_path,
+        task,
+        JobProvider("first", store, held=500.0, boots=0),
+        JobHarness(10.0, 5.0, calls=1, sessions=sessions),
+        session_registry=sessions,
+    )
+    assert isinstance(saved, EpisodeContinuation)
+    checks = Checkpoints(tmp_path)
+    checks.save(saved)
+    checks.start(saved.gateway)
+    live = GatewaySession(
+        episode_id=saved.episode_id,
+        model="test",
+        limits=Limits(max_total_tokens=100),
+        on_usage=checks.charge,
+    )
+    live.restore(saved.gateway)
+    live.web_calls += 1
+    reservation = await live.reserve()
+    at = datetime.now(UTC) + timedelta(seconds=30)
+    with pytest.raises(ProviderStartError, match="unknown token usage"):
+        checks.recover(saved.episode_id, at)
+    await live.commit(reservation, CallUsage(input_tokens=17, output_tokens=3), answered=True)
+    recovered = checks.recover(saved.episode_id, at)
+    assert recovered.agent_time.used == pytest.approx(40, abs=1)
+    assert recovered.gateway.usage.input_tokens == 17
+    assert recovered.gateway.usage.output_tokens == 3
+    assert recovered.gateway.web_calls == 1
+    assert recovered.gateway.usage.model_calls == 2
+    with pytest.raises(ProviderStartError, match="another episode"):
+        checks.recover("different", at)
+    with pytest.raises(ProviderStartError, match="no confirmed agent time"):
+        checks.recover(saved.episode_id, at + timedelta(days=1))
+    checks.stop()
+    assert checks.recover(saved.episode_id, at).agent_time.used == pytest.approx(10, abs=1)
+    sessions = SessionRegistry()
+    harness = JobHarness(10.0, 5.0, calls=2, sessions=sessions)
+    await _job(
+        tmp_path,
+        task,
+        JobProvider("second", store, held=500.0, boots=None),
+        harness,
+        recovered,
+        session_registry=sessions,
+        limits=Limits(max_model_calls=3),
+    )
+    assert harness.taken == [True, False]

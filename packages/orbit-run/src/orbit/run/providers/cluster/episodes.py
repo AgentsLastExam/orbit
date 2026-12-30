@@ -5,7 +5,8 @@ The dispatcher writes the job's input, ``episode.json``, and the Host's credenti
 ``credentials.env``, and submits the job. The job runs the whole episode on its first node
 and writes its outcome, ``outcome.json``, last: the episode's result, in the Run's
 directory, or a continuation, ``continuation.json``, when the job's wall time came first
-and the episode goes on in the next job. A job that ends with neither lost the episode.
+and the episode goes on in the next job. A confirmed preemption can recover the most
+recent durable submission.
 """
 
 from __future__ import annotations
@@ -18,21 +19,20 @@ import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
 from orbit.core.config import ClusterProviderConfig, KubernetesProviderConfig, RunConfig
 from orbit.core.episode import EpisodeContinuation
-from orbit.core.errors import ProviderStartError
+from orbit.core.errors import ProviderCapabilityError, ProviderStartError
 from orbit.core.result import FailureInfo, ResultRecord
 from orbit.core.verdict import Status
+from orbit.run.checkpoints import Checkpoints
 from orbit.run.providers.cluster.job import Job, cache, exists, read, tail, write
 from orbit.run.providers.cluster.managers import create_job
+from orbit.run.providers.cluster.provider import ClusterProvider, EpisodeJob
 from orbit.run.secrets import BUILD_ENV
-
-if TYPE_CHECKING:
-    from orbit.run.providers.cluster.provider import EpisodeJob
 
 SPEC = "episode.json"
 CREDENTIALS = "credentials.env"
@@ -91,6 +91,21 @@ class EpisodeJobSpec(BaseModel):
     restore_native_logs: bool = False
     """Whether this episode continues in a new solver given the earlier one's native logs."""
 
+    def can_recover(self, site: ClusterProviderConfig) -> bool:
+        return (
+            site.recover_preemptions
+            and self.nodes == 1
+            and self.case is None
+            and self.reverifies is None
+        )
+
+
+class _Interrupted(ProviderStartError):
+    def __init__(self, job: Job, reason: str, observed: datetime) -> None:
+        super().__init__(f"{job.job_label} ended ({reason}) before the episode did")
+        self.observed = observed
+        self.reason = reason
+
 
 class Outcome(BaseModel):
     """What a job did, written last."""
@@ -145,8 +160,6 @@ class Dispatcher:
     ) -> Job:
         job = create_job(self.config, size.partition, size.alternatives)
         job.stage({}, name="stage.json")
-        if continuation is not None:
-            write_private(job.directory / CONTINUATION, continuation)
         write_private(job.directory / CREDENTIALS, secrets)
         current = spec.model_copy(
             update={
@@ -157,6 +170,13 @@ class Dispatcher:
                 "nodes": size.nodes,
             }
         )
+        if continuation is not None:
+            write_private(job.directory / CONTINUATION, continuation)
+            if current.can_recover(self.config):
+                # The successor may be preempted before its engine even starts.
+                saved = EpisodeContinuation.model_validate_json(continuation)
+                if saved.turn.verifier_ready or saved.turn.began == "round":
+                    Checkpoints(job.directory).save(saved)
         write(job.directory / SPEC, current.model_dump_json().encode())
         if marker:
             # Publish the successor before the previous job can be collected.
@@ -231,6 +251,7 @@ class Dispatcher:
         while True:
             ended = False
             successor = None
+            completed = False
             try:
                 if not submitted:
                     await job.submit(
@@ -242,25 +263,55 @@ class Dispatcher:
                         storage_mb=size.storage_mb,
                         argv=[str(self.python), "-I", "-m", "orbit.run.cli", "episode-job", "."],
                     )
-                outcome = await self._outcome(job, None if later else self.config.queue_timeout_sec)
-                ended = True
-                if outcome.kind == "continuation":
-                    continuation = (job.directory / CONTINUATION).read_text()
-                    if stages:
-                        turn = EpisodeContinuation.model_validate_json(continuation).turn
-                        size = stages[turn.began] if turn.verifier_ready else solver
-                    successor = self._stage(spec, size, secrets, continuation, marker)
-                    later = True
+                try:
+                    outcome = await self._outcome(
+                        job, None if later else self.config.queue_timeout_sec
+                    )
+                except _Interrupted as loss:
+                    if exists(Path(spec.run_dir) / spec.episode_id / "result.json"):
+                        completed = True
+                        return
+                    checkpoint = Checkpoints(job.directory).recover(spec.episode_id, loss.observed)
+                    if checkpoint is None:
+                        raise
+                    ended = True
+                    continuation = checkpoint.model_dump_json()
+                    logging.getLogger("orbit.execution").warning(
+                        "recovering a submitted episode after %s from %s (round %s)",
+                        loss.reason,
+                        checkpoint.turn.began,
+                        checkpoint.turn.round,
+                        extra={"orbit_data": {"job": job.id, "episode": spec.episode_id}},
+                    )
                 else:
-                    if outcome.kind == "error":
-                        _lost(spec, started, outcome.message, "ProviderStartError")
-                    return
+                    ended = True
+                    if outcome.kind != "continuation":
+                        completed = outcome.kind == "result"
+                        if outcome.kind == "error":
+                            _lost(spec, started, outcome.message, "ProviderStartError")
+                        return
+                    continuation = (job.directory / CONTINUATION).read_text()
+                if stages:
+                    turn = EpisodeContinuation.model_validate_json(continuation).turn
+                    size = stages.get(turn.began, solver) if turn.verifier_ready else solver
+                successor = self._stage(spec, size, secrets, continuation, marker)
+                later = True
             except ProviderStartError as error:
                 _lost(spec, started, str(error), type(error).__name__)
                 return
             finally:
                 if marker and successor is None:
                     marker.unlink(missing_ok=True)
+                # stop removes the private job directory. Remember its exports first,
+                # but release them only after the scheduler confirms shutdown.
+                abandoned = None
+                if successor is None and not completed and spec.can_recover(self.config):
+                    try:
+                        abandoned = Checkpoints(job.directory).load(spec.episode_id)
+                    except ProviderStartError as error:
+                        logging.getLogger("orbit.execution").warning(
+                            "cannot identify abandoned snapshots for %s: %s", job.id, error
+                        )
                 try:
                     await asyncio.shield(job.stop(cancel=not ended))
                 except ProviderStartError as error:
@@ -268,23 +319,52 @@ class Dispatcher:
                         "an episode's job did not end cleanly; its directory stays",
                         extra={"orbit_data": {"job": job.id, "error": str(error)}},
                     )
+                else:
+                    if abandoned is not None:
+                        await self._reap(spec, abandoned)
             job = successor
             submitted = False
+
+    async def _reap(self, spec: EpisodeJobSpec, saved: EpisodeContinuation) -> None:
+        """Release intermediate exports and honor retention for the final solver."""
+        provider = ClusterProvider(self.config)
+        snapshots = saved.superseded
+        final = saved.turn.verifier_ready and saved.turn.began == "verifying"
+        if saved.snapshot and (
+            not final or RunConfig.model_validate(spec.config).sandbox_retention.solver == "destroy"
+        ):
+            snapshots = (*snapshots, saved.snapshot)
+        for snapshot in snapshots:
+            if snapshot.episode_id != spec.episode_id or snapshot.provider != provider.name:
+                continue
+            try:
+                await provider.destroy_retained(snapshot.handle)
+            except (OSError, ProviderCapabilityError) as error:
+                logging.getLogger("orbit.execution").warning(
+                    "could not release snapshot %s: %s", snapshot.handle, error
+                )
 
     async def _outcome(self, job: Job, queue_timeout: int | None) -> Outcome:
         """Wait for ``job``'s outcome; ``queue_timeout`` seconds at most in the queue."""
         loop = asyncio.get_running_loop()
         submitted = noticed = loop.time()
         gone: float | None = None
+        observed = datetime.now(UTC)
         logger = logging.getLogger("orbit.execution")
         while True:
             if exists(job.directory / OUTCOME):
                 return Outcome.model_validate_json(read(job.directory / OUTCOME))
             state = await job.state() if gone is None else ""
             if not state:
-                gone = loop.time() if gone is None else gone
+                if gone is None:
+                    observed = datetime.now(UTC)
+                    gone = loop.time()
                 if loop.time() - gone > SETTLE_SEC:
                     ended = await job.ended()
+                    if exists(job.directory / OUTCOME):
+                        return Outcome.model_validate_json(read(job.directory / OUTCOME))
+                    if self.config.recover_preemptions and ended in ("PREEMPTED", "NODE_FAIL"):
+                        raise _Interrupted(job, ended, observed)
                     raise ProviderStartError(
                         f"{job.job_label} ended ({ended or 'gone'}) before the "
                         f"episode did: {tail(job.directory / 'job.log')}"

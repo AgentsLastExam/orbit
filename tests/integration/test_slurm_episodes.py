@@ -10,6 +10,7 @@ import pytest
 
 from orbit.core.sandbox import Identity, ImageRef, SandboxRequest
 from orbit.core.taskspec import ContainerFeature, NetworkMode, NetworkPolicy, Resources
+from orbit.run.checkpoints import Checkpoints
 from orbit.run.episode import run_episode
 from orbit.run.gateway.server import Gateway
 from orbit.run.guestd.protocol import READY_MARGIN_MB
@@ -116,6 +117,7 @@ async def test_every_turn_reaches_the_gateway_through_its_tunnel_over_slurm_roun
     )
     try:
         gateway_url = await gateway.start()
+        checkpoints = Checkpoints(tmp_path)
         task = load_tasks(rounds_task(tmp_path / "rounds-slurm-gateway", "snapshot"))[0]
         resolve_task_variables([task], oracle=False, protected={})
         result = await run_episode(
@@ -126,7 +128,10 @@ async def test_every_turn_reaches_the_gateway_through_its_tunnel_over_slurm_roun
             gateway=gateway,
             gateway_url=gateway_url,
             model="scripted-model",
+            checkpoints=checkpoints,
         )
+        assert not checkpoints.record.exists()
+        assert not [r for r in await provider.list_retained() if r["episode"] == result.episode_id]
     finally:
         await gateway.stop()
         await model.stop()

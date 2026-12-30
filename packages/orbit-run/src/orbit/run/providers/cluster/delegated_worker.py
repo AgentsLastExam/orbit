@@ -294,6 +294,7 @@ def job_memory_cgroup(own: Path, memory_mb: int) -> Path:
 class Delegated:
     def __init__(self, config: dict):
         self.workload_manager = config["workload_manager"]
+        self.allocation_name = config.get("allocation_name")
         self.deviceless = self.workload_manager == "kubernetes" and config.get("deviceless", False)
         self.job = os.environ[config["job_variable"]]
         self.gpu_count = config["gpus"]

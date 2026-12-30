@@ -516,6 +516,8 @@ class ClusterProviderConfig(BaseModel):
     temporary directory, else ``/tmp``."""
     walltime_minutes: int = Field(default=180, ge=1)
     """Each job's wall time, within its queue's limit."""
+    recover_preemptions: bool = Field(default=False, strict=True)
+    """Export submissions to shared storage and resume after each confirmed preemption."""
     drain_minutes: int = Field(default=10, ge=1)
     """What saving a solver and writing it out for the episode's next job takes at most,
     which each job keeps before its wall time ends."""
@@ -541,6 +543,8 @@ class ClusterProviderConfig(BaseModel):
 
     @model_validator(mode="after")
     def _site(self) -> Self:
+        if self.recover_preemptions and self.workload_manager not in ("slurm", "kubernetes"):
+            raise ValueError("recover_preemptions requires Slurm or Kubernetes")
         if self.drain_minutes >= self.walltime_minutes:
             raise ValueError("drain_minutes must be below walltime_minutes")
         if not Path(os.path.expandvars(self.shared_fs_dir)).expanduser().is_absolute():
@@ -563,6 +567,7 @@ class ClusterProviderConfig(BaseModel):
 
 class SlurmProviderConfig(ClusterProviderConfig):
     workload_manager: ClassVar[str] = "slurm"
+    recover_preemptions: bool = Field(default=True, strict=True)
     partitions: tuple[SlurmPartition, ...] = ()
     shared_fs_dir: str = Field(default="~/.cache/orbit/slurm", min_length=1)
 
@@ -590,6 +595,7 @@ class KubernetesProviderConfig(ClusterProviderConfig):
     volume that the submitting host and every worker Pod see at ``shared_fs_dir``."""
 
     workload_manager: ClassVar[str] = "kubernetes"
+    recover_preemptions: bool = Field(default=True, strict=True)
     partitions: tuple[KubernetesQueue, ...] = ()
     kind: Literal["Job", "Pod"] = "Job"
     """Submit a bare worker Pod where the site does not accept Jobs."""

@@ -223,6 +223,8 @@ class _Snapshot:
     episode_id: str
     roles: tuple[Literal["solver", "verifier"], ...]
     reason: str
+    prepared: PreparedTaskImage | None = None
+    """Available on a local save. Imported snapshots already have their own archives."""
     volumes: tuple[dict[str, dict[str, object]], ...] = ()
     """By node and path, the root filesystem checkpoint, its mount plan and
     any extra layers serving individual candidates and nested engines."""
@@ -539,6 +541,7 @@ class ClusterSandbox(TunneledSandbox):
             images=tuple(image for image, _ in saved),
             volumes=tuple(volumes for _, volumes in saved),
             prepared_identity=self.request.prepared_image.prepared_identity,
+            prepared=self.request.prepared_image,
             episode_id=self.request.episode_id,
             roles=roles,
             reason=reason,
@@ -1358,19 +1361,27 @@ class ClusterProvider(Provider):
         root = cache(self.config)
         # Keep every rank private until the last export and the record succeed.
         with worker.staged_export(root / SNAPSHOTS / f"{name}.json") as staged:
+
+            async def export(rank: int, image: str) -> None:
+                target = staged.parent / Path(archives[rank]).name
+                prepared = snapshot.prepared
+                linked = (
+                    prepared is not None
+                    and prepared.prepared_identity == image
+                    and images.link_archive(self.config, prepared, target)
+                )
+                await chain.job.control(
+                    "export",
+                    "" if linked else image.removeprefix("sha256:"),
+                    str(target.relative_to(root)),
+                    *sorted(snapshot.layers_of(rank)),
+                    nodes=(chain.nodes[rank],),
+                    timeout=3600,
+                )
+
             # Every node's at once, each to its end before a failure is raised.
             exported = await asyncio.gather(
-                *(
-                    chain.job.control(
-                        "export",
-                        image.removeprefix("sha256:"),
-                        str(staged.parent.relative_to(root) / Path(archives[rank]).name),
-                        *sorted(snapshot.layers_of(rank)),
-                        nodes=(chain.nodes[rank],),
-                        timeout=3600,
-                    )
-                    for rank, image in enumerate(snapshot.images)
-                ),
+                *(export(rank, image) for rank, image in enumerate(snapshot.images)),
                 return_exceptions=True,
             )
             if failed := next((each for each in exported if isinstance(each, BaseException)), None):
