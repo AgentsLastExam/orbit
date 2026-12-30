@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from orbit.core.taskspec import NetworkMode, NetworkPolicy
+from orbit.run.gateway import proxy as proxy_module
 from orbit.run.gateway.proxy import EgressProxy
 from orbit.run.gateway.session import GatewaySession, SessionRegistry
 from orbit.run.guestd import egress
@@ -39,7 +40,9 @@ def _tunnel(relay: egress.Relay, target: str, authorization: str = "") -> tuple[
 
 
 @pytest.mark.asyncio
-async def test_the_relay_opens_tunnels_for_clients_that_carry_no_token() -> None:
+async def test_the_relay_opens_tunnels_for_clients_that_carry_no_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The relay adds the episode token; the Host proxy still decides every connection."""
 
     async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -47,15 +50,21 @@ async def test_the_relay_opens_tunnels_for_clients_that_carry_no_token() -> None
         await writer.drain()
         writer.close()
 
-    destination = await asyncio.start_server(echo, "127.0.0.1", 0)
-    target = f"127.0.0.1:{destination.sockets[0].getsockname()[1]}"
+    # A destination on this machine's loopback, which the proxy lets the tunnel reach as it
+    # would a public host, at another address than the proxy's own.
+    monkeypatch.setattr(proxy_module, "_unreachable", lambda address, policy: None)
+    try:
+        destination = await asyncio.start_server(echo, "127.0.0.2", 0)
+    except OSError:
+        pytest.skip("127.0.0.2 is not a loopback address here")
+    target = f"127.0.0.2:{destination.sockets[0].getsockname()[1]}"
     sessions = SessionRegistry()
     session = sessions.open(
         GatewaySession(
             episode_id="e",
             model="",
             purpose="egress",
-            policy=NetworkPolicy(mode=NetworkMode.ALLOWLIST, allowed_hosts=("127.0.0.1",)),
+            policy=NetworkPolicy(mode=NetworkMode.ALLOWLIST, allowed_hosts=("127.0.0.2",)),
         )
     )
     proxy = EgressProxy(sessions, host="127.0.0.1")
