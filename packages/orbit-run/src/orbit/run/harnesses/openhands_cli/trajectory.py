@@ -365,13 +365,18 @@ def _convert(
             call_id = action_id(action)
             name = str(action.get("tool_name") or call.get("name") or "")
             arguments = _arguments(call.get("arguments"))
+            mcp_arguments = None
             if not arguments and isinstance(action.get("action"), dict):
                 arguments = {k: v for k, v in action["action"].items() if k != "kind"}
+                mcp_arguments = arguments.get("data")
+            elif "security_risk" in arguments:
+                mcp_arguments = {k: v for k, v in arguments.items() if k != "security_risk"}
             calls.append(
                 cli_action(
                     action_id=call_id,
                     name=name,
                     arguments=arguments,
+                    mcp_arguments=mcp_arguments,
                     extensions=_mcp_extra(action, servers),
                 )
             )

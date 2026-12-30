@@ -326,6 +326,37 @@ def test_mcp_names_and_errors_convert(tmp_path: Path) -> None:
     assert not trajectory.root.trajectory.extensions
 
 
+@pytest.mark.parametrize("with_call", [True, False])
+@pytest.mark.parametrize("data", [{}, {"unknown": True}])
+def test_desktop_call_keeps_native_arguments(
+    tmp_path: Path, with_call: bool, data: dict[str, object]
+) -> None:
+    record(tmp_path, "Look.")
+    arguments = {"security_risk": "LOW", **data}
+    write_events(
+        tmp_path,
+        text("user", framed("Look.")),
+        {
+            "kind": "ActionEvent",
+            "tool_name": "screenshot",
+            "tool_call_id": "c1",
+            "tool_call": {"arguments": json.dumps(arguments)} if with_call else None,
+            "action": {"kind": "MCPToolAction", "data": data},
+        },
+    )
+    (tmp_path / ".openhands-orbit/mcp.json").write_text('{"mcpServers":{"cua-desktop":{}}}')
+    trajectory = OpenHandsCliHarness().parse_trajectory(recorded_context(tmp_path))
+
+    (call,) = trajectory.root.steps[-1].actions
+    assert call.arguments == (arguments if with_call else {"data": data})
+    assert call.canonical.mcp.tool_name == "screenshot"
+    if data == {}:
+        assert call.canonical.extension.namespace == "orbit:desktop"
+        assert call.canonical.extension.data == {"type": "screenshot"}
+    else:
+        assert call.canonical.type == "mcp_tool"
+
+
 def task_call(call_id: str, response: str, at: str, prompt: str) -> dict[str, object]:
     return {
         "kind": "ActionEvent",

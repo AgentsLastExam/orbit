@@ -2843,6 +2843,23 @@ def test_openclaw_parser_preserves_mcp_call_and_result(tmp_path: Path) -> None:
     assert "cost" not in trajectory.to_jsonl().decode()
 
 
+@pytest.mark.parametrize("args", [{}, {"unknown": True}, []])
+def test_openclaw_desktop_dispatch_keeps_native_arguments(tmp_path: Path, args: object) -> None:
+    arguments = {"id": "mcp:cua-desktop:cua-desktop__screenshot", "args": args}
+    block = {"type": "toolCall", "id": "c1", "name": "dispatch_action", "arguments": arguments}
+    openclaw_session(tmp_path, "session", [openclaw_entry(1, "assistant", content=[block])])
+    trajectory = OpenClawCliHarness().parse_trajectory(context(tmp_path, "openclaw"))
+
+    (call,) = trajectory.root.steps[-1].actions
+    assert (call.name, call.arguments) == ("dispatch_action", arguments)
+    assert call.canonical.mcp.tool_name == "screenshot"
+    if args == {}:
+        assert call.canonical.extension.namespace == "orbit:desktop"
+        assert call.canonical.extension.data == {"type": "screenshot"}
+    else:
+        assert call.canonical.type == "mcp_tool"
+
+
 def test_openclaw_names_the_store_s_other_sessions_but_not_its_index(tmp_path: Path) -> None:
     openclaw_session(
         tmp_path,
