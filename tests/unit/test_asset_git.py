@@ -61,13 +61,13 @@ def asset_remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     git(tmp_path, "clone", "--bare", str(seed), str(remote))
     original = asset_git._git
 
-    def redirected(root: Path, *args: str) -> str:
+    def redirected(root: Path, *args: str, stdin: str | None = None) -> str:
         if args[0] in {"clone", "fetch"}:
             args = tuple(
                 str(remote) if value.startswith("https://huggingface.co/") else value
                 for value in args
             )
-        return original(root, *args)
+        return original(root, *args, stdin=stdin)
 
     monkeypatch.setattr(asset_git, "_git", redirected)
     monkeypatch.setattr(
@@ -475,6 +475,65 @@ def test_a_task_pushed_again_after_another_s_push_fast_forwards_main(
     push_assets([one])
     assert git(asset_remote, "rev-parse", "main^") == latest.commit
     assert _lfs_object(asset_remote, "main", f"tasks/one/{asset}").read_text() == "raced"
+
+
+def test_a_task_s_worktrees_hold_only_it_while_its_commits_keep_the_others(
+    write_task_repo, asset_remote: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:  # type: ignore[no-untyped-def]
+    """A dataset holds every Task of its repository, so the worktrees that push one Task's
+    assets and read them back check out only it and the files directly above it."""
+    from orbit.run import asset_git
+
+    repository = write_task_repo(tasks=("one", "two"), asset_roots=("tests/assets",))
+    one, two = (repository / f"tasks/{name}" for name in ("one", "two"))
+    push_assets([two])
+    (pushed,) = push_assets([one])
+    workspace = repository / ".orbit-cache/asset-worktrees/tasks/one"
+    assert sorted(path.name for path in (workspace / "tasks").iterdir()) == ["one"]
+    assert (workspace / ".gitattributes").is_file()
+    assert not git(workspace, "status", "--porcelain", "--untracked-files=all")
+    assert "tasks/two/tests/assets/fixture.txt" in git(
+        asset_remote, "ls-tree", "-r", "--name-only", pushed.commit
+    )
+
+    checkpoint = checkpoint_assets(
+        one, workspace=workspace, branch="manual/tasks/one", onto_main=True
+    )
+    # As a workspace made before worktrees were sparse, which Git 2.36 and later would
+    # otherwise copy the cone from.
+    git(workspace, "sparse-checkout", "disable")
+    seen: list[list[str]] = []
+    unpack = asset_git.unpack_assets
+
+    def recorded(task: Path) -> None:
+        seen.append(sorted(path.name for path in task.parent.iterdir()))
+        unpack(task)
+
+    monkeypatch.setattr(asset_git, "unpack_assets", recorded)
+    materialize_assets(checkpoint, tmp_path / "materialized")
+    assert seen == [["one"]]
+    assert (tmp_path / "materialized/tests/assets/fixture.txt").read_text() == "tests/assets"
+
+
+def test_a_task_s_worktree_that_fails_to_check_out_leaves_nothing_behind(
+    write_task_repo, asset_remote: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:  # type: ignore[no-untyped-def]
+    from orbit.run import asset_git
+
+    task = write_task_repo(asset_roots=("tests/assets",)) / "tasks/demo"
+    redirected = asset_git._git
+
+    def failing(root: Path, *args: str, stdin: str | None = None) -> str:
+        if args[0] == "checkout":
+            raise AssetError("git checkout failed: No space left on device")
+        return redirected(root, *args, stdin=stdin)
+
+    monkeypatch.setattr(asset_git, "_git", failing)
+    with pytest.raises(AssetError, match="No space left"):
+        push_assets([task])
+    monkeypatch.setattr(asset_git, "_git", redirected)
+    (pushed,) = push_assets([task])
+    assert git(asset_remote, "rev-parse", "main") == pushed.commit
 
 
 def test_a_push_never_replaces_newer_assets_of_the_same_task(
