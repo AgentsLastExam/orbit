@@ -366,7 +366,9 @@ links included, also holds about 1.65 KiB of the Sentry's memory, which counts a
 `memory_mb`: a million small files unpacked hold about 1.6 GiB. An agent short of memory can
 delete files, as on a machine short of disk.
 
-No Sandbox swaps to the Host. Every Docker leaf starts a Sandbox with `--memory-swap` equal
+Host swap must never increase a Sandbox's memory budget. On
+[Slurm with cgroup v1](cluster/README.md#slurm-compute-nodes), the Host may page
+memory out within that budget. Every Docker leaf starts a Sandbox with `--memory-swap` equal
 to `--memory`, under every runtime. Docker's default, twice `--memory`, let one process of a
 512 MiB runc Sandbox hold 1008 MiB on a Host with 8 GiB of swap, and 504 MiB in another run
 there, against 504 MiB without swap; one of a 512 MiB gVisor Sandbox held 1112 MiB. The
