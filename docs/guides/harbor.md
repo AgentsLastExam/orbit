@@ -37,7 +37,8 @@ records the warnings for that Task. Keep the source revision alongside the Run.
 | Health checks and tools | The solver health check runs during setup. Skills and MCP servers require a compatible Harness and any programs they reference. A successful import cannot establish that a service is available. |
 
 Environment-level `network_mode` and `allow_internet` supply defaults that a phase can
-override. Host access stays blocked. A collect hook with no user runs as root.
+override. Without an explicit policy or environment default, the verifier inherits the
+agent's network. Host access stays blocked. A collect hook with no user runs as root.
 An empty variable in the checkout's `.env` counts as unset. Check that `skills_dir`
 exists. MCP accepts `sse` (the default) and `http` as an alias for `streamable-http`.
 GKE accelerator names such as `nvidia-tesla-t4` work in `gpu_types`, which requires a

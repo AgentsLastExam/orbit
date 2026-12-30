@@ -189,8 +189,10 @@ async def test_a_blocklist_and_an_allowlist_share_one_solver_and_one_egress_sess
 @pytest.mark.parametrize(
     ("agent", "verifier", "solver", "expected"),
     [
-        # Orbit's defaults: the agent sealed, verification open.
-        ({}, {}, NetworkMode.BLOCK, [True, False, True, False]),
+        # Orbit's defaults: the agent sealed, and verification with it.
+        ({}, {}, NetworkMode.BLOCK, [True, True, True, True]),
+        # A sealed agent and the open verifier its Task declares.
+        ({}, {"network_mode": "public"}, NetworkMode.BLOCK, [True, False, True, False]),
         # A public agent and a sealed verifier: the shared solver is created sealable.
         (
             {"network_mode": "public"},
@@ -219,9 +221,7 @@ async def test_a_shared_solver_applies_each_phase_s_network(
     assert provider.requests[0].network.mode is solver
     # Selection asked for a solver that can apply both, and round verifiers for the
     # verifier's own.
-    verifier_mode = (
-        NetworkMode.BLOCK if verifier.get("network_mode") == "no-network" else NetworkMode.OPEN
-    )
+    verifier_mode = NetworkMode.BLOCK if expected[1] else NetworkMode.OPEN
     assert {(needs.network_mode, needs.verifier.network_mode) for _, needs in provider.asked} == {
         (solver, verifier_mode)
     }

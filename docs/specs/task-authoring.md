@@ -135,7 +135,7 @@ timeout_sec = 600                           # positive seconds; default 600
 environment_mode = "separate"               # shared | separate | snapshot (Orbit)
 env = { REFERENCE_DB = "${REFERENCE_DB}" }  # the verifier only
 # user = "grader"                           # account it runs as on Linux and macOS; default root
-# network_mode = "no-network"               # default public
+# network_mode = "public"                   # default the agent's
 # allowed_hosts = ["pypi.org"]              # with allowlist, as in [agent]
 # blocked_hosts = ["github.com"]            # Orbit; with blocklist, as in [agent]
 
@@ -292,9 +292,12 @@ Task to check; the quality standard owns network-policy selection.
 
 `[verifier].network_mode` and its hosts are the verifier's network, and
 `[verifier.validation]`'s that of [validation rounds](#validation), in every topology. The
-default is `public`: a verifier runs the Task's trusted code, which often needs what the
-agent may not reach. Under `no-network` a verifier still reaches the Gateway, so its
-[Judges](verification.md#judge-tools) work. Setup, the Harness's installation and image
+default is the agent's: a verifier runs over the agent's work, and on the agent's disk
+beside what the agent left running or set to start, which a more open network would let
+fetch or change the answer. A Task whose verifier needs more, such as a live source to
+compare with, declares it, and `orbit lint` warns when a shared or snapshot verifier is
+`public` and the agent is not. Under `no-network` a verifier still reaches the Gateway, so
+its [Judges](verification.md#judge-tools) work. Setup, the Harness's installation and image
 builds have the network, as the Task's trusted preparation and ours.
 
 `[environment]` resources are the whole Sandbox's, the same on every Provider so that scores
