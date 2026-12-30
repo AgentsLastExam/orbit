@@ -44,15 +44,17 @@ my-task/
         └── solve.sh
 ```
 
-Required files are `task.toml`, `instruction.md`, `tests/test.sh` and `solution/solve.sh`
-(`test.ps1` and `solve.ps1` on Windows); every further [calibration case](#calibration)'s
+Native Tasks require `task.toml`, `instruction.md` and `tests/test.sh` (`test.ps1` on Windows).
+The oracle and [calibration](#calibration) also require `solution/solve.sh`
+(`solve.ps1` on Windows). Every further calibration case's
 directory holds the same `solve` entry, and [`validation/`](#validation), when there is one,
 the `test` entry. No episode reads `README.md`, so it is in no identity of the Task and
 editing it changes nothing a run records. `[environment].image` and `environment/` decide
 the solver's image:
 
-- `environment/Dockerfile` builds a Linux container. It names its base in `FROM`, so an
-  `image` beside it fails, and any `build.sh` beside it is only a file in its context.
+- `environment/Dockerfile` builds a Linux container. A named container image takes
+  precedence unless the Run sets `force_build = true`. Any `build.sh` beside the Dockerfile
+  belongs to the build context. See [image selection](sandbox-image.md#source-selection-and-identity).
 - `environment/build.sh` on Linux and macOS, `environment/build.ps1` on Windows, builds a VM
   on the VM image `image` names.
 - `image` alone is used directly.
@@ -133,7 +135,7 @@ timeout_sec = 600                           # positive seconds; default 600
 environment_mode = "separate"               # shared | separate | snapshot (Orbit)
 env = { REFERENCE_DB = "${REFERENCE_DB}" }  # the verifier only
 # user = "grader"                           # account it runs as on Linux and macOS; default root
-# network_mode = "no-network"               # default public
+# network_mode = "public"                   # default the agent's
 # allowed_hosts = ["pypi.org"]              # with allowlist, as in [agent]
 # blocked_hosts = ["github.com"]            # Orbit; with blocklist, as in [agent]
 
@@ -146,7 +148,7 @@ timeout_sec = 60                            # positive seconds; default 60
 # user = "postgres"                         # account it runs as on Linux and macOS; default root
 
 [verifier.environment]                      # a separate or snapshot verifier's own sandbox
-# image = "registry.example/verifier:tag"   # Orbit; separate only; not with tests/Dockerfile
+# image = "registry.example/verifier:tag"   # separate only, preferred over tests/Dockerfile
 build_timeout_sec = 3600                    # separate only; default 3600
 cpus = 1                                    # default [environment].cpus
 memory_mb = 4096                            # default [environment].memory_mb
@@ -167,7 +169,7 @@ env = { SPLIT = "validation" }              # over [verifier].env, by variable
 visibility = false                          # a copy the agent can read; default false
 
 [verifier.validation.environment]           # over [verifier.environment], key by key
-# image = "registry.example/val:tag"        # separate only; not with validation/Dockerfile
+# image = "registry.example/val:tag"        # separate only, preferred over validation/Dockerfile
 cpus = 2                                    # here [verifier.environment]'s 1 otherwise
 
 [solution]
@@ -192,6 +194,11 @@ relative path is below the directory the agent starts in. A table adds `exclude`
 matched as `tar --exclude` matches them, and `destination`, a relative path below the
 episode's `artifacts/` where the Host keeps the copy. A verifier receives every copy at its
 source path.
+
+Copies preserve regular files' modification times so a verifier choosing the latest save
+sees the solver's order, including ties. The artifact inventory records those times in
+nanoseconds because the Host filesystem may round them. If a separate verifier cannot
+restore the recorded metadata, the Episode fails as a Task error.
 
 Orbit copies each match by its actual type and skips links, missing paths and copy
 failures, leaving the score to the verifier. It follows no link anywhere on an artifact's
@@ -268,15 +275,16 @@ A verifier on the agent's disk, shared or snapshot, runs among programs the agen
 default, reaches only the Gateway, `allowlist` also the declared hosts, `blocklist` every
 public host but the declared ones, `public` everything. A host entry `pypi.org` is that host
 alone, `*.pypi.org` that host and every name below it, and an address or CIDR range a client
-connecting to that address; an entry reaching the Host itself fails, because the traffic of
-either list leaves from the Host.
+connecting to that address; an entry reaching the Host itself, by its address or a name such
+as `localhost`, fails, because the traffic of either list leaves from the Host.
 
 Both lists go through the Host's egress proxy, which every command's proxy variables and a
 desktop's system proxy name, so they carry TLS from clients that honor those settings, such
 as `pip`, `git` over HTTPS and a browser, and never plain HTTP, raw TCP, UDP or `ssh`. An
-allowlist admits names, never the addresses they resolve to. A blocklist also refuses a name
-that resolves to a blocked, private or Host address, so a host on a private network takes
-an allowlist, and it does not block a mirror of what its hosts serve
+allowlist admits names, not the addresses they resolve to, but no name that resolves to the
+Host itself or its cloud metadata service. A blocklist also refuses a name that resolves to
+a blocked or private address, so a host on a private network takes an allowlist, and it
+does not block a mirror of what its hosts serve
 ([Security](security.md#2-egress-is-a-decision-made-in-our-code)). An open network can hand
 the agent its answer, so `orbit lint` warns when the agent's network is `public` or
 `blocklist` and `[metadata].network_justification` gives no reason, for whoever reviews the
@@ -284,9 +292,12 @@ Task to check; the quality standard owns network-policy selection.
 
 `[verifier].network_mode` and its hosts are the verifier's network, and
 `[verifier.validation]`'s that of [validation rounds](#validation), in every topology. The
-default is `public`: a verifier runs the Task's trusted code, which often needs what the
-agent may not reach. Under `no-network` a verifier still reaches the Gateway, so its
-[Judges](verification.md#judge-tools) work. Setup, the Harness's installation and image
+default is the agent's: a verifier runs over the agent's work, and on the agent's disk
+beside what the agent left running or set to start, which a more open network would let
+fetch or change the answer. A Task whose verifier needs more, such as a live source to
+compare with, declares it, and `orbit lint` warns when a shared or snapshot verifier is
+`public` and the agent is not. Under `no-network` a verifier still reaches the Gateway, so
+its [Judges](verification.md#judge-tools) work. Setup, the Harness's installation and image
 builds have the network, as the Task's trusted preparation and ours.
 
 `[environment]` resources are the whole Sandbox's, the same on every Provider so that scores
@@ -715,8 +726,8 @@ name = "solution"                           # replaces the default { reward = 1 
 expect = { reward = [0.0, 0.05], speedup = [0.95, 1.05] }
 ```
 
-Every Task has the case `solution`, its reference solution in `solution/`, which expects
-`{ reward = 1 }`; an entry of that name only replaces the expectation. An open-ended Task
+The first calibration case is `solution`, the reference solution in `solution/`. It expects
+`{ reward = 1 }` unless an entry of that name changes the expectation. An open-ended Task
 whose reference solution is its baseline rather than a full-marks answer declares what that
 baseline earns, as the last entry above does
 ([Task quality standard](task-quality-standard.md#3-evaluate-evidence-fairly)). Any other
@@ -752,49 +763,12 @@ oracle left running ([Episode protocol](episode-protocol.md#calibration)).
 
 ## Harbor compatibility
 
-Orbit also reads these Harbor keys and files, with Harbor's meaning, so that a Harbor Task
-loads with few edits. They are not part of Orbit's format: a new Task uses the form the
-sections above describe.
+Orbit imports single-step Linux Harbor Tasks into the same execution specification used
+by native Tasks. It selects input paths, test ownership and working directories at import
+so native Tasks keep their own layout. Unknown execution semantics and recognizable
+conflicts with Orbit's grading contract fail during loading. Static checks cannot establish
+that a grader is correct. A nonzero verifier exit remains a failure even with a reward file,
+since failed setup or parsing can produce the same file as a wrong answer.
 
-- No `schema_version`, or Harbor's `1.<n>`, reads a Harbor Task, with a warning and
-  `task.harbor` in the RunLock; a root-level `version` is `schema_version`.
-- Without `[task].name`, a Task is `<repository>/<folder>`; a name may use capitals and `.`.
-- A Harbor Task's agent runs as `root` on Linux unless `[agent].user` names another account.
-- A Harbor Task's containers run `sh -c "sleep infinity"` in place of their image's command.
-- `docker_image` is `image`, in `[environment]` and `[verifier.environment]`.
-- `[environment].workdir` is where the agent starts, unless `[agent].workdir` names another,
-  and where `tests/` and `validation/` run; a verifier's own table's `workdir` replaces it.
-- `[environment.healthcheck]` runs its `command` after setup with Docker `HEALTHCHECK`'s
-  semantics; Orbit's form is a setup that starts the service and waits until it is ready.
-- `network_mode` or `allow_internet` in `[environment]` is both phases' default, and in
-  `[verifier.environment]` that of a verifier of its own; a phase's own mode wins.
-- Harbor's names for GKE accelerators, such as `nvidia-tesla-t4`, are `gpu_types` names.
-- `reward.txt`, holding one number, is read as a `reward.json` of `reward` if there is none.
-- A `[[verifier.collect]]` entry's `service` may be `main`, the agent's Sandbox.
-- An MCP server's `transport` may be `sse`, the default when omitted, with
-  `streamable-http`'s rules, and `http` means `streamable-http`
-  ([Harnesses](../../packages/orbit-run/src/orbit/run/harnesses/README.md#mcp-transports)).
-
-Nothing in Orbit replaces Harbor's multi-step Tasks (`steps`, `multi_step_reward_strategy`),
-compose sidecars (an artifact's `service`, a collect hook's other than `main`) or TPU
-selection (`tpu`): a Task that sets one of these keys fails to load, and `orbit lint`
-refuses a `docker-compose.yaml`. An origin belongs in `[metadata]`, so there is no
-root-level `source`.
-
-These values differ from Harbor's:
-
-- `cpus` is 2, `memory_mb` 8192 and `[agent].timeout_sec` 1800, so that scores compare
-  across Providers, where Harbor leaves the size to its backend and sets no time limit.
-- `[agent].user` is `user`, not the image's `USER`; `[agent].network_mode` is `no-network`,
-  not `public`; `build_timeout_sec` is 3600, not 600.
-- `os = "windows"` is a VM with `.ps1` entries, where Harbor's is a container with `.bat`.
-- A collect hook without `user` runs as root, not the image's `USER`.
-- `artifacts` may be globs, and nothing undeclared is collected, where Harbor always
-  collects `/logs/artifacts`.
-- `${NAME}` resolves from the checkout's `.env`, not the process environment, and an empty
-  value counts as unset.
-- A `skills_dir` that does not exist fails the Episode.
-- `tests/Dockerfile` without separate verification fails, where Harbor ignores it.
-- `gpu_types` holds at least one name and requires `gpus`, and every Provider honors it.
-- `allowed_hosts` and `blocked_hosts` refuse entries that reach the Host.
-- Only `reward`, a number from 0 through 1, is scored ([Result](verification.md#result)).
+See [Running Harbor Tasks](../guides/harbor.md) for supported versions, defaults,
+intentional differences and how to adapt a grader.

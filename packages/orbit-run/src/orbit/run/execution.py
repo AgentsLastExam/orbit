@@ -205,10 +205,11 @@ async def _services(
 
 
 def _protected(settings: RunConfig) -> tuple[str | None, ...]:
-    """The variables beyond the ``ORBIT_`` ones that hold the Host's own credentials."""
+    """The Host credentials explicitly selected by this Run."""
     return (
         settings.gateway.api_key_env,
         settings.sandbox.daytona.api_key_env,
+        *(search.key_env for source in settings.agent.mcp_servers if (search := source.web_search)),
     )
 
 
@@ -570,7 +571,9 @@ async def episode_job(directory: Path) -> int:
         harness = build_harness(settings)
         subscription = await solver_subscription(authentication, settings, harness)
         (task,) = [
-            each for each in load_tasks(Path(spec.task)) if each.task_digest == spec.task_digest
+            each
+            for each in load_tasks(Path(spec.task), force_build=settings.force_build)
+            if each.task_digest == spec.task_digest
         ]
         task.validations = spec.validations
         task.provider = task.verifier_provider = site.workload_manager

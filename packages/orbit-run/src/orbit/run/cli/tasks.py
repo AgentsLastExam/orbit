@@ -157,7 +157,11 @@ async def _run_one(
         cleanup.push_async_callback(providers.close)
         try:
             resolved = resolve(reference)
-            tasks = _load(resolved.task_dir)
+            tasks = _load(
+                resolved.task_dir,
+                force_build=settings.force_build,
+                oracle=settings.agent.name == "oracle",
+            )
             for task in tasks:
                 harness.validate_os(task.spec.os)
                 # Its Sandboxes plan for every round.
@@ -171,6 +175,9 @@ async def _run_one(
             agent_env, agent_mcp_headers = resolve_variables(
                 tasks, settings, oracle=oracle, agent=not oracle
             ) or (None, ())
+            resources = [task_agent_resources(task, settings, resolved.source) for task in tasks]
+            for resource in resources:
+                harness.validate_resources(resource)
             await preflight_judges(tasks, settings.verification)
             continued = (
                 load_continued_episode(
@@ -262,9 +269,7 @@ async def _run_one(
                     if marker is not None and marker.is_file():
                         interrupted[row.identity].append(row.episode_id)
         pending = []
-        for task in tasks:
-            agent_resources = task_agent_resources(task, settings, resolved.source)
-            harness.validate_resources(agent_resources)
+        for task, agent_resources in zip(tasks, resources, strict=True):
             inputs = ProvenanceInputs(
                 source=resolved.source,
                 agent=agent_provenance(
@@ -353,7 +358,7 @@ async def _reverify(
             authentication = resolve_authentication(settings.agent)
             harness = build_harness(settings)
             resolved = resolve(reference)
-            tasks = _load(resolved.task_dir)
+            tasks = _load(resolved.task_dir, force_build=settings.force_build)
             by_name = {str(task.spec.name): task for task in tasks}
             sources = retained_source_episodes(source_run)
             # A kept solver can hold what its agent received, so the Run's [agent.env] and MCP
@@ -684,7 +689,7 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
             authentication = resolve_authentication(settings.agent)
             harness = build_harness(settings)
             resolved = resolve(reference)
-            tasks = _load(resolved.task_dir)
+            tasks = _load(resolved.task_dir, force_build=settings.force_build, oracle=True)
             for task in tasks:
                 # Every case checks validation/ too, or tests/ where it validates the agent's
                 # rounds, on a snapshot of the same final state.
@@ -832,9 +837,9 @@ async def _calibrate(reference: str, settings: RunConfig, runs_dir: Path) -> int
 async def _prepare_only(reference: str, settings: RunConfig) -> int:
     try:
         resolved = resolve(reference)
-        tasks = _load(resolved.task_dir)
+        tasks = _load(resolved.task_dir, force_build=settings.force_build)
         for root in {task.folder.root for task in tasks}:
-            findings = lint_repository(root)
+            findings = lint_repository(root, force_build=settings.force_build)
             if problems := [item for item in findings if item.severity == "error"]:
                 raise TaskDefinitionError(
                     "lint: " + "; ".join(str(item) for item in problems)[:2000]
@@ -880,9 +885,16 @@ async def _prepare_only(reference: str, settings: RunConfig) -> int:
     return 0
 
 
-def _load(path: Path) -> list[ManifestTask]:
+def _load(path: Path, *, force_build: bool, oracle: bool = False) -> list[ManifestTask]:
     """The Tasks at ``path``, saying once where each departs from Orbit's form."""
-    tasks = load_tasks(path)
+    tasks = load_tasks(path, force_build=force_build)
+    if oracle:
+        missing = [str(task.folder.root) for task in tasks if not task.spec.calibration]
+        if missing:
+            raise ConfigError(
+                "Oracle and calibration require a reference solution in solution/: "
+                + ", ".join(missing)
+            )
     for task in tasks:
         for warning in task.warnings:
             typer.echo(f"warning  {task.spec.name}: {warning}", err=True)

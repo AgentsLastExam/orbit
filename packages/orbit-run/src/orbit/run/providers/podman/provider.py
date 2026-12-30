@@ -32,6 +32,7 @@ import os
 import secrets
 import shutil
 import socket
+import sys
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
@@ -67,6 +68,7 @@ from orbit.core.sandbox import (
 from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem, Resources
 from orbit.run import guestd, image_recipes
 from orbit.run.framework import container_framework, stage_container_framework
+from orbit.run.gpu import check_cuda
 from orbit.run.image_recipes import Recipe
 from orbit.run.images import acquire_lock
 from orbit.run.process import run
@@ -382,6 +384,8 @@ class PodmanProvider(Provider):
         return self._store
 
     async def profiles(self) -> tuple[CapabilityProfile, ...]:
+        if sys.platform != "linux":
+            return ()  # :meth:`unserved` says why
         models = await self._models()
         return tuple(
             CapabilityProfile(
@@ -403,8 +407,17 @@ class PodmanProvider(Provider):
             for features in gvisor.podman_features(deviceless=self.config.deviceless)
         )
 
-    async def _host_gpus(self) -> dict[int, GpuDevice]:
-        return await gpu_sharing.host_gpus()
+    async def unserved(
+        self, needs: SandboxNeeds, *, user: str, role: SandboxRole
+    ) -> tuple[str, ...]:
+        if sys.platform != "linux":
+            # Refused here, before selection, so that a Run passes the Sandbox on, as on a Mac
+            # to Orchard, rather than reaching a preflight that checks Linux programs.
+            return ("runs only on Linux",)
+        return await super().unserved(needs, user=user, role=role)
+
+    async def _host_gpus(self, *, healthy_only: bool = False) -> dict[int, GpuDevice]:
+        return await gpu_sharing.host_gpus(healthy_only=healthy_only)
 
     async def _models(self) -> tuple[GpuModel, ...]:
         """The models of the machine's GPUs it may lease, read once: a machine's GPUs are a
@@ -599,6 +612,10 @@ class PodmanProvider(Provider):
                     tag = f"{worker.LOADED_REPOSITORY}:{image[:12]}"
                     await self.store.worker("import", str(archive), image, tag, timeout=3600)
                 return recorded, True
+            # The archive is linked before the JSON publication marker. Under the
+            # key lock a lone archive can only belong to an interrupted publication.
+            if not exists(found):
+                archive.unlink(missing_ok=True)
             prepared = held or await self._frame(recipe) | {"user": recipe.user}
             with worker.staged_export(found) as staged:
                 await self.store.worker(
@@ -809,7 +826,9 @@ class PodmanProvider(Provider):
             await gvisor.hold_tasks(client, SANDBOX_PIDS_LIMIT)
             await set_and_prove_elevation(client, request, request.user)
             health = await client.health(timeout_sec=90)
-            gpu = await _gpu_allocation(client, admitted, shared) if admitted else None
+            gpu = (
+                await _gpu_allocation(client, admitted, shared, request.user) if admitted else None
+            )
             desktop = None
             if health.get("gui") and request.role is not SandboxRole.VERIFIER:
                 async with asyncio.timeout(120):
@@ -919,7 +938,7 @@ class PodmanProvider(Provider):
         self, resources: Resources, candidates: tuple[str, ...]
     ) -> tuple[GpuDevice, ...]:
         folder = self.store.path / SANDBOXES
-        host = await self._host_gpus()
+        host = await self._host_gpus(healthy_only=True)
         holders: list[gpu_sharing.Holder] = []
         sentries: dict[int, str] = {}
         for each in folder.glob("*.json"):
@@ -1340,7 +1359,7 @@ def _layers(record: dict[str, object]) -> set[str]:
 
 
 async def _gpu_allocation(
-    client: GuestClient, admitted: tuple[GpuDevice, ...], shared: int | None
+    client: GuestClient, admitted: tuple[GpuDevice, ...], shared: int | None, user: str
 ) -> GpuAllocation:
     """The Sandbox's GPUs, once it shows exactly ``admitted``, by UUID, the driver's libraries
     registered: nvproxy reports no PCI address to nvidia-smi in it, so each is recorded as the
@@ -1358,6 +1377,7 @@ async def _gpu_allocation(
             f"the Sandbox leased the GPUs {', '.join(ids)} and shows {', '.join(shown) or 'none'}"
             + (f": {err.strip()}" if err.strip() else "")
         )
+    await check_cuda(client, admitted, user)
     return GpuAllocation(
         requested_count=len(admitted),
         provider_addresses=ids,

@@ -30,7 +30,7 @@ Only the submitter submits jobs. An episode may need successive jobs.
 | Who chooses the pool? | Slurm picks among fitting partitions with common QoS and constraint | First fitting queue | First fitting queue | Scheduler picks a node satisfying one complete eligible label set |
 | What does the scheduler reserve? | Per node, the largest CPU, memory and GPU counts across stages plus management resources | Largest stage plus management, subject to select chunk rules | Largest stage plus management, subject to queue minima | Active Worker size plus Orbit. GPU goes only to Worker |
 | CPU isolation | Step cpuset | Delegated CPU quota or assigned CPUs | As on PBS | Container quota, no Orbit core pinning |
-| RAM isolation | Step cgroup (v2 or swap-free v1) | Per-Sandbox cgroup if delegated, else shared job limit | As on PBS | Dedicated Worker cgroup |
+| RAM isolation | Step cgroup (v2 or [v1 with a strict total limit](#slurm-compute-nodes)) | Per-Sandbox cgroup if delegated, else shared job limit | As on PBS | Dedicated Worker cgroup |
 | Management budget | 1 CPU and 2048 MiB for Orbit, 512 MiB for the worker | Same as Slurm | Same as Slurm | 1 CPU and 2048 MiB for Orbit. Worker helpers fit inside the Task limit |
 | Changes between stages | Reuse allocation, resize step | Reuse job, resize Sandbox where supported | As on PBS | Reuse matching Worker sequentially, transfer snapshot or output to a new Pod on CPU, RAM or GPU count change |
 | Nodes per Sandbox | Up to `max_nodes` | One | One | One |
@@ -153,10 +153,11 @@ All hits require no builder. Episodes start after image preparation and prefligh
   below the cache, readable by the account alone, with the episode and the Run's `.env`,
   submits the job and waits for its `outcome.json`: a result, a continuation, which a job
   submitted at once takes up, or an error. The job's Orbit runs the Gateway with the
-  `.env`'s credentials; nothing else Orbit starts on the cluster gets them. An attempt
-  fails as `env_error`, which `episode_retries` retries, when its job ends without an
-  outcome or its first job waits in the queue past `queue_timeout_sec`; a later job waits
-  as long as the queue takes. The Run's directory (`--runs-dir`) and its Tasks belong on
+  `.env`'s credentials. The dispatcher omits build and search keys unless explicitly
+  selected for the episode. Workers receive no Gateway credentials beyond episode tokens.
+  An attempt fails as `env_error` if its job ends without an outcome or its first job
+  waits past `queue_timeout_sec`. The Run retries it up to `episode_retries` times.
+  Later jobs wait indefinitely. The Run's directory (`--runs-dir`) and its Tasks belong on
   the shared file system. `--concurrency` is how many episodes have a job at once;
   interrupting Orbit cancels them, and `orbit run --run-id` restarts the episodes the
   ledger does not record complete.
@@ -186,12 +187,13 @@ All hits require no builder. Episodes start after image preparation and prefligh
   controller. This covers image builds and episodes, even when the login node
   uses a different version of cgroups. Leave `podman` unset for automatic selection.
   An explicit absolute path always wins and needs its own compatible helpers.
-- **On cgroup v1**, use a node without swap. Slurm must bind the requested CPUs and
-  enforce the exact RAM limit in a private `job_<id>/step_<id>` under
-  `/sys/fs/cgroup/memory`. An optional `task_<id>` below the step may inherit
-  its limit when hierarchical accounting is enabled. A job-wide limit alone
-  cannot protect the process running the episode. Orbit refuses the step if it
-  cannot verify these conditions. The
+- **On cgroup v1**, Slurm must bind the requested CPUs and enforce the exact RAM
+  limit in a private `job_<id>/step_<id>` under `/sys/fs/cgroup/memory`. On nodes
+  with swap, RAM plus swap must have that same limit. The kernel can page memory
+  out, but a 2 GiB step still has 2 GiB in total. A `task_<id>` below the step
+  may inherit these limits with hierarchical accounting. Orbit refuses the step
+  if it cannot verify the [limits and counters](#slurm-compute-nodes). A job-wide
+  limit alone cannot protect the process running the episode. The
   [local Podman Provider](../podman/README.md) still requires cgroup v2.
 - **Network.** The login node needs `uv` and the internet to install the engine; compute
   nodes need neither, but must reach the agent's model and every Judge's endpoint,
@@ -516,7 +518,9 @@ limits. This also keeps the GPU and the extra permissions for Podman on the Work
   reads its published outcome. Explicit cancellation clears the pending marker.
   A lost Pod without a committed outcome follows the Run's retry policy.
 - The Worker uses disk-backed `emptyDir` for the Podman store, on a local filesystem
-  supporting FIEMAP. Orbit requests `ephemeral-storage` for scheduling. A kubelet
+  supporting FIEMAP. The `ephemeral-storage` request covers loaded images, Sandbox
+  disks and up to two overlapping saves, including a volume export per save on
+  Workers with FUSE. Orbit adds 20% for staging and filesystem overhead. A kubelet
   storage limit can evict the entire Pod. Sandbox storage is enforced separately
   so a write past the budget gets ENOSPC and the task can delete files and continue.
 
@@ -560,8 +564,14 @@ subordinate uids and gids of the account's own;
 iproute2; the kernel's WireGuard module for a Sandbox of several nodes; and Slurm's
 `task/cgroup` plugin holding each step to its CPUs (`ConstrainCores`) and memory
 (`ConstrainRAMSpace`). On v2 each step also needs `memory.swap.max=0`
-(`ConstrainSwapSpace`, `AllowedSwapSpace=0`). On v1 the node must have no swap
-(`SwapTotal: 0 kB` in `/proc/meminfo`). GPU nodes need the NVIDIA Container Toolkit's CDI specification and a
+(`ConstrainSwapSpace`, `AllowedSwapSpace=0`).
+On v1, the step's `memory.limit_in_bytes` and the task's `hierarchical_memory_limit`
+in `memory.stat` must equal the requested bytes. With swap enabled, the same
+check applies to `memory.memsw.limit_in_bytes` and `hierarchical_memsw_limit`.
+Orbit reads the step's live `memory.memsw.usage_in_bytes` so pages moved to swap
+still count. Nodes without swap need only the RAM counters.
+
+GPU nodes need the NVIDIA Container Toolkit's CDI specification and a
 driver the gVisor build supports (`runsc nvproxy list-supported-drivers`). Podman comes
 with Orbit ([Clusters](#clusters)). A site administrator installs the packages and the uid
 range once:

@@ -35,7 +35,7 @@ from orbit.core.sandbox import (
     SandboxRequest,
     SandboxRole,
 )
-from orbit.core.taskspec import NetworkPolicy, OperatingSystem, Resources
+from orbit.core.taskspec import NetworkPolicy, OperatingSystem, Resources, TaskInputs
 from orbit.core.trajectory import (
     ORBIT,
     ActionResult,
@@ -386,7 +386,7 @@ def _retention_context(
     os: OperatingSystem, home: str, record: list[tuple[bool, str | None]]
 ) -> SimpleNamespace:
     return SimpleNamespace(
-        spec=SimpleNamespace(os=os),
+        spec=SimpleNamespace(os=os, inputs=None),
         home=home,
         episode_id="episode",
         sandboxes=SimpleNamespace(
@@ -440,6 +440,28 @@ async def test_retention_removes_every_task_stage_and_names_the_agents_episode(
     } <= arguments
     assert written == ({"/opt/orbit/agent-episode": b"episode"} if marked else {})
     assert sanitized == [(True, None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owned", [set(), {"/tests", "/solution"}])
+async def test_retention_clears_only_this_sandbox_s_harbor_uploads(owned: set[str]) -> None:
+    removed: set[str] = set()
+
+    async def exec(argv: list[str], **_: object) -> ExecResult:
+        removed.update(argv)
+        return ExecResult(exit_code=0)
+
+    sandbox = SimpleNamespace(
+        sandbox_id="current",
+        request=_request(SandboxRole.SOLVER).model_copy(update={"retention": "keep"}),
+        exec=exec,
+    )
+    ctx = _retention_context(OperatingSystem.LINUX, "/home/user", [])
+    ctx.spec.inputs = TaskInputs()
+    ctx.staged_inputs = {"current": owned, "other": {"/tests", "/solution"}}
+    protocol = EpisodeProtocol(ClaudeCodeHarness(), agent_enabled=False)
+    assert await protocol._sanitize_for_retention(ctx, sandbox)  # type: ignore[arg-type]
+    assert removed.intersection({"/tests", "/solution"}) == owned
 
 
 @pytest.mark.asyncio

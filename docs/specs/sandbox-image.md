@@ -170,14 +170,18 @@ The supported ID is `hf_token` for
 Before any solver model call, Orbit prepares the Task's image; failure is terminal. The Task
 folder decides how:
 
-- `environment/Dockerfile` builds a Linux container. Its `FROM` names its base, so
-  `[environment].image` beside it fails; on Windows and macOS a Dockerfile fails.
+- `environment/Dockerfile` builds a Linux container. When a prebuilt container is also
+  named, it takes precedence for reproducible image reuse. The Run setting
+  `force_build = true` selects available Dockerfiles instead, retaining build caches.
+  A pull failure never switches sources. A prebuilt container accepts no build secrets.
+  A VM path cannot accompany a Dockerfile. Windows and macOS reject Dockerfiles.
 - A build script, `environment/build.sh` on Linux and macOS or `environment/build.ps1` on
   Windows, builds a VM on the VM image `[environment].image` names, which it requires.
 - `[environment].image` alone is used directly, resolved by the Provider selected for it.
 
 The Task folder decides every image's kind as the Task loads: Windows and macOS images are
-VMs and a Linux absolute path is a VM disk. Only a Linux image named alone by a registry
+VMs and a Linux absolute path is a VM disk. Imported Harbor images must be containers.
+Only a native Linux image named alone by a registry
 reference may be either, and its manifest decides: an OCI manifest whose `artifactType` is
 `application/vnd.orbit.vm-disk.v1` is an Orbit VM disk, a container image's manifest or
 index is a container, and anything else is refused. The Run reads each such manifest once,
@@ -247,8 +251,8 @@ the solver, so it has the solver's image too. Separate verification uses one of:
    after a Fleet solver, whose Node resolves a tag only as it provisions, and a built image
    by building it again. Either way the verifier can get another image than the solver's.
 
-Naming an image beside `tests/Dockerfile` fails, since the Dockerfile names its base in
-`FROM`. A named image is resolved to an immutable identity before a Sandbox runs it. A
+The solver's image precedence and `force_build` apply here too.
+A named image is resolved to an immutable identity before a Sandbox runs it. A
 separate verifier of [validation rounds](task-authoring.md#validation) has its image by the
 same rules, from `[verifier.validation.environment].image` or `validation/Dockerfile`, or
 else the one it inherits: a separate verifier's of `tests/`, else the solver's. Any

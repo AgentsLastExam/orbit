@@ -87,13 +87,17 @@ a timestamp, the episode ID and one of:
   the ceiling or policy that refused it, or `session_suspended` for a call made while its
   session was closed. A failed call's `upstream_error` says how the provider failed it
   (`overloaded`, `rate_limited`, `server_error`, `unreachable` or `quota`);
+- `web_tool`: built-in search service, tool, request digest, successful result digest,
+  latency, upstream status when available and disposition. The two tools share a separate
+  allowance across the episode. Each dispatched request spends one call even on failure
+  because the service may bill it. They do not contribute to model calls or tokens;
 - `replay`: the original call ID, request digest, reason and `charged=false`;
 - `trajectory_link`: call ID, trajectory ID and ATIF step ID.
 
-An agent's retries are never counted twice. Only a successful response, a stream that
-reached its dialect's terminal event without an in-band error, or a Gateway refusal is
-replayed to a retry of the same request; after a provider error the retry is a new `call`,
-and so is a retry of a call the provider has not answered once that call's client has gone.
+The Gateway replays a successful model response or a refusal when the agent retries
+the same request. A stream succeeds when it reaches its dialect's terminal event without
+an in-band error. After a provider error, or when the client disconnects before the
+provider answers, the retry is a new `call`.
 The Gateway itself retries an agent's call the provider failed, briefly and before anything
 reached the client
 ([Gateway README](../../packages/orbit-run/src/orbit/run/gateway/README.md#provider-failures)).

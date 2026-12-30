@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import os
 import platform
 import subprocess
 import sys
@@ -343,7 +344,13 @@ async def test_a_verifier_is_matched_with_the_open_network_it_runs_with(
 
     task = _task(
         tmp_path / "sealed",
-        {"verifier": {"environment_mode": "separate", "environment": {"cpus": 1}}},
+        {
+            "verifier": {
+                "environment_mode": "separate",
+                "environment": {"cpus": 1},
+                "network_mode": "public",
+            }
+        },
     )
     registry = ProviderRegistry(_settings("daytona", "docker:runc"))
     registry._instances["daytona"] = OpenOnly("daytona")
@@ -369,6 +376,29 @@ async def test_a_refusal_names_only_what_each_provider_lacks_for_that_sandbox(
         "runs arm64, not x86_64; network block is not one it applies (open); "
         "gives no container features perf (gives none)"
     )
+
+
+@pytest.mark.asyncio
+async def test_off_linux_podman_passes_its_sandboxes_to_the_next_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a Mac, whose Python lacks sched_getaffinity, the default providers give a macOS
+    Task to Orchard."""
+    mac = _task(
+        tmp_path / "mac",
+        {
+            "environment": {"os": "macos", "image": MACOS_IMAGE},
+            "agent": {"user": "admin", "sudo": True, "network_mode": "public"},
+        },
+        dockerfile=None,
+    )
+    container = _task(tmp_path / "plain")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    await ProviderRegistry(RunConfig()).select([mac])
+    assert mac.provider == "orchard"
+    with pytest.raises(ProviderCapabilityError, match="podman:gvisor: runs only on Linux"):
+        await ProviderRegistry(RunConfig()).select([container])
 
 
 @pytest.mark.asyncio
@@ -466,7 +496,11 @@ async def test_each_selected_leaf_is_checked_once_for_each_set_of_features_asked
                 tmp_path / "checked",
                 {
                     "environment": {"container_features": ["mount", "perf"]},
-                    "verifier": {"environment_mode": "separate", "environment": {"cpus": 1}},
+                    "verifier": {
+                        "environment_mode": "separate",
+                        "environment": {"cpus": 1},
+                        "network_mode": "public",
+                    },
                 },
             ),
             "firecracker",
@@ -1240,19 +1274,20 @@ async def test_cuda_preflight_keeps_the_gpu_and_retries_a_failed_kernel(
     leaf = _Leaf(name)
     registry = ProviderRegistry(_settings(name), {name: leaf})
     task = _selected(_task(tmp_path / "gpu", {"environment": {"gpus": 2}}), name)
-    probes: list[list[str]] = []
+    create = leaf.create
 
-    async def execute(self: MemorySandbox, argv: list[str], *, timeout_sec: int) -> ExecResult:
-        assert timeout_sec == 120 and argv[-1] == "2" and "cuLaunchKernel" in argv[-2]
-        probes.append(argv)
-        return ExecResult(exit_code=int(len(probes) == 1), stderr="cuInit failed")
+    async def start(request: SandboxRequest) -> MemorySandbox:
+        if not leaf.requests:
+            leaf.requests.append(request)
+            raise ProviderStartError("CUDA probe failed")
+        return await create(request)
 
-    monkeypatch.setattr(MemorySandbox, "exec", execute)
-    with pytest.raises(ProviderStartError, match="CUDA preflight failed: cuInit failed"):
+    monkeypatch.setattr(leaf, "create", start)
+    with pytest.raises(ProviderStartError, match="CUDA probe failed"):
         await registry.preflight([task])
     await registry.preflight([task])
     await registry.preflight([task])
-    assert len(leaf.destroyed) == len(probes) == 2
+    assert len(leaf.destroyed) == 1
     assert [request.resources.gpus for request in leaf.requests] == [2, 2]
 
 

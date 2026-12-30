@@ -190,7 +190,7 @@ async def test_n_rounds_give_n_validations_and_n_plus_one_turns_then_tests_once(
 
     # Each turn after the first runs in a solver booted from the round's snapshot, beside a
     # validation verifier booted from the same snapshot with the solver's size, no sudo and
-    # an open network; the solver is requested as one that saves snapshots while a round
+    # the agent's network; the solver is requested as one that saves snapshots while a round
     # follows its turn.
     solvers = provider.booted(SandboxRole.SHARED)
     validators = provider.booted(SandboxRole.VERIFIER)
@@ -201,7 +201,7 @@ async def test_n_rounds_give_n_validations_and_n_plus_one_turns_then_tests_once(
     ]
     for request in validators:
         assert request.resources == solvers[0].resources.model_copy(update={"sudo": False})
-        assert (request.sudo, request.network.mode) == (False, NetworkMode.OPEN)
+        assert (request.sudo, request.network.mode) == (False, NetworkMode.BLOCK)
         assert request.retention == "destroy"
     assert len(set(harness.sandboxes)) == 3
     # Nothing is left: every Sandbox and every round's snapshot is gone.
@@ -906,7 +906,16 @@ async def test_separate_reverification_reads_the_retained_solver_snapshot(
     tmp_path: Path, verifiers: Verifiers
 ) -> None:
     provider = RoundsProvider()
-    task = _task(tmp_path, rounds=1, mode="separate")
+    task = _task(
+        tmp_path,
+        rounds=1,
+        mode="separate",
+        environment={"cpus": 1, "memory_mb": 1024, "storage_mb": 102400},
+        verifier={
+            "environment_mode": "separate",
+            "environment": {"cpus": 4, "memory_mb": 2048, "storage_mb": 16384},
+        },
+    )
     result = await _run(tmp_path, provider, task, TurnsHarness(), solver="snapshot")
     assert result.record.rewards == {"reward": 0.667}
     (source,) = retained_source_episodes(result.run_dir)
@@ -920,6 +929,10 @@ async def test_separate_reverification_reads_the_retained_solver_snapshot(
         result.run_dir / "trajectory.jsonl"
     ).read_bytes()
     assert source.solver.handle in provider.snapshots
+    reader, verifier = provider.requests[-2:]
+    assert reader.snapshot == source.solver.handle
+    assert reader.resources.storage_mb == 102400
+    assert verifier.resources.storage_mb == 16384
 
 
 @pytest.mark.asyncio

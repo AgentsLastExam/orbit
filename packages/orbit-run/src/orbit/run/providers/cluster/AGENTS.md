@@ -61,7 +61,9 @@ Outside Kubernetes the job's worker is a child process of Orbit's. It changes it
 environment and its signal handling, blocks as it waits, and alone holds the stores until
 Orbit closes the job's allocation. Orbit keeps the Host's credentials out of the environment
 of every process it starts on the cluster. Both `sbatch` and `srun` hand the environment
-they are given to the job's processes.
+they are given to the job's processes. The checkout may hold credentials for several
+search services. Include only explicitly selected search keys in the private episode
+credential file, since the job runs the Gateway for just that Run.
 
 ## Scheduler and resource boundaries
 
@@ -187,7 +189,7 @@ of 10, and the next job's load lengthens the move's gap.
 ## Slurm holds each Sandbox in a step
 
 **Background.** Compute nodes may run rootless Podman without a delegated user cgroup, but
-Slurm limits each step of a job on its own (memory, zero swap and a cpuset narrowed to the
+Slurm limits each step of a job on its own (memory and a cpuset narrowed to the
 step), below the job's limit, and a step that asks for no GPU in a GPU job sees none.
 
 **Decision.** The worker, not Orbit, starts each Sandbox's step (`srun --exact`), which
@@ -206,10 +208,12 @@ On v1, verify the exact Slurm step's local RAM limit and the task's effective
 limit. With a child task cgroup, require hierarchical accounting. Read usage
 across the step but reclaimable file cache from the task, since v1 reports
 `active_file` and `inactive_file` locally and we launch one task per node.
-The combined memory and swap limit cannot prohibit swapping, so require zero
-host swap. Private symlinks in the store give runsc live access to
-`memory.usage_in_bytes`, `memory.stat` and `memory.limit_in_bytes` under its
-existing names. Slurm still owns the cgroup. Read `oom_kill` from
+On a host with swap, also require both the local and effective RAM plus swap
+limits to match the request. Paging can lower resident usage while the step
+still owns the pages. Give runsc the step's live `memory.memsw.usage_in_bytes`
+and `memory.memsw.limit_in_bytes` through private symlinks in the store.
+Use the RAM counters alone on swap-free nodes. Keep v2's zero swap requirement.
+Slurm still owns the cgroup. Read `oom_kill` from
 `memory.oom_control`, since a charge failure alone does not imply a kill.
 
 ## A job's store outlives it

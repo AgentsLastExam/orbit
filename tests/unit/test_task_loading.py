@@ -373,8 +373,7 @@ def test_load_errors_name_the_key(tmp_path: Path) -> None:
     with pytest.raises(TaskDefinitionError, match=r"agent\.shell is not a task\.toml key"):
         load_tasks(task)
     edit(task, {"agent": {"shell": None}, "environment": {"docker_image": "ghcr.io/a/b:1"}})
-    with pytest.raises(TaskDefinitionError, match=r"remove \[environment\]\.image"):
-        load_tasks(task)
+    assert load_tasks(task)[0].spec.image.ref == "ghcr.io/a/b:1"
     (task / "environment/Dockerfile").unlink()
     edit(task, {"environment": {"docker_image": None, "image": " "}})
     with pytest.raises(TaskDefinitionError, match="must not be blank"):
@@ -449,11 +448,13 @@ def test_duplicate_names_fail_before_runtime(tmp_path: Path) -> None:
         load_tasks(collection)
 
 
-def test_a_dockerfile_names_its_base_itself(tmp_path: Path) -> None:
+def test_prebuilt_image_wins_over_a_dockerfile(tmp_path: Path) -> None:
     task = scaffold_task(tmp_path / "demo")
     edit(task, {"environment": {"image": "ghcr.io/acme/task:v1"}})
-    with pytest.raises(TaskDefinitionError, match="Dockerfile names its base in FROM"):
-        load_tasks(task)
+    selected = load_tasks(task)[0]
+    assert selected.spec.image.ref == "ghcr.io/acme/task:v1"
+    assert selected.spec.image.kind is ImageKind.CONTAINER
+    assert selected.image_source_digest is None
     (task / "environment/Dockerfile").unlink()
     loaded = load_tasks(task)[0]
     assert loaded.spec.image.ref == "ghcr.io/acme/task:v1"
@@ -540,8 +541,7 @@ def test_windows_task_uses_powershell_stage_entries(tmp_path: Path) -> None:
     edit(task, {"environment": {"image": "ghcr.io/acme/windows:1"}})
     assert load_tasks(task)[0].spec.image.kind is ImageKind.VM
     (task / "solution/solve.ps1").unlink()
-    with pytest.raises(TaskDefinitionError, match=r"solution/solve\.ps1"):
-        load_tasks(task)
+    assert not load_tasks(task)[0].spec.calibration
 
 
 def test_windows_build_script_tracks_source_and_ignores_assets(tmp_path: Path) -> None:
@@ -624,8 +624,10 @@ def test_separate_verification_follows_harbor(tmp_path: Path) -> None:
     assert loaded.verifier_image_source_digest is not None
 
     edit(task, {"verifier": {"environment": {"image": "example/verifier:v1"}}})
-    with pytest.raises(TaskDefinitionError, match="tests/Dockerfile names its base in FROM"):
-        load_tasks(task)
+    prebuilt = load_tasks(task)[0]
+    assert prebuilt.spec.verify.image is not None
+    assert prebuilt.spec.verify.image.ref == "example/verifier:v1"
+    assert prebuilt.verifier_image_source_digest is None
     (task / "tests/Dockerfile").unlink()
     loaded = load_tasks(task)[0]
     assert loaded.spec.verify.image is not None
@@ -789,7 +791,7 @@ def test_a_harbor_task_loads_as_it_is_with_harbor_s_account(tmp_path: Path) -> N
     assert (loaded.spec.image.user, loaded.spec.resources.sudo) == ("root", True)
     assert loaded.warnings == (
         'task.toml: no schema_version, so it is read as a Harbor Task in Orbit\'s format "0.2"; '
-        "as in Harbor, its agent runs as root",
+        "its agent defaults to root. Set [agent].user for a non-root account.",
         "task.toml: no [task].name, so this Task is local/hello-world, after where it lives",
         "environment/Dockerfile: python can change under the Task; Orbit uses the version it "
         "names when the image is prepared and records its digest; name an exact version",
@@ -838,16 +840,14 @@ def test_a_harbor_task_naming_its_account_keeps_it(tmp_path: Path) -> None:
     )
 
 
-def test_a_harbor_image_s_own_user_is_named_in_a_warning(tmp_path: Path) -> None:
+def test_harbor_uses_final_stage_account_unless_overridden(tmp_path: Path) -> None:
     dockerfile = "FROM python:3.12 AS build\nUSER builder\nFROM python:3.12\nUSER agent:agent\n"
     task = write_task(tmp_path / "demo", config=HARBOR_TASK, dockerfile=dockerfile)
-    assert (
-        "environment/Dockerfile: its image runs as USER agent, which Harbor's agent runs as; "
-        "Orbit's runs as root unless [agent].user names agent"
-    ) in load_tasks(task)[0].warnings
-    edit(task, {"agent": {"user": "agent"}})
+    imported = load_tasks(task)[0]
+    assert (imported.spec.image.user, imported.spec.resources.sudo) == ("agent", False)
+    edit(task, {"agent": {"user": "worker"}})
     loaded = load_tasks(task)[0]
-    assert (loaded.spec.image.user, loaded.spec.resources.sudo) == ("agent", False)
+    assert (loaded.spec.image.user, loaded.spec.resources.sudo) == ("worker", False)
     assert not any("USER" in warning for warning in loaded.warnings)
     (task / "environment/Dockerfile").write_text("FROM python:3.12\nUSER root\n")
     edit(task, {"agent": {"user": None}})

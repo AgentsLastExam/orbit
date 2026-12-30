@@ -10,6 +10,7 @@ import stat
 import struct
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -33,6 +34,7 @@ from orbit.core.taskspec import ImageKind, NetworkMode, NetworkPolicy, Resources
 from orbit.run import guestd
 from orbit.run.guestd import tunnel as guest_tunnel
 from orbit.run.providers import RETAINING_PROVIDERS, ProviderRegistry, provider_named
+from orbit.run.providers.daytona import api as daytona_api
 from orbit.run.providers.daytona import image as daytona_image
 from orbit.run.providers.daytona import provider as daytona_module
 from orbit.run.providers.daytona.api import DaytonaError
@@ -478,8 +480,10 @@ class GpuClient:
         self.run_as: list[str | None] = []
 
     async def exec(self, argv: list[str], *, run_as: str | None = None, **_: Any):
-        assert argv[0] == "nvidia-smi"
         self.run_as.append(run_as)
+        if argv[0] != "nvidia-smi":
+            assert "cuLaunchKernel" in argv[-2] and argv[-1] == "1"
+            return 0, "", "", False
         return self.code, self.output, "" if self.code == 0 else "permission denied", False
 
 
@@ -552,7 +556,7 @@ async def test_a_task_naming_only_models_daytona_does_not_offer_is_refused() -> 
 async def test_the_lock_records_the_gpus_as_the_agent_sees_them() -> None:
     client = GpuClient(H100)
     allocation = await _observed_gpus(client, gpu_request(), SANDBOX)  # type: ignore[arg-type]
-    assert client.run_as == ["user"]
+    assert client.run_as == ["user", "user"]
     assert allocation.requested_count == 1
     (device,) = allocation.observed_devices
     assert device.model == "NVIDIA H100 80GB HBM3" and device.driver_version == "580.126.16"
@@ -1031,6 +1035,39 @@ def starting(api: StartingApi) -> DaytonaProvider:
     provider._api_client = api  # type: ignore[assignment]
     provider._images_client = PublishedImages()  # type: ignore[assignment]
     return provider
+
+
+@pytest.mark.parametrize("minutes", [20, 46])
+async def test_a_cold_snapshot_has_time_to_build_but_a_stalled_one_is_deleted(
+    monkeypatch: pytest.MonkeyPatch, minutes: int
+) -> None:
+    elapsed = 0.0
+
+    async def advance(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    clock = SimpleNamespace(time=lambda: elapsed)
+    monkeypatch.setattr(
+        daytona_api, "asyncio", SimpleNamespace(get_running_loop=lambda: clock, sleep=advance)
+    )
+
+    class ColdStart(StartingApi):
+        wait_started = daytona_api.DaytonaApi.wait_started
+
+        async def get_sandbox(self, name: str) -> dict[str, Any]:
+            return {"id": name, "state": "started" if elapsed >= minutes * 60 else "building"}
+
+    api = ColdStart()
+    start = starting(api)._start(request(), "framed", "s", None)
+    if minutes == 20:
+        _, _, data = await start
+        assert data["state"] == "started"
+        assert not api.deleted
+    else:
+        with pytest.raises(ProviderStartError, match="still building after 2700s"):
+            await start
+        assert api.deleted == ["sandbox-1"]
 
 
 class RefusingFirstApi:

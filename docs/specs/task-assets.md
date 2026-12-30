@@ -121,7 +121,9 @@ unpacking and for the previous version until replacement succeeds.
 
 Each Job's asset changes are committed locally, in a Git LFS worktree of its own, so
 concurrent Jobs never overwrite each other's files, and a checkpoint records the accepted
-commit. A Task is dirty when its assets differ from that commit, judged by file metadata
+commit. The worktree checks out its Task, the shared inputs it declares and files in
+their parent directories, including `.gitattributes`. Other Tasks stay in the index.
+A Task is dirty when its assets differ from that commit, judged by file metadata
 rather than by hashing every file. A missing LFS object is an error, never an accepted
 pointer file.
 

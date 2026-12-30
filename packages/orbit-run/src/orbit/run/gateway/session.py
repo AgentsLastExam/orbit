@@ -22,7 +22,7 @@ from typing import Any, Literal
 
 from orbit.core.episode import GatewayAccounting, ModelUsage
 from orbit.core.lock import LimitTermination
-from orbit.core.taskspec import NetworkPolicy
+from orbit.core.taskspec import NetworkPolicy, WebSearch
 from orbit.core.trace import UpstreamError
 from orbit.run.subscription import SubscriptionCredential
 
@@ -178,12 +178,14 @@ class GatewaySession:
     proxy. The default, ``block``, reaches nothing: a task that declared no additional access
     gets none, and cannot acquire any by asking.
     """
+    web_search: WebSearch | None = None
+    web_calls: int = 0
     provider_web_tools: bool = False
     """Whether calls may use the provider's own web tools, such as search or grounding.
 
     They reach the web from the provider's side, outside the Sandbox's network policy, so
-    only an agent whose Task's network is open may use them, and a Judge always; the default
-    refuses them.
+    an agent needs an open Task network and no built-in search server. Judges may
+    always use them.
     """
 
     def may_reach(self, host: str) -> bool:
@@ -191,8 +193,8 @@ class GatewaySession:
 
         Matching is on the name the client asked for, not on a resolved address: a task
         declares ``pypi.org`` because that is what it means, and pinning to whatever IP
-        that resolved to once would break the task rather than tighten it. Under a
-        blocklist the proxy also judges the address it connects to and the name the TLS
+        that resolved to once would break the task rather than tighten it. The proxy also
+        judges the addresses it connects to, and under a blocklist the name the TLS
         handshake asks for (``proxy.py``).
         """
         name = host.partition(":")[0] if host.count(":") == 1 else host
@@ -205,10 +207,11 @@ class GatewaySession:
 
     def accounting(self) -> GatewayAccounting:
         """What its limits count, for the session of its episode's next process to go on
-        from: its usage and its first refusal."""
+        from, including the web tools' shared allowance."""
         refusal = self.refusal
         return GatewayAccounting(
             usage=ModelUsage(**asdict(self.usage)),
+            web_calls=self.web_calls,
             refusal=None
             if refusal is None
             else LimitTermination(
@@ -225,6 +228,7 @@ class GatewaySession:
         whose limits cover the whole episode: a limit it reached holds."""
         refusal = accounting.refusal
         self.usage = Usage(**accounting.usage.model_dump())
+        self.web_calls = accounting.web_calls
         self.refusal = (
             None
             if refusal is None

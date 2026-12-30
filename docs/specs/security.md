@@ -29,8 +29,9 @@ Provider's mechanism is in the
   and on a desktop the agent account's system proxy names it too. The proxy decides
   every connection; direct traffic stays blocked.
 - **`open`** is a deliberate escape hatch with ordinary egress. A Task must declare it for
-  its agent; a verifier is open unless the Task seals it. The RunLock records both
-  policies, `sandbox.network` and `verification.network`.
+  its agent and for its verifier, whose network is otherwise the agent's, since it runs over
+  the agent's work. The RunLock records both policies, `sandbox.network` and
+  `verification.network`.
 
 Each phase applies its own policy: the agent's for its turns and the oracle, the
 verifier's for `tests/` and `validation/`
@@ -77,6 +78,11 @@ forwards only calls it records:
   than a quiet rewrite, makes a changed CLI default or an agent using its token directly
   visible in the trace. A Judge's calls are exempt: a Judge evaluates the agent and is not
   evaluated. The RunLock records the decision as `agent.provider_web_tools`.
+- **The built-in web-search server** also requires an open Task network because the
+  external service fetches pages and follows redirects outside the egress proxy. A Run
+  selecting it turns off model-provider web tools for the agent so the same search
+  service and allowance apply across Harnesses. Only an active agent session with
+  this resource may spend the allowance. The service key stays on the Host.
 
 A policy refusal is a `refused` call naming the policy and, unlike a limit, does not end
 the episode. Each dialect's routes, authentication and policies are in the
@@ -104,16 +110,18 @@ address serves many sites, so such a list would block bystanders and miss the ho
 
 Matching is on the requested name: `pypi.org` is that host and `*.pypi.org` that host and
 every name below it. An address or CIDR entry matches a client that asks for that address;
-no name pattern admits an address. An address entry reaching loopback or link-local
-addresses, cloud metadata included, fails when the Task loads, since the proxy connects from
-the Host. An allowlist is not matched on resolved addresses: a Task declares `pypi.org`
-because that is what it means. A blocklist admits what its author did not name, so under
-one the proxy also:
+no name pattern admits an address. The proxy connects from the Host, so an entry reaching
+loopback or link-local addresses, cloud metadata included, fails when the Task loads, by its
+address or by a name that resolves there wherever the Host is, such as `localhost` or
+`metadata.google.internal`. A name is the host its addresses are, so under either list the
+proxy also resolves the name itself, refuses it when any address is such a one, connects to
+the address it checked, and closes a connection that reached the Host itself; otherwise an
+allowed name could lead to the Host's own services. An allowlist is not otherwise matched on
+resolved addresses: a Task declares `pypi.org` because that is what it means. A blocklist
+admits what its author did not name, so under one the proxy also:
 
-- resolves the name itself, refuses it when any address is blocked or not public, and
-  connects to the address it checked; otherwise a blocklist would reach the Host's own
-  networks;
-- closes a connection that reached the Host itself;
+- refuses a name when any address is blocked or not public; otherwise a blocklist would
+  reach the Host's own networks;
 - reads the server names in the client's TLS ClientHello and closes the tunnel when any is
   blocked or the ClientHello cannot be read.
 
@@ -158,8 +166,9 @@ only, reaches only the commands its table names or the agent's MCP configuration
 redacted from every record, and can neither refer to an `ORBIT_` variable nor equal a Host
 credential, so no model or Judge key leaves the Gateway this way. An MCP header is the
 Task's or the Run's own credential for that one server, so the agent's MCP client sends it
-directly; the Gateway relays model calls only. What the agent receives it can read and, with
-network, send anywhere, so give it only keys scoped to the experiment.
+directly. The built-in search server receives only the same episode token the model
+Gateway uses. What the agent receives it can read and, with network, send anywhere, so
+give it only keys scoped to the experiment.
 
 ## 4. The agent cannot change what it is measured under
 
@@ -355,9 +364,12 @@ layers, caches and published images.
 **Processes the agent leaves running.** Orbit does not stop them, because a Task may ask
 for a service that verification then checks, except where a validation round saves the
 solver, which stops every process in it. In shared verification such a process keeps
-running while the verifier runs with its own network and can change the Sandbox before or
-during scoring. A snapshot verifier boots fresh, but whatever the agent set to start at
-boot starts again. A Task that needs a strict boundary uses separate verification.
+running while the verifier runs, with the verifier's network, and can change the Sandbox
+before or during scoring. A snapshot verifier boots fresh, but whatever the agent set to
+start at boot starts again. A verifier's network is the agent's unless the Task declares
+another, so such a process reaches nothing the agent could not, and `orbit lint` flags a
+`public` verifier there beside an agent that is not. A Task that needs a strict boundary
+uses separate verification.
 
 **Programs on the agent's disk.** A shared or snapshot verifier, and a validation round's
 verifier there, runs as root, or as the Task's `[verifier].user`, on the disk the agent

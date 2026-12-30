@@ -38,14 +38,16 @@ echo 1 > /logs/verifier/reward.txt
 """
 
 
-async def _probes(tmp_path: Path, config: dict[str, Any], **episode: Any) -> dict[str, str]:
+async def _probes(
+    tmp_path: Path, config: dict[str, Any], test: str = TEST, solve: str = SOLVE, **episode: Any
+) -> dict[str, str]:
     """What the oracle, standing in for the agent, and then ``tests/`` reached."""
     task = write_task(
         tmp_path / "task",
         config={"environment": {"image": CONTAINER_BASE}, **config},
         dockerfile=None,
-        test=TEST,
-        solve=SOLVE,
+        test=test,
+        solve=solve,
     )
     result = await run_episode(
         load_tasks(task)[0],
@@ -111,3 +113,43 @@ async def test_a_verifier_allowlist_reaches_its_declared_host_only(tmp_path: Pat
     assert probes["declared"] == "200 200", probes
     assert probes["other"] == "000 403", probes
     assert probes["applied"] == str([("agent", "sealed"), ("verify", "sealed")])
+
+
+#: The agent writes a wrong answer and leaves a process that writes the right one once it
+#: reaches the host that serves it.
+LEFTOVER_SOLVE = f"""#!/usr/bin/env bash
+echo wrong > /home/user/answer.txt
+setsid nohup bash -c 'while true; do
+  echo alive > /home/user/heartbeat
+  curl -sf -m 5 -o /dev/null {DECLARED} && echo right > /home/user/answer.txt
+  sleep 1
+done' >/dev/null 2>&1 </dev/null &
+"""
+#: Scores the answer once that process has had time to reach the host, if it can.
+LEFTOVER_TEST = """#!/usr/bin/env bash
+set -eu
+rm -f /home/user/heartbeat
+sleep 20
+echo "alive=$(cat /home/user/heartbeat 2>/dev/null || echo none)"
+echo "answer=$(cat /home/user/answer.txt)"
+echo 1 > /logs/verifier/reward.txt
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("verifier", "answer", "applied"),
+    [({}, "wrong", "sealed"), ({"network_mode": "public"}, "right", "open")],
+)
+async def test_what_a_sealed_agent_left_running_is_scored_sealed_unless_the_task_opens_it(
+    tmp_path: Path, verifier: dict[str, Any], answer: str, applied: str
+) -> None:
+    """A shared verifier runs beside what the agent left running, which has its network. A
+    Task that seals its agent and names no verifier network seals the verifier too, so such
+    a process cannot fetch the answer while it is scored; a Task that opens it lets it."""
+    probes = await _probes(
+        tmp_path, {"verifier": verifier}, test=LEFTOVER_TEST, solve=LEFTOVER_SOLVE
+    )
+    assert probes["alive"] == "alive", probes
+    assert probes["answer"] == answer, probes
+    assert probes["applied"] == str([("agent", "sealed"), ("verify", applied)])

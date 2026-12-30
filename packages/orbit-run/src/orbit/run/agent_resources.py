@@ -268,6 +268,10 @@ def _resolve_mcp_source(
 ) -> ResolvedMcpServer:
     origin = source.origin or "run"
     declared = source.declared or source.path or source.builtin or ""
+    if search := source.web_search:
+        from orbit.run.gateway.web_search import resolve_search
+
+        return resolve_search(search, network, origin=origin)
     if source.builtin:
         if source.builtin != "cua-desktop":
             raise AgentResourceError(f"unknown built-in MCP server: {source.builtin}")

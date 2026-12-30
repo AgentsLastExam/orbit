@@ -1539,15 +1539,31 @@ def legacy_monitor(limit: Path, memory_mb: int, directory: str) -> Path:
         or (task != limit and (limit / "memory.use_hierarchy").read_text().strip() != "1")
     ):
         raise RuntimeError(f"{limit}: Slurm did not enforce the requested {memory_mb} MiB")
-    # The v1 memsw limit caps RAM plus swap. Even equality with RAM permits swapping.
+    # With swap, resident usage can drop while the step still owns the pages.
+    # Feed runsc the same combined charge that the kernel limits.
+    counter = "memory"
     if not any(
-        line.startswith("SwapTotal:") and int(line.split()[1]) == 0
+        line.split() == ["SwapTotal:", "0", "kB"]
         for line in Path("/proc/meminfo").read_text().splitlines()
     ):
-        raise RuntimeError(f"{limit}: Orbit needs a swap-free node for cgroup v1 Slurm steps")
+        counter = "memory.memsw"
+        try:
+            combined = int((limit / "memory.memsw.limit_in_bytes").read_text())
+            if int((limit / "memory.memsw.usage_in_bytes").read_text()) < 0:
+                raise ValueError("negative memory.memsw.usage_in_bytes")
+        except (OSError, ValueError) as error:
+            raise RuntimeError(
+                f"{limit}: cannot verify Slurm RAM + swap accounting: {error}"
+            ) from error
+        effective = stats.get("hierarchical_memsw_limit")
+        if combined != expected or effective != str(expected):
+            raise RuntimeError(
+                f"{limit}: Slurm must limit RAM + swap to {memory_mb} MiB "
+                f"(step {combined}, effective {effective} bytes)"
+            )
     monitor = Path(tempfile.mkdtemp(dir=directory, prefix="memory-"))
-    (monitor / "memory.max").symlink_to(limit / "memory.limit_in_bytes")
-    (monitor / "memory.current").symlink_to(limit / "memory.usage_in_bytes")
+    (monitor / "memory.max").symlink_to(limit / f"{counter}.limit_in_bytes")
+    (monitor / "memory.current").symlink_to(limit / f"{counter}.usage_in_bytes")
     # v1 active_file and inactive_file count only the local reclaimable cache.
     (monitor / "memory.stat").symlink_to(task / "memory.stat")
     return monitor

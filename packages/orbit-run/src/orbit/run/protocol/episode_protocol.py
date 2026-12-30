@@ -126,6 +126,7 @@ from orbit.core.trajectory import (
 from orbit.core.verdict import Status, Verdict
 from orbit.run import artifact_files, guestd
 from orbit.run.envs import DEFAULT_MAX_STEPS, DEFAULT_STALL_LIMIT, SandboxEnv
+from orbit.run.framework import IMAGE_WORKDIR
 from orbit.run.harnesses import credential_files
 from orbit.run.harnesses.base import redact_invocation_streams
 from orbit.run.harnesses.builtin import NopHarness, OracleHarness, solution_dir
@@ -158,6 +159,7 @@ from orbit.run.recording import (
     trajectory_text_blobs,
     write_trajectory,
 )
+from orbit.run.tasksets import harbor
 from orbit.run.verification import (
     install_agent_judge,
     installed_orbit_verify,
@@ -331,7 +333,8 @@ mkdir -m 0700 -- "$verifier"
 _VERIFIER_USER_GRANT = """set -eu
 user="$1" framework="$2" stage="$3" verification="$4" verifier="$5"
 chmod -- 0700 "$verification"
-chown -R -- "$user" "$stage" "$verification" "$verifier"
+chown -R -- "$user" "$verification" "$verifier"
+if [ -n "$stage" ]; then chown -R -- "$user" "$stage"; fi
 chmod -- o+x "$framework"
 """
 
@@ -673,6 +676,44 @@ def _reward_from_text(content: bytes) -> str:
     return json.dumps({"reward": value})
 
 
+async def _image_workdir(sandbox: Sandbox) -> str:
+    directory = (await sandbox.read_file(IMAGE_WORKDIR)).decode().removesuffix("\n")
+    if not directory.startswith("/"):
+        raise TaskError("missing container working directory")
+    return directory
+
+
+async def _bind_solver(ctx: EpisodeContext, sandbox: Sandbox) -> None:
+    ctx.home = sandbox.agent_home
+    if ctx.spec.inputs:
+        ctx.image_workdir = await _image_workdir(sandbox)
+
+
+async def _upload_input(
+    ctx: EpisodeContext, sandbox: Sandbox, directory: Path, target: str, *, oracle: bool = False
+) -> None:
+    # Publish a finished tree. Never merge with an image directory or follow a
+    # link left by the solver. Only a tree we created is ours to remove later.
+    staging = "/opt/orbit/solution" if oracle else "/opt/orbit/tests"
+    async with harbor.upload_tree(directory) as selected:
+        await sandbox.upload_dir(
+            str(selected), staging, identity=Identity.AGENT if oracle else Identity.FRAMEWORK
+        )
+    result = await sandbox.exec(
+        [
+            "sh",
+            "-ec",
+            'chmod 700 -- "$1" && mkdir -m 700 -- "$2" && mv -T -- "$1" "$2"',
+            "stage",
+            staging,
+            target,
+        ]
+    )
+    if not result.ok:
+        raise TaskError(f"cannot stage {target} in a fresh directory: {result.stderr.strip()}")
+    ctx.staged_inputs.setdefault(sandbox.sandbox_id, set()).add(target)
+
+
 class EpisodeProtocol:
     """Linear provision → setup → agent → verify flow; with validation rounds, each turn of
     the agent but the last is followed by a save, ``validation/``, or ``tests/`` for a Task
@@ -942,7 +983,7 @@ class EpisodeProtocol:
         # Derived from the account the image declared, not configured anywhere. A run
         # that could choose its own working directory was a second answer to a question
         # the image had already answered, and two answers can disagree.
-        ctx.home = sandbox.agent_home
+        await _bind_solver(ctx, sandbox)
         ctx.sandbox_identity = SandboxProvenance(
             user=sandbox.agent_user, sudo=spec.resources.sudo, network=spec.network
         )
@@ -1084,7 +1125,7 @@ class EpisodeProtocol:
                     await _require_snapshot_episode(
                         verifier, ctx.spec.os, retained.handle, retained.episode_id
                     )
-                    ctx.home = verifier.agent_home
+                    await _bind_solver(ctx, verifier)
                     await self._capture_solver_evidence(ctx, verifier)
             return await self._verify(task, ctx, verifier)
 
@@ -1112,10 +1153,16 @@ class EpisodeProtocol:
         booted from it: the declared artifacts, but for the volumes the verifier mounts views
         of, which it returns."""
         # Not the verifier: the RunLock records the one of the verifier's image.
-        reader = await acquire(ctx, verifier_request(self.timeouts, ctx, snapshot=source.handle))
+        # The reader restores the entire solver disk. Only the artifacts need to fit
+        # on the separate verifier's disk.
+        request = verifier_request(self.timeouts, ctx, snapshot=source.handle)
+        resources = request.resources.model_copy(
+            update={"storage_mb": ctx.spec.resources.storage_mb}
+        )
+        reader = await acquire(ctx, request.model_copy(update={"resources": resources}))
         try:
             await _require_snapshot_episode(reader, ctx.spec.os, source.handle, source.episode_id)
-            ctx.home = reader.agent_home
+            await _bind_solver(ctx, reader)
             viewed = (
                 reader.volumes
                 if reader.volumes
@@ -1152,6 +1199,19 @@ class EpisodeProtocol:
             await sandbox.upload_dir(str(setup_dir), str(target))
             if folder.stage_entry(Stage.SETUP, ctx.spec.os):
                 await self._run_stage(ctx, sandbox, target, Phase.SETUP, stage=Stage.SETUP)
+        if ctx.spec.inputs:
+            publish = await sandbox.exec(
+                [
+                    "sh",
+                    "-ec",
+                    "test ! -L /logs && test ! -L /logs/artifacts && "
+                    'mkdir -p /logs/artifacts && chown -- "$1" /logs/artifacts',
+                    "publish",
+                    sandbox.agent_user,
+                ]
+            )
+            if not publish.ok:
+                raise TaskError(f"cannot prepare /logs/artifacts: {publish.stderr.strip()}")
         await self._healthcheck(ctx, sandbox)
         # The one stage a Task may show: verifiers still run the Host's own copy of it. A
         # leaf that mounted it read-only spares the copy.
@@ -1174,7 +1234,7 @@ class EpisodeProtocol:
             if ctx.spec.os is OperatingSystem.WINDOWS
             else ["bash", "-c", check.command]
         )
-        cwd = None if ctx.spec.workdir is None else ctx.spec.start_directory(ctx.home)
+        cwd = ctx.image_workdir if ctx.spec.workdir is None else ctx.spec.start_directory(ctx.home)
         assert ctx.execution is not None
         assert ctx.blobs is not None
         start_period_end = time.monotonic() + check.start_period_sec
@@ -1308,7 +1368,10 @@ class EpisodeProtocol:
             update={
                 "gateway_url": sandbox.gateway_url or ctx.session.gateway_url,
                 "home": ctx.home,
-                "workdir": None if spec.workdir is None else spec.start_directory(ctx.home),
+                "workdir": ctx.image_workdir
+                if spec.workdir is None
+                else spec.start_directory(ctx.home),
+                "solution_dir": spec.inputs.solution_dir if oracle and spec.inputs else None,
                 "sandbox_id": sandbox.sandbox_id,
                 "resources_digest": ctx.agent_resources.digest,
             }
@@ -2277,7 +2340,15 @@ class EpisodeProtocol:
         resolved = []
         for item in ctx.agent_resources.mcp_servers:
             server = item.server
-            if item.staged_files is not None and isinstance(server, StdioMcpServer):
+            if item.web_search is not None:
+                # Only a Run-selected built-in may receive the episode token. A Task
+                # may independently declare a server with the same name.
+                from orbit.run.gateway.web_search import bind_search
+
+                item = bind_search(
+                    item, sandbox.gateway_url or ctx.session.gateway_url, ctx.session.token
+                )
+            elif item.staged_files is not None and isinstance(server, StdioMcpServer):
                 target = _sandbox_path(ctx.spec.os, ctx.home, ".orbit-mcp", item.name)
                 await sandbox.upload_dir(
                     str(item.staged_files),
@@ -2511,11 +2582,15 @@ class EpisodeProtocol:
         that validates."""
         folder = getattr(task, "folder", None)
         stage_dir = folder.stage_dir(stage) if folder else None
+        inputs = ctx.spec.inputs if stage is Stage.TESTS else None
+        bundled = inputs is not None and inputs.tests_source == "image"
         if stage_dir is None:
-            raise TaskError(f"task has no {stage} stage")
+            if not bundled:
+                raise TaskError(f"task has no {stage} stage")
+            stage_dir = ctx.task_dir / stage
 
         layout = _layout(ctx.spec.os)
-        root = layout.path(stage)
+        root = PurePosixPath(inputs.tests_dir) if inputs else layout.path(stage)
         removed = await self._clear_stages(ctx, sandbox, (stage,))
         if not removed.ok:
             raise TaskError(
@@ -2529,7 +2604,10 @@ class EpisodeProtocol:
                 f"could not prepare {_verifier_dir(ctx.spec.os)}: "
                 + (reset.stderr.strip() or f"exit {reset.exit_code}")
             )
-        await sandbox.upload_dir(str(stage_dir), str(root))
+        if inputs is None:
+            await sandbox.upload_dir(str(stage_dir), str(root))
+        elif not bundled:
+            await _upload_input(ctx, sandbox, stage_dir, inputs.tests_dir)
         if trajectory is not None:
             document = trajectory.read_bytes()
             blobs = trajectory_text_blobs(document, ctx.run_dir, secrets=ctx.secrets)
@@ -2574,7 +2652,7 @@ class EpisodeProtocol:
                     "grant",
                     user,
                     str(layout.root),
-                    str(root),
+                    "" if bundled else str(root),
                     str(layout.verification),
                     str(_verifier_dir(ctx.spec.os)),
                 ]
@@ -2834,7 +2912,7 @@ class EpisodeProtocol:
         next one runs: a file it did not write is the verifier's to miss, never a reason to
         fail the Episode."""
         logger = logging.getLogger("orbit.execution")
-        cwd = ctx.spec.start_directory(ctx.home)
+        cwd = ctx.spec.start_directory(ctx.home, image_workdir=ctx.image_workdir)
         env = dict(ctx.variables.values.environment)
         assert ctx.execution is not None
         assert ctx.blobs is not None
@@ -3019,7 +3097,7 @@ class EpisodeProtocol:
             if view and not sink.retained:
                 # A separate verifier mounts a view of it: only a copy the Run keeps is made.
                 continue
-            path = ctx.spec.artifact_path(artifact, ctx.home)
+            path = ctx.spec.artifact_path(artifact, ctx.home, image_workdir=ctx.image_workdir)
             name = path_type(path).name or f"artifact-{index}"
             await sink.collect(
                 sandbox, path, name, artifact.exclude, artifact.destination, restored=not view
@@ -3143,6 +3221,14 @@ class EpisodeProtocol:
         """
         layout = _layout(ctx.spec.os)
         paths = [str(layout.path(name)) for name in names]
+        if inputs := ctx.spec.inputs:
+            owned = ctx.staged_inputs.get(sandbox.sandbox_id, set())
+            if Stage.TESTS in names and inputs.tests_dir in owned:
+                paths.append(inputs.tests_dir)
+            if Stage.SETUP in names and inputs.solution_dir in owned:
+                paths.append(inputs.solution_dir)
+            if Stage.SETUP in names:
+                paths.append(str(layout.path("solution")))
         if ctx.spec.os is not OperatingSystem.WINDOWS:
             return await self._remove_paths(ctx, sandbox, [*paths, str(layout.verification)])
         return await sandbox.exec(
@@ -3424,6 +3510,8 @@ class EpisodeProtocol:
         # Stage code runs in its own directory, unless the Task names Harbor's working
         # directory for its verifier; its entry is then named by its full path.
         workdir = None if phase is Phase.SETUP else placed.workdir
+        if workdir is None and ctx.spec.inputs and stage is Stage.TESTS:
+            workdir = await _image_workdir(sandbox) if placed.image else ctx.image_workdir
         home = PureWindowsPath if ctx.spec.os is OperatingSystem.WINDOWS else PurePosixPath
         cwd = str(directory) if workdir is None else str(home(ctx.home) / workdir)
         script = entry.name if workdir is None else str(entry)
@@ -3536,6 +3624,9 @@ class EpisodeProtocol:
                 f"the oracle runs the {case} case, and this task has no solution for it"
             )
         # As the agent, since the agent is the account that will run it.
+        if ctx.spec.inputs:
+            await _upload_input(ctx, sandbox, source, ctx.spec.inputs.solution_dir, oracle=True)
+            return
         root = solution_dir(ctx.home, ctx.spec.os)
         await sandbox.upload_dir(str(source), str(root), identity=Identity.AGENT)
 
@@ -3716,7 +3807,7 @@ class ReverificationProtocol(EpisodeProtocol):
         ctx.resolved_image = solver.resolved_image
         ctx.resource_allocation = solver.allocation
         ctx.sandbox_identity = self.sandbox_identity
-        ctx.home = solver.agent_home
+        await _bind_solver(ctx, solver)
 
         if ctx.spec.verify.environment_mode is VerificationMode.SHARED:
             try:

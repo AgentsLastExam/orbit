@@ -701,7 +701,7 @@ class ClusterProvider(Provider):
         verifier, beside the worker and Orbit's own process; None where no queue serves it.
         Where the workload manager schedules disk, it asks for room on each node's own for
         its ``prepared`` images, the solver's and its snapshot verifiers' ``storage_mb`` and
-        the largest separate verifier's."""
+        the largest separate verifier's, with room for overlapping saves and staging."""
         parts = self._partitions(needs, separate=separate)
         if not parts:
             return None
@@ -714,6 +714,12 @@ class ClusterProvider(Provider):
                 + sum(images.loaded_mb(self.config, each) for each in prepared)
             )
         if isinstance(self.config, KubernetesProviderConfig):
+            # At most the previous and next saves coexist. Each can also hold
+            # exported volume contents for a separate verifier on a FUSE worker.
+            saves = min(2, max(needs.saves, int(needs.snapshot)))
+            copies = 1 if self.config.deviceless else 2
+            storage_mb += saves * copies * needs.resources.storage_mb
+            storage_mb += (storage_mb + 4) // 5  # 20% for staging and filesystem overhead.
             return EpisodeJob(parts[0], *_container_size(needs.resources), storage_mb, parts[1:])
         return EpisodeJob(
             partition=parts[0],

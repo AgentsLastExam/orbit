@@ -207,12 +207,12 @@ class ModelUsage(BaseModel):
 
 
 class GatewayAccounting(BaseModel):
-    """What the limits of the agent's Gateway session count, across the episode: its
-    ``usage``, and the first limit that refused one of its calls."""
+    """Model usage, dispatched web tools and the first model limit reached across turns."""
 
     model_config = _STRICT
 
     usage: ModelUsage = ModelUsage()
+    web_calls: int = Field(default=0, ge=0)
     refusal: LimitTermination | None = None
 
 
@@ -368,6 +368,10 @@ class EpisodeContext:
     shared_inputs: dict[str, Path] = field(default_factory=dict)
     variables: ResolvedVariables = field(default_factory=ResolvedVariables)
     """The Task's variables as its commands receive them."""
+    staged_inputs: dict[str, set[str]] = field(default_factory=dict)
+    """Top-level upload directories created by this episode, by Sandbox."""
+    image_workdir: str | None = None
+    """The solver container's working directory for imported Tasks."""
     trajectory_id: str = ""
     transport: EventSink | None = None
     execution: EventSink | None = None

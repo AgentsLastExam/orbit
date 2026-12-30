@@ -139,17 +139,17 @@ def test_task_spec_hash_tracks_semantics() -> None:
     assert make_spec().spec_hash != make_spec(resources={"cpus": 4}).spec_hash
 
 
-def test_an_open_verifier_network_keeps_the_spec_hash() -> None:
-    """Open is the default, left out of a dump, so a Task that names no verifier network
-    keeps the hash it had; any other policy is part of it."""
-    assert "network" not in VerifySpec().model_dump()
-    assert make_spec(verify={"network": _OPEN}).spec_hash == make_spec().spec_hash
-    sealed = make_spec(verify={"network": _BLOCK})
-    assert sealed.spec_hash != make_spec().spec_hash
-    assert TaskSpec.model_validate_json(sealed.model_dump_json()) == sealed
+def test_a_verifier_has_no_network_by_default() -> None:
+    """No network, the agent's default, is the verifier's too, left out of a dump; any other
+    policy is part of the hash."""
+    assert VerifySpec().network == _BLOCK and "network" not in VerifySpec().model_dump()
+    assert make_spec(verify={"network": _BLOCK}).spec_hash == make_spec().spec_hash
+    opened = make_spec(verify={"network": _OPEN})
+    assert opened.spec_hash != make_spec().spec_hash
+    assert TaskSpec.model_validate_json(opened.model_dump_json()) == opened
     # Validation rounds may have a network of their own.
-    apart = make_spec(verify={"network": _BLOCK}, validation={"network": _OPEN})
-    assert apart.validation_spec.network == _OPEN and apart.spec_hash != sealed.spec_hash
+    apart = make_spec(verify={"network": _OPEN}, validation={"network": _BLOCK})
+    assert apart.validation_spec.network == _BLOCK and apart.spec_hash != opened.spec_hash
 
 
 def test_a_policy_without_a_blocklist_keeps_its_dump() -> None:
@@ -244,7 +244,6 @@ def test_task_config_requires_no_key() -> None:
         (None, True),
         ("1.0", True),
         ("1.4", True),
-        ("1.12", True),
     ],
 )
 def test_harbor_s_versions_or_none_make_a_harbor_task(version: str | None, harbor: bool) -> None:
@@ -255,7 +254,7 @@ def test_harbor_s_versions_or_none_make_a_harbor_task(version: str | None, harbo
 
 
 # Orbit's earlier label among them: only Orbit's current format and Harbor's are read.
-@pytest.mark.parametrize("version", ["1.4+orbit.1", "1.4.0", "0.1.1", "2.0"])
+@pytest.mark.parametrize("version", ["1.4+orbit.1", "1.4.0", "0.1.1", "1.12", "2.0"])
 def test_any_other_format_is_refused(version: str) -> None:
     with pytest.raises(ValidationError, match=f'"{re.escape(version)}" is neither Orbit'):
         config({"schema_version": version})
@@ -451,6 +450,12 @@ def test_docker_image_is_harbor_s_name_for_image() -> None:
                 "::/0",
                 "::ffff:127.0.0.1",
                 "fe80::1",
+                # Names that resolve there wherever the Host is.
+                "localhost",
+                "LocalHost.",
+                "app.localhost",
+                "*.localhost",
+                "metadata.google.internal",
             )
         ),
         (
@@ -632,8 +637,8 @@ def test_the_agent_s_network_resolves_as_harbor_s_does(
 @pytest.mark.parametrize(
     ("verifier", "environment", "expected"),
     [
-        # Nothing named: open, Orbit's default for verification.
-        ({}, {}, _OPEN),
+        # Nothing named: the agent's, no network by default.
+        ({}, {}, _BLOCK),
         # [verifier]'s own policy wins in every topology.
         ({"network_mode": "no-network"}, {"network_mode": "public"}, _BLOCK),
         ({**_ALLOW_PYPI}, {}, _PYPI),
@@ -655,13 +660,13 @@ def test_the_agent_s_network_resolves_as_harbor_s_does(
             {},
             _BLOCK,
         ),
-        # ... and public when it names none, as Harbor's separate environment is, whatever
-        # [environment] says.
-        ({"environment": {**_OWN}}, {"network_mode": "no-network"}, _OPEN),
+        # ... and when it names none, [environment]'s, where Harbor's separate environment
+        # would be public.
+        ({"environment": {**_OWN}}, {"network_mode": "no-network"}, _BLOCK),
         (
             {"environment_mode": "snapshot", "environment": {**_OWN}},
-            {"network_mode": "no-network"},
-            _OPEN,
+            {**_ALLOW_PYPI},
+            _PYPI,
         ),
         (
             {"environment_mode": "snapshot", "environment": {**_OWN, "network_mode": "no-network"}},
@@ -684,6 +689,27 @@ def test_the_verifier_s_network_resolves_as_harbor_s_does(
     assert resolved.verifier_network == expected
     # The agent's own network is never the verifier's.
     assert resolved.agent_network == config({"environment": environment}).agent_network
+
+
+@pytest.mark.parametrize(
+    ("agent", "verifier", "expected"),
+    [
+        # A verifier that names no network has the agent's, in every topology...
+        ({"network_mode": "no-network"}, {}, _BLOCK),
+        ({**_ALLOW_PYPI}, {}, _PYPI),
+        ({**_BLOCK_GITHUB}, {"environment_mode": "snapshot"}, _NO_GITHUB),
+        ({"network_mode": "public"}, {"environment": {**_OWN}}, _OPEN),
+        # ... and one that names its own keeps it.
+        ({"network_mode": "no-network"}, {"network_mode": "public"}, _OPEN),
+        ({"network_mode": "public"}, {"environment": {**_OWN, **_ALLOW_PYPI}}, _PYPI),
+    ],
+)
+def test_a_verifier_without_a_network_of_its_own_has_the_agent_s(
+    agent: dict[str, object], verifier: dict[str, object], expected: NetworkPolicy
+) -> None:
+    """A verifier runs over the agent's work, and on the agent's disk beside what the agent
+    left running, so a Task that seals its agent and says nothing of its verifier seals both."""
+    assert config({"agent": agent, "verifier": verifier}).verifier_network == expected
 
 
 def test_a_verifier_s_network_obeys_the_agent_s_host_rules() -> None:
@@ -765,6 +791,8 @@ def test_harbor_s_spellings_are_accepted() -> None:
 def test_listed_hosts_take_harbor_s_normal_form() -> None:
     hosts = ["PyPI.org.", " files.pythonhosted.org", "10.0.0.1", "10.0.0.0/8", "2001:0DB8::1"]
     normal = ("pypi.org", "files.pythonhosted.org", "10.0.0.1", "10.0.0.0/8", "2001:db8::1")
+    # A name that only begins like one of the Host's is another host.
+    hosts, normal = [*hosts, "localhost.example.org"], (*normal, "localhost.example.org")
     agent = config({"agent": {"network_mode": "allowlist", "allowed_hosts": hosts}}).agent
     assert agent.allowed_hosts == normal
     agent = config({"agent": {"network_mode": "blocklist", "blocked_hosts": hosts}}).agent

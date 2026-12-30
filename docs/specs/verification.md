@@ -34,6 +34,10 @@ previous result. It does not end the program. Programs in other languages may wr
 files directly, and the engine applies the same checks. An exception, timeout or non-zero
 exit fails verification even after a result was written.
 
+For [Harbor compatibility](../guides/harbor.md), when `reward.json` is absent Orbit
+also accepts a single number in `reward.txt`. It follows the same exit, range and
+precision rules. A reward file in a failed verifier's logs is diagnostic evidence only.
+
 On the Host, `verification.json` holds the complete result (`reward.json`'s object when the
 verifier wrote no other). Episode rewards contain only `reward`; status and failure are in
 `result.json`. `orbit calibrate` reads the result's other numbers, at any depth, only to

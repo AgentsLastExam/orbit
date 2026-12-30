@@ -65,6 +65,7 @@ __all__ = [
     "StreamableHttpMcpServer",
     "TaskConfig",
     "TaskEnv",
+    "TaskInputs",
     "TaskSpec",
     "TaskTable",
     "TaskVariables",
@@ -76,10 +77,12 @@ __all__ = [
     "VerifierResources",
     "VerifierTable",
     "VerifySpec",
+    "WebSearch",
     "env_problem",
     "host_listed",
     "is_credential_header",
     "is_credential_name",
+    "reaches_host",
 ]
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
@@ -180,6 +183,15 @@ _HOST_NETWORKS = tuple(
         "fe80::/10",
     )
 )
+#: Names that resolve into those networks wherever the Host is: ``localhost`` and every name
+#: below it (RFC 6761), and the name of Google Cloud's metadata service.
+_HOST_NAMES = ("*.localhost", "metadata.google.internal")
+
+
+def reaches_host(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Whether a connection from the Host to ``address`` reaches the Host itself or, on a
+    cloud machine, its metadata service, so that no list may lead there."""
+    return any(address in network for network in _HOST_NETWORKS)
 
 
 def _distinct[T: str](names: tuple[T, ...]) -> tuple[T, ...]:
@@ -395,6 +407,19 @@ class SkillSource(BaseModel):
     declared: str | None = Field(default=None, exclude=True)
 
 
+class WebSearch(BaseModel):
+    """The built-in server's two tools share one upstream and one episode budget."""
+
+    model_config = _FROZEN
+
+    provider: Literal["serper", "tavily"] = "serper"
+    max_calls: int = Field(default=100, gt=0, strict=True)
+
+    @property
+    def key_env(self) -> str:
+        return f"ORBIT_{self.provider.upper()}_API_KEY"
+
+
 class McpSource(BaseModel):
     model_config = _FROZEN
 
@@ -403,13 +428,29 @@ class McpSource(BaseModel):
     #: The longest side, in pixels, of a screenshot the built-in ``cua-desktop`` returns;
     #: unset, it returns the screen as Cua Driver captures it.
     screenshot_max_dimension: int | None = Field(default=None, ge=1)
+    provider: Literal["serper", "tavily"] | None = Field(
+        default=None, exclude_if=lambda x: x is None
+    )
+    max_calls: int | None = Field(default=None, gt=0, strict=True, exclude_if=lambda x: x is None)
     origin: Literal["preset", "run", "cli"] | None = Field(default=None, exclude=True)
     declared: str | None = Field(default=None, exclude=True)
+
+    @property
+    def web_search(self) -> WebSearch | None:
+        if self.builtin != "web-search":
+            return None
+        return WebSearch.model_validate(
+            self.model_dump(include={"provider", "max_calls"}, exclude_none=True)
+        )
 
     # --- validation ---
 
     @model_validator(mode="after")
     def _exactly_one_source(self) -> Self:
+        if self.builtin != "web-search" and (
+            self.provider is not None or self.max_calls is not None
+        ):
+            raise ValueError("provider and max_calls apply to the built-in web-search only")
         if (self.path is None) == (self.builtin is None):
             raise ValueError("an MCP source requires exactly one of path or builtin")
         if self.screenshot_max_dimension is not None and self.builtin != "cua-desktop":
@@ -677,11 +718,10 @@ class VerifySpec(BaseModel):
     """``[verifier].user``: the account, by name or uid, ``tests/`` and ``validation/`` run
     as; ``None`` for the framework's identity."""
     network: NetworkPolicy = Field(
-        default=NetworkPolicy(mode=NetworkMode.OPEN),
-        exclude_if=lambda value: value.mode is NetworkMode.OPEN,
+        default=NetworkPolicy(), exclude_if=lambda value: value.mode is NetworkMode.BLOCK
     )
     """The network ``tests/`` and ``validation/`` run with (``TaskConfig.verifier_network``);
-    open unless the Task says otherwise."""
+    none by default, as the agent's, and then left out of a dump."""
 
     # --- validation ---
 
@@ -1006,6 +1046,15 @@ class TaskVariables(BaseModel):
         return {**base, **self.verifier, **own}
 
 
+class TaskInputs(BaseModel):
+    """Linux container inputs outside the framework's private stage tree."""
+
+    model_config = _FROZEN
+    tests_dir: Literal["/tests"] = "/tests"
+    solution_dir: Literal["/solution"] = "/solution"
+    tests_source: Literal["upload", "image"] = "upload"
+
+
 class TaskSpec(BaseModel):
     """The Task's configuration and instruction as the runtime uses them."""
 
@@ -1016,11 +1065,12 @@ class TaskSpec(BaseModel):
     image: ImageSpec
     mounts: tuple[AssetMount, ...] = Field(default=(), exclude_if=lambda value: not value)
     instruction: str
+    inputs: TaskInputs | None = Field(default=None, exclude_if=lambda value: value is None)
     resources: Resources = Resources()
     network: NetworkPolicy = NetworkPolicy()
     workdir: str | None = None
     """``[agent].workdir``: where the evaluated agent starts, below its home when relative;
-    ``None`` for its home."""
+    ``None`` for the imported image workdir or its home."""
     timeouts: PhaseTimeouts = PhaseTimeouts()
     reward_decimals: _RewardDecimals = _DEFAULT_REWARD_DECIMALS
     """Decimal places for the stored reward in both validation and final verification."""
@@ -1060,8 +1110,10 @@ class TaskSpec(BaseModel):
             raise ValueError("a specification is hashed once the kinds of its images are decided")
         return content_hash(self.model_dump(mode="json"))
 
-    def start_directory(self, home: str) -> str:
+    def start_directory(self, home: str, *, image_workdir: str | None = None) -> str:
         """Where the agent starts, given the agent's ``home``."""
+        if self.workdir is None and image_workdir is not None:
+            return image_workdir
         return str(_task_path(home, self.os) / (self.workdir or ""))
 
     @property
@@ -1138,9 +1190,12 @@ class TaskSpec(BaseModel):
             )
         )
 
-    def artifact_path(self, artifact: Artifact, home: str) -> str:
+    def artifact_path(
+        self, artifact: Artifact, home: str, *, image_workdir: str | None = None
+    ) -> str:
         """Where ``artifact`` is, given the agent's ``home``."""
-        return str(_task_path(self.start_directory(home), self.os) / artifact.source)
+        cwd = self.start_directory(home, image_workdir=image_workdir)
+        return str(_task_path(cwd, self.os) / artifact.source)
 
     # --- validation ---
 
@@ -1213,7 +1268,7 @@ class TaskSpec(BaseModel):
 SCHEMA_VERSION = "0.2"
 #: Harbor's format versions, ``1.0`` through its current ``1.4``. A Task naming one, or none,
 #: which Harbor reads as its own current version, is Harbor's (``TaskConfig.harbor``).
-_HARBOR_SCHEMA = re.compile(r"1\.[0-9]+")
+_HARBOR_SCHEMA = re.compile(r"1\.[0-4]")
 #: The account Harbor's agent runs as in an image that names no other ``USER``.
 HARBOR_ACCOUNT = "root"
 
@@ -1334,6 +1389,10 @@ def _normal_host(host: str) -> str:
         if not _ALLOWED_HOST.fullmatch(name):
             raise ValueError(
                 f"{host!r} is not a hostname, *.hostname, address or CIDR range"
+            ) from None
+        if host_listed(name.removeprefix("*."), _HOST_NAMES):
+            raise ValueError(
+                f"{host} reaches the Host itself or its cloud metadata service"
             ) from None
         return name
     if any(
@@ -1573,7 +1632,7 @@ class _VerifierKeys(BaseModel):
     user: _RunAs | None = None
     """Harbor's account for the verifier, by name or uid; unset, the framework's identity."""
     network_mode: _NetworkModeName | None = None
-    """The verifier's own network; unset, Harbor's baseline applies
+    """The verifier's own network; unset, Harbor's baseline applies, else the agent's
     (``TaskConfig.verifier_network``)."""
     allowed_hosts: tuple[str, ...] | None = None
     blocked_hosts: tuple[str, ...] | None = None
@@ -1784,9 +1843,10 @@ class TaskConfig(BaseModel):
     @property
     def verifier_network(self) -> NetworkPolicy:
         """Harbor's resolution for ``tests/``: ``[verifier]``'s own policy; else, for a
-        verifier with a Sandbox of its own and a ``[verifier.environment]``, that table's
-        baseline, open when it names none, as Harbor's separate environment is; else
-        ``[environment]``'s baseline; else open, Orbit's default for verification."""
+        verifier with a Sandbox of its own, its ``[verifier.environment]``'s baseline; else
+        ``[environment]``'s; else the agent's. A verifier runs over the agent's work, beside
+        what the agent left running where it shares the agent's disk, so it reaches no more
+        than the agent unless the Task says so."""
         return self.network_of(self.verifier)
 
     def network_of(self, verifier: VerifierTable) -> NetworkPolicy:
@@ -1794,10 +1854,10 @@ class TaskConfig(BaseModel):
         of ``tests/``, or with :meth:`VerifierTable.for_validation`, of validation rounds."""
         if (own := verifier.network) is not None:
             return own
-        open_ = NetworkPolicy(mode=NetworkMode.OPEN)
-        if verifier.mode is not VerificationMode.SHARED and verifier.environment is not None:
-            return verifier.environment.network or open_
-        return self.environment.network or open_
+        environment = None if verifier.mode is VerificationMode.SHARED else verifier.environment
+        if environment is not None and (baseline := environment.network) is not None:
+            return baseline
+        return self.environment.network or self.agent_network
 
     @property
     def calibration_cases(self) -> tuple[CalibrationCase, ...]:
@@ -1817,7 +1877,8 @@ class TaskConfig(BaseModel):
         if value is None or value == SCHEMA_VERSION or _HARBOR_SCHEMA.fullmatch(value):
             return value
         raise ValueError(
-            f'"{value}" is neither Orbit\'s format "{SCHEMA_VERSION}" nor one of Harbor\'s, 1.<n>'
+            f'"{value}" is neither Orbit\'s format "{SCHEMA_VERSION}" nor one of Harbor\'s, '
+            "1.0 through 1.4"
         )
 
     @model_validator(mode="before")

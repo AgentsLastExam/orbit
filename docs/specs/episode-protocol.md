@@ -171,9 +171,11 @@ budget covers only booting the verifier and its tests. A failure here is the sol
 
 Shared verification uploads `tests/` into the completed solver. Separate verification
 releases or retains the solver per run policy, provisions a fresh verifier, restores the
-captured artifacts to their original absolute paths and uploads `tests/`; it never reruns
-setup or copies the solver's filesystem. Where the solver's leaf serves it, the verifier
-mounts views of the solver's volumes from its snapshot instead of copies; where the leaf
+captured artifacts to their original absolute paths and uploads `tests/`. A dedicated
+[Harbor verifier image](../guides/harbor.md) supplies its own tests, which Orbit leaves
+intact. Separate verification never reruns setup or copies the solver's filesystem.
+Where the solver's leaf serves it, the verifier mounts views of the solver's volumes
+from its snapshot instead of copies. Where the leaf
 then refuses that verifier, Orbit copies the volumes and starts one without views, since
 views only spare a copy. Snapshot verification boots the verifier from the solver's
 snapshot, on the leaf that saved it, with the verifier's resources and the solver's

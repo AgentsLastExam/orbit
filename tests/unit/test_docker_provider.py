@@ -2652,7 +2652,9 @@ async def test_a_gvisor_sandbox_gets_its_gpus_as_a_runc_one_does(
             return 0, "DAEMON-1\n", ""
         return _scripted_reply(argv)
 
-    async def host_gpus(_provider: DockerProvider) -> dict[int, GpuDevice]:
+    async def host_gpus(
+        _provider: DockerProvider, *, healthy_only: bool = False
+    ) -> dict[int, GpuDevice]:
         return {
             index: GpuDevice(
                 id=f"GPU-{index}", model="NVIDIA H100 80GB HBM3", driver_version="570.1"
@@ -2714,7 +2716,9 @@ async def test_a_sandbox_whose_gpus_cannot_be_leased_leaves_no_network_behind(
             return 0, "DAEMON-1\n", ""
         return _scripted_reply(argv)
 
-    async def host_gpus(_provider: DockerProvider) -> dict[int, GpuDevice]:
+    async def host_gpus(
+        _provider: DockerProvider, *, healthy_only: bool = False
+    ) -> dict[int, GpuDevice]:
         return {
             index: GpuDevice(id=f"GPU-{index}", model="NVIDIA H100", driver_version="570.1")
             for index in (0, 1)

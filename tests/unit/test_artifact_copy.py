@@ -133,6 +133,66 @@ async def test_copy_restore_skips_missing_and_links_and_preserves_bytes_types_an
 
 
 @pytest.mark.asyncio
+async def test_resumed_copy_preserves_save_order_and_ties_independently_of_host_times(tmp_path):
+    output = tmp_path / "output"
+    output.mkdir()
+    earlier = 1_700_000_000_123_456_700
+    times = {"a-final": earlier + 100, "y-backup": earlier, "z-draft": earlier}
+    for name, timestamp in times.items():
+        path = output / name
+        path.write_text(name)
+        os.utime(path, ns=(timestamp, timestamp))
+
+    sink = _Artifacts(tmp_path / "run")
+    await sink.collect(LocalSandbox(), str(output), "output")
+    shutil.rmtree(output)
+    for name, timestamp in times.items():
+        copy = sink.root / "0000/output" / name
+        assert copy.stat().st_mtime_ns == timestamp
+        copy.touch()  # Unpacking the Host copy can change its timestamps.
+
+    resumed = _Artifacts(sink.run_dir)
+    resumed.resume()
+    await resumed.restore(LocalSandbox())
+    assert {p.name: p.stat().st_mtime_ns for p in output.iterdir()} == times
+
+
+@pytest.mark.asyncio
+async def test_host_time_failure_keeps_the_file_and_its_solver_time(tmp_path, monkeypatch):
+    output = tmp_path / "result"
+    output.write_text("final")
+    timestamp = output.stat().st_mtime_ns
+    sink = _Artifacts(tmp_path / "run")
+
+    def fail(path, mtime_ns):
+        raise OSError("Host cannot set time")
+
+    monkeypatch.setattr(artifact_files, "set_mtime", fail)
+    await sink.collect(LocalSandbox(), str(output), "result")
+    output.unlink()
+    await sink.restore(LocalSandbox())
+    assert output.read_text() == "final"
+    assert output.stat().st_mtime_ns == timestamp
+
+
+@pytest.mark.asyncio
+async def test_verifier_cannot_score_a_copy_with_lost_metadata(tmp_path):
+    output = tmp_path / "result"
+    output.write_text("final")
+    sink = _Artifacts(tmp_path / "run")
+    await sink.collect(LocalSandbox(), str(output), "result")
+
+    class FailingMetadata(LocalSandbox):
+        async def exec(self, argv, **kwargs):
+            if argv[3:4] == ["metadata"]:
+                return ExecResult(exit_code=1, stderr="cannot set time")
+            return await super().exec(argv, **kwargs)
+
+    with pytest.raises(TaskError, match="cannot set time"):
+        await sink.restore(FailingMetadata())
+
+
+@pytest.mark.asyncio
 async def test_copy_failure_skips_one_file_and_still_restores_other_files(tmp_path, caplog):
     output = tmp_path / "output"
     output.mkdir()
