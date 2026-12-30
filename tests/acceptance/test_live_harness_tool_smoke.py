@@ -31,7 +31,7 @@ CASES = (
     (
         "codex-cli",
         MODELS["openai"],
-        "0.146.0",
+        "0.173.0",
         ('agent.settings.reasoning_effort="high"',),
     ),
     (

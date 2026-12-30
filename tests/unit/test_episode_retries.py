@@ -679,7 +679,7 @@ def test_reuse_hash_ignores_only_scheduling_and_the_credential_choice() -> None:
     judge = {
         "provider": "openai",
         "adapter": "codex-cli",
-        "version": "0.146.0",
+        "version": "0.173.0",
         "model": "judge",
         "reasoning_effort": "high",
     }

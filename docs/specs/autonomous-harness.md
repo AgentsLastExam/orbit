@@ -156,10 +156,7 @@ the mirror, never the Sandbox. `parse_trajectory()` is pure Host-side code: iden
 give an identical [ATIF v2 trajectory](trace.md#atif-trajectory). It keeps valid events
 before malformed or truncated input and reports bounded parse issues. A parser failure
 leaves the episode outcome intact. Orbit records a minimal truthful trajectory with
-`incomplete_reason: conversion_failed` and keeps the native logs. The logs share the
-Sandbox's disk with the agent's work and must not fill it: where a program cannot be told to
-leave out a growing record the parser never reads, the Harness empties that record in the
-Sandbox once the program has written it.
+`incomplete_reason: conversion_failed` and keeps the native logs.
 
 A CLI trajectory is the native session's conversation in native order; stdout adds only
 what the session lacks. A step takes the time its native record was written. The first

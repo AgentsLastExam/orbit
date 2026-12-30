@@ -199,7 +199,7 @@ def test_authentication_provenance_has_no_raw_credential_field() -> None:
         transport="gateway",
         credential_exposed_to_agent=False,
         gateway_observability="available",
-        validated_cli_version="0.146.0",
+        validated_cli_version="0.173.0",
     )
 
     payload = record.model_dump(mode="json")
@@ -212,7 +212,7 @@ async def test_codex_credential_supplies_host_headers(
     profile = isolated_auth_root(tmp_path, monkeypatch) / "codex-cli" / "auth.json"
     codex_profile(profile)
     resolved = resolve_authentication(AgentConfig(name="codex-cli", authentication="subscription"))
-    credential = SubscriptionCredential(resolved, cli_version="0.146.0", dialect="openai-responses")
+    credential = SubscriptionCredential(resolved, cli_version="0.173.0", dialect="openai-responses")
 
     await credential.preflight()
     headers = await credential.headers()
@@ -283,9 +283,9 @@ async def test_delayed_401_reuses_the_replacement_for_its_rejected_token(
     profile = isolated_auth_root(tmp_path, monkeypatch) / "codex-cli" / "auth.json"
     codex_profile(profile)
     resolved = resolve_authentication(AgentConfig(name="codex-cli", authentication="subscription"))
-    first = SubscriptionCredential(resolved, cli_version="0.146.0", dialect="openai-responses")
+    first = SubscriptionCredential(resolved, cli_version="0.173.0", dialect="openai-responses")
     late = (
-        SubscriptionCredential(resolved, cli_version="0.146.0", dialect="openai-responses")
+        SubscriptionCredential(resolved, cli_version="0.173.0", dialect="openai-responses")
         if separate_credentials
         else first
     )
