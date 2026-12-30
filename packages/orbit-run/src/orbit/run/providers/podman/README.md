@@ -7,7 +7,8 @@ Orbit's gVisor, for an ordinary account of a workstation, a VM or a cluster's no
 there is no Docker and no root ([`podman/`](provider.py)). Orbit calls the same
 [worker operations](../cluster/worker.py) that [cluster jobs](../cluster/README.md)
 use on compute nodes. Here the calling account owns the store and starts the Sandbox
-directly.
+directly. It runs only on Linux: on another Host, such as a Mac that runs macOS Tasks, it
+refuses every Sandbox for that reason, and a Run passes each to the next Provider it lists.
 
 - **Podman** is `[sandbox.podman].podman`, else the first on `PATH`, else podman-static's
   release (`VERSION` in [`cluster/static_podman.py`](../cluster/static_podman.py)), which Orbit
