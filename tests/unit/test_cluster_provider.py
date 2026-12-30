@@ -2,6 +2,7 @@
 inside it, as the one allocation of the episode's Sandboxes."""
 
 import asyncio
+import fcntl
 import io
 import json
 import os
@@ -2005,6 +2006,65 @@ async def test_failed_rank_never_publishes_any_nodes_archives(tmp_path, monkeypa
         await slurm.write_out(held, snapshot)
     assert not snapshot.archives
     assert list(folder.iterdir()) == [previous] and previous.read_text() == "previous"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["reuse", "missing", "replaced", "busy", "cross-device", "other-node"]
+)
+async def test_a_snapshot_keeps_its_own_name_for_the_exact_prepared_archive(
+    tmp_path, monkeypatch, case
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    slurm = in_job()
+    held = chain(held_by=slurm)
+    _, snapshot = _saved(slurm, held, volumes=({"/": {"layers": ["root"]}},))
+    snapshot.images = (OTHER if case == "other-node" else PREPARED,)
+    snapshot.prepared = _image(ref=images.archive(PREPARED))
+    root = tmp_path / CACHE
+    cached = root / snapshot.prepared.runtime_ref
+    cached.parent.mkdir(parents=True)
+    key = cached.name.removesuffix(".tar.gz")
+    record = cached.parent / f"{key}.json"
+    record.write_text(json.dumps({"image": OTHER if case == "replaced" else PREPARED}))
+    if case != "missing":
+        cached.write_bytes(b"prepared")
+    if case == "cross-device":
+        link = os.link
+
+        def different_device(source, target, **kwargs):
+            if source == cached:
+                raise OSError("another filesystem")
+            link(source, target, **kwargs)
+
+        monkeypatch.setattr(os, "link", different_device)
+
+    def run(argv, *, stdout=None, **kwargs):
+        if stdout:
+            assert case != "reuse"
+            assert argv[1:] == ["save", snapshot.images[0].removeprefix("sha256:")]
+            stdout.write(b"saved")
+        else:
+            Path(argv[argv.index("-cf") + 1]).write_bytes(b"changes")
+        return subprocess.CompletedProcess(argv, 0)
+
+    async def control(job, mode, image, path, *layers, nodes, timeout):
+        assert mode == "export"
+        worker.export(["podman"], str(tmp_path), image, str(root / path), list(layers))
+
+    monkeypatch.setattr(Allocation, "control", control)
+    monkeypatch.setattr(worker.subprocess, "run", run)
+    with (cached.parent / f"{key}.lock").open("a") as lock:
+        if case == "busy":
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        (name,) = await slurm.write_out(held, snapshot)
+    archive = root / name
+    assert archive.with_suffix(".root.tar").read_bytes() == b"changes"
+    if case != "missing":
+        assert cached.read_bytes() == b"prepared"
+        assert archive.samefile(cached) == (case == "reuse")
+        cached.unlink()
+    assert archive.read_bytes() == (b"prepared" if case == "reuse" else b"saved")
 
 
 @pytest.mark.asyncio

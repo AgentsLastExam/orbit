@@ -154,9 +154,15 @@ no retry count to set. Each submission writes to shared storage even when no
 job is preempted. To skip these extra exports, set `recover_preemptions = false`
 under `[sandbox.slurm]` or `[sandbox.kubernetes]`.
 
-Before verification, each validation exports the sanitized solver's image
-and writable layers to shared storage. Feedback reuses that export. Task files
-and the normal allocation sequence stay the same.
+Before verification, each validation exports the sanitized solver's current
+writable layers to shared storage. Feedback reuses that export. Task files and
+the normal allocation sequence stay the same.
+
+Each snapshot hard-links the matching prepared image into its own directory
+entry. Deleting the cache entry or another snapshot leaves it usable. If the
+archive is unavailable, being rebuilt, different or cannot be linked, the worker
+saves its local image instead. Allow shared storage for that fallback and for
+all current writable files, including large model checkpoints.
 
 After Slurm reports `PREEMPTED` or `NODE_FAIL`, or a failed Kubernetes Pod reports
 scheduler preemption, the submitter can resume the same episode. An interrupted

@@ -2738,15 +2738,17 @@ def staged_export(destination: Path) -> Iterator[Path]:
 def export(
     command: list[str], directory: str, image: str, destination: str, layers: list[str]
 ) -> None:
-    """Write a snapshot to the shared file system, from which another allocation loads it:
-    its image, and each of its volume ``layers`` beside it, ``<destination stem>.<layer>.tar``.
-    Neither is compressed, as one gzip process is the slowest part: see this Provider's
-    AGENTS.md."""
+    """Write the volume layers and, unless already linked by the controller, the image.
+
+    An empty image means the destination already pins the prepared archive.
+    Never open that file for writing. Save new archives without compression.
+    """
     path = Path.cwd().parent / destination
     with staged_export(path) as temporary:
-        with temporary.open("wb") as file:
-            if subprocess.run([*command, "save", image], stdout=file, check=False).returncode:
-                raise RuntimeError(f"could not export {image}")
+        if image:
+            with temporary.open("wb") as file:
+                if subprocess.run([*command, "save", image], stdout=file, check=False).returncode:
+                    raise RuntimeError(f"could not export {image}")
         for layer in layers:
             archive = temporary.with_name(layer_archive(path.name, layer))
             subprocess.run(

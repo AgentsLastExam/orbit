@@ -13,6 +13,7 @@ import fcntl
 import json
 import logging
 import math
+import os
 import shutil
 import tempfile
 import uuid
@@ -96,6 +97,27 @@ def recorded(config: ClusterProviderConfig, image: PreparedTaskImage) -> dict[st
     return prepared if (cache(config) / image.runtime_ref).is_file() else None
 
 
+def link_archive(config: ClusterProviderConfig, image: PreparedTaskImage, target: Path) -> bool:
+    """Pin the exact prepared archive in a private snapshot directory.
+
+    A rebuild replaces the archive and its record under the recipe lock. Never
+    wait for the builder during a handoff. The worker can save its own copy.
+    """
+    key = image.input_identity.removeprefix("sha256:")
+    if image.runtime_ref != archive(key):
+        return False
+    try:
+        source = cache(config) / image.runtime_ref
+        with (source.parent / f"{key}.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if recorded(config, image) is None or source.is_symlink():
+                return False
+            os.link(source, target, follow_symlinks=False)
+    except OSError:
+        return False
+    return True
+
+
 def loaded_mb(config: ClusterProviderConfig, image: PreparedTaskImage) -> int:
     """What ``image`` takes in a node's store once loaded, as its preparation measured."""
     record = recorded(config, image)
@@ -127,6 +149,8 @@ async def prepare(
                 and ("size" in prepared or not schedules_disk(config))
             )
             if not reused:
+                # A replacement archive must never inherit a stale record on cancellation.
+                record.unlink(missing_ok=True)
                 result = await builder.build(recipe) if builder else await _prepare(config, recipe)
                 prepared = result | {"user": recipe.user}
                 write(record, json.dumps(prepared).encode())

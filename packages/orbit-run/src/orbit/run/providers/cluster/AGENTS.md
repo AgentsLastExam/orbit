@@ -181,7 +181,7 @@ snapshot is written out instead, and the episode's next job boots from it
 (`SandboxHandOff`). A snapshot an earlier job wrote out that this one would not last is
 refused, as a later job would not last it either and the episode would never end.
 
-## A snapshot written out is not compressed
+## Reuse the prepared archive and avoid compression during export
 
 **Problem.** A move writes each node's snapshot, its `podman save` archive and its volume
 layers, to the shared file system within `drain_minutes`, and the next job loads it.
@@ -190,8 +190,11 @@ layers, to the shared file system within `drain_minutes`, and the next job loads
 gzip process writes 41 MB/s, and its load 321 s; uncompressed, the save took 46 s and the
 load 189 s.
 
-**Decision.** Neither is compressed: the gzipped save barely fit the default `drain_minutes`
-of 10, and the next job's load lengthens the move's gap.
+**Decision.** Pin the matching prepared archive by hard link while holding the recipe
+lock for reading. Each snapshot owns a name even after cache eviction. On contention
+or a cache or link failure, save the node's image. Keep that fallback and all writable
+layers uncompressed. Loading the prepared archive can take longer, but repeated
+validation exports on one allocation avoid writing the base image entirely.
 
 ## Slurm holds each Sandbox in a step
 
