@@ -866,6 +866,11 @@ class _Artifacts(ArtifactSink):
                         if not copied.ok:
                             target.unlink(missing_ok=True)
                             raise OSError(copied.stderr or "artifact read failed")
+                        # The inventory is authoritative even on a less precise Host filesystem.
+                        try:
+                            artifact_files.set_mtime(target, item["mtime_ns"])
+                        except (OSError, OverflowError) as exc:
+                            logger.warning("cannot set Host artifact time: %s: %s", target, exc)
                         identity = f"sha256:{digest.hexdigest()}"
                     else:
                         raise ValueError(f"unsupported artifact type: {kind}")
@@ -875,6 +880,7 @@ class _Artifacts(ArtifactSink):
                             "kind": kind,
                             "stored_path": target.relative_to(self.root).as_posix(),
                             "mode": int(item["mode"]),
+                            "mtime_ns": item["mtime_ns"],
                             "content_identity": identity,
                             "size_bytes": size,
                             "restored": restored,
@@ -909,6 +915,7 @@ class _Artifacts(ArtifactSink):
         if not self.enabled or not self.entries:
             return
         python = _artifact_python(sandbox.request.os)
+        script = Path(artifact_files.__file__).read_text()
         roots: list[PurePosixPath | PureWindowsPath] = []
         path_type = (
             PureWindowsPath if sandbox.request.os is OperatingSystem.WINDOWS else PurePosixPath
@@ -947,17 +954,27 @@ class _Artifacts(ArtifactSink):
                 if entry["kind"] == "file":
                     # Streamed: a captured file can exceed the Host's memory.
                     await sandbox.upload_file(str(target), source, identity=Identity.FRAMEWORK)
-                if sandbox.request.os is not OperatingSystem.WINDOWS:
-                    mode = await sandbox.exec(
-                        ["chmod", "--", f"{int(entry['mode']):o}", source],
-                        identity=Identity.FRAMEWORK,
-                    )
-                    if not mode.ok:
-                        raise OSError(mode.stderr or "cannot restore artifact mode")
             except Exception as exc:
                 logging.getLogger("orbit.execution").warning(
                     "artifact restore skipped: %s: %s", source, exc
                 )
+                continue
+            if entry["kind"] == "directory" and sandbox.request.os is OperatingSystem.WINDOWS:
+                continue
+            metadata = await sandbox.exec(
+                [
+                    python,
+                    "-c",
+                    script,
+                    "metadata",
+                    source,
+                    str(entry["mode"]),
+                    json.dumps(entry["mtime_ns"]),
+                ],
+                identity=Identity.FRAMEWORK,
+            )
+            if not metadata.ok:
+                raise TaskError(f"cannot restore artifact metadata: {source}: {metadata.stderr}")
 
     def cleanup(self) -> None:
         if not self.retained:

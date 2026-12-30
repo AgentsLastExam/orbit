@@ -327,12 +327,16 @@ async def test_separate_verifier_restores_file_and_directory_to_exact_paths(
     (task / "solution/solve.sh").write_text(
         "#!/bin/sh\nset -eu\n"
         'printf \'{"status":"ok"}\\n\' > /home/user/output/result.json\n'
+        "touch -d @1700000000.123456789 /home/user/output/result.json\n"
         "printf ready > /var/lib/orbit-report/state.txt\n"
     )
     (task / "tests/verify.py").write_text(
+        "from pathlib import Path\n"
         "from orbit_verify import checks, write\n"
         "v = {}\n"
         "v['file'] = checks.json_value('/home/user/output/result.json', 'status', 'ok')['score']\n"
+        "mtime = Path('/home/user/output/result.json').stat().st_mtime_ns\n"
+        "v['time'] = float(mtime == 1700000000123456789)\n"
         "v['directory'] = checks.text_equals('/var/lib/orbit-report/state.txt', 'ready')['score']\n"
         "v['reward'] = sum(v.values()) / len(v.values())\n"
         "write(v)\n"

@@ -287,7 +287,7 @@ class MemoryGuest:
             assert argv[0] == MACOS_PYTHON
             self.stages.append("capture")
             entries = (
-                [{"source": OUTPUT, "kind": "file", "mode": self.modes[OUTPUT]}]
+                [{"source": OUTPUT, "kind": "file", "mode": self.modes[OUTPUT], "mtime_ns": 42}]
                 if OUTPUT in self.files
                 else []
             )
@@ -298,9 +298,10 @@ class MemoryGuest:
             assert "run_as" not in params
             self.files.pop(argv[3], None)
             return 0, b""
-        if argv[:2] == ["chmod", "--"]:
+        if argv[:2] == [MACOS_PYTHON, "-c"] and argv[3:4] == ["metadata"]:
             assert "run_as" not in params
-            self.modes[argv[3]] = int(argv[2], 8)
+            self.modes[argv[4]] = int(argv[5])
+            assert argv[6] == "42"
             return 0, b""
         if argv[:2] == ["sh", "-c"] and "verifier" in argv[2]:
             assert argv[-2:] == ["/opt/orbit/logs", "/opt/orbit/logs/verifier"]
