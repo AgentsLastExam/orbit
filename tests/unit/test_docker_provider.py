@@ -1425,6 +1425,7 @@ def test_gvisor_is_registered_as_its_readme_shows() -> None:
         "--nvproxy-allowed-driver-capabilities=all",
         "--allow-flag-override",
         "--oci-seccomp=false",
+        "--landlock=enabled",
     )
     assert {name: tuple(entry["runtimeArgs"]) for name, entry in shown.items()} == {
         "runsc": common,

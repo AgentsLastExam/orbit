@@ -81,30 +81,18 @@ NESTED = "runsc-nested"
 #: ``--TESTONLY-nftables`` gives netstack the nf_tables a distribution's iptables and
 #: container engines set their rules through; without ``--net-raw``, since a dockerd that
 #: can open a packet socket but not write one fails to start a container.
+_COMMON_ARGS = (
+    "--overlay2=none",
+    "--allow-suid",
+    "--nvproxy-allowed-driver-capabilities=all",
+    "--allow-flag-override",
+    "--oci-seccomp=false",
+    "--landlock=enabled",
+)
 ARGUMENTS = {
-    RUNTIME: (
-        "--overlay2=none",
-        "--allow-suid",
-        "--nvproxy-allowed-driver-capabilities=all",
-        "--allow-flag-override",
-        "--oci-seccomp=false",
-    ),
-    NET_RAW: (
-        "--overlay2=none",
-        "--allow-suid",
-        "--nvproxy-allowed-driver-capabilities=all",
-        "--allow-flag-override",
-        "--oci-seccomp=false",
-        "--net-raw",
-    ),
-    NESTED: (
-        "--overlay2=none",
-        "--allow-suid",
-        "--nvproxy-allowed-driver-capabilities=all",
-        "--allow-flag-override",
-        "--oci-seccomp=false",
-        "--TESTONLY-nftables",
-    ),
+    RUNTIME: _COMMON_ARGS,
+    NET_RAW: (*_COMMON_ARGS, "--net-raw"),
+    NESTED: (*_COMMON_ARGS, "--TESTONLY-nftables"),
 }
 #: What root in a sandbox that runs a container engine holds beyond Docker's default
 #: capabilities, all of them in the Sentry alone: ``NET_ADMIN`` for the engine's bridges and
@@ -119,7 +107,7 @@ ENGINE_STORAGE = ("/var/lib/docker", "/var/lib/containerd", "/var/lib/containers
 #: images/runtimes/gvisor/build.sh; the id of that build, which ``build.sh --id`` prints and
 #: which tells the builds of one version apart; and what ``runsc --version`` reports of it.
 VERSION = "0.1.0"
-BUILD_ID = "bc89480a6a4d"
+BUILD_ID = "8effa4e39d32"
 BUILD = f"+orbit.{VERSION}.{BUILD_ID}"
 #: The ``runsc`` command that lists the NVIDIA driver versions nvproxy supports.
 DRIVERS = ("nvproxy", "list-supported-drivers")
