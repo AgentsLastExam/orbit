@@ -70,6 +70,7 @@ def cli_action(
     action_id: str,
     name: str,
     arguments: dict[str, Any],
+    mcp_arguments: dict[str, Any] | None = None,
     extensions: dict[str, Any] | None = None,
     parent_action_id: str | None = None,
 ) -> Action:
@@ -87,7 +88,10 @@ def cli_action(
         provenance = CanonicalMcpProvenance(server_name=mcp["server"], tool_name=mcp["tool"])
         canonical = None
         if mcp["server"] == CUA_DESKTOP_NAME:
-            canonical = desktop_mcp(mcp["tool"], arguments)
+            # A CLI may wrap the server's arguments in its own native call.
+            canonical = desktop_mcp(
+                mcp["tool"], arguments if mcp_arguments is None else mcp_arguments
+            )
         if canonical:
             canonical = canonical.model_copy(update={"mcp": provenance})
         else:

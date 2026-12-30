@@ -389,6 +389,7 @@ def _assistant_step(
                     action_id=call_id,
                     name=name,
                     arguments=arguments,
+                    mcp_arguments=arguments.get("args") if name == "dispatch_action" else None,
                     extensions=_mcp_extra(name, arguments),
                 )
             )
