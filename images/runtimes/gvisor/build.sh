@@ -16,8 +16,8 @@ set -euo pipefail
 # This image's own version, which stays 0.1.0 while Orbit is in development: a changed
 # build is published under it again, and the build's id tells the builds apart.
 VERSION=0.1.0
-GVISOR_TAG=release-20261123.2-orbit.8
-GVISOR_COMMIT=43fe9c0fcfac632ea04e655ddc26bcd9a5959e68
+GVISOR_TAG=release-20261230.0-orbit.1
+GVISOR_COMMIT=f39f3b31e3103d2949b84edda06cceff2f3273c8
 
 here=$(cd "$(dirname "$0")" && pwd)
 # What goes into the build: the fork's commit, ptq's patch (not its header) and this
@@ -99,7 +99,7 @@ actual=$(tar -tjf "$out/gvisor.tar.bz2" | grep -v '/$' | LC_ALL=C sort)
 }
 mkdir -p "$out/check"
 tar -xjf "$out/gvisor.tar.bz2" -C "$out/check" runsc gvisor-bin/gvisor_sentry
-reported=$("$out/check/runsc" --version | head -1)
+reported=$("$out/check/runsc" --version | sed -n '1p')
 [[ $reported == "runsc version $stamp" ]] || {
     echo "ERROR: runsc reports '$reported', not $stamp" >&2
     exit 1

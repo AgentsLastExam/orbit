@@ -41,7 +41,7 @@ if [[ ! -x $dir/runsc ]]; then
 fi
 
 common='["--overlay2=none", "--allow-suid", "--nvproxy-allowed-driver-capabilities=all",
-    "--allow-flag-override", "--oci-seccomp=false"]'
+    "--allow-flag-override", "--oci-seccomp=false", "--landlock=enabled"]'
 config=/etc/docker/daemon.json
 current=$(if [[ -e $config ]]; then cat "$config"; else echo '{}'; fi)
 wanted=$(jq --arg runsc "$dir/runsc" --argjson common "$common" '.runtimes += {

@@ -6,8 +6,9 @@ commits are Orbit's own and not sent upstream, apart from upstream changes backp
 the pinned release; a stock `runsc` lacks them. They change gVisor so that:
 
 - Under rootless Docker, `--memory` and `--cpus` are enforced through the user's own systemd
-  manager, and a container starts without the device filter an unprivileged user cannot
-  load; stock `runsc` fails or must drop limits.
+  manager. If the Host denies permission to load the device filter in a rootless user
+  namespace, the default policy logs a warning and continues. Explicit
+  `--device-cgroup=enforce` makes that error fatal.
 - The container's `oom_score_adj` goes to the stubs, not the Sentry and gofer, so the Host's
   OOM killer takes the allocating process rather than the whole sandbox
   ([Out of memory](#out-of-memory)).
@@ -51,8 +52,6 @@ the pinned release; a stock `runsc` lacks them. They change gVisor so that:
   verifier.
 - The annotation `dev.gvisor.overlay2.mounts` limits `--overlay2=all` to the mounts it
   lists.
-- NVIDIA driver 570.211.01 runs with 570.195.03's ABI, as gVisor's maintainer confirmed in
-  [#12774](https://github.com/gvisor/gvisor/pull/12774), which upstream closed unmerged.
 - An mmap of `/dev/nvidia-uvm` reaches the Host as one mapping, so a `cudaMallocManaged`
   over 1 GiB, which the UVM driver validates as one, returns.
 - Private memory that grows a few pages at a time, as NVIDIA OVRTX's malloc arenas do, gets
@@ -73,8 +72,11 @@ the pinned release; a stock `runsc` lacks them. They change gVisor so that:
 
 ## Older Linux Hosts
 
-When `openat2` returns `ENOSYS`, mount setup pins each directory and refuses symlinks
-while creating file mount points such as `/etc/hostname`. Other errors remain errors.
+When `openat2` returns `ENOSYS`, the OCI bundle check and file mount setup walk the
+path one directory at a time without following symlinks. This covers file mount points
+such as `/etc/hostname`. On Hosts where `statx` cannot return a mount ID, the bundle
+check reads it from `/proc/self/fdinfo` for the same open file. A missing mount ID
+still fails the check.
 The fallback covers newly created private filestores and single-name checkpoints.
 Reopening a shared filestore and nested checkpoint names still require `openat2`.
 Verify the actual container startup on each Host. A kernel version alone cannot tell
@@ -110,11 +112,9 @@ headers. These entries supply no installer checksums and do not enable driver
 downloads. Header checks alone cannot show that CUDA works on a given machine.
 Orbit's GPU startup probe launches a CUDA kernel and checks its result.
 
-The current series backports [580.196.11](https://github.com/gvisor/gvisor/pull/18251)
-and [620.70.10](https://github.com/gvisor/gvisor/pull/17979). Each uses the same proxied
-ABI as its predecessor. When a site upgrades, check the newest upstream release for
-all missing registrations together. Take the upstream changes and their checksums
-only after checking ABI compatibility. Never infer compatibility from a version prefix.
+When a site upgrades, check the newest upstream release for all missing registrations
+together. Take the upstream changes and their checksums only after checking ABI
+compatibility. Never infer compatibility from a version prefix.
 
 ### A new gVisor release
 
@@ -149,7 +149,7 @@ The version is `VERSION` in [`build.sh`](build.sh), 0.1.0 while Orbit is in deve
 changed build is published under the same version; its build id, which `build.sh --id`
 prints, is a digest of the fork's commit, ptq's patch and the `Dockerfile`'s instructions.
 The image carries the id as the label `orbit.gvisor.build`, and `runsc --version` reports
-the upstream release and the build, `release-20261123.2+orbit.0.1.0.<build id>`. Each engine
+the upstream release and the build, `release-20261230.0+orbit.0.1.0.<build id>`. Each engine
 names the build it runs (`BUILD_ID` in
 `packages/orbit-run/src/orbit/run/providers/docker/gvisor.py`): Docker's preflight refuses a
 Host whose `runsc` is another build, and a Slurm node such an image from the registry.
@@ -176,7 +176,8 @@ and keeping the file's other runtimes and keys, and applies it with
         "--allow-suid",
         "--nvproxy-allowed-driver-capabilities=all",
         "--allow-flag-override",
-        "--oci-seccomp=false"
+        "--oci-seccomp=false",
+        "--landlock=enabled"
       ]
     },
     "runsc-net-raw": {
@@ -187,6 +188,7 @@ and keeping the file's other runtimes and keys, and applies it with
         "--nvproxy-allowed-driver-capabilities=all",
         "--allow-flag-override",
         "--oci-seccomp=false",
+        "--landlock=enabled",
         "--net-raw"
       ]
     },
@@ -198,6 +200,7 @@ and keeping the file's other runtimes and keys, and applies it with
         "--nvproxy-allowed-driver-capabilities=all",
         "--allow-flag-override",
         "--oci-seccomp=false",
+        "--landlock=enabled",
         "--TESTONLY-nftables"
       ]
     }
@@ -227,6 +230,10 @@ another build
   such as `keyctl`, `syslog` and `unshare`, which container engines and the preflight use.
 - `--net-raw` gives the raw and packet sockets Docker's default capabilities hold; a packet
   socket still cannot write.
+- `--landlock=enabled` makes Landlock ABI 3 available to applications in all three
+  runtimes. Applications choose whether to restrict their own file access. Upstream marks
+  this support experimental. A restricted process can receive `EACCES` for operations
+  that the filesystem cannot yet check. Orbit applies no Landlock rules of its own.
 - `--TESTONLY-nftables` gives the Sentry's network stack the nf_tables that distributions'
   `iptables`, Docker and Podman set their rules through.
 - `runsc` refuses to mount through a symlink for a container with OCI hooks, as `--gpus`
