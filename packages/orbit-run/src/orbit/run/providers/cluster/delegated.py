@@ -351,8 +351,10 @@ class DelegatedAllocation(Allocation):
             "gpus": self.current.gpus,
             "cgroup": str(self.group) if self.group is not None else None,
         }
-        if isinstance(self.config, KubernetesProviderConfig) and self.config.deviceless:
-            settings["deviceless"] = True
+        if isinstance(self.config, KubernetesProviderConfig):
+            settings["allocation_name"] = self.name
+            if self.config.deviceless:
+                settings["deviceless"] = True
         write(self.directory / SPEC, json.dumps(settings).encode())
 
     async def close(self) -> None:

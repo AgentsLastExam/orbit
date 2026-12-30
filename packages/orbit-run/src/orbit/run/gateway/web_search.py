@@ -147,6 +147,7 @@ async def _call(
         elif key:
             # No await between checking and spending. A failed request can also be billed.
             session.web_calls += 1
+            session.report_usage()
             disposition = "failed"
             url, headers, payload = _request(search.provider, tool, value, key)
             async with client.post(

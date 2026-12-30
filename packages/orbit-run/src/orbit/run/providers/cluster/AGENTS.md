@@ -153,11 +153,18 @@ preempt another's jobs after a grace period (`PreemptMode=REQUEUE`, which cancel
 (`SLURM_JOB_END_TIME`), else its start and wall time, less `drain_minutes`; the job computes
 it, asking Slurm nothing. `--signal` is not used: everything before the save is Orbit's, in
 the job, and the end is known exactly from the start, so a signal would only be a second,
-later path. A job that Slurm ends first, preempted or on a failed node, loses its node's
-store and Orbit's own process with it, and the episode fails, to be retried from its start
-where the Run allows retries, rather than resumed from periodic write-outs, which would cost
-a whole image's `podman save` to the shared file system each time and lose the work since
-the last one all the same.
+later path. A job that Slurm ends first loses its node's store and Orbit's own process.
+
+**Decision.** Single-node Slurm and Kubernetes jobs export submissions by default.
+A Run can disable this to save shared storage traffic. Publish the private
+continuation only after export and replace it with the next turn after validation. Wait
+for the job's late outcome before acting on a confirmed scheduler loss. Stage the durable
+submission before queuing each successor so another confirmed loss during startup
+can resume it. Repeated preemptions do not reset the agent budget or spend full
+episode retries. If there is no successor, read the checkpoint before removing
+the job directory and release abandoned exports only after confirmed shutdown.
+During a running turn an in-flight request counts against a call limit. If token
+usage is uncertain under a token limit, refuse recovery.
 
 ## One job holds every Sandbox of its episode
 
@@ -451,7 +458,9 @@ containers. A read-only cgroup mount still gives the Worker an exact CPU quota
 and memory limit, and the controller stays outside that limit. Pass commands and
 stdio over a Pod-local Unix socket. Only the submitter talks to Kubernetes. Reuse
 the Worker for sequential matching Sandboxes. Export the state needed by a
-different allocation before publishing the continuation.
+different allocation before publishing the continuation. The sidecar serves a fixed
+directory for the Pod. Use the allocation's own name for snapshot handles and disk
+layers so a reopened store can save a new generation without reusing its parent's name.
 
 **Decision.** The Pod requests `ephemeral-storage` for its images and its Sandboxes'
 `storage_mb` and limits neither it nor its `emptyDir`: past either limit the kubelet evicts
@@ -476,6 +485,16 @@ an entry and subordinate IDs, as rootless Podman needs, before it runs Orbit.
 earlier single-container RuntimeClass, a containerd handler with `cgroup_writable` and a base spec that adds
 `/dev/fuse` and `/dev/net/tun`, and no privileged Pod, the conformance suite passed in a
 worker Pod, as did a snapshot-verified episode and a Sandbox whose disk filled.
+
+**Problem.** A scheduler-preempted Pod disappeared in about a second on kind.
+The next poll saw only a Job that had exhausted its retry limit.
+
+**Decision.** With recovery enabled, remember the live Pod's UID and scheduler.
+Keep them through deletion while one container is still running. An individual
+container exit during shutdown does not settle the Pod's cause of death.
+If the Pod has disappeared when checking how the workload ended, look up its
+scheduler's preemption event. Keep the original failure if the event is missing
+or inaccessible. Neither a deletion nor a generic Job failure proves preemption.
 
 ## Direct worker Pods
 

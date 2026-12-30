@@ -31,6 +31,7 @@ from orbit.run.providers.cluster.job import (
     CurrentAllocation,
     JobReady,
     cache,
+    remove_job_directory,
     write,
 )
 
@@ -49,10 +50,30 @@ def _ended(pod: dict) -> str:
     shown = pod.get("status", {})
     if shown.get("phase") == "Succeeded":
         return "COMPLETED"
-    for container in shown.get("containerStatuses") or ():
-        ended = container.get("state", {}).get("terminated", {})
-        if ended.get("reason") == "OOMKilled":
-            return "OUT_OF_MEMORY"
+    containers = shown.get("containerStatuses") or ()
+    exits = [c.get("state", {}).get("terminated", {}) for c in containers]
+    if any(exit.get("reason") == "OOMKilled" for exit in exits):
+        return "OUT_OF_MEMORY"
+    if (
+        shown.get("phase") == "Failed"
+        and shown.get("reason") not in ("Evicted", "DeadlineExceeded")
+        and any(
+            condition.get("type") == "DisruptionTarget"
+            and condition.get("status") == "True"
+            and condition.get("reason") == "PreemptionByScheduler"
+            for condition in shown.get("conditions") or ()
+        )
+    ):
+        return "PREEMPTED"
+    # On deletion one container can exit before its sibling. Keep the Pod UID
+    # for event lookup until the kubelet supplies a terminal cause.
+    if (
+        pod["metadata"].get("deletionTimestamp")
+        and shown.get("phase") != "Failed"
+        and shown.get("reason") not in ("Evicted", "DeadlineExceeded")
+    ):
+        return ""
+    for container, ended in zip(containers, exits, strict=True):
         if ended.get("exitCode"):
             return f"FAILED: {container.get('name')} exited {ended['exitCode']}"
     if shown.get("phase") != "Failed":
@@ -71,6 +92,10 @@ def status(job: dict | None, pods: Sequence[dict]) -> Status:
         return Status()
     resource = job if job is not None else pods[0]
     if resource["metadata"].get("deletionTimestamp"):
+        # A directly submitted Pod can already be terminal when deletion is first
+        # observed. Its next status may be empty. Never infer loss from deletion alone.
+        if job is None and _ended(resource) == "PREEMPTED":
+            return Status(ended="PREEMPTED")
         return Status("COMPLETING", reason=f"the {resource['kind']} is being deleted")
     for pod in pods:
         if ended := _ended(pod):
@@ -276,20 +301,79 @@ class KubernetesJob(DelegatedJob):
     async def find(self) -> str:
         return self.name if await self._owned() else ""
 
+    _preempted: bool = False
+    _last_pod: tuple[str, str] | None = None
+
+    async def state(self) -> str:
+        # A preempted Pod can disappear before the filesystem settling delay ends.
+        observed = await self._status()
+        self._preempted = observed.ended == "PREEMPTED"
+        return observed.state
+
+    async def ended(self) -> str:
+        return "PREEMPTED" if self._preempted else await super().ended()
+
     async def status(self, *, history: bool) -> Status:
         if self.config.kind == "Pod":
             pod = await self._owned()
-            return status(None, [pod] if pod else [])
-        listing = await command(
-            *kubectl(self.config, "get", "jobs,pods", "-l", f"{JOB_LABEL}={self.id}", "-o", "json")
-        )
+            job, pods = None, [pod] if pod else []
+        else:
+            listing = await command(
+                *kubectl(
+                    self.config, "get", "jobs,pods", "-l", f"{JOB_LABEL}={self.id}", "-o", "json"
+                )
+            )
+            try:
+                items = json.loads(listing)["items"]
+                job = next((item for item in items if item["kind"] == "Job"), None)
+                pods = [item for item in items if item["kind"] == "Pod"]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ProviderStartError(f"kubectl listed no valid Job {self.id}") from exc
+            if not job:
+                return Status()
+        observed = status(job, pods)
+        if self.config.recover_preemptions:
+            if pods:
+                # Keep the UID of a live Pod only. A terminal cause takes precedence.
+                self._last_pod = None
+                if len(pods) == 1 and not _ended(pods[0]):
+                    uid = pods[0]["metadata"].get("uid")
+                    scheduler = pods[0].get("spec", {}).get("schedulerName")
+                    if uid and scheduler:
+                        self._last_pod = uid, scheduler
+            elif (
+                history
+                and self._last_pod
+                and (not job or observed.ended.startswith("FAILED: BackoffLimitExceeded"))
+            ):
+                if await self._scheduler_preempted(*self._last_pod):
+                    return Status(ended="PREEMPTED")
+        return observed
+
+    async def _scheduler_preempted(self, uid: str, scheduler: str) -> bool:
+        """A Pod may disappear between polls. Only its scheduler's event confirms why."""
         try:
-            items = json.loads(listing)["items"]
-            jobs = [item for item in items if item["kind"] == "Job"]
-            pods = [item for item in items if item["kind"] == "Pod"]
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ProviderStartError(f"kubectl listed no valid Job {self.id}") from exc
-        return status(jobs[0], pods) if jobs else Status()
+            events = await command(
+                *kubectl(
+                    self.config,
+                    "get",
+                    "events",
+                    "--field-selector",
+                    f"involvedObject.uid={uid},reason=Preempted",
+                    "-o",
+                    "json",
+                )
+            )
+            return any(
+                event["reason"] == "Preempted"
+                and event["involvedObject"]["kind"] == "Pod"
+                and event["involvedObject"]["uid"] == uid
+                and event.get("reportingComponent") == scheduler
+                for event in json.loads(events)["items"]
+            )
+        except (ProviderStartError, ValueError, KeyError, TypeError):
+            # Event retention and permission to list events vary by site.
+            return False
 
     async def cancel(self) -> None:
         obj = await self._owned()
@@ -312,6 +396,10 @@ class KubernetesJob(DelegatedJob):
         if self.id:
             # Finished Pods also keep their emptyDir until deletion.
             await self.cancel()
+            # A killed Orbit container cannot close the worker's own directory.
+            worker = self.directory.with_name(self.name + "w")
+            if worker.exists():
+                await remove_job_directory(worker)
 
 
 class KubernetesAllocation(DelegatedAllocation):
@@ -320,8 +408,9 @@ class KubernetesAllocation(DelegatedAllocation):
 
     def __init__(self, config: ClusterProviderConfig, current: CurrentAllocation) -> None:
         super().__init__(config, current)
-        self.name = self.id + "w"
-        self.directory = cache(config) / self.name
+        # The sidecar always serves this Pod's directory. Keep the unique allocation
+        # name for snapshots, even if the Pod reopens its store and starts at index 1.
+        self.directory = cache(config) / (self.id + "w")
 
     @property
     def sandbox_memory_limited(self) -> bool:

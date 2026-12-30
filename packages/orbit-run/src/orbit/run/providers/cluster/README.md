@@ -33,6 +33,7 @@ Only the submitter submits jobs. An episode may need successive jobs.
 | RAM isolation | Step cgroup (v2 or [v1 with a strict total limit](#slurm-compute-nodes)) | Per-Sandbox cgroup if delegated, else shared job limit | As on PBS | Dedicated Worker cgroup |
 | Management budget | 1 CPU and 2048 MiB for Orbit, 512 MiB for the worker | Same as Slurm | Same as Slurm | 1 CPU and 2048 MiB for Orbit. Worker helpers fit inside the Task limit |
 | Changes between stages | Reuse allocation, resize step | Reuse job, resize Sandbox where supported | As on PBS | Reuse matching Worker sequentially, transfer snapshot or output to a new Pod on CPU, RAM or GPU count change |
+| [Recovery after preemption](#recovering-a-submission) | On by default, single node | No | No | On by default, Job or Pod |
 | Nodes per Sandbox | Up to `max_nodes` | One | One | One |
 | Sandbox writable disk | ptq, per node | ptq | ptq | ptq with devices, bounded gVisor overlay without them. Pod disk request is separate |
 | Build disk request | Optional `--tmp` | No portable request | No portable request | Optional `ephemeral-storage` request on Worker |
@@ -146,6 +147,42 @@ All hits require no builder. Episodes start after image preparation and prefligh
    completed archives. Repeat the same command to verify cache hits. Episode
    `--concurrency` is independent.
 
+## Recovering a submission
+
+Single-node agent runs on Slurm and Kubernetes recover by default. There is
+no retry count to set. Each submission writes to shared storage even when no
+job is preempted. To skip these extra exports, set `recover_preemptions = false`
+under `[sandbox.slurm]` or `[sandbox.kubernetes]`.
+
+Before verification, each validation exports the sanitized solver's image
+and writable layers to shared storage. Feedback reuses that export. Task files
+and the normal allocation sequence stay the same.
+
+After Slurm reports `PREEMPTED` or `NODE_FAIL`, or a failed Kubernetes Pod reports
+scheduler preemption, the submitter can resume the same episode. An interrupted
+verifier runs again on the fixed submission, including any external calls it makes.
+A turn following completed validation restarts from that feedback and the saved
+native session. Work since that save is lost. Time and model usage already spent
+still count. Keep the submitter running.
+
+The submitter stages a recoverable submission before queuing the next job.
+It can recover again even if that job is preempted during startup. Each
+confirmed loss with a usable checkpoint can trigger another job without
+spending an `episode_retries` attempt. On a pool that keeps preempting
+the verifier, this can continue indefinitely. Cancel the Run to stop it.
+If recovery ends in failure, the submitter releases temporary snapshots
+after confirming shutdown and respects retention for the final solver.
+
+Kubernetes can remove a preempted Pod between polls. If the submitter can list
+Events in the namespace, Orbit can also confirm preemption from a retained
+`Preempted` event for that Pod's UID issued by its scheduler. Without either
+signal, a missing Pod or a failed Job alone cannot trigger recovery.
+
+Before the first durable submission, during final verification in a shared solver,
+and on cancellation, timeout or an unknown termination, normal failure and
+`episode_retries` rules apply. A full episode retry starts over. Calibration,
+reverification and multi-node jobs do not write recovery checkpoints.
+
 ## Slurm
 
 - **Dispatch** ([`cluster/episodes.py`](episodes.py)). For each attempt of an
@@ -155,8 +192,9 @@ All hits require no builder. Episodes start after image preparation and prefligh
   submitted at once takes up, or an error. The job's Orbit runs the Gateway with the
   `.env`'s credentials. The dispatcher omits build and search keys unless explicitly
   selected for the episode. Workers receive no Gateway credentials beyond episode tokens.
-  An attempt fails as `env_error` if its job ends without an outcome or its first job
-  waits past `queue_timeout_sec`. The Run retries it up to `episode_retries` times.
+  A job loss without a [recoverable submission](#recovering-a-submission) or a first job
+  waiting past `queue_timeout_sec` ends the attempt as `env_error`. The Run retries it up
+  to `episode_retries` times.
   Later jobs wait indefinitely. The Run's directory (`--runs-dir`) and its Tasks belong on
   the shared file system. `--concurrency` is how many episodes have a job at once;
   interrupting Orbit cancels them, and `orbit run --run-id` restarts the episodes the
@@ -266,8 +304,8 @@ in its own store ([Snapshots](../README.md#snapshots)). A verifier booted from o
 and the next turn's solver restore their own writable copies on the node.
 A separate verifier mounts only the solver's candidate volumes. A
 [validation round](../../../../../../../docs/specs/episode-protocol.md#validation-rounds)
-stays in the job, so nothing crosses the shared filesystem
-and nothing waits in the queue again. The cost is that the job holds the larger of its
+normally stays in the job. By default the snapshot stays on the node,
+so nothing waits in the queue again. The cost is that the job holds the larger of its
 solver and verifier for its whole life: a solver of one GPU for eight hours, verified on
 eight GPUs for one, holds eight for nine hours. A snapshot the Run keeps
 (`sandbox_retention.solver = "snapshot"`) is written out as it is saved, since the job's
@@ -516,7 +554,9 @@ limits. This also keeps the GPU and the extra permissions for Podman on the Work
   After a submitter crash rerun `orbit run` with the same Task, settings, runs directory
   and `--run-id`, with resume enabled. Orbit reconnects to a pending job by name and
   reads its published outcome. Explicit cancellation clears the pending marker.
-  A lost Pod without a committed outcome follows the Run's retry policy.
+  A failed Pod marked `DisruptionTarget` with reason `PreemptionByScheduler` can
+  [recover a submission](#recovering-a-submission) if Orbit observes its terminal
+  status before deletion. Disappearance alone follows the Run's ordinary retry policy.
 - The Worker uses disk-backed `emptyDir` for the Podman store, on a local filesystem
   supporting FIEMAP. The `ephemeral-storage` request covers loaded images, Sandbox
   disks and up to two overlapping saves, including a volume export per save on

@@ -180,6 +180,7 @@ class GatewaySession:
     """
     web_search: WebSearch | None = None
     web_calls: int = 0
+    on_usage: Callable[[GatewayAccounting, bool], None] | None = field(default=None, repr=False)
     provider_web_tools: bool = False
     """Whether calls may use the provider's own web tools, such as search or grounding.
 
@@ -204,6 +205,29 @@ class GatewaySession:
     _inflight: dict[str, InflightCall] = field(default_factory=dict, repr=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _reserved_calls: int = field(default=0, repr=False)
+
+    def report_usage(self) -> None:
+        """Persist the debit before dispatch, then the actual usage on settlement."""
+        if self.on_usage is None:
+            return
+        accounting = self.accounting()
+        pending = self._reserved_calls
+        if pending:
+            usage = accounting.usage
+            accounting = accounting.model_copy(
+                update={
+                    "usage": usage.model_copy(update={"model_calls": usage.model_calls + pending})
+                }
+            )
+        metered = any(
+            v is not None
+            for v in (
+                self.limits.max_input_tokens,
+                self.limits.max_output_tokens,
+                self.limits.max_total_tokens,
+            )
+        )
+        self.on_usage(accounting, bool(pending and metered))
 
     def accounting(self) -> GatewayAccounting:
         """What its limits count, for the session of its episode's next process to go on
@@ -253,6 +277,7 @@ class GatewaySession:
                     raise LimitReached(name, limit, observed)
 
             self._reserved_calls += 1
+            self.report_usage()
             return GatewayReservation()
 
     async def commit(
@@ -274,6 +299,7 @@ class GatewaySession:
             self.usage.cache_write_tokens += usage.cache_write_tokens
             self.usage.output_tokens += usage.output_tokens
             self.seq += 1
+            self.report_usage()
             return self.seq
 
     def upstream_failed(

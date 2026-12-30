@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import stat
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
 from unittest.mock import AsyncMock
@@ -12,12 +13,16 @@ import pytest
 from tests.unit.test_subscription_auth import codex_profile, isolated_auth_root
 
 from orbit.core.config import RunConfig, SlurmProviderConfig
+from orbit.core.episode import AgentTime, EpisodeContinuation, TurnCursor
 from orbit.core.errors import SubscriptionUnavailableError
 from orbit.core.result import ResultRecord
+from orbit.core.sandbox import RetainedSandbox
 from orbit.core.verdict import Status
+from orbit.run.checkpoints import Checkpoints
 from orbit.run.harnesses.codex_cli import CodexCliHarness
 from orbit.run.provenance import agent_provenance
 from orbit.run.providers.cluster import episodes
+from orbit.run.providers.cluster.job import remove_job_directory
 from orbit.run.subscription import resolve_authentication
 
 pytestmark = pytest.mark.unit
@@ -146,6 +151,7 @@ async def test_an_attempt_is_one_job_that_writes_the_result(tmp_path, dispatch):
 
 async def test_each_hand_off_continues_in_a_new_job_from_the_last_continuation(tmp_path, dispatch):
     dispatcher, size, behaviours = dispatch
+    dispatcher.config = dispatcher.config.model_copy(update={"recover_preemptions": False})
     behaviours += [
         _finishes("continuation"),
         _finishes("continuation"),
@@ -299,6 +305,18 @@ def test_a_cluster_is_the_runs_only_provider():
         )
 
 
+async def test_disabled_recovery_does_not_replay_a_submission(tmp_path, dispatch):
+    dispatcher, size, behaviours = dispatch
+    dispatcher.config = SlurmProviderConfig(
+        shared_fs_dir=str(tmp_path / "cache"), recover_preemptions=False
+    )
+    behaviours.append(_submitted)
+    spec = _spec(tmp_path)
+    await dispatcher.attempt(spec, size, "")
+    assert len(FakeJob.made) == 1
+    assert (Path(spec.run_dir) / spec.episode_id / "result.json").is_file()
+
+
 async def test_restarting_the_submitter_reconnects_without_a_second_create(tmp_path, monkeypatch):
     from orbit.core.config import KubernetesProviderConfig, KubernetesQueue
     from orbit.run.providers.cluster.kubernetes import KubernetesJob
@@ -350,3 +368,146 @@ def test_episode_job_receives_only_the_selected_search_key(tmp_path):
         episodes.credentials(env, names, required=_protected(settings))
         == "ORBIT_TAVILY_API_KEY=tavily\n"
     )
+
+
+def _submitted(job: FakeJob) -> None:
+    spec = episodes.read_spec(job.directory)
+    Checkpoints(job.directory).save(
+        EpisodeContinuation(
+            episode_id=spec.episode_id,
+            trajectory_id="original",
+            started_at=datetime.now(UTC),
+            provider="slurm",
+            snapshot=None,
+            planned_saves=0,
+            turn=TurnCursor(began="verifying", verifier_ready=True),
+            agent_time=AgentTime(total=100, used=63),
+        )
+    )
+
+
+@pytest.mark.parametrize("reason", ["PREEMPTED", "NODE_FAIL"])
+async def test_job_loss_resumes_the_fixed_submission_once(tmp_path, dispatch, monkeypatch, reason):
+    dispatcher, size, behaviours = dispatch
+    monkeypatch.setattr(FakeJob, "ended", AsyncMock(return_value=reason))
+    behaviours += [_submitted, _finishes("result", result=True)]
+    spec = _spec(tmp_path)
+    await dispatcher.attempt(spec, size, "")
+    first, second = FakeJob.made
+    assert not first.cancelled
+    assert (first.directory / "checkpoint.json").stat().st_mode & 0o777 == 0o600
+    assert second.received["episode_id"] == spec.episode_id
+    assert second.received["trajectory_id"] == "original"
+    assert second.received["turn"]["verifier_ready"]
+    assert second.received["agent_time"] == {"total": 100, "used": 63}
+    assert Checkpoints(second.directory).load(spec.episode_id).turn.verifier_ready
+
+
+@pytest.mark.parametrize("reason", ["CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "FAILED", ""])
+async def test_a_checkpoint_does_not_make_other_failures_retryable(
+    tmp_path, dispatch, monkeypatch, reason
+):
+    dispatcher, size, behaviours = dispatch
+    monkeypatch.setattr(FakeJob, "ended", AsyncMock(return_value=reason))
+    behaviours.append(_submitted)
+    spec = _spec(tmp_path)
+    await dispatcher.attempt(spec, size, "")
+    assert len(FakeJob.made) == 1
+    assert (
+        json.loads((Path(spec.run_dir) / spec.episode_id / "result.json").read_text())["status"]
+        == "env_error"
+    )
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+async def test_losses_during_successor_startup_reuse_the_same_submission(
+    tmp_path, dispatch, handoff
+):
+    dispatcher, size, behaviours = dispatch
+
+    def first(job):
+        _submitted(job)
+        if handoff:
+            (job.directory / episodes.CONTINUATION).write_bytes(
+                Checkpoints(job.directory).record.read_bytes()
+            )
+            episodes.finish(job.directory, "continuation")
+
+    def interrupted(job):
+        # The scheduler ends the job before the worker writes anything.
+        assert (job.directory / episodes.CONTINUATION).is_file()
+
+    behaviours += [first, interrupted, interrupted, _finishes("result", result=True)]
+    spec = _spec(tmp_path)
+    await dispatcher.attempt(spec, size, "")
+    assert len(FakeJob.made) == 4
+    assert FakeJob.made[-1].received == json.loads(
+        Checkpoints(FakeJob.made[0].directory).record.read_text()
+    )
+
+
+@pytest.mark.parametrize("keep", [True, False])
+async def test_failed_successor_releases_only_abandoned_exports(
+    tmp_path, dispatch, monkeypatch, keep
+):
+    dispatcher, size, behaviours = dispatch
+    spec = _spec(tmp_path)
+    if keep:
+        spec.config["sandbox_retention"]["solver"] = "snapshot"
+    folder = tmp_path / "cache" / "snapshots"
+    folder.mkdir()
+
+    def export(index):
+        snapshot = RetainedSandbox(
+            provider="slurm",
+            handle=f"slurm:orbit-abc/{index}",
+            episode_id=spec.episode_id,
+            roles=("solver",),
+            reason="verification",
+            cleanup_command="cleanup",
+        )
+        (folder / f"orbit-abc-{index}.json").write_text(
+            json.dumps(dict(handle=snapshot.handle, episode=spec.episode_id))
+        )
+        (folder / f"orbit-abc-{index}.0.tar").write_bytes(b"image")
+        (folder / f"orbit-abc-{index}.0.root.tar").write_bytes(b"changes")
+        return snapshot
+
+    def first(job):
+        _submitted(job)
+        checks = Checkpoints(job.directory)
+        saved = checks.load(spec.episode_id)
+        checks.save(saved.model_copy(update={"snapshot": export(2), "superseded": (export(1),)}))
+
+    async def stop(job, *, cancel):
+        assert len(list(folder.iterdir())) == 6
+        await remove_job_directory(job.directory)
+
+    monkeypatch.setattr(FakeJob, "stop", stop)
+    monkeypatch.setattr(FakeJob, "ended", AsyncMock(side_effect=["PREEMPTED", "TIMEOUT"]))
+    behaviours += [first, lambda job: None]
+    await dispatcher.attempt(spec, size, "")
+    assert len(FakeJob.made) == 2
+    assert len(list(folder.iterdir())) == (3 if keep else 0)
+    assert (folder / "orbit-abc-2.0.root.tar").exists() == keep
+
+
+@pytest.mark.parametrize("state", ["missing", "corrupt", "finished"])
+async def test_do_not_replay_incomplete_checkpoints_or_final_results(tmp_path, dispatch, state):
+    dispatcher, size, behaviours = dispatch
+    spec = _spec(tmp_path)
+    result = Path(spec.run_dir) / spec.episode_id / "result.json"
+
+    def lose(job):
+        if state == "corrupt":
+            (job.directory / "checkpoint.json").write_text('{"redacted":"private-token"')
+        if state == "finished":
+            _submitted(job)
+            result.parent.mkdir(parents=True)
+            result.write_text("{}")
+
+    behaviours.append(lose)
+    await dispatcher.attempt(spec, size, "")
+    assert len(FakeJob.made) == 1
+    assert "private-token" not in result.read_text()
+    assert (result.read_text() == "{}") == (state == "finished")

@@ -355,7 +355,8 @@ def container(index: str) -> str:
 
 def layer_id(index: str, number: int) -> str:
     """A layer's name, unique beyond its allocation, whose snapshot another may load."""
-    return f"{Path.cwd().name.removeprefix('orbit-')[:6]}.{index}.{number}"
+    name = (delegated and delegated.allocation_name) or Path.cwd().name
+    return f"{name.removeprefix('orbit-')[:6]}.{index}.{number}"
 
 
 def baseline(stacks: dict[str, dict[str, object]] | None) -> int:

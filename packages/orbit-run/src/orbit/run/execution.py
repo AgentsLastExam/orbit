@@ -38,6 +38,7 @@ from orbit.core.taskspec import VerificationMode
 from orbit.core.verdict import FailureInfo as VerdictFailure
 from orbit.core.verdict import Status, Verdict
 from orbit.run.agent_resources import declared_mcp_headers
+from orbit.run.checkpoints import Checkpoints
 from orbit.run.episode import (
     EpisodeResult,
     run_episode,
@@ -256,6 +257,7 @@ async def _episode(
     reverifies: RetainedEpisode | None,
     phase_callback: Callable[[Phase], None] | None = None,
     continuation: EpisodeContinuation | None = None,
+    checkpoints: Checkpoints | None = None,
 ) -> EpisodeResult | EpisodeContinuation:
     """Run one episode of ``settings``' Run in this process, here or in its cluster's job:
     of ``harness``, the Run's agent, of the oracle of a calibration ``case`` in its place, or,
@@ -292,6 +294,7 @@ async def _episode(
         authentication=authentication.mode,
         profile_slot_id=authentication.profile_slot_id,
         continuation=continuation,
+        checkpoints=checkpoints,
     )
 
 
@@ -666,6 +669,7 @@ async def episode_job(directory: Path) -> int:
                 else None
             ),
             continuation=continuation,
+            checkpoints=Checkpoints(directory) if spec.can_recover(site) else None,
         )
         if isinstance(outcome, EpisodeContinuation):
             # It holds the episode's tokens: for the next job alone.

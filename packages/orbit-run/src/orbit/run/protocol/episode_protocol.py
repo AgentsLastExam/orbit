@@ -720,6 +720,8 @@ class EpisodeProtocol:
     without it, and a new solver. A Run that skips verification ends after the agent."""
 
     component = "episode-protocol"
+    checkpoint: Callable[[HandedOff | None], None] | None = None
+    """Publish a durable submission without ending the job. None revokes it."""
     #: The Sandbox and records of a verifier stage held as it failed, whose logs are copied
     #: once its time is no longer running.
     _failed_stage: tuple[Sandbox, Path] | None = None
@@ -876,21 +878,7 @@ class EpisodeProtocol:
                     raise ctx.agent_stop from error
                 raise
             self._record_progress(ctx, budget, "verifying", solver)
-            if self._changes_worker(ctx, solver, validation=False):
-                snapshot = None
-                provider = solver.sandbox.allocation.provider
-                if handle is not None:
-                    await solver.sandbox.export_snapshot(handle)
-                    provider, snapshot = ctx.sandboxes.hand_off(handle)
-                raise HandedOff(
-                    provider=provider,
-                    snapshot=snapshot,
-                    image=solver.image,
-                    planned_saves=0,
-                    turn=TurnCursor(began="verifying", verifier_ready=True, views=viewed),
-                    agent_time=AgentTime(total=budget.total, used=budget.used),
-                    session=solver.continuation,
-                )
+            await self._submission(ctx, solver, budget, handle, viewed)
             try:
                 rewards = await self._verify_then_release(
                     task,
@@ -1597,13 +1585,18 @@ class EpisodeProtocol:
         if turn.began == "round":
             assert turn.round is not None
             self._segment_begins(ctx, solver, budget, "round", turn.round)
+            # A preemption may have spent part of this turn's time.
+            assert turn.prompt is not None
+            prompt = turn.prompt.rsplit(TIME_LEFT.split("{")[0], 1)[0] + TIME_LEFT.format(
+                minutes=_minutes(budget.remaining)
+            )
             await self._work(
                 task,
                 ctx,
                 solver,
                 logs=logs,
                 budget=budget,
-                turn=_Turn(turn.prompt, turn.continuation, turn.round),
+                turn=_Turn(prompt, turn.continuation, turn.round),
             )
             return
         self._segment_begins(ctx, solver, budget, "moved")
@@ -1623,6 +1616,69 @@ class EpisodeProtocol:
             stage.environment_mode is not VerificationMode.SHARED
             and stage.resources is not None
             and solver.sandbox.requires_handoff(stage.resources.as_resources())
+        )
+
+    async def _submission(
+        self,
+        ctx: EpisodeContext,
+        solver: _Solver,
+        budget: _AgentTime,
+        handle: str | None,
+        viewed: tuple[str, ...],
+        *,
+        index: int | None = None,
+        planned: int = 0,
+    ) -> None:
+        """Export once, either for a different Worker now or in case this one is lost."""
+        moving = self._changes_worker(ctx, solver, validation=index is not None)
+        if not moving and not self.checkpoint:
+            return
+        if index is None and ctx.spec.verify.environment_mode is VerificationMode.SHARED:
+            # The final verifier needs the live solver. Never substitute an older submission.
+            if self.checkpoint:
+                self.checkpoint(None)
+            return
+        provider = solver.sandbox.allocation.provider
+        snapshot = None
+        if handle is not None:
+            await solver.sandbox.export_snapshot(handle)
+            provider, snapshot = ctx.sandboxes.hand_off(handle, transfer=moving)
+        saved = HandedOff(
+            provider=provider,
+            snapshot=snapshot,
+            image=solver.image,
+            planned_saves=planned,
+            turn=TurnCursor(
+                began="validating" if index is not None else "verifying",
+                round=index,
+                verifier_ready=True,
+                views=viewed,
+            ),
+            agent_time=AgentTime(total=budget.total, used=budget.used),
+            session=solver.continuation,
+        )
+        if self.checkpoint:
+            self.checkpoint(saved)
+        if moving:
+            raise saved
+
+    def _after_validation(
+        self, ctx: EpisodeContext, index: int, feedback: str | None, remaining: float
+    ) -> TurnCursor:
+        if not self.validation_rounds:
+            # Calibration validates only once, with no turn after it.
+            return TurnCursor(began="verifying")
+        assert ctx.agent_run is not None and ctx.agent_run.continuation is not None
+        prompt = _round_prompt(
+            ctx.validation_rounds[-1],
+            self.validation_rounds,
+            self.validation_rounds - index,
+            feedback,
+            remaining,
+            reward_decimals=ctx.spec.reward_decimals,
+        )
+        return TurnCursor(
+            began="round", round=index, prompt=prompt, continuation=ctx.agent_run.continuation
         )
 
     async def _resume_verifier(
@@ -1662,35 +1718,25 @@ class EpisodeProtocol:
                 cursor.views,
                 trajectory if trajectory.is_file() else None,
             )
+            turn = self._after_validation(
+                ctx, index, feedback, continued.agent_time.total - continued.agent_time.used
+            )
+            provider, snapshot = ctx.sandboxes.hand_off(saved.handle)
+            next_turn = HandedOff(
+                provider=provider,
+                snapshot=snapshot,
+                image=continued.image,
+                planned_saves=continued.planned_saves,
+                turn=turn,
+                agent_time=continued.agent_time,
+                session=continued.session,
+            )
+            if self.checkpoint:
+                self.checkpoint(next_turn)
+            raise next_turn
         finally:
             if artifacts is not None:
                 artifacts.cleanup()
-        if self.validation_rounds:
-            assert ctx.agent_run is not None
-            prompt = _round_prompt(
-                ctx.validation_rounds[-1],
-                self.validation_rounds,
-                self.validation_rounds - index,
-                feedback,
-                continued.agent_time.total - continued.agent_time.used,
-                reward_decimals=ctx.spec.reward_decimals,
-            )
-            turn = TurnCursor(
-                began="round", round=index, prompt=prompt, continuation=ctx.agent_run.continuation
-            )
-        else:
-            # Calibration only checks validation once, then scores the saved solver.
-            turn = TurnCursor(began="verifying")
-        provider, snapshot = ctx.sandboxes.hand_off(saved.handle)
-        raise HandedOff(
-            provider=provider,
-            snapshot=snapshot,
-            image=continued.image,
-            planned_saves=continued.planned_saves,
-            turn=turn,
-            agent_time=continued.agent_time,
-            session=continued.session,
-        )
 
     async def _take_over(self, ctx: EpisodeContext, continued: EpisodeContinuation) -> _Solver:
         """The solver the episode's earlier process handed off, booted from its snapshot, which
@@ -2016,7 +2062,6 @@ class EpisodeProtocol:
             )
             # What the solver booted from this round's save plans, and the rounds left then.
             planned = max(self.validations - index, 0)
-            left = self.validation_rounds - index
             directory = ctx.run_dir / "validation" / str(index)
             artifacts: ArtifactSink | None = None
             viewed: tuple[str, ...] = ()
@@ -2054,20 +2099,29 @@ class EpisodeProtocol:
                     "a validation round saved the solver",
                     extra={"orbit_data": {"round": index, "handle": handle}},
                 )
-                await self._release_rounds(ctx, earlier)
-            if self._changes_worker(ctx, solver, validation=True):
-                await solver.sandbox.export_snapshot(handle)
-                raise self._handing_off(
-                    ctx,
-                    solver,
-                    budget,
-                    _HandedOff(handle, planned),
-                    TurnCursor(began="validating", round=index, verifier_ready=True, views=viewed),
-                )
+            await self._submission(
+                ctx, solver, budget, handle, viewed, index=index, planned=planned
+            )
+            await self._release_rounds(ctx, earlier)
             try:
                 feedback = await self._validate(
                     task, ctx, index, handle, solver.image, artifacts, viewed, trajectory
                 )
+                cursor = self._after_validation(ctx, index, feedback, budget.remaining)
+                if self.checkpoint and self.validation_rounds:
+                    # Commit the feedback before removing the verifier's input files.
+                    provider, snapshot = ctx.sandboxes.hand_off(handle, transfer=False)
+                    self.checkpoint(
+                        HandedOff(
+                            provider=provider,
+                            snapshot=snapshot,
+                            image=solver.image,
+                            planned_saves=planned,
+                            turn=cursor,
+                            session=solver.continuation,
+                            agent_time=AgentTime(total=budget.total, used=budget.used),
+                        )
+                    )
             finally:
                 if artifacts is not None:
                     artifacts.cleanup()
@@ -2090,25 +2144,10 @@ class EpisodeProtocol:
                 )
                 return booted
 
-            turn = _Turn()
-            if self.validation_rounds:
-                assert ctx.agent_run is not None and ctx.agent_run.continuation is not None
-                prompt = _round_prompt(
-                    ctx.validation_rounds[-1],
-                    self.validation_rounds,
-                    left,
-                    feedback,
-                    budget.remaining,
-                    reward_decimals=ctx.spec.reward_decimals,
-                )
-                turn = _Turn(prompt, ctx.agent_run.continuation, index)
             try:
                 booted = await self._timed(ctx, Phase.PROVISION, boot())
             except _HandedOff as handed:
                 # The next turn begins in the episode's next process.
-                cursor = TurnCursor(
-                    began="round", prompt=turn.prompt, continuation=turn.continuation, round=index
-                )
                 raise self._handing_off(ctx, solver, budget, handed, cursor) from handed
             solver.sandbox, solver.saved, solver.booted_from = booted, False, handle
             if logs is not None:
@@ -2116,6 +2155,7 @@ class EpisodeProtocol:
             if not self.validation_rounds:
                 return
             self._segment_begins(ctx, solver, budget, "round", index)
+            turn = _Turn(cursor.prompt, cursor.continuation, index)
             await self._work(task, ctx, solver, logs=logs, budget=budget, turn=turn)
 
     async def _release_rounds(self, ctx: EpisodeContext, saved: Sequence[str]) -> None:

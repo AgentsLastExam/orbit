@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import hashlib
 import json
 import logging
@@ -73,6 +74,7 @@ from orbit.core.trace import ExecutionFailure, PhaseFinished, PhaseStarted
 from orbit.core.verdict import FINAL_STATUSES, Status, Verdict
 from orbit.run import artifact_files, guestd
 from orbit.run.assets import observe_task_assets
+from orbit.run.checkpoints import Checkpoints
 from orbit.run.gateway.server import Gateway
 from orbit.run.gateway.session import GatewaySession, Limits, SessionRegistry
 from orbit.run.gpu import GpusBusy
@@ -372,10 +374,11 @@ class _Lease:
         if entry.requested != "snapshot" and not self._booted_from(entry):
             await self._destroy_saved(entry)
 
-    def hand_off(self, handle: str) -> tuple[str, RetainedSandbox]:
+    def hand_off(self, handle: str, *, transfer: bool = True) -> tuple[str, RetainedSandbox]:
         entry = self._saved(handle)
         assert entry is not None and entry.saved is not None, "only a leased snapshot passes on"
-        self.live.remove(entry)
+        if transfer:
+            self.live.remove(entry)
         return entry.provider.id, entry.saved
 
     def take_over(self, provider: str, snapshot: RetainedSandbox, *, final: bool = False) -> None:
@@ -1190,6 +1193,7 @@ async def run_episode(
     authentication: Literal["api-key", "subscription"] = "api-key",
     profile_slot_id: str | None = None,
     continuation: EpisodeContinuation | None = None,
+    checkpoints: Checkpoints | None = None,
 ) -> EpisodeResult | EpisodeContinuation:
     """Administer one task and return its verdict.
 
@@ -1270,6 +1274,8 @@ async def run_episode(
     )
     if continuation is not None:
         # The snapshot is this episode's from the start, whatever ends it.
+        for previous in continuation.superseded:
+            lease.take_over(continuation.provider, previous)
         if continuation.snapshot is not None:
             lease.take_over(
                 continuation.provider,
@@ -1340,6 +1346,52 @@ async def run_episode(
     verdict: Verdict | None = None
     handed: HandedOff | None = None
     stopped = continuation.stopped if continuation is not None else None
+    if checkpoints is not None:
+        # Bind to this episode alone, even when the caller shares a protocol.
+        protocol = copy.copy(protocol)
+
+        def save(submission: HandedOff | None) -> None:
+            if submission is None:
+                checkpoints.clear()
+                return
+            failure = stopped
+            if ctx.agent_stop is not None:
+                failure = _protocol_failure(task, ctx, ctx.agent_stop, redact, skipped=skipped)
+            ctx.sandbox_outcomes = tuple(lease.outcomes)
+            checkpoints.save(
+                _continuation(
+                    ctx,
+                    submission,
+                    started_at=started_at,
+                    session=session,
+                    stopped=failure,
+                    superseded=tuple(
+                        entry.saved
+                        for entry in lease.live
+                        if entry.carried
+                        and entry.saved is not None
+                        and entry.saved != submission.snapshot
+                    ),
+                )
+            )
+
+        protocol.checkpoint = save
+        if continuation is not None and (
+            continuation.turn.verifier_ready or continuation.turn.began == "round"
+        ):
+            checkpoints.save(continuation)
+
+        def agent_turn(opened: bool) -> None:
+            if opened:
+                checkpoints.start(session.accounting() if session else None)
+            else:
+                checkpoints.stop()
+            if session is not None:
+                _open_sessions((session,), opened)
+
+        ctx.open_agent_session = agent_turn
+        if session is not None:
+            session.on_usage = checkpoints.charge
     try:
         verdict = await protocol.run(task, ctx)
         if stopped is not None:
@@ -1353,6 +1405,8 @@ async def run_episode(
     except Exception as exc:  # every failure becomes a typed result, not a traceback
         verdict = stopped or _protocol_failure(task, ctx, exc, redact, skipped=skipped)
     finally:
+        if checkpoints is not None and handed is None:
+            checkpoints.clear()
         sessions.close()
         try:
             await lease.finalize(
@@ -1593,6 +1647,7 @@ def _continuation(
     started_at: datetime,
     session: GatewaySession | None,
     stopped: Verdict | None,
+    superseded: tuple[RetainedSandbox, ...] = (),
 ) -> EpisodeContinuation:
     """What the episode's next process continues it from, once this one handed it off."""
     tokens = (
@@ -1607,6 +1662,7 @@ def _continuation(
         trajectory_id=ctx.trajectory_id,
         started_at=started_at,
         snapshot=handed.snapshot,
+        superseded=superseded,
         provider=handed.provider,
         image=handed.image,
         planned_saves=handed.planned_saves,

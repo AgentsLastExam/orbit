@@ -3,13 +3,14 @@
 import json
 import os
 import shlex
+import uuid
 
 import pytest
 
 from orbit.core.config import KubernetesProviderConfig, KubernetesQueue
 from orbit.core.errors import ProviderStartError
 from orbit.run import orbit_image
-from orbit.run.providers.cluster import delegated
+from orbit.run.providers.cluster import delegated, delegated_worker, worker
 from orbit.run.providers.cluster.job import CurrentAllocation
 from orbit.run.providers.cluster.kubernetes import KubernetesAllocation, KubernetesJob, status
 
@@ -54,6 +55,25 @@ def test_the_worker_uses_only_the_requested_device_mode(tmp_path, kind, devicele
     allocation.stage({"seeds": []})
     settings = json.loads((allocation.directory / "delegated.json").read_text())
     assert settings.get("deviceless", False) is deviceless
+
+
+def test_reopening_the_same_pod_does_not_reuse_snapshot_names(tmp_path, monkeypatch):
+    job = kubernetes_job(tmp_path)
+    current = CurrentAllocation(
+        job_id=job.name, nodes=("node",), cpus=2, memory_mb=2048, gpus=0, deadline=None
+    )
+    monkeypatch.setenv(KubernetesAllocation.JOB_VARIABLE, job.name)
+    names = iter([uuid.UUID("1" * 32), uuid.UUID("2" * 32)])
+    with monkeypatch.context() as patch:
+        patch.setattr(uuid, "uuid4", lambda: next(names))
+        first = KubernetesAllocation(job.config, current)
+        second = KubernetesAllocation(job.config, current)
+    assert first.directory == second.directory == job.directory.with_name(job.name + "w")
+    assert first.name != second.name
+    second.stage({"seeds": []})
+    settings = json.loads((second.directory / "delegated.json").read_text())
+    monkeypatch.setattr(worker, "delegated", delegated_worker.Delegated(settings))
+    assert worker.layer_id("1.0", -1) == "222222.1.0.-1"
 
 
 async def test_a_job_isolates_the_worker_from_orbit(tmp_path, monkeypatch):
@@ -173,6 +193,21 @@ def _pod(phase, **shown):
             ],
             ("", "EVICTED: The node was low on resource: ephemeral-storage.", ""),
         ),
+        (
+            [
+                _pod(
+                    "Failed",
+                    conditions=[
+                        {
+                            "type": "DisruptionTarget",
+                            "status": "True",
+                            "reason": "PreemptionByScheduler",
+                        }
+                    ],
+                )
+            ],
+            ("", "PREEMPTED", ""),
+        ),
         ([_pod("Failed")], ("", "FAILED", "")),
     ],
 )
@@ -203,6 +238,104 @@ def test_a_job_its_controller_ended_has_ended_while_its_pod_shows_running(condit
         "status": {"conditions": [condition | {"status": "True"}]},
     }
     assert status(job, [_pod("Running")]).ended == expected
+
+
+@pytest.mark.parametrize("deleting", [False, True])
+async def test_preemption_survives_disappearance_of_a_terminal_pod(tmp_path, monkeypatch, deleting):
+    job = kubernetes_job(tmp_path)
+    job.id = job.name
+    terminal = _pod(
+        "Failed",
+        conditions=[dict(type="DisruptionTarget", status="True", reason="PreemptionByScheduler")],
+    )
+    if deleting:
+        terminal["metadata"]["deletionTimestamp"] = "2026-12-01T00:00:00Z"
+    pods = [terminal]
+
+    async def observed(*, history):
+        return status(None, pods)
+
+    monkeypatch.setattr(job, "status", observed)
+    assert not await job.state()
+    pods.clear()
+    assert await job.ended() == "PREEMPTED"
+
+
+@pytest.mark.parametrize("kind", ["Job", "Pod"])
+@pytest.mark.parametrize(
+    "case",
+    ["confirmed", "terminating", "oom", "missing", "other-uid", "other-scheduler", "denied", "off"],
+)
+async def test_only_the_missing_pods_scheduler_can_confirm_preemption_between_polls(
+    tmp_path, monkeypatch, kind, case
+):
+    settings = {"recover_preemptions": False} if case == "off" else {}
+    job = kubernetes_job(tmp_path, kind=kind, **settings)
+    job.id = job.name
+    pod = _pod("Running")
+    pod["metadata"] = dict(name=job.name, uid="pod-uid", labels={"orbit.run/job": job.id})
+    pod["spec"] = dict(schedulerName="test-scheduler")
+    resource = {"kind": "Job", "metadata": {}}
+    pods = [pod]
+    queries = []
+
+    async def run(*args, **kwargs):
+        if "events" in args:
+            queries.append(args)
+            assert "involvedObject.uid=pod-uid,reason=Preempted" in args
+            if case == "denied":
+                return 1, "", "forbidden"
+            event = {
+                "involvedObject": {
+                    "kind": "Pod",
+                    "uid": "old" if case == "other-uid" else "pod-uid",
+                },
+                "reason": "Preempted",
+                "reportingComponent": "other" if case == "other-scheduler" else "test-scheduler",
+            }
+            return 0, json.dumps({"items": [] if case == "missing" else [event]}), ""
+        if kind == "Pod":
+            return 0, json.dumps(pods[0]) if pods else "", ""
+        return 0, json.dumps({"items": [resource, *pods]}), ""
+
+    monkeypatch.setattr(delegated, "run", run)
+    assert await job.state() == "RUNNING"
+    if case in ("terminating", "oom"):
+        pod["metadata"]["deletionTimestamp"] = "2026-12-01T00:00:00Z"
+        exit = (
+            {"exitCode": 143} if case == "terminating" else {"exitCode": 137, "reason": "OOMKilled"}
+        )
+        pod["status"].update(
+            conditions=[
+                dict(type="DisruptionTarget", status="True", reason="PreemptionByScheduler")
+            ],
+            containerStatuses=[
+                dict(name="worker", state={"terminated": exit}),
+                dict(name="orbit", state={"running": {}}),
+            ],
+        )
+        await job.state()
+    pods.clear()
+    resource["status"] = {
+        "conditions": [{"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}]
+    }
+    assert not await job.state()
+    assert not queries
+    cause = await job.ended()
+    assert len(queries) == int(case not in ("oom", "off"))
+    original = "" if kind == "Pod" else "FAILED: BackoffLimitExceeded"
+    assert cause == ("PREEMPTED" if case in ("confirmed", "terminating") else original)
+
+
+@pytest.mark.parametrize("reason", ["Evicted", "DeadlineExceeded"])
+def test_a_terminal_pod_reports_resource_loss_even_with_a_disruption_condition(reason):
+    terminal = _pod(
+        "Failed",
+        reason=reason,
+        message="resource limit",
+        conditions=[dict(type="DisruptionTarget", status="True", reason="PreemptionByScheduler")],
+    )
+    assert status(None, [terminal]).ended != "PREEMPTED"
 
 
 def test_a_job_being_deleted_is_completing():
@@ -304,7 +437,11 @@ async def test_a_bare_pod_needs_no_jobs_api(tmp_path, monkeypatch, lost_reply):
         pod["metadata"]["deletionTimestamp"] = "2026-12-01T00:00:00Z"
         assert await job.state() == "COMPLETING"
         del pod["metadata"]["deletionTimestamp"]
+    worker = job.directory.with_name(job.name + "w")
+    worker.mkdir()
+    (worker / "job.log").touch()
     await job.stop(cancel=not lost_reply)
+    assert not worker.exists()
     assert job.id == job.name and not job.directory.exists()
     assert deletions == [job.name]
     assert not await job.state()

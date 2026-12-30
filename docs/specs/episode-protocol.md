@@ -315,8 +315,13 @@ The run's time until the cut is the agent's; the save, any wait for room and the
 not. A move ends no turn and spends no round, and a turn that would start too close to the
 deadline moves first. A run that leaves no native session cannot go on, and the episode ends
 with the environment's error, unscored. Each verifier gets a Sandbox that lasts its limit:
-where the solver's would not, the solver moves first. A Sandbox lost without warning, to
-preemption or a node's failure, ends the episode as a lost guest does.
+where the solver's would not, the solver moves first.
+
+A Provider may recover from confirmed allocation loss at a durable submission boundary.
+Before validation completes, the same submission is validated again. After feedback is
+committed, the next turn can restart from the saved session. Only the fixed final
+submission can resume final verification. Recovery keeps the episode identity, completed
+rounds and spent budget. If no safe continuation exists, the usual lost-guest rules apply.
 
 A Provider that holds no Sandbox past the process that runs the episode, as a batch job
 holds none past its wall time, hands the episode off: it makes the snapshot durable and

@@ -537,6 +537,7 @@ class Gateway:
         except LimitReached as limit:
             if session.refusal is None:
                 session.refusal = limit
+                session.report_usage()
             self._record(
                 session,
                 call_id=call_id,

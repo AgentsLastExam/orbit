@@ -100,10 +100,9 @@ class SandboxLease(Protocol):
         move, which goes once no Sandbox booted from it runs."""
         ...
 
-    def hand_off(self, handle: str) -> tuple[str, RetainedSandbox]:
-        """Give the snapshot ``handle``, saved for a validation round or a move, to the
-        episode's next process, which boots from it: this lease neither destroys nor records
-        it. Return the id of the Provider that holds it, and the snapshot."""
+    def hand_off(self, handle: str, *, transfer: bool = True) -> tuple[str, RetainedSandbox]:
+        """Return the Provider id and saved snapshot for a successor. A handoff transfers
+        ownership. A recovery checkpoint leaves cleanup with the current lease."""
         ...
 
     async def snapshot(self, sandbox: Sandbox, *, validation: bool = False) -> str:
@@ -293,6 +292,9 @@ class EpisodeContinuation(BaseModel):
 
     snapshot: RetainedSandbox | None
     """An artifact-only final verifier needs no solver snapshot."""
+    superseded: tuple[RetainedSandbox, ...] = ()
+    """Older solver exports still owned by the job at checkpoint time. Its successor
+    reaps them if the job is lost before it finishes cleanup."""
     provider: str = Field(min_length=1)
     """The id of the Provider that holds ``snapshot``."""
     image: PreparedTaskImage | None = None
