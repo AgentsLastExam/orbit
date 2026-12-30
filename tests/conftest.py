@@ -100,11 +100,14 @@ class _UnitDisk:
     async def create(self) -> None:
         pass
 
-    async def lay(self, container: str, room_mb: int) -> None:
+    async def lay(self, container: str, room_mb: int, *, restore_mb: int = 0) -> None:
         pass
 
     async def started(self, container: str) -> None:
         pass
+
+    async def ready(self, baseline_bytes: int) -> None:
+        self.baseline_bytes = baseline_bytes
 
     async def written_mb(self) -> int:
         return 0

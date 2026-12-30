@@ -1,5 +1,4 @@
-"""How a Docker leaf stacks the layers of volumes, views, copies and flattens them, and
-removes them."""
+"""Writable restores and independent views of Docker snapshot volumes."""
 
 from __future__ import annotations
 
@@ -26,17 +25,6 @@ class _FakeDocker:
         #: Volumes a container mounts, which Docker will not remove.
         self.in_use: set[str] = set()
         self.directories: list[str] = []
-
-    def copies(self) -> list[tuple[str, str]]:
-        """Each copy's source and target volume, in order."""
-        found = []
-        for call in self.calls:
-            if call[:2] == ("run", "--rm") and "sh" in call:
-                source, target = (
-                    call[i + 1].split(":")[0] for i, a in enumerate(call) if a == "-v"
-                )
-                found.append((source, target))
-        return found
 
     async def __call__(self, *argv: str, timeout: float = 0) -> tuple[int, str, str]:
         assert argv[0] == "docker"
@@ -104,15 +92,18 @@ async def test_only_a_candidate_that_is_a_directory_in_the_image_is_a_volume(doc
 
 
 @pytest.mark.asyncio
-async def test_a_stack_that_would_pass_the_limit_is_copied_into_one_layer(docker) -> None:
-    lowers = tuple(f"layer-{index}" for index in range(volumes.MAX_LAYERS - 1))
-    stacks = {"/work": volumes.Stack(lowers, ROOT)}
-    (view,) = await volumes.mount("deep", stacks=stacks, disk=_disk("deep"))
-    label = await volumes.freeze("deep", [view], {"/work": ROOT}, HELPER)
-    (merged,) = volumes.decode(label)["/work"].layers
-    assert merged not in lowers
-    # What the view holds, merged, is copied into the new layer.
-    assert docker.copies() == [(view.volume, merged)]
+async def test_a_restored_solver_volume_is_a_new_private_layer_without_ancestors(docker) -> None:
+    first, second = _disk("first"), _disk("second")
+    (mounted,) = await volumes.mount("first", fresh=["/work"], disk=first)
+    stacks = volumes.decode(volumes.freeze([mounted], {"/work": ROOT}))
+    (copy,) = await volumes.mount("second", stacks=stacks, disk=second, restore=True)
+    assert second._held == [(copy.volume, first.directory(mounted.volume), "/work")]
+    assert not copy.lowers and not copy.copied and copy.restored
+    label = volumes.freeze([copy], {"/work": ROOT})
+    assert volumes.decode(label)["/work"].layers == (copy.volume,)
+    docker.images = {"second": {volumes.LAYERS_LABEL: label}}
+    assert await volumes.remove([mounted]) == {"first"}
+    assert set(docker.volumes) == {copy.volume}
 
 
 @pytest.mark.asyncio
@@ -122,15 +113,14 @@ async def test_an_engines_storage_is_copied_never_viewed(docker) -> None:
     own = _disk("s1")
     (engine,) = await volumes.mount("s1", engines=["/var/lib/docker"], disk=own)
     assert engine.copied and engine.restored
-    label = await volumes.freeze("s1", [engine], {"/var/lib/docker": ROOT}, HELPER)
+    label = volumes.freeze([engine], {"/var/lib/docker": ROOT})
     stacks = volumes.decode(label)
     assert stacks["/var/lib/docker"].copied and stacks["/var/lib/docker"].layers == (engine.volume,)
     other = _disk("s2")
     (copy,) = await volumes.mount("s2", engines=["/var/lib/docker"], stacks=stacks, disk=other)
     assert copy.copied and copy.restored and not copy.lowers
     assert copy.argument.endswith(",volume-nocopy")
-    assert other._held == [(copy.volume, own.directory(engine.volume), "")]
-    assert not docker.copies()
+    assert other._held == [(copy.volume, own.directory(engine.volume), "/var/lib/docker")]
     # A Sandbox that runs no engine takes none of the snapshot's.
     assert await volumes.mount("s3", stacks=stacks, disk=_disk("s3")) == ()
 
@@ -144,11 +134,10 @@ async def test_a_snapshot_keeps_a_disks_layer_where_it_is_until_nothing_stacks_i
     own = _disk("s1")
     (fresh,) = await volumes.mount("s1", fresh=["/work"], disk=own)
     assert fresh.argument.endswith(",volume-nocopy") and not fresh.scratch
-    label = await volumes.freeze("s1", [fresh], {"/work": ROOT}, HELPER)
+    label = volumes.freeze([fresh], {"/work": ROOT})
     assert volumes.decode(label) == {"/work": volumes.Stack((fresh.volume,), ROOT)}
     docker.images = {"first": {volumes.LAYERS_LABEL: label}}
     assert await volumes.remove([fresh]) == set() and fresh.volume in docker.volumes
-    assert not docker.copies()
     other = _disk("s2")
     (view,) = await volumes.mount("s2", stacks=volumes.decode(label), disk=other)
     assert view.argument.endswith(",volume-nocopy") and view.root == ROOT
@@ -159,7 +148,7 @@ async def test_a_snapshot_keeps_a_disks_layer_where_it_is_until_nothing_stacks_i
         f"workdir={other.directory(view.upper + '.work')}"
     )
     assert other._read == {own.root}
-    second = await volumes.freeze("s2", [view], {"/work": ROOT}, HELPER)
+    second = volumes.freeze([view], {"/work": ROOT})
     assert volumes.decode(second)["/work"].layers == (view.upper, fresh.volume)
     # Its Sandbox goes, and with it what only it used, but the layers the snapshot keeps.
     docker.images = {"second": {volumes.LAYERS_LABEL: second}}
@@ -195,7 +184,7 @@ async def test_gvisor_overlays_a_rootless_sandboxs_volumes_over_their_layers(doc
     (fresh,) = await volumes.mount("s1", fresh=["/work"], disk=_fuse("s1"))
     assert fresh.overlaid and fresh.argument == f"type=volume,src={fresh.volume},dst=/work"
     top, _ = await volumes.layer("s1")
-    label = await volumes.freeze("s1", [fresh], {"/work": ROOT}, HELPER, {"/work": top})
+    label = volumes.freeze([fresh], {"/work": ROOT}, {"/work": top})
     stacks = volumes.decode(label)
     assert stacks["/work"].layers == (top, fresh.volume)
     (view,) = await volumes.mount("s2", stacks=stacks, disk=_fuse("s2"))
@@ -220,22 +209,20 @@ async def test_gvisor_overlays_a_rootless_sandboxs_volumes_over_their_layers(doc
 
 
 @pytest.mark.asyncio
-async def test_a_rootless_stack_past_the_limit_is_a_copy_of_its_view_bound_as_it_is(docker) -> None:
-    """The exported layer on a stack of the most a view takes: what a view of them all holds,
-    copied into one layer, which the next Sandbox's view binds; the view copied goes."""
-    lowers = tuple(f"layer-{index}" for index in range(volumes.MAX_LAYERS - 1))
-    (view,) = await volumes.mount(
-        "deep", stacks={"/work": volumes.Stack(lowers, ROOT)}, disk=_fuse("deep")
+async def test_rootless_restores_reuse_only_the_untouched_volume_under_the_checkpoint(
+    docker,
+) -> None:
+    (fresh,) = await volumes.mount("s1", fresh=["/work"], disk=_fuse("s1"))
+    top, _ = await volumes.layer("s1")
+    label = volumes.freeze([fresh], {"/work": ROOT}, {"/work": top})
+    (copy,) = await volumes.mount(
+        "s2", stacks=volumes.decode(label), disk=_fuse("s2"), restore=True
     )
-    label = await volumes.freeze("deep", [view], {"/work": ROOT}, HELPER, {"/work": "top"})
-    (merged,) = volumes.decode(label)["/work"].layers
-    ((copied, target),) = docker.copies()
-    assert target == merged and copied not in docker.volumes and view.volume in docker.volumes
-    made = next(call for call in docker.calls if call[-1] == copied)
-    assert next(arg for arg in made if arg.startswith("o=")).count(":") == volumes.MAX_LAYERS - 1
-    (bound,) = await volumes.mount("next", stacks=volumes.decode(label), disk=_fuse("next"))
-    assert docker.volumes[bound.volume]["Options"] == {
-        "type": "none",
-        "o": "bind,ro",
-        "device": f"/var/lib/docker/volumes/{merged}/_data",
-    }
+    assert copy.volume == fresh.volume and copy.argument.endswith(",volume-nocopy")
+    assert copy.overlaid and copy.stack == (fresh.volume,)
+    new, _ = await volumes.layer("s2")
+    second = volumes.freeze([copy], {"/work": ROOT}, {"/work": new})
+    assert volumes.decode(second)["/work"].layers == (new, fresh.volume)
+    docker.images = {"second": {volumes.LAYERS_LABEL: second}}
+    await volumes.collect([fresh.volume, top])
+    assert set(docker.volumes) == {fresh.volume, new}

@@ -143,6 +143,17 @@ own store when it first uses it, so its Sandboxes still run on the machine's own
 directory's records are the snapshots `orbit sandbox list` shows, and the store's copy of
 one is dropped once they no longer name it.
 
+## Saving over the prepared image
+
+**Problem.** A snapshot stacked over a previous snapshot retains deleted files
+and every version of a checkpoint overwritten across validation rounds.
+
+**Decision.** Use the [cluster worker's filesystem checkpoint](../cluster/AGENTS.md#saving-a-sandbox)
+and preserve the initial disk usage in the snapshot. The store tracks each node's
+checkpoint bundle like a volume layer, including on transfer to another machine.
+A deviceless store has no ptq to share a budget across mounts, so a single overlay
+contains the root and volume paths.
+
 ## CPUs are pinned and each Sandbox has a memory scope
 
 **Problem.** Without its own cgroup an 8 GiB Sandbox saw the Host's entire memory.

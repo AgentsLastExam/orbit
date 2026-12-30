@@ -1153,7 +1153,13 @@ class EpisodeProtocol:
         booted from it: the declared artifacts, but for the volumes the verifier mounts views
         of, which it returns."""
         # Not the verifier: the RunLock records the one of the verifier's image.
-        reader = await acquire(ctx, verifier_request(self.timeouts, ctx, snapshot=source.handle))
+        # The reader restores the entire solver disk. Only the artifacts need to fit
+        # on the separate verifier's disk.
+        request = verifier_request(self.timeouts, ctx, snapshot=source.handle)
+        resources = request.resources.model_copy(
+            update={"storage_mb": ctx.spec.resources.storage_mb}
+        )
+        reader = await acquire(ctx, request.model_copy(update={"resources": resources}))
         try:
             await _require_snapshot_episode(reader, ctx.spec.os, source.handle, source.episode_id)
             await _bind_solver(ctx, reader)

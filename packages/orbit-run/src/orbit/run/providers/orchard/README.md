@@ -66,8 +66,9 @@ APFS container into it. So framing grows a framed image's disk once, to the imag
 disk, a default Sandbox's 16384 MiB, the reserve and 8 GiB, its first-login boot grows the
 container as root, and it measures what the image holds; a VM of the default `storage_mb` or
 less starts on that disk as it is, and a larger one is grown at start. A VM booted from a
-snapshot takes from `storage_mb` what the Sandboxes before it wrote once ready, which its
-disk records in `/opt/orbit/storage.json`.
+snapshot takes from `storage_mb` the space still held over the image, recorded in
+`/opt/orbit/storage.json`. Deleting files on the clone returns that space to its next boot,
+up to the Task's disk budget.
 
 ### Restricted networking
 

@@ -92,7 +92,8 @@ from orbit.run.providers.runner import (
     read_guest_token,
     url_port,
 )
-from orbit.run.providers.storage import check_host_room, disk_mb
+from orbit.run.providers.storage import charge_mb, check_host_room, disk_mb
+from orbit.run.providers.storage import room_mb as snapshot_room_mb
 from orbit.run.providers.vm_guest import MIB, VIEW_DISK_NAME
 from orbit.run.sources import cache_root
 from orbit.run.transport import GuestClient
@@ -500,8 +501,7 @@ class QemuSandbox(Sandbox):
         The overlay is everything the guest wrote, so nothing is copied. When the guest
         booted from a snapshot, its overlay first takes in that snapshot's clusters, so a
         snapshot never sits on another one. Its record says what it holds over the Task's
-        image: what the root filesystem gained since the guest was ready, over what the
-        snapshot it booted from held.
+        image, including the space freed by deleting files from the prior snapshot.
         """
         if self.snapshot_dir is None:
             raise ProviderCapabilityError(f"{self.container} has nowhere to save a snapshot")
@@ -519,7 +519,7 @@ class QemuSandbox(Sandbox):
                 "role": self.request.role.value,
                 "os": self.request.os.value,
                 "prepared_identity": self.request.prepared_image.prepared_identity,
-                "written_mb": written_mb,
+                "written_mb": charge_mb(self.request.resources.storage_mb, written_mb),
                 # Its volumes, each a layer on the disk named by its path.
                 "volumes": list(self.volumes),
             }
@@ -568,12 +568,15 @@ class QemuSandbox(Sandbox):
             # Safe mode: qemu-img copies in what the snapshot holds and the overlay does
             # not, and with the new parent in the old chain it reads nothing else.
             code, _, stderr = await _run(
-                "qemu-img", "rebase", "-F", "qcow2", "-b", str(below), str(overlay),
+                "qemu-img", "rebase", "-F", "qcow2", "-b", str(below.resolve()), str(overlay),
                 timeout=1800,
             )  # fmt: skip
             if code != 0:
                 raise ProviderStartError(f"could not merge {parent} into the overlay: {stderr}")
             parent = below
+            # The prior snapshot's clusters may now be free in this filesystem. Trim
+            # after rebasing, or rebase can copy the obsolete data back in.
+            await _discard_free_space(overlay, self.request.os)
         shutil.move(overlay, destination)
         await set_parent(destination, parent)
         return await record_layer(destination, identity, used_mb=used_mb)
@@ -750,7 +753,7 @@ class QemuProvider(Provider):
             }
         base_image = Path(resolved_image.observed_ref)
         # What it may write over its image, less what its snapshot holds of that.
-        room_mb = max(0, request.resources.storage_mb - written_mb)
+        room_mb = snapshot_room_mb(request.resources.storage_mb, written_mb)
 
         self.overlay_dir.mkdir(parents=True, exist_ok=True)
         check_host_room(self.overlay_dir)

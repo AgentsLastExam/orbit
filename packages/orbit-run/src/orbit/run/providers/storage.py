@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from orbit.core.errors import ProviderStartError
-from orbit.run.guestd.protocol import RESERVE_MB
+from orbit.run.guestd.protocol import READY_MARGIN_MB, RESERVE_MB
 
 if TYPE_CHECKING:
     from orbit.run.transport import GuestClient
@@ -22,10 +22,13 @@ __all__ = [
     "HOST_RESERVE_MB",
     "MARGIN_MB",
     "METADATA_SHARE",
+    "charge_mb",
     "check_block_map",
     "check_host_room",
     "disk_mb",
     "host_full",
+    "reserve_overlay",
+    "room_mb",
     "settled",
 ]
 
@@ -58,6 +61,58 @@ def host_full(path: object, free_mb: object) -> ProviderStartError:
     )
 
 
+def charge_mb(storage_mb: int, written_mb: int) -> int:
+    """Charge at most the space the Sandbox could have filled.
+
+    Orbit releases its reserve before taking a snapshot. Shutdown writes
+    can then put a full disk over its original limit. It must still reopen
+    at that limit with no free space, so the agent can delete files.
+    """
+    return min(written_mb, storage_mb + READY_MARGIN_MB)
+
+
+def room_mb(storage_mb: int, written_mb: int, *, rank: int | None = None) -> int:
+    """Remaining MiB before GuestClient.reserve adds the startup margin.
+
+    A full Sandbox can already have used part or all of that margin. Carry
+    the deficit forward so the same disk can reopen without receiving a new
+    margin on each restore.
+    """
+    where = "" if rank is None else f" on node {rank}"
+    if written_mb < 0:
+        raise ProviderStartError(f"invalid snapshot storage{where}: {written_mb} MiB")
+    if written_mb > storage_mb + READY_MARGIN_MB:
+        raise ProviderStartError(
+            f"snapshot{where} requires {written_mb} MiB of writable storage, "
+            f"but storage_mb is {storage_mb} with {READY_MARGIN_MB} MiB of startup margin: "
+            f"set storage_mb to {written_mb} to restore with the full margin"
+        )
+    return storage_mb - written_mb
+
+
+async def reserve_overlay(
+    client: GuestClient, storage_mb: int, baseline: int | None, *, rank: int | None = None
+) -> tuple[int, int]:
+    """Set aside Orbit's reserve on a private writable filesystem. Record the
+    initial boot's usage once, in bytes. Later boots measure their restored
+    data against that same baseline, even when the filesystem allocates it
+    differently. Return that byte count and the remaining room in MiB."""
+    _, used, available = await client.disk_usage("/")
+    if baseline is None:
+        baseline = used
+    charged = max(0, used - baseline)
+    # The Provider already checked the saved charge against this request.
+    # Account for the actual blocks after restoration, including boot writes.
+    room = storage_mb - charge_mb(storage_mb, -(-charged >> 20))
+    needed = max(0, room) + RESERVE_MB
+    if available >> 20 < needed:
+        where = "the Sandbox" if rank is None else f"node {rank}"
+        raise ProviderStartError(
+            f"{where}'s disk has {available >> 20} MiB free, short of {needed} MiB"
+        )
+    return baseline, await client.reserve(room)
+
+
 def disk_mb(image_mb: int, room_mb: int) -> int:
     """The size, in MiB, of a disk Orbit makes for a Sandbox: ``image_mb`` of a filesystem it
     holds whole, as a VM's image, and ``room_mb`` to be written there, the Sandbox's room
@@ -86,8 +141,8 @@ def check_block_map(path: Path, setting: str) -> None:
         ) from error
 
 
-async def settled(client: GuestClient) -> int:
-    """What a Sandbox's disk of ptq's holds, in bytes, once gVisor has given it back what was
+async def settled(client: GuestClient, baseline: int, storage_mb: int) -> int:
+    """Chargeable bytes over the original baseline once gVisor has given back what was
     just removed, which it does within seconds (measured: 385 of 1025 MiB still held right
     after, none 10 s later): at the first of readings a second apart that holds no less than
     the one before, at most 30."""
@@ -96,6 +151,6 @@ async def settled(client: GuestClient) -> int:
         await asyncio.sleep(1)
         _, now, _ = await client.disk_usage("/")
         if now >= used:
-            return now
+            break
         used = now
-    return used
+    return min(max(0, now - baseline), (storage_mb + READY_MARGIN_MB) << 20)

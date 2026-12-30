@@ -7,7 +7,7 @@ network, sealed outside gVisor, with a disk of ptq's for its root and volumes, i
 Orbit's own on this machine's disk ([`store`](store.py)). Nothing of Orbit's holds a running
 Sandbox, so one kept outlives the process that made it: its handle names its container,
 whose record in the store lets another process on the machine drive it again or destroy it.
-A snapshot is an image of the store, its volumes layers there, which records keep too.
+A snapshot pins the initial image and keeps its writable filesystem checkpoint in the store.
 Where ``shared_fs_dir`` names a directory on a file system other machines share, the images
 prepared here and the snapshots a Run may keep are written out there too, as a cluster's
 jobs write theirs below its shared directory, and another machine of the same setting loads
@@ -28,7 +28,6 @@ import asyncio
 import contextlib
 import fcntl
 import json
-import math
 import os
 import secrets
 import shutil
@@ -70,7 +69,6 @@ from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem, 
 from orbit.run import guestd, image_recipes
 from orbit.run.framework import container_framework, stage_container_framework
 from orbit.run.gpu import check_cuda
-from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.image_recipes import Recipe
 from orbit.run.images import acquire_lock
 from orbit.run.process import run
@@ -290,15 +288,11 @@ class PodmanSandbox(TunneledSandbox):
     async def snapshot(
         self, *, roles: tuple[Literal["solver", "verifier"], ...], reason: str
     ) -> RetainedSandbox:
-        """Save the Sandbox as a cluster's node saves one (``worker.save``): its processes
-        end as a machine's do, gVisor writes out what it wrote over its image, which becomes
-        an image of the store, and each volume's upper layer a layer there. It stops; its
-        record and its disk stay until it is destroyed."""
-        # What it holds over the Task's image: what its disk shows used since it was ready,
-        # once Orbit's reserve, which no layer keeps, is gone, over what it booted from.
+        """Save the Sandbox as a cluster node does. Its writable filesystem,
+        together with the original baseline, is independent of the last save."""
         await self._client.release_reserve()
-        laid, carried = int(self.record["laid"]), int(self.record["carried"])  # type: ignore[call-overload]
-        written = carried + max(0, await storage.settled(self._client) - laid)
+        laid = int(self.record["laid"])  # type: ignore[call-overload]
+        written = await storage.settled(self._client, laid, self.request.resources.storage_mb)
         await relay.stop(self._client, self.request)
         self._relay = None
         await self.connections.aclose()
@@ -310,10 +304,8 @@ class PodmanSandbox(TunneledSandbox):
                     dict(
                         runsc=self.record["runsc"],
                         name=self.name,
-                        environment=self.record["environment"],
                         image=self.record["image"],
                         tag=f"{worker.SNAPSHOT_REPOSITORY}:{self.sandbox_id}",
-                        max_layers=worker.MAX_LAYERS,
                         python=guestd.PYTHON["linux"],
                         end_processes=gvisor.END_PROCESSES,
                         runtime_flags=self.record["runtime_flags"],
@@ -329,6 +321,7 @@ class PodmanSandbox(TunneledSandbox):
             self.record.pop(key, None)
         self.provider.keep_record(self.record)
         handle = SNAPSHOT_PREFIX + self.sandbox_id
+        saved["volumes"]["/"]["baseline"] = laid
         record: dict[str, object] = dict(
             image="sha256:" + str(saved["image"]),
             volumes=saved["volumes"],
@@ -409,7 +402,7 @@ class PodmanProvider(Provider):
                 gpu_models=models,
                 gpu_hold=GpuHold.LIMIT if models and self.config.share_gpus else GpuHold.WHOLE,
                 container_features=features,
-                volumes=True,
+                volumes=not self.config.deviceless,
             )
             for features in gvisor.podman_features(deviceless=self.config.deviceless)
         )
@@ -619,18 +612,19 @@ class PodmanProvider(Provider):
                     tag = f"{worker.LOADED_REPOSITORY}:{image[:12]}"
                     await self.store.worker("import", str(archive), image, tag, timeout=3600)
                 return recorded, True
+            # The archive is linked before the JSON publication marker. Under the
+            # key lock a lone archive can only belong to an interrupted publication.
+            if not exists(found):
+                archive.unlink(missing_ok=True)
             prepared = held or await self._frame(recipe) | {"user": recipe.user}
-            try:
+            with worker.staged_export(found) as staged:
                 await self.store.worker(
                     "write-out",
                     str(prepared["image"]).removeprefix("sha256:"),
-                    str(archive),
+                    str(staged.with_suffix(".tar")),
                     timeout=3600,
                 )
-            except BaseException:
-                archive.unlink(missing_ok=True)
-                raise
-            _write(found, prepared)
+                _write(staged, prepared)
             return prepared, held is not None
 
     async def _holds(self, image: str) -> bool:
@@ -706,7 +700,7 @@ class PodmanProvider(Provider):
                 margin_mb=self.config.gpu_memory_margin_mb if self.config.share_gpus else 0,
             )
         written = 0
-        stacks: dict[str, object] | None = None
+        stacks: dict[str, dict[str, object]] | None = None
         fill: str | None = None
         reads: set[str] = set()
         if request.snapshot is not None:
@@ -744,7 +738,11 @@ class PodmanProvider(Provider):
                 fill = str(viewed["image"])
         for stack in (stacks or {}).values():
             reads.update(str(layer) for layer in stack["layers"])  # type: ignore[index]
-        room = max(0, resources.storage_mb - math.ceil(written / (1 << 20)))
+        room = storage.room_mb(resources.storage_mb, -(-written >> 20))
+        try:
+            baseline = worker.baseline(stacks) if request.snapshot else None
+        except ValueError as error:
+            raise ProviderStartError(str(error)) from error
         deviceless = self.config.deviceless
         gateway, listeners, targets = tunnel_plan(request)
         env = dict(request.env)
@@ -775,9 +773,7 @@ class PodmanProvider(Provider):
             role=request.role.value,
             network=request.network.mode.value,
             episode=request.episode_id,
-            environment=environment,
             reads=sorted(reads),
-            carried=written,
             runtime=runtime_name,
         )
         record["cpus"] = self._place(record, resources.cpus)
@@ -802,7 +798,9 @@ class PodmanProvider(Provider):
                 full=str(storage.host_full("{path}", "{free_mb}")),
                 volumes=list(request.volumes),
                 engines=list(engines),
-                disk_mb=storage.disk_mb(0, room),
+                disk_mb=storage.disk_mb(0, resources.storage_mb),
+                restore_mb=resources.storage_mb - room,
+                single_overlay=deviceless,
                 stacks=stacks,
                 fill=fill.removeprefix("sha256:") if fill else None,
                 deviceless=deviceless,
@@ -812,10 +810,10 @@ class PodmanProvider(Provider):
         try:
             admitted = await self._lease(record, resources, candidates) if resources.gpus else ()
             spec["gpus"] = [device.id for device in admitted]
+            # runsc reads the full filesystem checkpoint during startup.
+            timeout = gvisor.EXPORT_SEC if request.snapshot else START_TIMEOUT_SEC
             ready = json.loads(
-                await store.worker(
-                    "boot", json.dumps(spec), timeout=START_TIMEOUT_SEC, memory_mb=memory_mb
-                )
+                await store.worker("boot", json.dumps(spec), timeout=timeout, memory_mb=memory_mb)
             )
             record.update(
                 mounts=ready["mounts"],
@@ -845,16 +843,9 @@ class PodmanProvider(Provider):
                 desktop = await require_resolution(
                     client, request.desktop_resolution, container=True
                 )
-            # Ready, its disk has at least what it may write free, beside what it laid there,
-            # which its snapshot does not count as written; Orbit's reserve holds the rest.
-            _, used, available = await client.disk_usage("/")
-            if available >> 20 < room + RESERVE_MB:
-                raise ProviderStartError(
-                    f"the Sandbox's disk has {available >> 20} MiB free, short of "
-                    f"{room + RESERVE_MB} MiB"
-                )
-            record["laid"] = used
-            free = await client.reserve(room)
+            record["laid"], free = await storage.reserve_overlay(
+                client, resources.storage_mb, baseline
+            )
             if listeners:
                 tunnel = GatewayTunnel(
                     _Exec(store, name, ready["runtime_flags"]),
@@ -1030,17 +1021,16 @@ class PodmanProvider(Provider):
             return
         await asyncio.to_thread(folder.mkdir, mode=0o700, parents=True, exist_ok=True)
         try:
-            await self.store.worker(
-                "write-out",
-                str(record["image"]).removeprefix("sha256:"),
-                str(folder / f"{identity}.tar"),
-                *sorted(_layers(record)),
-                timeout=3600,
-            )
-            _write(folder / f"{identity}.json", record)
+            with worker.staged_export(folder / f"{identity}.json") as staged:
+                await self.store.worker(
+                    "write-out",
+                    str(record["image"]).removeprefix("sha256:"),
+                    str(staged.with_suffix(".tar")),
+                    *sorted(_layers(record)),
+                    timeout=3600,
+                )
+                _write(staged, record)
         except BaseException as error:
-            for path in folder.glob(f"{identity}.*"):
-                path.unlink(missing_ok=True)
             if not isinstance(error, (ProviderStartError, OSError)):
                 raise
             raise ProviderStartError(

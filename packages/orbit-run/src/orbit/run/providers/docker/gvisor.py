@@ -8,9 +8,8 @@ bridge network of its own, which is not internal: tc filters on its veth's egres
 network namespace outside the sandbox, seal it, and opening egress removes them. Orbit's own
 chains in netstack, set by :mod:`orbit.run.iptables`, route its Gateway and make what the
 seal drops fail at once. This module builds both, the sandbox's size, and what a sandbox
-that runs a container engine is given; the Provider applies them. Under a rootless daemon a
-Sandbox's root is gVisor's own overlay, of which Docker sees nothing: this module exports its
-upper layer for a snapshot.
+that runs a container engine is given. Under a rootless daemon the Provider checkpoints
+gVisor's writable overlays. This module exports the volume views for separate verifiers.
 """
 
 from __future__ import annotations
@@ -406,11 +405,10 @@ def state_root(pid: int) -> str:
 
 
 async def export_upper[T](
-    runsc: str, root: str, container_id: str, consume: Callable[[IO[bytes]], T], mount: str = ""
+    runsc: str, root: str, container_id: str, consume: Callable[[IO[bytes]], T], mount: str
 ) -> T:
-    """What ``consume`` makes of the upper layer of the root overlay of the sandbox
-    ``container_id``, or of the overlay at ``mount``, as a tar (``runsc tar rootfs-upper``,
-    ``--mount``, Orbit's): whiteouts as character devices
+    """Stream the upper layer of the volume at ``mount`` into ``consume``.
+    Orbit's ``runsc tar rootfs-upper --mount`` exports whiteouts as character devices
     0:0, opaque directories by their ``trusted.overlay.opaque`` attribute, hard and symbolic
     links, owners, modes and user attributes, sparse files whole.
 
@@ -422,8 +420,8 @@ async def export_upper[T](
     read, write = os.pipe()
     try:
         process = await asyncio.create_subprocess_exec(
-            runsc, "--root", root, "tar", "rootfs-upper", *(("--mount", mount) if mount else ()),
-            "--file", f"/dev/fd/{write}", container_id,
+            runsc, "--root", root, "--allow-flag-override", "tar", "rootfs-upper",
+            "--mount", mount, "--file", f"/dev/fd/{write}", container_id,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
@@ -452,7 +450,7 @@ async def export_upper[T](
         raise
     failed = stderr.decode("utf-8", "replace").strip()
     read_error = done[0] if isinstance(done[0], BaseException) else None
-    overlay = f"{container_id}'s {mount or 'root'}"
+    overlay = f"{container_id}'s {mount}"
     if process.returncode:
         reading_failed = f"; reading it: {read_error}" if read_error else ""
         raise ProviderStartError(

@@ -454,8 +454,10 @@ Task content (the engine).
   ([Memory](../../packages/orbit-run/src/orbit/run/providers/README.md#memory)). A leaf that
   can set no limit for an ordinary account, as rootless Podman without a cgroup of its own,
   records `memory_limited = false` in the allocation rather than claim one.
-- **Storage.** A ready Sandbox has its `storage_mb` free over its image on a disk of its
-  own, where a write past it fails as on a full disk
+- **Storage.** Each node has `storage_mb` for its current writable state over the image.
+  Restoring a snapshot charges that state once and fails if it cannot fit. The copy is
+  private so that deleting or replacing its files can release space without changing the
+  snapshot. A write past the limit fails as on a full disk
   ([Writable storage](../../packages/orbit-run/src/orbit/run/providers/README.md#writable-storage)).
 - **Lifecycle.** Destroy is idempotent. Retained Sandboxes and snapshots are listed and
   destroyed through their Provider, a snapshot never under a Sandbox booted from it. Any

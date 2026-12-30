@@ -12,6 +12,7 @@ import os
 import subprocess
 import uuid
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from tests.support import CONTAINER_BASE, LIST_POLICIES, check_a_sealed_list
@@ -29,7 +30,8 @@ pytestmark = [pytest.mark.conformance, pytest.mark.needs_kvm, pytest.mark.needs_
 
 @pytest.fixture(autouse=True)
 def _kvm() -> None:
-    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+    # The Docker daemon opens the device on behalf of the runner.
+    if not os.path.exists("/dev/kvm"):
         pytest.skip("/dev/kvm is unavailable")
 
 
@@ -132,6 +134,56 @@ async def test_the_image_command_runs_as_its_user_in_its_workdir_with_its_env(
             await sandbox.screenshot()
         kernel = await sandbox.exec(["uname", "-r"])
         assert kernel.ok and kernel.stdout.strip() != os.uname().release
+
+
+@pytest.mark.asyncio
+async def test_ten_saves_share_no_writable_blocks_with_their_predecessors(
+    plain_image: str, tmp_path: Path
+) -> None:
+    """A solver reuses its disk, including volume writes. An earlier fork remains intact."""
+    provider = FirecrackerProvider(overlay_dir=tmp_path / "active", disk_dir=tmp_path / "images")
+    retained: list[str] = []
+    resources = Resources(cpus=1, memory_mb=512, storage_mb=128)
+    try:
+        for turn in range(10):
+            request = _request(
+                plain_image,
+                resources=resources,
+                retention="snapshot",
+                volumes=("/work",),
+                snapshot=retained[-1] if retained else None,
+                planned_saves=10 - turn,
+            )
+            async with await provider.create(request) as sandbox:
+                if turn:
+                    assert await sandbox.read_file("/turn") == str(turn - 1).encode()
+                result = await sandbox.exec(
+                    [
+                        "sh",
+                        "-ec",
+                        "rm -f /work/checkpoint; "
+                        "dd if=/dev/urandom of=/work/checkpoint bs=1M count=96",
+                    ]
+                )
+                assert result.ok, result.stderr
+                await sandbox.write_file("/turn", str(turn).encode())
+                if turn == 9:
+                    assert (await sandbox.exec(["rm", "/work/checkpoint"])).ok
+                saved = await sandbox.snapshot(roles=("solver",), reason="disk")
+                retained.append(saved.handle)
+            if len(retained) > 2:
+                await provider.destroy_retained(retained[1])
+                retained.pop(1)
+        for index, turn in ((0, b"0"), (1, b"9")):
+            request = _request(plain_image, resources=resources, snapshot=retained[index])
+            async with await provider.create(request) as sandbox:
+                assert await sandbox.read_file("/turn") == turn
+                exists = (await sandbox.exec(["test", "-e", "/work/checkpoint"])).ok
+                assert exists == (index == 0)
+                assert (sandbox.allocation.storage_mb >= 128) == (index == 1)
+    finally:
+        for handle in reversed(retained):
+            await provider.destroy_retained(handle)
 
 
 @pytest.mark.asyncio

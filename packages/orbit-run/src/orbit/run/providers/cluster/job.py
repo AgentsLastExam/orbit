@@ -383,6 +383,7 @@ class Allocation:
         self.directory = cache(config) / self.name
         self.id = current.job_id
         self._worker: asyncio.subprocess.Process | None = None
+        self._pending_saves: dict[str, set[int]] = {}
 
     @classmethod
     def held(
@@ -491,20 +492,22 @@ class Allocation:
     async def save(
         self, index: str, *, nodes: int, timeout: int = 1800
     ) -> list[tuple[str, dict[str, dict[str, object]]]]:
-        """Stop a Sandbox and commit the root of each of its ``nodes`` to that node's store,
-        which keeps its volumes' layers; return, for each by its number, the image and each
-        volume's stack of layers, by path."""
+        """Stop a Sandbox and checkpoint each node in its own store. Return the
+        original image, filesystem checkpoint and volumes of each, in rank order."""
         box = self.directory / "sandboxes" / index
+        self._pending_saves[index] = set(range(nodes))
         (box / "stop").write_text("save")
         deadline = asyncio.get_running_loop().time() + timeout
         while asyncio.get_running_loop().time() < deadline:
             saved = [read(box / "nodes" / str(rank) / "saved") for rank in range(nodes)]
             if all(saved):
                 records = [json.loads(each) for each in saved]
-                return [
+                result = [
                     ("sha256:" + str(record["image"]), dict(record.get("volumes") or {}))
                     for record in records
                 ]
+                self._pending_saves.pop(index)
+                return result
             if error := read(box / "error"):
                 raise ProviderStartError(
                     f"{self.job_label} could not save Sandbox {index}: {error}"
@@ -522,7 +525,22 @@ class Allocation:
         if box.is_dir() and not read(box / "stop"):
             (box / "stop").write_text("destroy")
         for _ in range(timeout):
-            if not (box / "request.json").exists() or exists(box / "done") or not self.running:
+            if not (box / "request.json").exists() or not self.running:
+                return
+            if exists(box / "done"):
+                # A rank can finish saving after another reports an error.
+                # Only its completed receipt names data safe to discard.
+                pending = self._pending_saves.get(index, set())
+                for rank in sorted(pending):
+                    if saved := read(box / "nodes" / str(rank) / "saved"):
+                        mounts = json.loads(saved)["volumes"]
+                        layers = [name for mount in mounts.values() for name in mount["layers"]]
+                        await self.control("drop", *layers, nodes=(self.nodes[rank],), timeout=600)
+                        await self.control("rmi", index, nodes=(self.nodes[rank],))
+                    # A transient control failure must leave this rank pending
+                    # without retrying a previous rank whose tag is already gone.
+                    pending.remove(rank)
+                self._pending_saves.pop(index, None)
                 return
             await asyncio.sleep(1)
         raise ProviderStartError(f"{self.job_label} did not end Sandbox {index}'s step")

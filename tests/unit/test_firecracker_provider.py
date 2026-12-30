@@ -44,18 +44,19 @@ from orbit.run.providers.firecracker import guest_init
 from orbit.run.providers.firecracker.provider import (
     GUEST_TAP,
     HOST_IP,
-    MAX_LAYERS,
+    SEED_MB,
     SNAPSHOT_PREFIX,
     SNAPSHOT_RECORD,
-    WRITTEN_LABEL,
+    SNAPSHOT_STATE,
     FirecrackerProvider,
     FirecrackerSandbox,
     _inject,
-    _layer_devices,
+    _restore_disk,
     _sparse_digest,
+    _view_devices,
     _vm_config,
 )
-from orbit.run.providers.storage import disk_mb
+from orbit.run.providers.storage import HOST_RESERVE_MB, disk_mb
 
 pytestmark = pytest.mark.unit
 
@@ -128,7 +129,6 @@ def sandbox(
         request=req,
         container="orbit-fc-test",
         storage=tmp_path / "storage",
-        layers=(),
         client=client,  # type: ignore[arg-type]
         file_client=client,  # type: ignore[arg-type]
         resolved_image=ResolvedImage(
@@ -210,7 +210,7 @@ async def test_gpus_vm_images_and_other_systems_are_refused_before_anything_star
 
 
 def test_the_machine_boots_the_shared_kernel_on_the_read_only_root() -> None:
-    config = _vm_config(cpus=3, memory_mb=1536, hostname="orbit-x", layers=2)
+    config = _vm_config(cpus=3, memory_mb=1536, hostname="orbit-x", restored=True)
     args = config["boot-source"]["boot_args"]  # type: ignore[index]
     assert "root=/dev/vda ro" in args
     assert f"ip=172.30.0.2::{HOST_IP}:255.255.255.0:orbit-x:eth0:off" in args
@@ -219,17 +219,22 @@ def test_the_machine_boots_the_shared_kernel_on_the_read_only_root() -> None:
     assert [(d["drive_id"], d["is_read_only"]) for d in drives] == [  # type: ignore[index, union-attr]
         ("rootfs", True),
         ("rw", False),
-        ("layer0", True),
-        ("layer1", True),
+        ("state", False),
     ]
     assert config["machine-config"] == {"vcpu_count": 3, "mem_size_mib": 1536, "smt": False}
     assert config["network-interfaces"][0]["host_dev_name"] == GUEST_TAP  # type: ignore[index]
 
 
-def test_layers_are_stacked_newest_first() -> None:
-    # vda is the root, vdb the writable disk; the oldest layer is vdc.
-    assert _layer_devices(3) == ["/dev/vde", "/dev/vdd", "/dev/vdc"]
-    assert _layer_devices(0) == []
+def test_a_separate_verifier_sees_only_read_only_snapshot_disks_after_its_own() -> None:
+    config = _vm_config(cpus=2, memory_mb=1024, hostname="v", restored=False, views=2)
+    drives = config["drives"]
+    assert [(d["drive_id"], d["is_read_only"]) for d in drives] == [  # type: ignore[index, union-attr]
+        ("rootfs", True),
+        ("rw", False),
+        ("view0", True),
+        ("view1", True),
+    ]
+    assert _view_devices(["/work"]) == {"root": "/dev/vdc", "state": "/dev/vdd", "paths": ["/work"]}
 
 
 def test_the_guest_gets_the_run_resolution_the_gateway_and_the_request_env(
@@ -237,7 +242,7 @@ def test_the_guest_gets_the_run_resolution_the_gateway_and_the_request_env(
 ) -> None:
     provider = FirecrackerProvider(overlay_dir=tmp_path)
     req = request(env={"TASK": "1"}, desktop_resolution=DesktopResolution(width=1366, height=768))
-    provider._write_config(tmp_path, req, "orbit-host", 1)
+    provider._write_config(tmp_path, req, "orbit-host")
     sandbox_json = json.loads((tmp_path / "sandbox.json").read_text())
     assert sandbox_json["env"] == {
         "TASK": "1",
@@ -245,7 +250,7 @@ def test_the_guest_gets_the_run_resolution_the_gateway_and_the_request_env(
         "ORBIT_GATEWAY_URL": f"http://{HOST_IP}:{SANDBOX_GATEWAY_PORT}",
     }
     assert sandbox_json["agent_user"] == "user"
-    assert sandbox_json["layers"] == ["/dev/vdc"]
+    assert sandbox_json["restored"] is False
     vm = json.loads((tmp_path / "vm.json").read_text())
     assert vm["machine-config"]["vcpu_count"] == 2
 
@@ -359,7 +364,7 @@ async def test_the_gateway_and_proxy_are_routed_to_the_host(
 def _snapshot(tmp_path: Path, name: str = "e1-abc", **record: object) -> Path:
     directory = tmp_path / "snapshots" / name
     directory.mkdir(parents=True)
-    for disk in ("rootfs.ext4", "layer-0.ext4", "layer-1.ext4"):
+    for disk in ("rootfs.ext4", SNAPSHOT_STATE):
         (directory / disk).write_bytes(b"disk")
     base = {
         "managed": True,
@@ -367,22 +372,24 @@ def _snapshot(tmp_path: Path, name: str = "e1-abc", **record: object) -> Path:
         "role": "solver",
         "os": "linux",
         "prepared_identity": DIGEST,
-        "disks": ["rootfs.ext4", "layer-0.ext4", "layer-1.ext4"],
+        "disks": ["rootfs.ext4", SNAPSHOT_STATE],
         "identity": "sha256:" + "2" * 64,
         "written_mb": 700,
+        "baseline": 300 << 20,
     }
     (directory / SNAPSHOT_RECORD).write_text(json.dumps(base | record))
     return directory
 
 
-def test_a_snapshot_boots_its_root_under_its_layers_in_order(tmp_path: Path) -> None:
+def test_a_snapshot_keeps_one_writable_state_disk_over_the_root(tmp_path: Path) -> None:
     directory = _snapshot(tmp_path)
     provider = FirecrackerProvider(snapshot_dir=tmp_path / "snapshots")
-    image, layers, written_mb = provider._snapshot_image(f"{SNAPSHOT_PREFIX}e1-abc", request())
+    image, record = provider._snapshot_image(f"{SNAPSHOT_PREFIX}e1-abc", request())
     assert image.observed_ref == str(directory / "rootfs.ext4")
     assert image.observed_identity == "sha256:" + "2" * 64
-    assert layers == (directory / "layer-0.ext4", directory / "layer-1.ext4")
-    assert written_mb == 700
+    assert record["disks"] == ["rootfs.ext4", SNAPSHOT_STATE]
+    assert record["written_mb"] == 700
+    assert record["baseline"] == 300 << 20
     listed = provider._list_snapshots()
     assert [item["handle"] for item in listed] == [f"{SNAPSHOT_PREFIX}e1-abc"]
 
@@ -413,45 +420,53 @@ def test_only_an_intact_snapshot_of_the_tasks_image_boots(
 
 
 @pytest.mark.asyncio
-async def test_the_layer_chain_is_capped_before_the_guest_is_stopped(
+async def test_a_snapshot_too_large_for_the_new_budget_is_refused_before_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    recorder = _Recorder()
-    monkeypatch.setattr("orbit.run.providers.firecracker.provider._run", recorder)
-    deep = sandbox(request(retention="snapshot"), tmp_path)
-    deep.layers = tuple(tmp_path / f"{index}.ext4" for index in range(MAX_LAYERS))
-    with pytest.raises(ProviderCapabilityError, match="snapshot layers"):
-        await deep.snapshot(roles=("solver",), reason="test")
-    assert recorder.calls == []
-    assert not (tmp_path / "snapshots").exists()
-
-
-@pytest.mark.asyncio
-async def test_a_sandbox_that_would_save_past_the_layer_limit_is_refused_up_front(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Each save stacks one more layer, MAX_LAYERS at most, so a Sandbox whose snapshot's
-    layers and planned saves, kept as a snapshot, saved for its snapshot verifier or for
-    validation rounds, exceed it never starts; selection already passes over the profile when
-    a Sandbox booted from an image plans more."""
-    _snapshot(tmp_path, disks=["rootfs.ext4", *(f"layer-{i}.ext4" for i in range(MAX_LAYERS - 2))])
-    for index in range(MAX_LAYERS - 2):
-        (tmp_path / "snapshots/e1-abc" / f"layer-{index}.ext4").write_bytes(b"disk")
+    _snapshot(tmp_path)
     recorder = _Recorder()
     monkeypatch.setattr("orbit.run.providers.firecracker.provider._run", recorder)
     provider = FirecrackerProvider(snapshot_dir=tmp_path / "snapshots")
     monkeypatch.setattr(provider, "preflight", AsyncMock())
-    handle = f"{SNAPSHOT_PREFIX}e1-abc"
-    for saving in (
-        {"retention": "snapshot", "planned_saves": 2},
-        {"snapshot_verifier": Resources(cpus=4, memory_mb=4096), "planned_saves": 2},
-        {"planned_saves": 3},
-    ):
-        with pytest.raises(ProviderCapabilityError, match="saving it 3 more times would stack"):
-            await provider.create(request(snapshot=handle, **saving))
-    (profile,) = await provider.profiles()
-    assert profile.max_saves == MAX_LAYERS
+    with pytest.raises(ProviderStartError, match=r"requires 700 MiB.*storage_mb is 512"):
+        await provider.create(
+            request(snapshot=f"{SNAPSHOT_PREFIX}e1-abc", resources=Resources(storage_mb=512))
+        )
     assert recorder.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_large_disk_may_only_share_blocks_when_a_copy_would_fill_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source.ext4"
+    source.write_bytes(b"disk")
+    usage = shutil.disk_usage(tmp_path)._replace(free=HOST_RESERVE_MB << 20)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: usage)
+    copy = AsyncMock(return_value=(1, "", "cannot clone"))
+    monkeypatch.setattr("orbit.run.providers.firecracker.provider._run", copy)
+    with pytest.raises(ProviderStartError, match="only 0 MiB above the Host reserve"):
+        await _restore_disk(source, tmp_path / SNAPSHOT_STATE, 512, "unused")
+    copy.assert_awaited_once()
+    assert "--reflink=always" in copy.await_args.args
+
+
+@pytest.mark.asyncio
+async def test_restored_writes_are_private_and_do_not_materialize_a_sparse_disk(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.ext4"
+    state = tmp_path / SNAPSHOT_STATE
+    with source.open("wb") as out:
+        out.write(b"kept")
+        out.truncate(disk_mb(0, 4096) << 20)
+    await _restore_disk(source, state, 4096, "unused")
+    assert state.stat().st_size == source.stat().st_size
+    assert state.stat().st_blocks < 1 << 14
+    with state.open("r+b") as copy:
+        copy.write(b"fork")
+    with source.open("rb") as saved:
+        assert saved.read(4) == b"kept"
 
 
 def _disk_mb(call: tuple[str, ...]) -> int:
@@ -459,26 +474,23 @@ def _disk_mb(call: tuple[str, ...]) -> int:
 
 
 @pytest.mark.asyncio
-async def test_a_snapshot_boot_has_room_for_its_storage_beyond_what_the_snapshot_holds(
+async def test_a_restored_microvm_gets_a_fresh_seed_and_a_private_state_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Its writable disk has room for storage_mb less what the snapshot holds, as a disk of
-    storage_mb holding the snapshot would, and for Orbit's reserve; without storage_mb, the
-    default every Provider gives. One the snapshot fills has room for the reserve alone."""
     recorder = _Recorder()
     monkeypatch.setattr("orbit.run.providers.firecracker.provider._run", recorder)
     provider = FirecrackerProvider(snapshot_dir=tmp_path / "snapshots")
-    sized = request(resources=Resources(cpus=2, memory_mb=2048, storage_mb=4096))
-    for req, written in ((sized, 700), (sized, 0), (request(), 700), (sized, 5000)):
-        await provider._boot(
-            "orbit-fc-x", req, tmp_path, tmp_path / "rootfs.ext4", (), 4100, written_mb=written
-        )
-    rooms = [4096 - 700, 4096, DEFAULT_STORAGE_MB - 700, 0]
-    assert [_disk_mb(call) for call in recorder.calls] == [disk_mb(0, room) for room in rooms]
-    assert not any(arg.startswith("RW_FREE_MB=") for call in recorder.calls for arg in call)
-    # The runner carries what its snapshot holds, for a later Run that drives it again.
-    labels = [next(arg for arg in call if arg.startswith(WRITTEN_LABEL)) for call in recorder.calls]
-    assert labels == [f"{WRITTEN_LABEL}={mb}" for mb in (700, 0, 700, 5000)]
+    for req in (request(), request(snapshot=f"{SNAPSHOT_PREFIX}e1-abc")):
+        await provider._boot("orbit-fc-x", req, tmp_path, tmp_path / "rootfs.ext4", 4100)
+        provider._write_config(tmp_path, req, "orbit-fc-x")
+        settings = json.loads((tmp_path / "sandbox.json").read_text())
+        drives = json.loads((tmp_path / "vm.json").read_text())["drives"]
+        assert settings["restored"] == bool(req.snapshot)
+        assert len(drives) == 2 + int(bool(req.snapshot))
+        if req.snapshot:
+            assert drives[-1]["path_on_host"] == f"/storage/{SNAPSHOT_STATE}"
+            assert drives[-1]["is_read_only"] is False
+    assert [_disk_mb(call) for call in recorder.calls] == [disk_mb(0, DEFAULT_STORAGE_MB), SEED_MB]
 
 
 @needs_e2fsprogs
@@ -495,8 +507,7 @@ async def test_the_runners_sparse_disk_holds_the_room_and_orbits_reserve(
     monkeypatch.setattr("orbit.run.providers.firecracker.provider._run", recorder)
     sized = request(resources=Resources(cpus=2, memory_mb=2048, storage_mb=max(room, 1)))
     await FirecrackerProvider()._boot(
-        "orbit-fc-x", sized, tmp_path, tmp_path / "rootfs.ext4", (), 4100,
-        written_mb=max(room, 1) - room,
+        "orbit-fc-x", sized, tmp_path, tmp_path / "rootfs.ext4", 4100,
     )  # fmt: skip
     (call,) = recorder.calls
     seed = tmp_path / "seed"
@@ -544,36 +555,41 @@ async def test_a_runner_that_stopped_before_its_network_is_wired_says_why(
 
 
 @pytest.mark.asyncio
-async def test_the_storage_a_microvm_has_counts_what_its_snapshot_holds() -> None:
-    """What the agent can write is what the Task asks for less what the snapshot holds,
-    exactly: its root must have room for that and Orbit's reserve, which holds the rest; one
-    short names both."""
-
-    class Root:
-        def __init__(self) -> None:
-            self.reserved: list[int] = []
-
-        async def disk_usage(self, path: str) -> tuple[int, int, int]:
-            return 3100 << 20, 100 << 20, 3000 << 20
-
-        async def reserve(self, free_mb: int) -> int:
-            self.reserved.append(free_mb)
-            return free_mb
-
-    provider = FirecrackerProvider()
-    root = Root()
-    assert await provider._root_free_mb(root, 3400, 700) == 2700  # type: ignore[arg-type]
-    assert root.reserved == [2700]
-    with pytest.raises(ProviderStartError, match="has 3000 MB free and its snapshot holds 700 MB"):
-        await provider._root_free_mb(root, 3700, 700)  # type: ignore[arg-type]
+async def test_a_saved_clone_counts_only_what_is_still_on_its_writable_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vm = sandbox(request(), tmp_path)
+    vm.storage.mkdir()
+    (vm.storage / "storage.json").write_text(json.dumps({"baseline": 300 << 20, "restored": True}))
+    Path(vm.resolved_image.observed_ref).write_bytes(b"root")
+    (vm.storage / "rw.ext4").write_bytes(b"seed")
+    (vm.storage / SNAPSHOT_STATE).write_bytes(b"clone")
+    client = AsyncMock()
+    client.disk_usage.return_value = (1024 << 20, (500 << 20) + 1, 523 << 20)
+    vm._client = client
+    monkeypatch.setattr(vm, "_power_off", AsyncMock())
+    monkeypatch.setattr("orbit.run.providers.firecracker.provider._check_filesystem", AsyncMock())
+    await vm.snapshot(roles=("solver",), reason="kept")
+    client.release_reserve.assert_awaited_once()
+    directory = vm.snapshot_dir / vm.sandbox_id
+    record = json.loads((directory / SNAPSHOT_RECORD).read_text())
+    assert record["written_mb"] == 201
+    assert record["baseline"] == 300 << 20
+    assert (directory / SNAPSHOT_STATE).read_bytes() == b"clone"
+    # The seed has no solver state. Losing the active clone must fail the save.
+    vm.sandbox_id = "e1-another"
+    (vm.storage / SNAPSHOT_STATE).unlink()
+    with pytest.raises(ProviderStartError, match="could not copy"):
+        await vm.snapshot(roles=("solver",), reason="failed")
+    assert not (vm.snapshot_dir / vm.sandbox_id).exists()
+    assert (directory / SNAPSHOT_STATE).read_bytes() == b"clone"
 
 
 @pytest.mark.asyncio
-async def test_a_kept_microvm_driven_again_counts_what_its_snapshot_holds(
+async def test_a_kept_microvm_keeps_its_volumes_when_driven_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A later Run reads what the snapshot it booted from holds back from its runner, so its
-    storage counts it as the Run that booted it did."""
+    """A later Run can keep the volumes of this private disk with its next snapshot."""
     storage = tmp_path / "storage"
     storage.mkdir()
     (storage / "guest-token").write_text("token")
@@ -587,7 +603,6 @@ async def test_a_kept_microvm_driven_again_counts_what_its_snapshot_holds(
                 "orbit.firecracker.retention": "keep",
                 "orbit.firecracker.storage": str(storage),
                 "orbit.firecracker.role": "solver",
-                WRITTEN_LABEL: "700",
             }
         },
         "State": {"Running": True},
@@ -626,7 +641,7 @@ async def test_a_kept_microvm_driven_again_counts_what_its_snapshot_holds(
         kept.allocation,
         kept.resolved_image.model_copy(update={"observed_ref": str(rootfs)}),
     )
-    assert attached.written_mb == 700
+    assert attached.volumes == ("/work",)
 
 
 @pytest.mark.asyncio

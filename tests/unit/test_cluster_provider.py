@@ -172,11 +172,11 @@ async def test_a_solver_and_its_snapshot_verifier_share_one_partition(solver, ve
 
 @pytest.mark.asyncio
 async def test_any_number_of_snapshots_is_saved_in_a_row_container_engine_or_not():
-    """A snapshot whose image would stack more than was measured is flattened."""
+    """Each writable checkpoint is independent of its predecessors."""
     slurm = provider()
     for feature in (None, "raw_sockets", "nested_containers"):
         resources = Resources(container_features=(feature,) if feature else ())
-        saved = needs(resources, saves=10 * worker.MAX_LAYERS)
+        saved = needs(resources, saves=2000)
         assert not await slurm.unserved(saved, user="user", role=SandboxRole.SOLVER)
 
 
@@ -225,6 +225,7 @@ def test_only_a_ptq_disk_can_bound_a_nested_engine_in_a_pod(tmp_path):
         features = set().union(*(profile.container_features for profile in profiles))
         assert ContainerFeature.RAW_SOCKETS in features
         assert (ContainerFeature.NESTED_CONTAINERS in features) is not config.deviceless
+        assert all(profile.volumes is not deviceless for profile in profiles)
 
 
 def test_each_node_may_write_its_storage_less_what_its_snapshot_holds_there():
@@ -232,8 +233,9 @@ def test_each_node_may_write_its_storage_less_what_its_snapshot_holds_there():
     assert _rooms(resources, ()) == [4096, 4096]
     # Rounded up to the MiB, node by node.
     assert _rooms(resources, [100 << 20, (1 << 20) + 1]) == [3996, 4094]
-    # None where the snapshot holds it all, as on the disk it filled.
-    assert _rooms(resources, [0, 5000 << 20]) == [4096, 0]
+    assert _rooms(resources, [0, 4096 << 20]) == [4096, 0]
+    with pytest.raises(ProviderStartError, match="node 1 requires 5000 MiB"):
+        _rooms(resources, [0, 5000 << 20])
 
 
 def test_the_largest_sandbox_a_profile_declares_fits_its_partition_beside_orbit():
@@ -301,7 +303,26 @@ async def test_only_a_job_that_asks_for_disk_needs_its_images_sizes(tmp_path, mo
     again, reused = await images.prepare(kubernetes.config, recipe)
     assert not reused
     held = kubernetes.episode_job(solver, (Resources(storage_mb=1024),), [again, again])
-    assert held.storage_mb == 4096 + 1024 + 2 * 3072
+    assert held.storage_mb == 13517  # (4096 + 1024 + 2 * 3072) plus 20%.
+
+
+@pytest.mark.parametrize("deviceless, copies", [(True, 1), (False, 2)])
+@pytest.mark.parametrize("saves, peak", [(1, 1), (2, 2), (2000, 2)])
+def test_kubernetes_schedules_overlapping_saves_without_changing_the_quota(
+    tmp_path, deviceless, copies, saves, peak
+):
+    cluster = ClusterProvider(
+        KubernetesProviderConfig(
+            namespace="orbit",
+            shared_claim="orbit-shared",
+            shared_fs_dir=str(tmp_path / CACHE),
+            partitions=(dict(name="cpu", max_cpus=64, max_memory_mb=32768),),
+            deviceless=deviceless,
+        )
+    )
+    solver = needs(Resources(storage_mb=10000), saves=saves)
+    assert cluster.episode_job(solver).storage_mb == (1 + peak * copies) * 12000
+    assert solver.resources.storage_mb == 10000
 
 
 @pytest.mark.asyncio
@@ -799,7 +820,7 @@ def test_recovery_waits_for_a_killed_steps_disk_helper(tmp_path, monkeypatch):
         assert not removal.done() and not removed
         finish.touch()
         removal.result(timeout=10)
-    assert removed == ["sandbox-1-saved", "sandbox-1"]
+    assert removed == ["sandbox-1"]
     assert detached == [disk] and not disk.exists() and sibling.exists()
     late = subprocess.run([*command, "touch", str(tmp_path / "late")], check=False)
     assert late.returncode and not (tmp_path / "late").exists()
@@ -1873,6 +1894,120 @@ async def test_each_node_of_a_sandbox_boots_from_the_same_node_of_its_snapshot(
 
 
 @pytest.mark.asyncio
+async def test_an_aborted_save_reclaims_only_ranks_that_finished_before_teardown(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    job = chain(nodes=2).job
+    box = job.directory / "sandboxes" / "1"
+    box.mkdir(parents=True)
+    (box / "request.json").write_text("{}")
+    (box / "error").write_text("disk full")
+    calls = []
+
+    async def control(*args, nodes, timeout=60):
+        calls.append((args, nodes))
+
+    monkeypatch.setattr(job, "control", control)
+    with pytest.raises(ProviderStartError, match="disk full"):
+        await job.save("1", nodes=2)
+    # The other rank completes only after Orbit has heard the error.
+    node = box / "nodes" / "1"
+    node.mkdir(parents=True)
+    volumes = {"/": {"layers": ["root"]}, "/out": {"layers": ["view"]}}
+    (node / "saved").write_text(json.dumps(dict(image="a", volumes=volumes)))
+    (box / "done").touch()
+    await job.end("1")
+    await job.end("1")
+    assert calls == [(("drop", "root", "view"), ("n1",)), (("rmi", "1"), ("n1",))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_command", ["drop", "rmi"])
+async def test_an_aborted_save_retries_only_unfinished_cleanup(
+    monkeypatch, tmp_path, failed_command
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    job = chain(nodes=3).job
+    box = job.directory / "sandboxes" / "1"
+    for rank in range(2):
+        node = box / "nodes" / str(rank)
+        node.mkdir(parents=True)
+        volumes = {"/": {"layers": [f"root-{rank}"]}}
+        (node / "saved").write_text(json.dumps(dict(image="a", volumes=volumes)))
+    (box / "request.json").write_text("{}")
+    (box / "error").write_text("rank 2 failed")
+    (box / "done").touch()
+    calls = []
+
+    async def control(mode, *args, nodes, timeout=60):
+        call = (nodes[0], mode)
+        calls.append(call)
+        if call == ("n1", failed_command) and calls.count(call) == 1:
+            raise ProviderStartError("temporary failure")
+
+    monkeypatch.setattr(job, "control", control)
+    with pytest.raises(ProviderStartError, match="rank 2 failed"):
+        await job.save("1", nodes=3)
+    with pytest.raises(ProviderStartError, match="temporary failure"):
+        await job.end("1")
+    await job.end("1")
+    assert calls[:2] == [("n0", "drop"), ("n0", "rmi")]
+    assert [node for node, _ in calls[2:]] == ["n1"] * (len(calls) - 2)
+    assert calls.count(("n1", failed_command)) == 2
+    assert calls[-2:] == [("n1", "drop"), ("n1", "rmi")]
+
+
+def test_a_failed_rank_receipt_reclaims_only_its_new_layers_and_tag(monkeypatch, tmp_path):
+    receipt = tmp_path / "saved"
+    volumes = {"/": {"layers": ["root"]}, "/out": {"layers": ["view"]}}
+    old = tmp_path / worker.LAYERS / "previous"
+    for name in ("root", "view", "previous"):
+        (old.parent / name).mkdir(parents=True)
+    program = tmp_path / "podman"
+    program.write_text(
+        '#!/bin/sh\nif [ "$1" = unshare ]; then shift; exec "$@"; fi\necho "$@" > "$0.log"\n'
+    )
+    program.chmod(0o755)
+
+    def fail(path, value):
+        (tmp_path / "saved.tmp").write_text("partial")
+        raise OSError("out of space")
+
+    monkeypatch.setattr(worker, "write", fail)
+    with pytest.raises(OSError, match="out of space"):
+        worker.record_save([str(program)], str(tmp_path), "1", receipt, dict(volumes=volumes))
+    assert list(old.parent.iterdir()) == [old]
+    assert not receipt.exists() and not (tmp_path / "saved.tmp").exists()
+    assert (tmp_path / "podman.log").read_text().strip() == f"rmi {worker.SNAPSHOT_REPOSITORY}:1"
+
+
+@pytest.mark.asyncio
+async def test_failed_rank_never_publishes_any_nodes_archives(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    slurm = in_job(max_nodes=2)
+    held = chain(nodes=2, held_by=slurm)
+    _, snapshot = _group_snapshot(slurm, held)
+    folder = tmp_path / CACHE / "snapshots"
+    folder.mkdir(parents=True)
+    previous = folder / f"{held.job.name}-1.0.tar"
+    previous.write_text("previous")
+
+    async def control(*args, nodes, timeout=60):
+        archive = tmp_path / CACHE / args[2]
+        archive.write_text("new")
+        archive.with_suffix(".layer.tar").write_text("layer")
+        if nodes == ("n1",):
+            raise ProviderStartError("disk full")
+
+    monkeypatch.setattr(held.job, "control", control)
+    with pytest.raises(ProviderStartError, match="disk full"):
+        await slurm.write_out(held, snapshot)
+    assert not snapshot.archives
+    assert list(folder.iterdir()) == [previous] and previous.read_text() == "previous"
+
+
+@pytest.mark.asyncio
 async def test_each_node_writes_its_own_part_of_a_snapshot_out(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / CACHE / "snapshots").mkdir(parents=True)
@@ -1882,7 +2017,11 @@ async def test_each_node_writes_its_own_part_of_a_snapshot_out(tmp_path, monkeyp
     ran = []
 
     async def control(job, *args, nodes, timeout=60):
-        ran.append((args, tuple(nodes)))
+        archive = tmp_path / CACHE / args[2]
+        assert archive.parent.parent == tmp_path / CACHE / "snapshots"
+        assert archive.parent.name.startswith(".export-")
+        archive.write_text(args[1])
+        ran.append(((*args[:2], f"snapshots/{archive.name}", *args[3:]), tuple(nodes)))
 
     monkeypatch.setattr(Allocation, "control", control)
     archives = await slurm.write_out(held, snapshot)
@@ -1896,6 +2035,7 @@ async def test_each_node_writes_its_own_part_of_a_snapshot_out(tmp_path, monkeyp
     assert record["images"] == [A, B] and record["written"] == [5 << 20, 7 << 20]
     assert record["volumes"] == list(snapshot.volumes)
     assert snapshot.archives == archives
+    assert [(tmp_path / CACHE / name).read_text() for name in archives] == ["a" * 64, "b" * 64]
 
 
 def test_a_sandbox_step_spans_the_first_nodes_of_the_allocation(monkeypatch, tmp_path):
@@ -1934,11 +2074,10 @@ def _save(monkeypatch, tmp_path, *, stops=(0,), keep=None, legacy=False):
         ran.append(mode)
         if mode == "handover":
             given = json.loads(args[1])
-            assert args[0] == str(tmp_path) and given["id"] == "1.0" and given["max_layers"] == 200
-            return json.dumps({"/out": {"kind": "candidate", "layers": ["x", "o"], "fill": True}})
-        # Each overlaid volume's upper layer, written out with the root's, into a layer.
-        exports = json.dumps([["/out", worker.layer_id("1.0", 0)]])
-        assert args == (str(tmp_path), "sandbox-1-saved", "/runsc", "/state", "sha256:abc", exports)
+            assert args[0] == str(tmp_path) and given["id"] == "1.0"
+            return json.dumps({"/": {"kind": "root", "layers": ["new"]}})
+        assert args[:5] == (str(tmp_path), "1.0", "/runsc", "/state", "sha256:abc")
+        assert [each["kind"] for each in json.loads(args[5])] == ["candidate", "engine"]
         if keep is not None:
             raise keep
 
@@ -1950,13 +2089,12 @@ def _save(monkeypatch, tmp_path, *, stops=(0,), keep=None, legacy=False):
     monkeypatch.setattr(worker, "output", output)
     monkeypatch.setattr(worker, "in_namespace", namespaced)
     monkeypatch.setattr(worker, "state_root", lambda sentry: "/state" if sentry == 41 else "")
-    monkeypatch.setattr(worker, "layers_of", lambda command, image: 1)
     stored = {"directory": str(tmp_path), "runsc": "/runsc"}
     raised = recorded = None
     try:
         recorded = worker.save(
-            ["podman"], stored, "sandbox-1", ["--env=A=1"], "image",
-            tag=f"{worker.SNAPSHOT_REPOSITORY}:1", max_layers=200,
+            ["podman"], stored, "sandbox-1", "sha256:abc",
+            tag=f"{worker.SNAPSHOT_REPOSITORY}:1",
             python="/opt/orbit-python/bin/python3",
             end_processes=gvisor.END_PROCESSES, disk="1.0", legacy=legacy,
             mounts=[
@@ -1969,30 +2107,25 @@ def _save(monkeypatch, tmp_path, *, stops=(0,), keep=None, legacy=False):
     return ran, recorded, raised
 
 
-def test_a_save_applies_gvisors_overlay_to_a_container_of_its_image_and_commits_that(
+def test_a_save_checkpoints_the_paused_filesystem_and_tags_the_original_image(
     monkeypatch, tmp_path
 ):
-    """Its processes but the first end as a machine's do as it shuts down; what the Sandbox
-    wrote is in gVisor's overlay alone: paused, it is applied to a container of the image it
-    booted from that never runs, which is committed once the Sandbox is stopped and gone and
-    its volumes' layers are the store's; the container goes whatever happens."""
     ran, saved, raised = _save(monkeypatch, tmp_path)
     assert ran == [
-        "create", "inspect", "inspect", "kill", "exec", "pause", "keep", "unpause", "stop", "rm",
-        "handover", "commit", "rm",
+        "inspect", "inspect", "kill", "exec", "pause", "keep", "unpause", "stop", "rm",
+        "tag", "handover",
     ]  # fmt: skip
-    volumes = {"/out": {"kind": "candidate", "layers": ["x", "o"], "fill": True}}
-    assert saved == {"image": "abc", "layers": 1, "volumes": volumes}
+    assert saved == {"image": "abc", "volumes": {"/": {"kind": "root", "layers": ["new"]}}}
     assert raised is None
-    # Unpaused and its container gone, a save that could not apply the overlay records none.
+    # No snapshot tag or mount record is published on failure.
     ran, saved, raised = _save(monkeypatch, tmp_path, keep=RuntimeError("no disk"))
-    assert ran == ["create", "inspect", "inspect", "kill", "exec", "pause", "keep", "unpause", "rm"]
+    assert ran == ["inspect", "inspect", "kill", "exec", "pause", "keep", "unpause"]
     assert saved is None and str(raised) == "no disk"
 
 
 def test_a_v1_snapshot_resumes_runsc_even_if_export_fails(monkeypatch, tmp_path):
     ran, saved, raised = _save(monkeypatch, tmp_path, legacy=True, keep=RuntimeError("disk"))
-    assert ran[-4:] == ["pause", "keep", "resume", "rm"]
+    assert ran[-3:] == ["pause", "keep", "resume"]
     assert saved is None and str(raised) == "disk"
 
 
@@ -2081,7 +2214,7 @@ def test_an_archive_reaches_nothing_past_the_root_it_is_applied_to(tmp_path, ent
     assert sorted(os.listdir(tmp_path)) == ["root"]
 
 
-def _lay(monkeypatch, tmp_path, *, stacks=None, free=1 << 50, fill=None):
+def _lay(monkeypatch, tmp_path, *, stacks=None, free=1 << 50, fill=None, restore_mb=0):
     """Lay a node's disk with Podman, du, mount and ptq faked, in a store whose image holds
     ``/out``, ``/srv/vol``, its VOLUME, and a link at ``/link``: what was run, ptq's command
     line, and the result."""
@@ -2113,7 +2246,7 @@ def _lay(monkeypatch, tmp_path, *, stacks=None, free=1 << 50, fill=None):
     request = dict(
         id="1.0", image="i", fill=fill, ptq="/gvisor/ptq", disk_mb=1000, share=32,
         reserve_mb=10240, full="{path} has {free_mb} MB", volumes=["/out", "/link", "/none"],
-        engines=["/var/lib/docker"], stacks=stacks,
+        engines=["/var/lib/docker"], stacks=stacks, restore_mb=restore_mb,
     )  # fmt: skip
     return ran, servers, worker.lay_disk(str(store), request)
 
@@ -2182,38 +2315,153 @@ def test_a_host_short_of_its_reserve_starts_no_disk(monkeypatch, tmp_path):
     assert not (tmp_path / "store" / worker.DISKS).exists()
 
 
-def test_a_save_stacks_each_volumes_new_layer_and_moves_an_engines(monkeypatch, tmp_path):
-    """An overlaid volume's upper layer, written out as it was saved, goes on its stack, or,
-    where the stack would pass the limit, what the volume held is copied into one layer; an
-    engine's storage is moved into the store, uncopied."""
+def test_restoring_a_checkpoint_keeps_the_host_reserve_free(monkeypatch, tmp_path):
+    with pytest.raises(RuntimeError, match="cannot restore 101 MiB"):
+        _lay(monkeypatch, tmp_path, free=(10240 + 100) << 20, restore_mb=101)
+    assert not (tmp_path / "store" / worker.DISKS).exists()
+
+
+@pytest.mark.parametrize("fail_at", ["checkpoint", "view", "handover"])
+def test_failed_checkpoint_keeps_only_the_prior_generation(monkeypatch, tmp_path, fail_at):
     monkeypatch.chdir(tmp_path)
-    store = tmp_path / "store"
-    disk = store / worker.DISKS / "1.0"
-    prefix = tmp_path.name.removeprefix("orbit-")[:6]
-    layer = [f"{prefix}.1.0.{number}" for number in range(3)]
-    (disk / "src" / "volumes" / "2").mkdir(parents=True)
-    (disk / "src" / "volumes" / "2" / "f").write_text("engine")
-    for each in layer[:2]:
-        (store / worker.LAYERS / each).mkdir(parents=True)
+    kept = tmp_path / worker.LAYERS
+    kept.mkdir()
+    previous = kept / worker.layer_id("1.0", 1)
+    previous.mkdir()
+    (previous / "old").write_text("keep")
+    mounts = [dict(path=path, number=i, kind="candidate") for i, path in enumerate(("/a", "/b"))]
+
+    def checkpoint(argv, **kwargs):
+        target = Path(next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--image-path=")))
+        (target / "data").write_text("partial")
+        if fail_at == "checkpoint":
+            raise RuntimeError("checkpoint failed")
+
+    def view(argv, apply):
+        if fail_at == "view" and argv[-2] == "/b":
+            raise RuntimeError("candidate failed")
+
+    monkeypatch.setattr(worker.subprocess, "run", checkpoint)
+    monkeypatch.setattr(worker, "_written_out", view)
+    with pytest.raises(FileExistsError if fail_at == "handover" else RuntimeError):
+        worker.keep(str(tmp_path), "1.0", "runsc", "/state", "abc", json.dumps(mounts))
+        worker.hand_over(str(tmp_path), dict(id="1.0", mounts=mounts))
+    if fail_at != "handover":
+        assert not (tmp_path / worker.DISKS / "1.0" / "pending").exists()
+    assert list(kept.iterdir()) == [previous]
+    assert (previous / "old").read_text() == "keep"
+
+
+def test_publish_collision_rolls_back_only_this_writers_files(tmp_path):
+    marker = tmp_path / "snapshot.json"
+    previous = tmp_path / "old.tar"
+    previous.write_text("old")
+    with pytest.raises(FileExistsError), worker.staged_export(marker) as staged:
+        staged.write_text("new")
+        staged.with_suffix(".tar").write_text("payload")
+        # A concurrent writer publishes its own record first.
+        marker.write_text("existing")
+    assert marker.read_text() == "existing" and previous.read_text() == "old"
+    assert not marker.with_suffix(".tar").exists()
+    with (
+        pytest.raises(ValueError, match="expected a regular"),
+        worker.staged_export(tmp_path / "link.tar") as staged,
+    ):
+        staged.symlink_to(previous)
+    assert set(tmp_path.iterdir()) == {marker, previous}
+
+
+def test_a_failed_layer_export_leaves_no_parts_and_preserves_existing_archives(
+    tmp_path, monkeypatch
+):
+    image = tmp_path / "image.tar"
+    previous = tmp_path / "image.first.tar"
+    previous.write_text("keep")
+
+    def run(argv, *, stdout=None, **kwargs):
+        if stdout:
+            stdout.write(b"image")
+        else:
+            archive = Path(argv[argv.index("-cf") + 1])
+            archive.write_text("partial")
+            if archive.name == "image.second.tar":
+                raise subprocess.CalledProcessError(1, argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(worker.subprocess, "run", run)
+    with pytest.raises(subprocess.CalledProcessError):
+        worker.export(["podman"], str(tmp_path), "image", str(image), ["first", "second"])
+    assert list(tmp_path.iterdir()) == [previous]
+    assert previous.read_text() == "keep"
+
+
+def test_a_save_keeps_one_writable_checkpoint_and_independent_artifact_views(monkeypatch, tmp_path):
+    """Every save is self-contained over the image. Candidate volumes have an
+    extra read-only export for separate verifiers. Engine data is moved once."""
+    monkeypatch.chdir(tmp_path)
+    disk = tmp_path / worker.DISKS / "1.0"
+    engine = disk / "src" / "volumes" / "2"
+    engine.mkdir(parents=True)
+    (engine / "f").write_text("engine")
     ran = []
     monkeypatch.setattr(worker.subprocess, "run", lambda argv, **_: ran.append(list(argv)))
-    monkeypatch.setattr(worker, "output", lambda *argv: "/image")
+    monkeypatch.setattr(worker, "_written_out", lambda argv, _: ran.append(argv))
     mounts = [
-        dict(path="/out", number=0, kind="candidate", layers=["o"], fill=True, image="i"),
-        dict(path="/deep", number=1, kind="volume", layers=["p", "q"], fill=True, image="i"),
+        dict(path="/out", number=0, kind="candidate", layers=["o"], fill=True),
+        dict(path="/v=1", number=1, kind="volume", layers=["p"], fill=True),
         dict(path="/var/lib/docker", number=2, kind="engine"),
     ]
-    stacks = worker.hand_over(str(store), dict(id="1.0", mounts=mounts, max_layers=3))
+    worker.keep(str(tmp_path), "1.0", "runsc", "/state", "abc", json.dumps(mounts))
+    layer = [worker.layer_id("1.0", number) for number in range(3)]
+    root = worker.layer_id("1.0", -1)
+    assert ran == [
+        [
+            "runsc", "--root", "/state", "fscheckpoint", "--leave-running",
+            f"--image-path={disk}/pending/{root}",
+            "--path=fs=/", "--path=fs=/out", "--path=fs=/v=1", "abc",
+        ],
+        ["runsc", "--root", "/state", "tar", "rootfs-upper", "--mount", "/out", "abc"],
+    ]  # fmt: skip
+    stacks = worker.hand_over(str(tmp_path), dict(id="1.0", mounts=mounts))
     assert stacks == {
-        "/out": {"kind": "candidate", "layers": [layer[0], "o"], "fill": True},
-        "/deep": {"kind": "volume", "layers": [layer[1]], "fill": False},
+        "/": {"kind": "root", "layers": [root]},
+        "/out": {"kind": "candidate", "layers": [layer[0]], "fill": True},
+        "/v=1": {"kind": "volume", "layers": [], "fill": True},
         "/var/lib/docker": {"kind": "engine", "layers": [layer[2]], "fill": False},
     }
-    assert (store / worker.LAYERS / layer[2] / "f").read_text() == "engine"
-    image = os.path.relpath("/image", (store / worker.LAYERS).resolve())
-    lowers = f"ro,userxattr,lowerdir={layer[1]}.top:p:q:{image}/deep"
-    assert ["mount", "-t", "overlay", "overlay", "-o", lowers, f"{disk}/1.seen"] in ran
-    assert ["sh", "-c", worker.COPY, "sh", f"{disk}/1.seen", f"{store}/v/{layer[1]}"] in ran
+    assert (tmp_path / worker.LAYERS / layer[2] / "f").read_text() == "engine"
+
+
+def test_restored_candidate_uses_the_original_image_and_a_private_writable_copy(
+    monkeypatch, tmp_path
+):
+    stacks = {
+        "/": {"kind": "root", "layers": ["checkpoint"], "baseline": 1024},
+        "/out": {"kind": "candidate", "layers": ["view"], "fill": True},
+    }
+    assert worker.baseline(stacks) == 1024
+    ran, _, laid = _lay(monkeypatch, tmp_path, stacks=stacks)
+    store = tmp_path / "store"
+    assert laid["restore"] == f"{store}/{worker.LAYERS}/checkpoint/fs"
+    assert Path(ran[0][2]).resolve() == tmp_path / "image" / "out"
+    assert ran[0][:2] == ["mount", "--bind"] and ran[0][3] == f"{store}/q/1.0/0"
+    assert not any("view" in arg for cmd in ran for arg in cmd)
+    # Runtime flags passed to both create and start include the same bundle.
+    commands = []
+    monkeypatch.setattr(worker, "in_namespace", lambda *args: json.dumps(laid))
+    monkeypatch.setattr(worker, "output", lambda *args: "image")
+    monkeypatch.setattr(worker.subprocess, "run", lambda cmd, **_: commands.append(cmd))
+    _, subsequent, _ = worker.run_container(
+        ["podman"],
+        ["podman", "create"],
+        {"directory": str(store), "ptq": "ptq"},
+        "test",
+        "1.0",
+        {"disk": {}, "image": "image"},
+    )
+    flag = f"--runtime-flag=overlay-restore={json.dumps([laid['restore']])}"
+    assert len(commands) == 2 and all(flag in command for command in commands)
+    assert flag not in subsequent
 
 
 def test_gvisors_archive_of_a_volumes_upper_is_kept_as_an_overlays_layer(tmp_path):

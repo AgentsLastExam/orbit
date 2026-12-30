@@ -417,10 +417,13 @@ async def test_a_listing_skips_a_sandbox_another_process_destroys_as_it_lists(
 
 # --- A shared file system ---------------------------------------------------------------
 
-#: A snapshot of the store ``a`` whose one volume layer that store made.
+#: A snapshot of store ``a`` with its writable bundle and a separate verifier view.
 KEPT = {
     "image": "sha256:" + "f" * 64,
-    "volumes": {"/out": {"kind": "candidate", "layers": ["a.aaa.0"]}},
+    "volumes": {
+        "/": {"kind": "root", "layers": ["a.aaa.-1"], "baseline": 1024},
+        "/out": {"kind": "candidate", "layers": ["a.aaa.0"], "fill": True},
+    },
     "written": 0,
     "prepared_identity": "sha256:" + "a" * 64,
     "episode": "e1",
@@ -480,6 +483,7 @@ async def test_a_snapshot_written_out_is_loaded_on_another_machine_and_destroyed
     await here.write_out("aaa", KEPT)
     shared = tmp_path / "shared" / "snapshots"
     assert sorted(path.name for path in shared.iterdir()) == [
+        "aaa.a.aaa.-1.tar",
         "aaa.a.aaa.0.tar",
         "aaa.json",
         "aaa.tar",
@@ -499,6 +503,8 @@ async def test_a_snapshot_written_out_is_loaded_on_another_machine_and_destroyed
             str(shared / "aaa.tar"),
             "f" * 64,
             "localhost/orbit-snapshot:aaa",
+            "a.aaa.-1",
+            str(shared / "aaa.a.aaa.-1.tar"),
             "a.aaa.0",
             str(shared / "aaa.a.aaa.0.tar"),
         )
@@ -534,13 +540,17 @@ async def test_a_snapshot_that_cannot_be_written_out_stays_saved_here_saying_so(
     local = tmp_path / "a" / "snapshots" / "aaa.json"
     local.parent.mkdir(parents=True)
     local.write_text(json.dumps(KEPT))
+    folder = tmp_path / "shared" / "snapshots"
+    folder.mkdir(parents=True)
+    previous = folder / "aaa.a.aaa.0.tar"
+    previous.write_text("keep")
     with pytest.raises(
         ProviderStartError,
         match=r"saved podman:snapshot:aaa on this machine, but could not write it out to "
         r".*No space left on device",
     ):
         await here.write_out("aaa", KEPT)
-    assert list((tmp_path / "shared" / "snapshots").iterdir()) == []
+    assert list(folder.iterdir()) == [previous] and previous.read_text() == "keep"
     assert json.loads(local.read_text()) == KEPT
     assert [item["handle"] for item in await here.list_retained()] == ["podman:snapshot:aaa"]
 
@@ -601,14 +611,19 @@ async def test_every_machine_of_the_setting_uses_the_image_the_shared_directory_
     kept, reused = await there.prepare_recipe(first)
     assert kept.prepared_identity == older and reused
     archive = str(tmp_path / "shared" / "images" / f"{'1' * 64}.tar")
-    assert calls == [("b", "write-out", "c" * 64, archive)]
+    assert len(calls) == 1 and calls[0][:3] == ("b", "write-out", "c" * 64)
+    assert Path(calls[0][3]).name == Path(archive).name and Path(archive).is_file()
     loaded, reused = await here.prepare_recipe(first)
     assert loaded.prepared_identity == older and reused
     assert calls[1:] == [("a", "import", archive, "c" * 64, "localhost/orbit-image:cccccccccccc")]
     # One no machine prepared is prepared once, and loaded by the other.
     second = Recipe(key="sha256:" + "2" * 64, source="external-ref", reference="r")
     calls.clear()
+    # An interrupted writer published the archive but never linked its marker.
+    orphan = Path(archive).with_name(f"{'2' * 64}.tar")
+    orphan.write_text("incomplete")
     made, reused = await here.prepare_recipe(second)
+    assert orphan.read_text() == "image"
     assert made.prepared_identity == framed_image and not reused and framed == ["a"]
     loaded, reused = await there.prepare_recipe(second)
     assert loaded.prepared_identity == framed_image and reused and framed == ["a"]

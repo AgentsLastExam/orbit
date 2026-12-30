@@ -9,10 +9,8 @@ It does for the image what Docker does for a container:
 * lays the sandbox's writable disk over the read-only root with overlayfs, which is how
   one converted disk serves every sandbox of an image, as one image's layers serve every
   container;
-* mounts each of the sandbox's volumes, an overlay of the image's directory and of what
-  each layer wrote there under what the sandbox writes, kept on its writable disk apart from
-  the root's, and each view of another sandbox's snapshot's volumes, whose disks are
-  attached read-only, under a layer of its own;
+* mounts the sandbox's volumes with their writable directories on the same disk as the
+  root's, and a separate verifier's views over the solver's read-only disks;
 * mounts ``/proc``, ``/sys``, ``/dev`` and the rest a process expects, and writes
   ``/etc/hostname``, ``/etc/hosts`` and ``/etc/resolv.conf``;
 * starts guestd as root and the image's own command (``ENTRYPOINT`` and ``CMD``) as its
@@ -101,7 +99,7 @@ def _log(message: str) -> None:
 
 
 def volume_name(path: str) -> str:
-    """The directory of a volume at ``path`` in each layer, the same in every snapshot."""
+    """The directory of a volume at ``path`` on the writable disk, the same in every snapshot."""
     return hashlib.sha256(path.encode()).hexdigest()[:16]
 
 
@@ -123,31 +121,23 @@ def _mount_volume(path: str, lowers: list[str], layer: str) -> None:
     )
 
 
-def mount_volumes(config: dict, layers: list[str]) -> list[str]:
-    """Mount the sandbox's volumes and views over the root it is about to make ``/``, while
-    the boot root, which holds the image's directories, is still ``/``; return their paths.
-
-    ``layers`` are the mount points of the read-only layers, newest first.
-    """
+def mount_volumes(config: dict) -> list[str]:
+    """Mount volumes and views while the image's directories are reachable at the boot root."""
     mounted = []
     for path in config.get("volumes", ()):
         name = volume_name(path)
-        lowers = [f"{layer}/volumes/{name}/upper" for layer in layers]
-        lowers = [lower for lower in lowers if os.path.isdir(lower)] + [path]
-        _mount_volume(path, lowers, f"{VOLUMES}/{name}")
+        _mount_volume(path, [path], f"{VOLUMES}/{name}")
         mounted.append(path)
     views = config.get("views")
     if views:
-        devices = [views["root"], *views["layers"]]
-        targets = [f"{VIEWED}/root", *(f"{VIEWED}/{i}" for i in range(len(views["layers"])))]
+        devices = [views["root"], views["state"]]
+        targets = [f"{VIEWED}/root", f"{VIEWED}/state"]
         for device, target in zip(devices, targets, strict=True):
             os.makedirs(target, exist_ok=True)
             mount(device, target, "ext4", MS_RDONLY | MS_NOSUID | MS_NODEV, "noload")
         for path in views["paths"]:
             name = volume_name(path)
-            lowers = [f"{target}/volumes/{name}/upper" for target in targets[1:]]
-            lowers = [lower for lower in lowers if os.path.isdir(lower)]
-            lowers.append(f"{VIEWED}/root{path}")
+            lowers = [f"{VIEWED}/state/volumes/{name}/upper", f"{VIEWED}/root{path}"]
             _mount_volume(path, lowers, f"{VIEWS}/{name}")
             mounted.append(path)
         # The views hold what they stack; the rest of the snapshot's disks is no one's to see.
@@ -157,24 +147,26 @@ def mount_volumes(config: dict, layers: list[str]) -> list[str]:
 
 
 def assemble_root() -> dict:
-    """Mount the overlay of the writable disk on the read-only layers, and the volumes on
-    it, and make it ``/``."""
+    """Mount one private writable disk over the read-only image and pivot onto it."""
     mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC)
     mount("none", "/", None, MS_REC | MS_PRIVATE)
     mount("/dev/vdb", RW, "ext4", MS_NOSUID | MS_NODEV, "noinit_itable")
     with open(f"{RW}/orbit/sandbox.json") as handle:
         config = json.load(handle)
-    lowers = []
-    for index, device in enumerate(config.get("layers", ())):
-        target = f"{RW}/lower/{index}"
-        os.makedirs(target, exist_ok=True)
-        mount(device, target, "ext4", MS_RDONLY | MS_NOSUID | MS_NODEV, "noload")
-        lowers.append(f"{target}/upper")
+    with open(f"{RW}/orbit/resolv.conf") as handle:
+        config["resolvers"] = handle.read()
+    # vdb is always freshly seeded. On a restore only vdc contains the solver's state.
+    # Never take this boot's settings or resolver from an agent-modified disk.
+    os.unlink(f"{RW}/orbit/sandbox.json")
+    os.unlink(f"{RW}/orbit/resolv.conf")
+    if config["restored"]:
+        _check(_libc.umount2(RW.encode(), 0), "unmount boot settings")
+        mount("/dev/vdc", RW, "ext4", MS_NOSUID | MS_NODEV, "noinit_itable")
     for path in (UPPER, WORK, MERGED):
         os.makedirs(path, exist_ok=True)
-    options = f"lowerdir={':'.join([*lowers, '/'])},upperdir={UPPER},workdir={WORK}"
+    options = f"lowerdir=/,upperdir={UPPER},workdir={WORK}"
     mount("overlay", MERGED, "overlay", 0, options)
-    config["mounted"] = mount_volumes(config, [lower.removesuffix("/upper") for lower in lowers])
+    config["mounted"] = mount_volumes(config)
     os.chdir(MERGED)
     _check(_libc.syscall(SYS_PIVOT_ROOT, b".", OLD.lstrip("/").encode()), "pivot_root")
     os.chroot(".")
@@ -233,8 +225,7 @@ def configure_network(config: dict) -> None:
         "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n"
         f"{config['address']}\t{hostname}\n",
     )
-    with open(f"{RW}/orbit/resolv.conf") as handle:
-        _replace("/etc/resolv.conf", handle.read())
+    _replace("/etc/resolv.conf", config["resolvers"])
 
 
 def _account(user: str) -> tuple[int, int, str, list[int]]:

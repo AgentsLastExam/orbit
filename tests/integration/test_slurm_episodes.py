@@ -3,7 +3,6 @@ on its first node (``tests.support.provider_in_job``); no Docker is needed there
 
 from __future__ import annotations
 
-import json
 import shlex
 from pathlib import Path, PurePosixPath
 
@@ -16,7 +15,6 @@ from orbit.run.gateway.server import Gateway
 from orbit.run.guestd.protocol import READY_MARGIN_MB
 from orbit.run.harnesses.base import CliCommand
 from orbit.run.protocol.episode_protocol import EpisodeProtocol
-from orbit.run.providers.cluster import worker
 from orbit.run.providers.cluster.job import Allocation
 from orbit.run.scaffold import scaffold_task
 from orbit.run.secrets import resolve_task_variables
@@ -239,8 +237,8 @@ async def test_a_snapshot_keeps_the_agents_disk_and_counts_it_against_storage() 
             held = -(-provider.snapshots[first.handle].written[0] >> 20)
             assert 300 <= held < 300 + 128, held
             room = 2048 - held + READY_MARGIN_MB
-            # gVisor reserves its file store in blocks of 4 MiB, the reserve's among them.
-            assert room - 4 <= booted.allocation.storage_mb <= room + 1
+            # The restored desktop can allocate additional blocks at startup.
+            assert abs(booted.allocation.storage_mb - room) < READY_MARGIN_MB
             assert abs(await _free_mb(booted) - booted.allocation.storage_mb) < READY_MARGIN_MB
             changed = await booted.exec(
                 ["sh", "-c", "cd && rm data hard && rm -rf d && head -c 100M /dev/zero > more"],
@@ -260,10 +258,11 @@ async def test_a_snapshot_keeps_the_agents_disk_and_counts_it_against_storage() 
                 identity=Identity.AGENT,
             )
             assert (left.ok, left.stdout.strip()) == (True, str(100 << 20)), left.stderr
-            # A deletion frees nothing of what the snapshot below holds, as on Docker.
-            both = -(-provider.snapshots[second.handle].written[0] >> 20)
-            assert both >= held + 100
-            assert again.allocation.storage_mb <= 2048 - both + READY_MARGIN_MB + 1
+            # Deleting both names releases the original 300 MiB. The new file
+            # counts once, with a little space for other files on the desktop.
+            now = -(-provider.snapshots[second.handle].written[0] >> 20)
+            assert 100 <= now < 100 + 128, now
+            assert again.allocation.storage_mb >= 2048 - now - READY_MARGIN_MB
     finally:
         for retained in (first, second):
             if retained is not None:
@@ -272,20 +271,16 @@ async def test_a_snapshot_keeps_the_agents_disk_and_counts_it_against_storage() 
 
 
 @pytest.mark.asyncio
-async def test_a_snapshot_slurm_flattens_keeps_the_agents_work(
+async def test_slurm_reuses_the_prepared_image_over_independent_writable_checkpoints(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A commit that would pass the layers measured is flattened to one: here every save is,
-    and each turn and the snapshot verifier go on from what the agent left on its disk."""
-    monkeypatch.setattr(worker, "MAX_LAYERS", 1)
-    saved: list[dict[str, object]] = []
+    """Each turn restores its own changes over the exact same image."""
+    saved: list[tuple[str, dict[str, dict[str, object]]]] = []
     save = Allocation.save
 
     async def recorded(job: Allocation, index: str, *, nodes: int, timeout: int = 1800):  # type: ignore[no-untyped-def]
         done = await save(job, index, nodes=nodes, timeout=timeout)
-        for rank in range(nodes):
-            record = job.directory / "sandboxes" / index / "nodes" / str(rank) / "saved"
-            saved.append(json.loads(record.read_text()))
+        saved.extend(done)
         return done
 
     monkeypatch.setattr(Allocation, "save", recorded)
@@ -295,8 +290,14 @@ async def test_a_snapshot_slurm_flattens_keeps_the_agents_work(
     finally:
         await provider.close()
     check_volume(result, "snapshot", None)
-    # Each round's save and the final one, each one layer.
-    assert [record["layers"] for record in saved] == [1, 1, 1]
+    assert len(saved) == 3
+    assert len({image for image, _ in saved}) == 1
+    layers: set[str] = set()
+    for _, mounts in saved:
+        assert mounts["/"]["kind"] == "root"
+        for mount in mounts.values():
+            assert layers.isdisjoint(mount["layers"])  # type: ignore[arg-type]
+            layers.update(mount["layers"])  # type: ignore[arg-type]
 
 
 #: An image that declares a VOLUME it holds a file in.

@@ -35,6 +35,67 @@ class TestPodmanProvider(ProviderConformance):
         return await super().request(**overrides)
 
     @pytest.mark.asyncio
+    async def test_a_restored_volume_uses_and_releases_the_roots_budget(self) -> None:
+        """A live checkpoint fits once. Its sparse file stays sparse, the
+        last hard link frees the payload and overwriting it costs one copy."""
+        request = await self.request(
+            resources=Resources(cpus=2, memory_mb=2048, storage_mb=256), volumes=("/srv",)
+        )
+        write = "head -c 185M /dev/urandom > /srv/weights"
+        saved: list[str] = []
+        try:
+            async with await self.provider.create(request) as first:
+                made = await first.exec(
+                    [
+                        "sh",
+                        "-ec",
+                        f"{write}; ln /srv/weights /srv/link; "
+                        "dd if=/dev/urandom of=/sparse bs=4096 count=1 seek=131071; "
+                        "sha256sum /srv/weights",
+                    ],
+                    timeout_sec=120,
+                )
+                assert made.ok, made.stderr
+                saved.append((await first.snapshot(roles=("solver",), reason="first")).handle)
+            async with await self.provider.create(
+                request.model_copy(update={"snapshot": saved[0]})
+            ) as second:
+                full = await second.exec(
+                    [
+                        "sh",
+                        "-ec",
+                        'test "$(stat -c %s /sparse)" = 536870912; '
+                        'test "$(stat -c %h /srv/link)" = 2; '
+                        "rm /srv/weights; LC_ALL=C head -c 185M /dev/urandom > /extra",
+                    ],
+                    timeout_sec=120,
+                )
+                assert not full.ok and "No space left on device" in full.stderr, full
+                # ptq receives freed blocks asynchronously.
+                changed = await second.exec(
+                    [
+                        "sh",
+                        "-ec",
+                        "rm /extra /srv/link; "
+                        "while [ $(df -B1M --output=avail / | tail -1) -lt 186 ]; "
+                        "do sleep 1; done; "
+                        f"{write}; sha256sum /srv/weights",
+                    ],
+                    timeout_sec=120,
+                )
+                assert changed.ok and made.stdout != changed.stdout, changed
+                saved.append((await second.snapshot(roles=("solver",), reason="second")).handle)
+            await self.provider.destroy_retained(saved.pop(0))
+            async with await self.provider.create(
+                request.model_copy(update={"snapshot": saved[0]})
+            ) as third:
+                restored = await third.exec(["sha256sum", "/srv/weights"])
+                assert restored.ok and restored.stdout == changed.stdout, restored
+        finally:
+            for handle in saved:
+                await self.provider.destroy_retained(handle)
+
+    @pytest.mark.asyncio
     async def test_memory_pressure_is_confined_to_one_sandbox(self) -> None:
         small = await self.request(resources=Resources(cpus=1, memory_mb=1024))
         async with await self.provider.create(small) as first:

@@ -23,6 +23,10 @@ A kept instance, `gce:<zone>/<instance>`, is driven again only from the Host tha
 through a new IAP tunnel with the token in its cache; whether it is sealed is read from the
 instance, which has no external address while it is.
 
+Each snapshot boot clones the saved disk. Deleting inherited files on the clone releases
+space locally and reduces the charge kept with its next snapshot. The size GCE provisions
+in whole GiB remains independent of the room available to the agent.
+
 ### GCE images
 
 A GCE image is named by the hash of what it is made from, `orbit-<kind>-<40 hex>`, labelled

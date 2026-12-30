@@ -66,7 +66,6 @@ from orbit.core.sandbox import (
 from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem
 from orbit.run import HELPER_RUNTIME, guestd, orbit_image
 from orbit.run.framework import with_framework
-from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.images import acquire_lock, resolve_container_image, resolve_prepared_container_image
 from orbit.run.process import run
 from orbit.run.providers import relay
@@ -82,7 +81,14 @@ from orbit.run.providers.runner import (
     read_guest_token,
     url_port,
 )
-from orbit.run.providers.storage import check_host_room, disk_mb
+from orbit.run.providers.storage import (
+    HOST_RESERVE_MB,
+    charge_mb,
+    check_host_room,
+    disk_mb,
+    reserve_overlay,
+    room_mb,
+)
 from orbit.run.providers.vm_guest import is_blank
 from orbit.run.sources import cache_root
 from orbit.run.transport import GuestClient
@@ -102,7 +108,6 @@ GUEST_TAP = "tap0"
 
 #: Where the runner finds each disk; the Provider bind-mounts them there.
 RUNNER_ROOTFS = "/images/rootfs.ext4"
-RUNNER_LAYERS = "/layers"
 #: The disks of a snapshot whose volumes a microVM mounts views of.
 RUNNER_VIEWS = "/views"
 RUNNER_STORAGE = "/storage"
@@ -126,22 +131,19 @@ FEATURES = frozenset(
         ContainerFeature.MOUNT,
     }
 )
-#: Read-only layers a sandbox stacks: a snapshot of a sandbox booted from a snapshot adds
-#: one. Firecracker's virtio-mmio devices are few, so the chain is capped.
-MAX_LAYERS = 8
+#: On a restore the runner's fresh ext4 carries only the settings for this boot.
+SEED_MB = 32
 
 MANAGED_LABEL = "orbit.firecracker.managed"
 EPISODE_LABEL = "orbit.firecracker.episode"
 ROLE_LABEL = "orbit.firecracker.role"
 RETENTION_LABEL = "orbit.firecracker.retention"
 STORAGE_LABEL = "orbit.firecracker.storage"
-#: What the snapshot a microVM booted from holds over its image, in MiB, which a later Run
-#: that drives the kept microVM again counts as its own.
-WRITTEN_LABEL = "orbit.firecracker.written_mb"
 HANDLE_PREFIX = "firecracker:"
 SNAPSHOT_PREFIX = f"{HANDLE_PREFIX}snapshot:"
 SNAPSHOT_RECORD = "snapshot.json"
 SNAPSHOT_ROOTFS = "rootfs.ext4"
+SNAPSHOT_STATE = "state.ext4"
 DISK_RECORD = "disk.json"
 
 #: The runner's nat chain that sends the fixed Gateway port to the port the Host serves the
@@ -209,7 +211,7 @@ def _sparse_digest(path: Path) -> str:
 
 
 def _vm_config(
-    *, cpus: int, memory_mb: int, hostname: str, layers: int, views: int = 0
+    *, cpus: int, memory_mb: int, hostname: str, restored: bool, views: int = 0
 ) -> dict[str, object]:
     """Firecracker's configuration file: kernel, disks, network card and machine size.
 
@@ -233,11 +235,16 @@ def _vm_config(
         {"drive_id": "rw", "path_on_host": f"{RUNNER_STORAGE}/rw.ext4",
          "is_root_device": False, "is_read_only": False},
     ]  # fmt: skip
-    drives += [
-        {"drive_id": f"layer{index}", "path_on_host": f"{RUNNER_LAYERS}/{index}.ext4",
-         "is_root_device": False, "is_read_only": True}
-        for index in range(layers)
-    ]  # fmt: skip
+    if restored:
+        # vdb carries this boot's settings, vdc is a writable copy of the saved disk.
+        drives.append(
+            {
+                "drive_id": "state",
+                "path_on_host": f"{RUNNER_STORAGE}/{SNAPSHOT_STATE}",
+                "is_root_device": False,
+                "is_read_only": False,
+            }
+        )
     drives += [
         {"drive_id": f"view{index}", "path_on_host": f"{RUNNER_VIEWS}/{index}.ext4",
          "is_root_device": False, "is_read_only": True}
@@ -254,23 +261,9 @@ def _vm_config(
     }
 
 
-def _layer_devices(count: int) -> list[str]:
-    """The guest's block devices for ``count`` read-only layers, newest first.
-
-    ``vda`` is the root and ``vdb`` the writable disk; layers follow in the order the
-    snapshot chain records them, oldest first, and overlayfs wants the newest leftmost.
-    """
-    return [f"/dev/vd{chr(ord('c') + index)}" for index in reversed(range(count))]
-
-
-def _view_devices(layers: int, disks: int, paths: Sequence[str]) -> dict[str, object] | None:
-    """For the init, the guest's block devices of a snapshot's ``disks``, after the
-    microVM's own ``layers``: its root, then its layers newest first, and the ``paths`` of
-    its volumes to mount views of."""
-    if not disks:
-        return None
-    devices = [f"/dev/vd{chr(ord('c') + layers + index)}" for index in range(disks)]
-    return {"root": devices[0], "layers": devices[:0:-1], "paths": list(paths)}
+def _view_devices(paths: Sequence[str]) -> dict[str, object]:
+    """A separate verifier sees the solver's image and its one saved disk, read-only."""
+    return {"root": "/dev/vdc", "state": "/dev/vdd", "paths": list(paths)}
 
 
 def _inject(tar_path: Path, image: dict[str, object]) -> tuple[int, int]:
@@ -334,7 +327,6 @@ class FirecrackerSandbox(Sandbox):
         request: SandboxRequest,
         container: str,
         storage: Path,
-        layers: tuple[Path, ...],
         client: GuestClient,
         file_client: GuestClient,
         resolved_image: ResolvedImage,
@@ -344,7 +336,6 @@ class FirecrackerSandbox(Sandbox):
         host_ip: str,
         snapshot_dir: Path,
         runner_image: str,
-        written_mb: int = 0,
     ) -> None:
         super().__init__(
             sandbox_id=sandbox_id,
@@ -356,13 +347,9 @@ class FirecrackerSandbox(Sandbox):
         )
         self.container = container
         self.storage = storage
-        self.layers = layers
         self.host_ip = host_ip
         self.snapshot_dir = snapshot_dir
         self.runner_image = runner_image
-        #: What the snapshot it booted from holds over its Task's image, in MiB, which its
-        #: ``storage_mb`` counts as a disk of that size would; 0 for one of the image itself.
-        self.written_mb = written_mb
         self._client = client
         self._file_client = file_client
         self._sealed = False
@@ -505,20 +492,12 @@ class FirecrackerSandbox(Sandbox):
     async def snapshot(
         self, *, roles: tuple[Literal["solver", "verifier"], ...], reason: str
     ) -> RetainedSandbox:
-        """Stop the guest cleanly and keep its writable disk as one more read-only layer.
+        """Keep the immutable root and one private, complete writable disk.
 
-        The snapshot holds the root disk and every layer under it, hard-linked where the
-        filesystem allows, so it outlives the image cache at no copying cost; the new layer
-        is a sparse copy of only what this sandbox wrote.
+        The active disk already includes inherited files, so its use after freeing the
+        reserve counts precisely once. Its predecessor can still serve other readers.
         """
-        if len(self.layers) >= MAX_LAYERS:
-            raise ProviderCapabilityError(
-                f"{self.container} already stacks {len(self.layers)} snapshot layers, the most "
-                "a Firecracker sandbox can boot"
-            )
         target = self.snapshot_dir / self.sandbox_id
-        # What it holds over its Task's image: what it wrote, over what it booted from, once
-        # Orbit's reserve, which no layer keeps, is gone.
         try:
             await self._client.release_reserve()
             _, used, _ = await self._client.disk_usage("/")
@@ -526,34 +505,40 @@ class FirecrackerSandbox(Sandbox):
             raise ProviderStartError(
                 f"could not measure what {self.container} wrote: {exc}"
             ) from exc
-        written_mb = self.written_mb + -(-used >> 20)
+        # Host state lives beside the runner's config so a reattached Sandbox has
+        # the same original baseline and active disk as the one that first booted.
+        disk = json.loads((self.storage / "storage.json").read_text())
+        baseline = int(disk["baseline"])
+        current = self.storage / (SNAPSHOT_STATE if disk["restored"] else "rw.ext4")
+        written_mb = -(-max(0, used - baseline) >> 20)
         target.mkdir(parents=True)
         try:
             await self._power_off()
-            names = [SNAPSHOT_ROOTFS, *(f"layer-{i}.ext4" for i in range(len(self.layers) + 1))]
-            sources = [Path(self.resolved_image.observed_ref), *self.layers]
-            for name, source in zip(names, sources, strict=False):
-                await _link_or_copy(source, target / name)
-            await _sparse_copy(self.storage / "rw.ext4", target / names[-1])
-            await _check_filesystem(target / names[-1], self.runner_image)
-            layer = await asyncio.to_thread(_sparse_digest, target / names[-1])
+            await _link_or_copy(Path(self.resolved_image.observed_ref), target / SNAPSHOT_ROOTFS)
+            saved = target / SNAPSHOT_STATE
+            await _sparse_copy(current, saved)
+            await _check_filesystem(saved, self.runner_image)
+            layer = await asyncio.to_thread(_sparse_digest, saved)
             record = {
                 "managed": True,
                 "episode": self.request.episode_id,
                 "role": self.request.role.value,
                 "os": self.request.os.value,
                 "prepared_identity": self.request.prepared_image.prepared_identity,
-                "disks": names,
-                "written_mb": written_mb,
-                # Its volumes, each a directory of every layer named by its path.
+                "disks": [SNAPSHOT_ROOTFS, SNAPSHOT_STATE],
+                "written_mb": charge_mb(self.request.resources.storage_mb, written_mb),
+                "baseline": baseline,
+                # Its volumes live on the same disk as the upper layer of the root.
                 "volumes": list(self.volumes),
-                # What it booted from, which covers the disks under the new layer, then that layer.
+                # Bind this boot and the complete saved disk into its observed identity.
                 "identity": "sha256:"
                 + hashlib.sha256(
                     f"{self.resolved_image.observed_identity}\n{layer}".encode()
                 ).hexdigest(),
             }
-            (target / SNAPSHOT_RECORD).write_text(json.dumps(record, indent=2) + "\n")
+            partial = target / "snapshot.partial"
+            partial.write_text(json.dumps(record, indent=2) + "\n")
+            partial.replace(target / SNAPSHOT_RECORD)
         except BaseException:
             shutil.rmtree(target, ignore_errors=True)
             raise
@@ -633,22 +618,61 @@ async def _link_or_copy(source: Path, target: Path) -> None:
 
 
 async def _sparse_copy(source: Path, target: Path) -> None:
-    code, _, stderr = await _run("cp", "--sparse=always", str(source), str(target), timeout=1800)
+    # A clone may be cheap, but cp --reflink=auto can silently fall back to
+    # a full copy. Count allocated blocks only, never the sparse disk length.
+    try:
+        available = (shutil.disk_usage(target.parent).free >> 20) - HOST_RESERVE_MB
+        allocated = -(-(source.stat().st_blocks * 512) >> 20)
+    except OSError as error:
+        raise ProviderStartError(f"could not copy {source}: {error}") from error
+    if allocated > available:
+        check_host_room(target.parent)
+        code, _, stderr = await _run("cp", "--reflink=always", str(source), str(target))
+        if code:
+            raise ProviderStartError(
+                f"could not clone {source} on {target.parent}: {stderr.strip()}. "
+                f"A copy needs {allocated} MiB, only {available} MiB above the Host reserve"
+            )
+        return
+    code, _, stderr = await _run(
+        "cp", "--reflink=auto", "--sparse=always", str(source), str(target), timeout=1800
+    )
     if code != 0:
         raise ProviderStartError(f"could not copy {source}: {stderr.strip()}")
 
 
 async def _check_filesystem(disk: Path, runner_image: str) -> None:
-    """Check a layer before it is kept; a later microVM mounts it read-only, as it is."""
+    """Check the private copy and punch out free extents before keeping or resizing it."""
     code, stdout, stderr = await _run(
         "docker", "run", "--rm", *HELPER_RUNTIME, "--network", "none",
         "--user", f"{os.getuid()}:{os.getgid()}",
-        "--mount", f"type=bind,src={disk.parent.resolve()},dst=/disk",
-        "--entrypoint", "e2fsck", runner_image, "-fp", f"/disk/{disk.name}",
+        "--mount", f"type=bind,src={disk.resolve()},dst=/state.ext4",
+        "--entrypoint", "e2fsck", runner_image, "-fp", "-E", "discard", "/state.ext4",
         timeout=600,
     )  # fmt: skip
     if code not in (0, 1):  # 1: errors corrected
         raise ProviderStartError(f"the saved disk {disk.name} is damaged: {stderr or stdout}")
+
+
+async def _restore_disk(source: Path, target: Path, storage_mb: int, runner_image: str) -> None:
+    """Give a microVM its own sparse clone, growing it only for a larger budget."""
+    await _sparse_copy(source, target)
+    size = disk_mb(0, storage_mb) << 20
+    if size <= target.stat().st_size:
+        return
+    # Never mount the guest's filesystem on the Host. The runner has e2fsprogs.
+    with target.open("r+b") as disk:
+        disk.truncate(size)
+    await _check_filesystem(target, runner_image)
+    code, stdout, stderr = await _run(
+        "docker", "run", "--rm", *HELPER_RUNTIME, "--network", "none",
+        "--user", f"{os.getuid()}:{os.getgid()}",
+        "--mount", f"type=bind,src={target.resolve()},dst=/state.ext4",
+        "--entrypoint", "resize2fs", runner_image, "/state.ext4",
+        timeout=600,
+    )  # fmt: skip
+    if code:
+        raise ProviderStartError(f"could not grow the microVM's writable disk: {stderr or stdout}")
 
 
 class FirecrackerProvider(Provider):
@@ -682,8 +706,6 @@ class FirecrackerProvider(Provider):
                 gui=True,
                 network_modes=frozenset(NetworkMode),
                 snapshot=True,
-                # Each save stacks one more layer, so a chain of them is capped.
-                max_saves=MAX_LAYERS,
                 max_cpus=MAX_CPUS,
                 # Each microVM writes to a disk of its own, sized from storage_mb.
                 container_features=FEATURES,
@@ -715,16 +737,19 @@ class FirecrackerProvider(Provider):
     async def create(self, request: SandboxRequest) -> FirecrackerSandbox:
         await self.accepts(request)
         await self.preflight()
-        written_mb = 0
+        baseline: int | None = None
+        state: Path | None = None
         volumes: tuple[str, ...] = ()
         viewed: tuple[Path, ...] = ()
         viewed_paths: tuple[str, ...] = ()
         if request.snapshot is not None:
-            resolved_image, layers, written_mb = self._snapshot_image(request.snapshot, request)
-            volumes = tuple(self._snapshot_record(request.snapshot).get("volumes") or ())
+            resolved_image, record = self._snapshot_image(request.snapshot, request)
+            room_mb(request.resources.storage_mb, record["written_mb"])
+            state = Path(resolved_image.observed_ref).with_name(SNAPSHOT_STATE)
+            baseline = record["baseline"]
+            volumes = tuple(record.get("volumes") or ())
         else:
             resolved_image, framed = await self._disk(request)
-            layers = ()
             if request.volumes_from is not None:
                 record = self._snapshot_record(request.volumes_from)
                 directory = self.snapshot_dir / request.volumes_from.removeprefix(SNAPSHOT_PREFIX)
@@ -735,12 +760,6 @@ class FirecrackerProvider(Provider):
                 volumes = await docker_volumes.directories(
                     framed, guestd.PYTHON["linux"], request.volumes
                 )
-        if len(layers) + request.saves > MAX_LAYERS:
-            raise ProviderCapabilityError(
-                f"{request.snapshot or 'its image'} stacks {len(layers)} layers, and saving it "
-                f"{request.saves} more times would stack more than the {MAX_LAYERS} a microVM "
-                "boots"
-            )
 
         sandbox_id = f"{request.episode_id}-{uuid.uuid4().hex[:6]}"
         container = f"orbit-fc-{uuid.uuid4().hex[:10]}"
@@ -749,14 +768,17 @@ class FirecrackerProvider(Provider):
         try:
             # The writable disk goes here, and takes the Host's blocks as the guest writes.
             check_host_room(storage)
+            if state is not None:
+                await _restore_disk(
+                    state, storage / SNAPSHOT_STATE, request.resources.storage_mb, self.runner_image
+                )
             token = issue_guest_token(storage)
             self._write_config(
                 storage,
                 request,
                 container.removeprefix("orbit-fc-"),
-                len(layers),
                 volumes=volumes,
-                views=_view_devices(len(layers), len(viewed), viewed_paths),
+                views=_view_devices(viewed_paths) if viewed else None,
             )
             host_port = free_port()
             await self._boot(
@@ -764,9 +786,7 @@ class FirecrackerProvider(Provider):
                 request,
                 storage,
                 Path(resolved_image.observed_ref),
-                layers,
                 host_port,
-                written_mb=written_mb,
                 views=viewed,
             )
         except BaseException:
@@ -783,7 +803,12 @@ class FirecrackerProvider(Provider):
             client = await self._first_connection(container, host_port, token, console)
             clients.append(client)
             agent_user, agent_home, has_desktop = await self._read_guest_contract(client, request)
-            storage_mb = await self._root_free_mb(client, request.resources.storage_mb, written_mb)
+            baseline, storage_mb = await reserve_overlay(
+                client, request.resources.storage_mb, baseline
+            )
+            (storage / "storage.json").write_text(
+                json.dumps({"baseline": baseline, "restored": state is not None})
+            )
             desktop: DesktopResolution | None = None
             if has_desktop:
                 await self._await_desktop(client)
@@ -805,7 +830,6 @@ class FirecrackerProvider(Provider):
             request=request,
             container=container,
             storage=storage,
-            layers=layers,
             client=client,
             file_client=file_client,
             resolved_image=resolved_image,
@@ -824,7 +848,6 @@ class FirecrackerProvider(Provider):
             host_ip=host_ip,
             snapshot_dir=self.snapshot_dir,
             runner_image=self.runner_image,
-            written_mb=written_mb,
         )
         sandbox.volumes = volumes or viewed_paths
         try:
@@ -941,7 +964,6 @@ class FirecrackerProvider(Provider):
         storage: Path,
         request: SandboxRequest,
         hostname: str,
-        layers: int,
         *,
         volumes: Sequence[str] = (),
         views: dict[str, object] | None = None,
@@ -956,7 +978,7 @@ class FirecrackerProvider(Provider):
             "agent_user": request.user,
             "guest_port": GUEST_PORT,
             "env": env,
-            "layers": _layer_devices(layers),
+            "restored": request.snapshot is not None,
             "volumes": list(volumes),
             "views": views,
         }
@@ -964,8 +986,8 @@ class FirecrackerProvider(Provider):
             cpus=request.resources.cpus,
             memory_mb=request.resources.memory_mb,
             hostname=hostname,
-            layers=layers,
-            views=0 if views is None else 1 + len(views["layers"]),
+            restored=request.snapshot is not None,
+            views=0 if views is None else 2,
         )
         (storage / "sandbox.json").write_text(json.dumps(sandbox, indent=2) + "\n")
         (storage / "vm.json").write_text(json.dumps(vm, indent=2) + "\n")
@@ -976,19 +998,12 @@ class FirecrackerProvider(Provider):
         request: SandboxRequest,
         storage: Path,
         rootfs: Path,
-        layers: tuple[Path, ...],
         host_port: int,
         *,
-        written_mb: int = 0,
         views: tuple[Path, ...] = (),
     ) -> None:
-        """Start the runner, which makes the writable disk and starts the microVM.
-
-        The disk has room for what ``storage_mb`` holds beyond ``written_mb``, what the
-        snapshot it boots from holds, as a disk of that size holding that snapshot would:
-        none where the snapshot holds it all.
-        """
-        room = max(0, request.resources.storage_mb - written_mb)
+        """The runner creates the writable disk or a fresh seed for an existing copy."""
+        size_mb = SEED_MB if request.snapshot else disk_mb(0, request.resources.storage_mb)
         argv = [
             "docker", "run", "--detach", *HELPER_RUNTIME, "--name", name,
             "--label", f"{MANAGED_LABEL}=true",
@@ -1000,17 +1015,11 @@ class FirecrackerProvider(Provider):
             f"{RETENTION_LABEL}="
             + ("keep" if request.role is not SandboxRole.SOLVER else request.retention),
             "--label", f"{STORAGE_LABEL}={storage.resolve()}",
-            "--label", f"{WRITTEN_LABEL}={written_mb}",
             "--device", "/dev/kvm", "--device", "/dev/net/tun",
             # The runner builds and confines the guest's network itself.
             "--cap-add", "NET_ADMIN", "--sysctl", "net.ipv4.ip_forward=1",
             "--mount", f"type=bind,src={rootfs.resolve()},dst={RUNNER_ROOTFS},readonly",
         ]  # fmt: skip
-        for index, layer in enumerate(layers):
-            argv += [
-                "--mount",
-                f"type=bind,src={layer.resolve()},dst={RUNNER_LAYERS}/{index}.ext4,readonly",
-            ]
         for index, disk in enumerate(views):
             argv += [
                 "--mount",
@@ -1019,7 +1028,7 @@ class FirecrackerProvider(Provider):
         argv += [
             "--mount", f"type=bind,src={storage.resolve()},dst={RUNNER_STORAGE}",
             "--publish", f"127.0.0.1:{host_port}:{GUEST_PORT}",
-            "--env", f"RW_DISK_MB={disk_mb(0, room)}",
+            "--env", f"RW_DISK_MB={size_mb}",
             self.runner_image,
         ]  # fmt: skip
         code, _, stderr = await _run(*argv, timeout=180)
@@ -1108,23 +1117,6 @@ class FirecrackerProvider(Provider):
                 f"{request.user!r} or that home is absent"
             )
         return user, home, bool(health.get("gui"))
-
-    async def _root_free_mb(self, client: GuestClient, requested: int, written_mb: int) -> int:
-        """What the agent can write in the microVM: the ``requested`` storage less the
-        ``written_mb`` its snapshot holds, exactly, its writable root's free space once
-        Orbit's reserve holds the rest, which the root must have room for."""
-        room = max(0, requested - written_mb)
-        try:
-            _, _, free = await client.disk_usage("/")
-        except Exception as exc:
-            raise ProviderStartError(f"could not observe the root filesystem: {exc}") from exc
-        if (free_mb := free >> 20) < room + RESERVE_MB:
-            held = f" and its snapshot holds {written_mb} MB" if written_mb else ""
-            raise ProviderStartError(
-                f"the microVM's root has {free_mb} MB free{held}; the Task requests {requested} MB"
-                f" and Orbit keeps {RESERVE_MB} MB"
-            )
-        return await client.reserve(room)
 
     async def _await_desktop(self, client: GuestClient, timeout_sec: float = 180) -> None:
         """Wait until a screenshot shows something drawn.
@@ -1250,36 +1242,32 @@ class FirecrackerProvider(Provider):
         if (
             not isinstance(record, dict)
             or record.get("managed") is not True
-            or not isinstance(disks, list)
-            or not disks
-            or disks[0] != SNAPSHOT_ROOTFS
-            or any(not isinstance(disk, str) or "/" in disk for disk in disks)
+            or disks != [SNAPSHOT_ROOTFS, SNAPSHOT_STATE]
+            or not isinstance(record.get("baseline"), int)
+            or record["baseline"] < 0
+            or not isinstance(record.get("written_mb"), int)
+            or record["written_mb"] < 0
             or not all((directory / disk).is_file() for disk in disks)
         ):
             raise ProviderCapabilityError(f"{handle!r} is not an Orbit snapshot")
         return record
 
-    def _snapshot_image(
-        self, handle: str, request: SandboxRequest
-    ) -> tuple[ResolvedImage, tuple[Path, ...], int]:
-        """The root disk and layers a microVM boots from a snapshot of the Task's own image,
-        and the MiB the snapshot holds over that image."""
+    def _snapshot_image(self, handle: str, request: SandboxRequest) -> tuple[ResolvedImage, dict]:
+        """The immutable root and storage record of a snapshot of the Task's own image."""
         record = self._snapshot_record(handle)
         if record.get("prepared_identity") != request.prepared_image.prepared_identity:
             raise ProviderCapabilityError(
                 f"{handle!r} was not taken from the Task's prepared solver image"
             )
         directory = self.snapshot_dir / handle.removeprefix(SNAPSHOT_PREFIX)
-        disks = [directory / disk for disk in record["disks"]]
         return (
             ResolvedImage(
                 kind=ImageKind.CONTAINER,
                 prepared_identity=request.prepared_image.prepared_identity,
                 observed_identity=str(record["identity"]),
-                observed_ref=str(disks[0]),
+                observed_ref=str(directory / SNAPSHOT_ROOTFS),
             ),
-            tuple(disks[1:]),
-            int(record.get("written_mb") or 0),
+            record,
         )
 
     async def _destroy_snapshot(self, handle: str) -> None:
@@ -1351,11 +1339,6 @@ class FirecrackerProvider(Provider):
         rootfs = mounts.get(RUNNER_ROOTFS, {}).get("Source", "")
         if rootfs != str(Path(image.observed_ref).resolve()):
             raise ProviderCapabilityError(f"{handle!r} does not run the expected solver image")
-        layers = tuple(
-            Path(mounts[f"{RUNNER_LAYERS}/{index}.ext4"]["Source"])
-            for index in range(MAX_LAYERS)
-            if f"{RUNNER_LAYERS}/{index}.ext4" in mounts
-        )
         ports = record.get("NetworkSettings", {}).get("Ports", {}).get(f"{GUEST_PORT}/tcp") or []
         try:
             host_port = int(ports[0]["HostPort"])
@@ -1378,7 +1361,6 @@ class FirecrackerProvider(Provider):
             request=attached_request,
             container=container,
             storage=storage,
-            layers=layers,
             client=client,
             file_client=file_client,
             resolved_image=image,
@@ -1388,7 +1370,6 @@ class FirecrackerProvider(Provider):
             host_ip=host_ip,
             snapshot_dir=self.snapshot_dir,
             runner_image=self.runner_image,
-            written_mb=int(labels.get(WRITTEN_LABEL) or 0),
         )
         attached.volumes = tuple(
             json.loads((storage / "sandbox.json").read_text()).get("volumes") or ()

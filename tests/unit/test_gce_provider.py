@@ -1217,13 +1217,32 @@ async def test_a_snapshot_records_what_it_holds_and_a_vm_booted_from_it_has_the_
     assert provider.snapshot_record(saved.handle)["used_mb"] == 8000
     # Each boots from a copy of the snapshot's 166 GiB disk, which has room enough for what
     # it may write over what the snapshot holds, and the agent has exactly that.
-    for storage_mb, room_mb in ((100_000, 95_000), (110_000, 105_000), (4096, 0)):
+    with pytest.raises(ProviderStartError, match=r"requires 5000 MiB.*storage_mb is 4096"):
+        await provider.create(booted(4096))
+    for storage_mb, room_mb in ((100_000, 95_000), (110_000, 105_000), (5000, 0)):
         verifier = await provider.create(booted(storage_mb))
         try:
             assert api.disks[(verifier.zone, verifier.name)]["sizeGb"] == "166"
             assert verifier.allocation.storage_mb == room_mb
         finally:
             await verifier.destroy()
+
+
+async def test_a_private_disk_returns_space_to_the_next_boot_after_a_deletion(
+    provider: GceProvider, guest: Guest
+) -> None:
+    solver = await started(provider)
+    guest.written_mb = 5000
+    first = await solver.snapshot(roles=("solver",), reason="first")
+    await solver.destroy()
+    resumed = await provider.create(request(snapshot=first.handle))
+    guest.written_mb = 1000
+    second = await resumed.snapshot(roles=("solver",), reason="second")
+    await resumed.destroy()
+    assert provider.snapshot_record(second.handle)["written_mb"] == 1000
+    assert provider.snapshot_record(first.handle)["written_mb"] == 5000
+    await provider.destroy_retained(first.handle)
+    await provider.destroy_retained(second.handle)
 
 
 async def test_a_snapshot_boots_elsewhere_from_a_standard_snapshot_when_its_zone_is_full(

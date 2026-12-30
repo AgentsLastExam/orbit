@@ -307,9 +307,9 @@ so a GUI Task leaves an agent CLI room above the desktop.
 - **Every Sandbox has a disk of 16 GiB over its image unless its Task says otherwise.**
   `storage_mb` is what its own processes, setup, the Harness's installation, the agent and
   the verifier can write over the image together. A write past it fails with "No space left
-  on device" and the Episode goes on, as on a full disk. A Sandbox booted from a snapshot
-  counts what the snapshot holds, so a snapshot verifier's `storage_mb` covers what its
-  solver wrote
+  on device" and the Episode goes on, as on a full disk. A snapshot verifier must have room
+  for the solver's saved files. Replacing a file across rounds uses space for the current
+  copy. Writing a temporary file before renaming it over the old one needs room for both
   ([Providers](../../packages/orbit-run/src/orbit/run/providers/README.md#writable-storage)).
 - `memory_mb` also holds files in memory, such as a tmpfs, and, under shared verification,
   the verifier. The Host's swap never adds to it, so a Task gets the same memory on every

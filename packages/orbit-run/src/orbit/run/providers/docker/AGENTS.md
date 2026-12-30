@@ -665,14 +665,17 @@ directory changes only through its mount. Its patch of libfuse's `passthrough_hp
 request's one name, never `/`, `.` or `..`, against a descriptor inside the directory, where
 upstream resolved an `O_TMPFILE`'s `/` from the Host's root; its header lists the rest.
 
-## A Sandbox booted from a snapshot was held to its own writes alone
+## Writable storage across snapshots
 
-**Problem.** A container booted from a snapshot could write `storage_mb` over what the
-snapshot held.
+**Problem.** Each generation used to add the new upper layer to all previous writes.
+Overwriting or deleting a checkpoint could never recover the space it occupied.
 
-**Decision.** A commit labels the image `orbit.written` with what the Sandbox wrote, to its
-layer and its volumes alike, plus what its own snapshot held, and a Sandbox booted from it
-has that much less room.
+**Decision.** A snapshot pins the original framed image and records the disk's first
+ready usage in `orbit.baseline`. The `orbit.written` label measures the live usage above
+that baseline when saving, after Orbit releases its reserve. It checks admission before
+restoring the files. A full restore puts those files on a new full-size writable disk and
+measures actual usage against the same baseline before reserving space. The running
+container pins the metadata image so that its snapshot cannot be removed during use.
 
 ## A commit cut short could leave a snapshot no record names
 
@@ -691,22 +694,19 @@ daemon's commit: once the container is gone, only an image the daemon finished c
 
 ## Volumes
 
-**Problem.** A volume must reach every Sandbox its snapshot serves without a copy, no
-Sandbox's writes may reach another's, and a commit keeps no volume.
+**Problem.** Docker commits omit volumes. Full restores need reclaimable files while
+a separate verifier needs an independent view of the solver's candidate volumes.
 
 **Decisions.**
-- Each path is a stack of volume layers: a snapshot keeps the top one where it is, and a
-  Sandbox booted from it mounts an overlay view of the stack under an empty layer of its
-  own, which costs no time or disk however large the volume. A stack is copied into one
-  layer before it reaches 60, as an overlay's options must fit in one page.
-- A disk stays while a snapshot or a view stacks a layer of it, holding those layers alone:
-  copying a layer off its disk cost a snapshot its size in time and in the Host's disk.
-- Removing a Sandbox removes its layers that no snapshot, view or container uses, and each
-  disk once it holds none.
-- An engine's storage is copied rather than viewed: its own layers need whiteouts, which a
-  view hides.
-- A path is a volume only if it is a directory in the image with no link on its way: a link
-  would mount it elsewhere than the image means.
+- After rootful Docker stops a container, move its raw upper into a named volume on its
+  disk. The snapshot retains it alongside its volume directories. A full restore copies
+  their contents, including whiteouts and opaque directory markers, onto a fresh disk.
+- A separate verifier mounts the solver's volumes as immutable lowers under private
+  writable uppers. This keeps the solver's files out of the verifier's storage budget.
+- Keep a disk until its last reference from a snapshot, view or container disappears.
+- Keep engine directories private to full restores so their own overlays and whiteouts
+  continue to work.
+- A candidate becomes a volume only when it names a directory with no symlink on its path.
 
 ## Volumes of a rootless gVisor Sandbox
 
@@ -735,14 +735,12 @@ its layers. A snapshot exports each overlay's upper layer (Orbit's `runsc tar ro
 **Problem.** Under a rootless daemon a `docker:gvisor` Sandbox's root is gVisor's own
 overlay, so `docker commit` keeps none of its files.
 
-**Decision.** A snapshot stops the Sandbox's processes and pauses it, so that it keeps no
-running state such as an X server's lock, and streams the overlay's upper layer
-(`runsc tar rootfs-upper`) through a pipe, since an archive written in the Sandbox would be
-charged to its memory. The applier above writes it into the writable layer of a
-never-started container of the Sandbox's image, whose commit reads its whiteouts as
-deletions; a chain past `MAX_LAYER_DEPTH` is flattened from a container of that commit for
-the same reason. `orbit.written` is measured on the disk before the container stops, as ptq
-ends with it.
+**Decision.** A snapshot ends guest processes and pauses the container. Then
+`runsc fscheckpoint` saves the root and overlaid volumes to a named volume outside the
+Sandbox. A restore passes the checkpoint prefix through `dev.gvisor.flag.overlay-restore`
+to Orbit's runsc. Each subsequent checkpoint describes the current writable files over
+the same untouched lowers. Separate verifier views use the exported volume layers above.
+Measure `orbit.written` before stopping the container because ptq ends with it.
 
 ## A gVisor sandbox at its pids limit exited whole
 

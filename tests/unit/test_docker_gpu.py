@@ -868,6 +868,8 @@ class Daemon:
         if argv[0] == "ps":
             return 0, self.holders, ""
         if argv[0] == "create":
+            if argv[2].startswith("orbit-commit-"):
+                return 0, "holder", ""
             if self.starting is not None:
                 await self.starting()
             if not self.starts:
@@ -1259,6 +1261,11 @@ async def test_a_shared_sandbox_records_its_reservation_and_is_watched_while_a_r
         return 3
 
     monkeypatch.setattr("orbit.run.providers.docker.provider._layers", layers)
+
+    async def freeze(_disk: object) -> str:
+        return "orbit-v-root"
+
+    monkeypatch.setattr("orbit.run.providers.docker.volumes.freeze_root", freeze)
     await snapshotted.snapshot(roles=("solver",), reason="kept")
     await destroyed.destroy()
     assert provider._watchdog._watched == {}

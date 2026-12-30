@@ -52,7 +52,7 @@ from orbit.core.taskspec import NetworkMode, OperatingSystem
 from orbit.run.framework import MACOS_DRIVER, MACOS_DRIVER_SOCKET, MACOS_PYTHON
 from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.images import resolve_registry_reference
-from orbit.run.providers import relay
+from orbit.run.providers import relay, vm_guest
 from orbit.run.providers.desktop import require_resolution
 from orbit.run.providers.orchard import client as orchard_client
 from orbit.run.providers.orchard.client import (
@@ -84,7 +84,8 @@ from orbit.run.providers.orchard.framing import (
     remove_locks,
 )
 from orbit.run.providers.privileges import set_elevation, verify_identities
-from orbit.run.providers.storage import check_host_room
+from orbit.run.providers.storage import charge_mb, check_host_room
+from orbit.run.providers.storage import room_mb as snapshot_room_mb
 from orbit.run.transport import GuestClient
 
 _IMAGE = re.compile(
@@ -701,12 +702,16 @@ class OrchardSandbox(Sandbox):
         if forgotten.exit_code:
             detail = forgotten.stderr.decode(errors="replace").strip()
             raise ProviderStartError(f"could not forget the VM's display mode: {detail}")
-        # What it wrote since it was ready counts against the storage_mb of every VM booted
-        # from the snapshot; its reserve is freed first, as every Sandbox makes its own.
+        # Each boot reserves its own space. Only the writes still on this clone count.
         held = json.loads(await self._client.read_file(_STORAGE_RECORD))
         await self._client.release_reserve()
         disk, free = await _disk_space(self._client)
-        written_mb = int(held["written_mb"]) + max(0, (disk - free) // _MIB - int(held["used_mb"]))
+        written_mb = vm_guest.root_writes_mb(
+            inherited=int(held["written_mb"]),
+            ready=int(held["used_mb"]),
+            used=(disk - free) // _MIB,
+        )
+        written_mb = charge_mb(self.request.resources.storage_mb, written_mb)
         await self._client.write_file(
             _STORAGE_RECORD, json.dumps({"written_mb": written_mb}).encode()
         )
@@ -1234,13 +1239,14 @@ class OrchardProvider(Provider):
                     written_mb = int(
                         json.loads(await guest.read_file(_STORAGE_RECORD))["written_mb"]
                     )
-                room_mb = max(0, request.resources.storage_mb - written_mb)
+                room_mb = snapshot_room_mb(request.resources.storage_mb, written_mb)
                 await guest.release_reserve()
                 disk_bytes, free = await _disk_space(guest)
-                if free < (room_mb + RESERVE_MB) * _MIB:
+                writable = max(0, room_mb)
+                if free < (writable + RESERVE_MB) * _MIB:
                     raise ProviderStartError(
                         f"a VM of {disk} GB had {free // _MIB} MiB free once ready, short of "
-                        f"the {room_mb} MiB it may write and Orbit's {RESERVE_MB} MiB: it held "
+                        f"the {writable} MiB it may write and Orbit's {RESERVE_MB} MiB: it held "
                         f"{(disk_bytes - free - framed.held_bytes) // _MIB} MiB beyond what "
                         "its image held when framed"
                     )

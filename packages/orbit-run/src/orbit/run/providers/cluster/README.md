@@ -261,10 +261,12 @@ and goes on ([Moves](../../../../../../../docs/specs/episode-protocol.md#moves))
 ends a job itself, at its wall time, by preemption or as its node fails, what the job held
 since its last snapshot written out is lost.
 
-**Snapshots** are the stopped container committed to the job's store on its node, each
-node's to its own ([Snapshots](../README.md#snapshots)). The verifier booted from one, a [validation
-round](../../../../../../../docs/specs/episode-protocol.md#validation-rounds)'s, the next
-turn's solver and a separate verifier start in steps of the same job, so nothing is copied
+**Snapshots** keep each node's prepared image and a gVisor filesystem checkpoint
+in its own store ([Snapshots](../README.md#snapshots)). A verifier booted from one
+and the next turn's solver restore their own writable copies on the node.
+A separate verifier mounts only the solver's candidate volumes. A
+[validation round](../../../../../../../docs/specs/episode-protocol.md#validation-rounds)
+stays in the job, so nothing crosses the shared filesystem
 and nothing waits in the queue again. The cost is that the job holds the larger of its
 solver and verifier for its whole life: a solver of one GPU for eight hours, verified on
 eight GPUs for one, holds eight for nine hours. A snapshot the Run keeps
@@ -322,8 +324,8 @@ network its Task asks for.
   though edits, renames and deletions show at once. A snapshot keeps it as it is: a verifier
   booted from the snapshot mounts it read-only on every node, and any other Sandbox booted
   from it gets a copy of its own.
-- **Snapshots** commit every node to its own store, and node `k` of a Sandbox booted from
-  one starts from node `k`'s commit; a separate verifier gets node 0's artifacts.
+- **Snapshots** restore node `k` from node `k`'s checkpoint. A separate verifier
+  gets node 0's artifacts.
 
 Measured on two nodes of eight H100s each, gVisor's containers on this network all-reduced
 1 GiB with NCCL at 421.7 GB/s against 442.2 GB/s on the bare nodes, and trained a model
@@ -338,6 +340,15 @@ store, run by the Sandbox's step in Podman's namespace
 ([`cluster/worker.py`](worker.py)). gVisor overlays the root and every volume; a
 container engine's storage is a plain directory of the disk, and `/shared` and `/dev/shm`
 are outside it. A job refuses a `node_local_dir` without a block map (FIEMAP), as on tmpfs.
+
+Each snapshot stores the filesystem changes since the initial image, including
+sparse files and deletions. The next Sandbox can reuse space from a deleted or
+truncated file. Each node measures live bytes above its own initial disk usage.
+Plan local space for the running disk, any snapshots still in use and the new
+checkpoint while it is saved. Each volume candidate also has a separate export
+for verifiers on another image. Unreferenced generations are collected.
+The shared cache must support hard links to publish completed snapshot archives
+without overwriting an existing generation.
 
 ## PBS Professional and Spectrum LSF
 
@@ -507,7 +518,9 @@ limits. This also keeps the GPU and the extra permissions for Podman on the Work
   reads its published outcome. Explicit cancellation clears the pending marker.
   A lost Pod without a committed outcome follows the Run's retry policy.
 - The Worker uses disk-backed `emptyDir` for the Podman store, on a local filesystem
-  supporting FIEMAP. Orbit requests `ephemeral-storage` for scheduling. A kubelet
+  supporting FIEMAP. The `ephemeral-storage` request covers loaded images, Sandbox
+  disks and up to two overlapping saves, including a volume export per save on
+  Workers with FUSE. Orbit adds 20% for staging and filesystem overhead. A kubelet
   storage limit can evict the entire Pod. Sandbox storage is enforced separately
   so a write past the budget gets ENOSPC and the task can delete files and continue.
 

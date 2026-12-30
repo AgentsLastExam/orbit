@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from tests.unit.test_guest_uploads import client
 
-from orbit.core.errors import GuestUnreachableError, StorageExhaustedError
+from orbit.core.errors import GuestUnreachableError, ProviderStartError, StorageExhaustedError
 from orbit.run.guestd.main import _os_failure
 from orbit.run.guestd.protocol import ERR_INTERNAL, ERR_NO_SPACE, ERR_PERMISSION
 
@@ -85,6 +85,17 @@ async def test_orbits_write_to_a_disk_the_agent_filled_goes_into_its_reserve(
 
 
 _Usage = namedtuple("_Usage", "total used free")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_reservation_cannot_grant_extra_space(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(shutil, "disk_usage", lambda _path: _Usage(500 << 20, 0, 500 << 20))
+    monkeypatch.setattr("orbit.run.guestd.main._fit_reserve", lambda _path, _size: None)
+    async with client("pipe") as guest:
+        with pytest.raises(ProviderStartError, match="guest reserve: 500 MiB free"):
+            await guest.reserve(0)
 
 
 @pytest.mark.asyncio

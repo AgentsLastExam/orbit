@@ -10,7 +10,12 @@ import time
 import pytest
 from tests.support import CONTAINER_BASE, docker_leaf, rootless_docker, skip_without_gvisor
 
-from orbit.core.errors import GuestUnreachableError, MemoryExhaustedError, ProviderCapabilityError
+from orbit.core.errors import (
+    GuestUnreachableError,
+    MemoryExhaustedError,
+    ProviderCapabilityError,
+    ProviderStartError,
+)
 from orbit.core.sandbox import SANDBOX_GATEWAY_PORT, Identity, ImageRef, SandboxRequest
 from orbit.core.taskspec import ContainerFeature, NetworkMode, NetworkPolicy, Resources
 from orbit.core.testkit import NESTED_CHECKS, NESTED_SETUP, ProviderConformance
@@ -130,6 +135,95 @@ async def test_rootful_snapshot_reopens_its_disk_after_the_disk_directory_change
         assert not files.strip(), f"{pool} still holds {files}"
         code, _, err = await _docker("volume", "rm", pool)
         assert code == 0, err
+
+
+@pytest.mark.asyncio
+async def test_a_full_docker_snapshot_reopens_to_delete_files() -> None:
+    provider = docker_leaf()
+    request = (await _plain_request(provider, "full-disk")).model_copy(
+        update={
+            "resources": Resources(cpus=1, memory_mb=1024, storage_mb=256),
+            "retention": "snapshot",
+        }
+    )
+    async with await provider.create(request) as first:
+        result = await first.exec(
+            ["sh", "-ec", "head -c 384M /dev/urandom >/root/model"], timeout_sec=90
+        )
+        assert not result.ok and "No space left" in result.stderr
+        saved = await first.snapshot(roles=("solver",), reason="round")
+    try:
+        async with await provider.create(
+            request.model_copy(update={"snapshot": saved.handle})
+        ) as second:
+            assert second.allocation.storage_mb < 32
+            result = await second.exec(
+                ["sh", "-ec", "rm /root/model && head -c 200M /dev/urandom >/root/model"],
+                timeout_sec=90,
+            )
+            assert result.ok, result.stderr
+    finally:
+        await provider.destroy_retained(saved.handle)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime", ["runc", "gvisor"])
+async def test_a_snapshot_restores_writable_files_in_one_shared_quota(runtime: str) -> None:
+    """With less than one checkpoint free, rewrite a root file and a volume in place.
+    Each branch keeps its own bytes. A deleted lower file stays gone through both saves.
+    """
+    provider = docker_leaf(runtime)
+    request = (await _plain_request(provider, f"reclaim-{runtime}")).model_copy(
+        update={
+            "resources": Resources(cpus=2, memory_mb=3072, storage_mb=512),
+            "volumes": ("/srv",),
+            "retention": "snapshot",
+        }
+    )
+    saved: list[str] = []
+    files = "/root/checkpoint /srv/checkpoint"
+    write = f"for f in {files}; do head -c 208M /dev/urandom >$f; done"
+    initial = f"rm /etc/issue; truncate -s 1G /root/sparse; {write}; ln /root/checkpoint /root/link"
+    verify = (
+        "test ! -e /etc/issue && test /root/checkpoint -ef /root/link && "
+        'test "$(stat -c%s /root/sparse)" = 1073741824'
+    )
+    try:
+        async with await provider.create(request) as first:
+            made = await first.exec(["sh", "-ec", f"{initial}; sha256sum {files}"], timeout_sec=120)
+            assert made.ok, made.stderr
+            saved.append((await first.snapshot(roles=("solver",), reason="round")).handle)
+        async with await provider.create(
+            request.model_copy(update={"snapshot": saved[0]})
+        ) as second:
+            with pytest.raises(ProviderStartError, match="could not destroy"):
+                await provider.destroy_retained(saved[0])
+            assert 0 < second.allocation.storage_mb < 208
+            changed = await second.exec(
+                ["sh", "-ec", f"{verify} || exit 1; {write}; sha256sum {files}"], timeout_sec=120
+            )
+            assert changed.ok and changed.stdout != made.stdout, changed.stderr
+            saved.append((await second.snapshot(roles=("solver",), reason="round")).handle)
+        async with await provider.create(
+            request.model_copy(update={"snapshot": saved[-1]})
+        ) as third:
+            assert 0 < third.allocation.storage_mb < 208
+            checked = await third.exec(["sh", "-ec", f"{verify} && sha256sum {files}"])
+            assert checked.ok and checked.stdout == changed.stdout
+            assert (await third.exec(["rm", *files.split(), "/root/link", "/root/sparse"])).ok
+            saved.append((await third.snapshot(roles=("solver",), reason="round")).handle)
+        async with await provider.create(
+            request.model_copy(update={"snapshot": saved[-1]})
+        ) as empty:
+            assert empty.allocation.storage_mb > 400
+            for path in files.split():
+                assert not await empty.list_files(path)
+        async with await provider.create(request.model_copy(update={"snapshot": saved[0]})) as old:
+            checked = await old.exec(["sha256sum", *files.split()])
+            assert checked.ok and checked.stdout == made.stdout
+    finally:
+        for handle in reversed(saved):
+            await provider.destroy_retained(handle)
 
 
 #: Allocates and touches memory 8 MiB at a time until the kernel kills it, printing the

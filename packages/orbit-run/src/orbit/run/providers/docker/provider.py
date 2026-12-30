@@ -83,11 +83,10 @@ from orbit.core.taskspec import ContainerFeature, NetworkMode, OperatingSystem, 
 from orbit.run import HELPER_RUNTIME, guestd, orbit_image
 from orbit.run.framework import with_framework
 from orbit.run.gpu import check_cuda, parse_nvidia_smi
-from orbit.run.guestd.protocol import RESERVE_MB
 from orbit.run.images import resolve_container_image, resolve_prepared_container_image
 from orbit.run.iptables import GATEWAY_CHAIN
 from orbit.run.process import run
-from orbit.run.providers import machine_arch, memory, relay
+from orbit.run.providers import machine_arch, memory, relay, storage
 from orbit.run.providers.desktop import CONTAINER_VARIABLE, require_resolution
 from orbit.run.providers.docker import (
     cpus,
@@ -128,6 +127,12 @@ GPU_LABEL = "orbit.gpus"
 #: What a Sandbox that shares its GPUs reserved on each, in MiB.
 GPU_MEMORY_LABEL = "orbit.gpu_memory_mb"
 PREPARED_LABEL = "orbit.prepared"
+#: The exact framework image to which this snapshot's writable state applies.
+BASE_LABEL = "orbit.base"
+#: Disk usage at the first boot's ready point, in bytes.
+BASELINE_LABEL = "orbit.baseline"
+#: The bundle prefix inside a rootless gVisor checkpoint volume.
+_CHECKPOINT = "rootfs"
 #: On a container, the bytes written over its Task's image that the snapshot it booted from
 #: holds, which its ``storage_mb`` counts; on a snapshot, all it holds over that image.
 WRITTEN_LABEL = "orbit.written"
@@ -1043,7 +1048,7 @@ class DockerSandbox(Sandbox):
         watchdog: gpu_sharing.Watchdog,
         host_ports: rootless.HostPorts,
         sandbox_disk: disk.Disk,
-        written: int = 0,
+        base_image: str,
         mounts: tuple[volumes.Mount, ...] = (),
         overlaid: bool = False,
     ) -> None:
@@ -1074,9 +1079,8 @@ class DockerSandbox(Sandbox):
         #: The watchdog of its Provider, which watches it while it shares GPUs and this
         #: process drives it.
         self._watchdog = watchdog
-        #: What the snapshot it booted from holds over its Task's image, in bytes, which its
-        #: ``storage_mb`` counts as a disk of that size would; 0 for one of the image itself.
-        self.written = written
+        #: The immutable framed base under every writable generation.
+        self.base_image = base_image
         #: Set while it is committed as a snapshot: a commit cut short may have finished in
         #: the daemon, and destroying the Sandbox then removes the image it left.
         self._committing = False
@@ -1346,9 +1350,8 @@ class DockerSandbox(Sandbox):
                 # A snapshot that was never handed back is no one's: it goes with its Sandbox.
                 # Its container went first, which fails a commit of it still in the daemon, so
                 # only an image the daemon finished can be left (see AGENTS.md).
-                if self.overlaid:
-                    unstarted = f"{COMMIT_PREFIX}{self.sandbox_id}"
-                    await _docker("rm", "-f", "-v", unstarted, timeout=_REMOVE_SEC)
+                unstarted = f"{COMMIT_PREFIX}{self.sandbox_id}"
+                await _docker("rm", "-f", "-v", unstarted, timeout=_REMOVE_SEC)
                 reference = f"{SNAPSHOT_REPOSITORY}:{self.sandbox_id}"
                 code, _, stderr = await _docker("rmi", reference, timeout=120)
                 if code != 0 and "no such image" not in stderr.lower():
@@ -1386,18 +1389,11 @@ class DockerSandbox(Sandbox):
     async def snapshot(
         self, *, roles: tuple[Literal["solver", "verifier"], ...], reason: str
     ) -> RetainedSandbox:
-        """Stop the container and commit its filesystem as a labelled local image.
+        """Stop the container and publish a snapshot of its private writable state.
 
-        The commit keeps no volume: the image's label records each volume's stack of layers,
-        which the snapshot keeps (volumes.py). The image keeps the container's labels and
-        command; a snapshot holds no GPU and reserves no memory. A commit that would stack
-        more layers than :data:`MAX_LAYER_DEPTH` allows is flattened to one, so that an
-        episode saves any number of snapshots in a row.
-
-        Of a Sandbox on gVisor's own overlay of its root Docker sees nothing: shut down as a
-        machine is and paused, its upper layer is copied into a container of the Sandbox's own
-        image that never starts, which is committed, so that the image holds none of the
-        overlay's file store.
+        Its image pins the framework and labels the retained root and volumes. Each
+        generation restores them onto its own disk, so a deleted checkpoint releases
+        space without affecting a verifier or another reader of the earlier snapshot.
         """
         roots = await self._volume_roots()
         # Orbit's reserve first, so that no layer of the snapshot carries it: a Sandbox booted
@@ -1414,30 +1410,27 @@ class DockerSandbox(Sandbox):
             f"LABEL {PREPARED_LABEL}={self.request.prepared_image.prepared_identity}",
         ]
         if self.overlaid:
-            self._committing = True
             await self._save_root()
-            # Measured while its disk's server, which ends with the container, still runs.
-            written = self.written + (await self.disk.written_mb() << 20)
-        # Its first process, stopped once its upper layer is saved, would wait out a stop.
+            # Measured while ptq, which ends with the container, still runs.
+            written = await self.disk.written_mb()
         grace = "1" if self.overlaid else "30"
         code, _, stderr = await _docker("stop", "--time", grace, self.container, timeout=120)
         if code != 0:
             raise ProviderStartError(f"could not stop {self.container}: {stderr.strip()}")
         if not self.overlaid:
-            # What it holds over its Task's image: what it wrote, over what it booted from.
-            written = self.written + (await self.disk.written_mb() << 20)
-        changes.append(f"LABEL {WRITTEN_LABEL}={written}")
-        if self.mounts:
-            label = await volumes.freeze(
-                self.sandbox_id, self.mounts, roots, NETFILTER_IMAGE, self._exported
-            )
-            changes.append(f"LABEL {volumes.LAYERS_LABEL}={label}")
+            written = await self.disk.written_mb()
+            self._exported["/"] = await volumes.freeze_root(self.disk)
+        written = storage.charge_mb(self.request.resources.storage_mb, written)
+        label = volumes.freeze(self.mounts, roots, self._exported)
+        changes += [
+            f"LABEL {WRITTEN_LABEL}={written << 20}",
+            f"LABEL {BASELINE_LABEL}={self.disk.baseline_bytes}",
+            f"LABEL {volumes.ROOT_LABEL}={self._exported['/']}",
+            f"LABEL {volumes.LAYERS_LABEL}={label}",
+        ]
         tag = f"{SNAPSHOT_REPOSITORY}:{self.sandbox_id}"
         self._committing = True
-        if self.overlaid:
-            await self._commit_unstarted(tag, changes)
-        else:
-            await _commit(self.container, tag, changes)
+        await self._commit_unstarted(tag, changes)
         self._committing = False
         handle = f"{SNAPSHOT_PREFIX}{self.sandbox_id}"
         return RetainedSandbox(
@@ -1469,30 +1462,7 @@ class DockerSandbox(Sandbox):
         return str(path), gvisor.state_root(int(pid))
 
     async def _save_root(self) -> None:
-        """Shut it down, pause it and keep the upper layer of gVisor's overlay of its root as the
-        writable layer of ``orbit-commit-<sandbox id>``, a container of its own image that
-        never starts, whose commit reads its whiteouts and opaque directories as deletions; and
-        each overlaid volume's as a layer of its own (:func:`_unpack_layer`)."""
-        unstarted = f"{COMMIT_PREFIX}{self.sandbox_id}"
-        code, raw, stderr = await _docker(
-            "inspect", "--format", "{{json .Config.Labels}}", self.container, timeout=60
-        )
-        if code != 0:
-            raise ProviderStartError(f"could not read {self.container}'s labels: {stderr.strip()}")
-        argv = ["create", "--name", unstarted, "--network", "none"]
-        # It holds no GPU, as its image will not.
-        labels = (json.loads(raw) or {}) | {GPU_LABEL: "", GPU_MEMORY_LABEL: ""}
-        for key, value in sorted(labels.items()):
-            argv += ["--label", f"{key}={value}"]
-        code, _, stderr = await _docker(*argv, self.resolved_image.observed_ref, timeout=_START_SEC)
-        if code != 0:
-            raise ProviderStartError(f"could not create {unstarted}: {stderr.strip()}")
-        code, raw, stderr = await _docker(
-            "inspect", "--format", "{{json .GraphDriver.Data}}", unstarted, timeout=60
-        )
-        upper = (json.loads(raw or "null") or {}).get("UpperDir") if code == 0 else None
-        if not upper:
-            raise ProviderStartError(f"could not find {unstarted}'s writable layer: {stderr}")
+        """Save the disk-backed gVisor overlays, with no running process state."""
         assert isinstance(self.disk, disk.FuseDisk)
         runsc, root = await self._runsc()
         # Shut down as a machine is, so that it keeps no running state: its first process
@@ -1508,9 +1478,18 @@ class DockerSandbox(Sandbox):
             if code != 0:
                 raise ProviderStartError(f"could not {doing} {self.container}: {stderr.strip()}")
         try:
-            unpack = functools.partial(_unpack_layer, self.disk.pid, upper)
-            await gvisor.export_upper(runsc, root, self.container_id, unpack)
-            # What gVisor's overlay holds of each volume, as one more layer of it.
+            layer, directory = await volumes.layer(self.sandbox_id)
+            self._exported["/"] = layer
+            paths = ["/", *(m.path for m in self.mounts if m.overlaid)]
+            code, _, stderr = await run(
+                runsc, "--root", root, "--allow-flag-override", "fscheckpoint", "--leave-running",
+                f"--image-path={directory}", *(f"--path={_CHECKPOINT}={p}" for p in paths),
+                self.container_id, timeout=gvisor.EXPORT_SEC,
+            )  # fmt: skip
+            if code:
+                raise ProviderStartError(f"could not save {self.container}: {stderr.strip()}")
+            # A separate verifier needs the solver volumes without its root or any debit
+            # against that verifier's quota. Keep just those views as immutable lowers.
             for mount in (m for m in self.mounts if m.overlaid):
                 layer, directory = await volumes.layer(self.sandbox_id)
                 self._exported[mount.path] = layer
@@ -1521,33 +1500,28 @@ class DockerSandbox(Sandbox):
             await _docker("unpause", self.container, timeout=120)
 
     async def _commit_unstarted(self, tag: str, changes: Sequence[str]) -> None:
-        """Commit ``tag`` from ``orbit-commit-<sandbox id>``, flattened to one layer where a
-        Sandbox booted from it would stack more than :data:`MAX_LAYER_DEPTH`: from a container
-        of the commit, as only a commit makes its whiteouts deletions."""
+        """Publish the metadata from a fresh container of the original framed image.
+
+        Using the previous snapshot as the parent would retain its old labels and extend
+        the chain even though all restored changes live on the private disk.
+        """
         unstarted = f"{COMMIT_PREFIX}{self.sandbox_id}"
-        stacked = ""
+        code, _, stderr = await _docker(
+            "create", "--name", unstarted, *HELPER_RUNTIME, "--network", "none",
+            "--label", f"{LABEL}={self.request.episode_id}",
+            "--label", f"{MANAGED_LABEL}=true",
+            "--label", f"{ROLE_LABEL}={self.request.role.value}",
+            "--label", f"{BASE_LABEL}={self.base_image}",
+            self.base_image, timeout=_START_SEC,
+        )  # fmt: skip
+        if code:
+            raise ProviderStartError(f"could not create {unstarted}: {stderr.strip()}")
         try:
-            deep = await _layers(unstarted) + 2 > MAX_LAYER_DEPTH
-            flags = [part for change in changes for part in ("--change", change)]
-            code, committed, stderr = await _docker("commit", *flags, unstarted, tag, timeout=1800)
-            if code != 0:
-                raise ProviderStartError(f"could not commit {unstarted}: {stderr.strip()}")
-            if deep:
-                stacked = committed.strip()
-                await _docker("rm", "-f", unstarted, timeout=_REMOVE_SEC)
-                code, _, stderr = await _docker(
-                    "create", "--name", unstarted, "--network", "none", tag, timeout=_START_SEC
-                )
-                if code != 0:
-                    raise ProviderStartError(f"could not create {unstarted}: {stderr.strip()}")
-                await _flatten(unstarted, tag, changes)
+            await _commit(unstarted, tag, changes)
         finally:
             code, _, stderr = await _docker("rm", "-f", "-v", unstarted, timeout=_REMOVE_SEC)
-            if code != 0:
+            if code:
                 _log.warning("could not remove %s: %s", unstarted, stderr.strip())
-            if stacked:
-                # The commit the flattened image was made from, which nothing tags now.
-                await _docker("rmi", stacked, timeout=120)
 
 
 #: The cluster's worker, whose ``layer`` mode applies an overlay's upper layer to an empty
@@ -1989,8 +1963,9 @@ class DockerProvider(Provider):
         #: What it reserves on each GPU, which it shares; None when it takes them whole.
         shared = resources.gpu_memory_mb if resources.gpus and self.share_gpus else None
         written = 0
+        labels: dict[str, str] = {}
         if request.snapshot is not None:
-            resolved_image, written = await self._snapshot_image(request.snapshot, request)
+            resolved_image, written, labels = await self._snapshot_image(request.snapshot, request)
         else:
             resolved_image = await resolve_prepared_container_image(request.prepared_image)
             if problems := await self.check_image(resolved_image.observed_ref):
@@ -2006,11 +1981,21 @@ class DockerProvider(Provider):
         # Named even for runc: a Host whose default runtime is another would run it there.
         registered, grant = runtime.granted(resources.container_features)
         saved = request.snapshot or request.volumes_from
-        stacks = (
-            volumes.decode((await _snapshot_record(saved))[0].get(volumes.LAYERS_LABEL))
-            if saved is not None
-            else None
-        )
+        if request.volumes_from:
+            labels, _ = await _snapshot_record(request.volumes_from)
+        stacks = volumes.decode(labels.get(volumes.LAYERS_LABEL)) if saved else None
+        base = resolved_image.observed_identity
+        checkpoint = None
+        baseline = None
+        if request.snapshot:
+            base = labels.get(BASE_LABEL, "")
+            if not (
+                re.fullmatch(r"sha256:[a-f0-9]{64}", base)
+                and re.fullmatch(r"orbit-v-[a-f0-9]{12}", labels.get(volumes.ROOT_LABEL, ""))
+                and labels.get(BASELINE_LABEL, "").isdecimal()
+            ):
+                raise ProviderStartError(f"{saved} lacks a restorable root, base image or baseline")
+            baseline = int(labels[BASELINE_LABEL])
         if request.volumes_from is not None and stacks is not None:
             # A Sandbox of another image views the agent's volumes, never its engine's.
             stacks = {path: stack for path, stack in stacks.items() if not stack.copied}
@@ -2021,10 +2006,9 @@ class DockerProvider(Provider):
             if stacks is None
             else ()
         )
-        # What it may write: its Task's storage_mb, less what the snapshot it boots from
-        # holds, nothing where that holds it all, as on the disk the snapshot filled.
-        snapshot_mb = -(-written >> 20)
-        room = max(0, resources.storage_mb - snapshot_mb)
+        # Allocate the full writable disk. The restored state occupies its own bytes there.
+        restore_mb = -(-written >> 20)
+        storage.room_mb(resources.storage_mb, restore_mb)
         # A disk of its own, which its root and volumes share. A rootless daemon's gVisor
         # Sandbox's root and volumes are gVisor's own overlays, whose file stores are on its disk.
         overlaid = isinstance(sandbox_disk, disk.FuseDisk)
@@ -2040,11 +2024,14 @@ class DockerProvider(Provider):
             engines = tuple(dict.fromkeys((*engines, *declared)))
         await sandbox_disk.create()
         try:
+            if request.snapshot:
+                checkpoint = await volumes.restore_root(sandbox_disk, labels[volumes.ROOT_LABEL])
             mounts = await volumes.mount(
                 sandbox_id,
                 fresh=fresh,
                 engines=engines,
                 stacks=stacks,
+                restore=request.snapshot is not None,
                 disk=sandbox_disk,
             )
         except BaseException:
@@ -2066,6 +2053,7 @@ class DockerProvider(Provider):
             + ("keep" if request.role is not SandboxRole.SOLVER else request.retention),
             "--label", f"{NETWORK_LABEL}={request.network.mode.value}",
             "--label", f"{WRITTEN_LABEL}={written}",
+            "--label", f"{BASE_LABEL}={base}",
             "--label", f"{volumes.MOUNTS_LABEL}={volumes.mounts_label(mounts)}",
             "--cpus", str(resources.cpus),
             "--memory", memory_limit,
@@ -2079,6 +2067,9 @@ class DockerProvider(Provider):
             overlay = [mount.path for mount in mounts if mount.overlaid]
             for annotation in gvisor.overlaid(sandbox_disk.files, overlay):
                 argv += ["--annotation", annotation]
+            if checkpoint:
+                bundles = json.dumps([f"{checkpoint}/{_CHECKPOINT}"])
+                argv += ["--annotation", f"dev.gvisor.flag.overlay-restore={bundles}"]
         for capability in grant.capabilities:
             argv += ["--cap-add", capability]
         for mount in mounts:
@@ -2148,8 +2139,10 @@ class DockerProvider(Provider):
                     *argv, resolved_image.observed_ref, timeout=_START_SEC
                 )
                 if code == 0:
-                    await sandbox_disk.lay(container, room)
-                    code, _, stderr = await _docker("start", container, timeout=_START_SEC)
+                    await sandbox_disk.lay(container, resources.storage_mb, restore_mb=restore_mb)
+                    # gVisor reads the filesystem checkpoint during start.
+                    timeout = gvisor.EXPORT_SEC if checkpoint else _START_SEC
+                    code, _, stderr = await _docker("start", container, timeout=timeout)
                     if code == 0:
                         await sandbox_disk.started(container)
             if code != 0:
@@ -2231,15 +2224,14 @@ class DockerProvider(Provider):
             sessions.append(
                 await self._connect(container, agent_user, resources.memory_mb, watcher)
             )
-            total, _, free = await client.disk_usage("/")
+            total, _, _ = await client.disk_usage("/")
             _shows_disk(total >> 20, sandbox_disk)
-            if (free >> 20) < room + RESERVE_MB:
-                raise ProviderStartError(
-                    f"the Sandbox's disk has {free >> 20} MiB free, short of "
-                    f"{room + RESERVE_MB} MiB"
-                )
-            # What it may write, exactly: Orbit's reserve holds the rest.
-            free_mb = await client.reserve(room)
+            # Restored files can occupy different blocks. Reuse the first boot's
+            # baseline and measure what the private disk actually holds now.
+            baseline, free_mb = await storage.reserve_overlay(
+                client, resources.storage_mb, baseline
+            )
+            await sandbox_disk.ready(baseline)
         except BaseException:
             self._host_ports.release(container)
             await asyncio.gather(
@@ -2302,7 +2294,7 @@ class DockerProvider(Provider):
             watchdog=self._watchdog,
             host_ports=self._host_ports,
             sandbox_disk=sandbox_disk,
-            written=written,
+            base_image=base,
             mounts=mounts,
             overlaid=overlaid,
         )
@@ -2634,7 +2626,7 @@ class DockerProvider(Provider):
 
     async def _snapshot_image(
         self, handle: str, request: SandboxRequest
-    ) -> tuple[ResolvedImage, int]:
+    ) -> tuple[ResolvedImage, int, dict[str, str]]:
         """The snapshot a Sandbox boots from, which must come from the Task's prepared image,
         and the bytes it holds over that image."""
         labels, identity = await _snapshot_record(handle)
@@ -2648,7 +2640,7 @@ class DockerProvider(Provider):
             observed_identity=identity,
             observed_ref=identity,
         )
-        return image, int(labels.get(WRITTEN_LABEL) or 0)
+        return image, int(labels.get(WRITTEN_LABEL) or 0), labels
 
     async def destroy_retained(self, handle: str) -> None:
         if handle.startswith(SNAPSHOT_PREFIX):
@@ -2661,7 +2653,10 @@ class DockerProvider(Provider):
             # Its volume layers go too, but those a later snapshot or a view still stacks, and
             # each disk once it holds none.
             stacks = volumes.decode(labels.get(volumes.LAYERS_LABEL)).values()
-            for owner in await volumes.collect(layer for stack in stacks for layer in stack.layers):
+            layers = [layer for stack in stacks for layer in stack.layers]
+            if root := labels.get(volumes.ROOT_LABEL):
+                layers.append(root)
+            for owner in await volumes.collect(layers):
                 await self._remove_disk(owner)
             return
         await self._destroy(handle, retained=True)
@@ -2821,7 +2816,7 @@ class DockerProvider(Provider):
             watchdog=self._watchdog,
             host_ports=self._host_ports,
             sandbox_disk=sandbox_disk,
-            written=int(labels.get(WRITTEN_LABEL) or 0),
+            base_image=labels.get(BASE_LABEL, image.observed_identity),
             mounts=volumes.from_label(labels.get(volumes.MOUNTS_LABEL)),
             overlaid=isinstance(sandbox_disk, disk.FuseDisk),
         )
