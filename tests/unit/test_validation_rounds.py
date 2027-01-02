@@ -861,6 +861,43 @@ async def test_separate_validation_restores_the_rounds_artifacts_into_a_fresh_ve
 
 
 @pytest.mark.asyncio
+async def test_retaining_the_solver_disk_frees_its_slot_before_separate_test(
+    tmp_path: Path, verifiers: Verifiers
+) -> None:
+    provider = RoundsProvider()
+    # Only one Sandbox fits. Both validation and final verification must reuse its slot.
+    provider.fail = lambda request: any(not box.destroyed for box in provider.sandboxes)
+    task = _task(tmp_path, rounds=1, mode="separate")
+    result = await _run(tmp_path, provider, task, TurnsHarness(), solver="snapshot")
+
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert result.verdict.rewards == {"reward": 0.667}
+    assert all(box.destroyed for box in provider.sandboxes)
+    assert [files[ROUNDS_WORK] for files in provider.snapshots.values()] == [b"line\nline\n"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_optional_save_still_scores_the_separate_submission(
+    tmp_path: Path, verifiers: Verifiers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def snapshot(self: MemorySandbox, **_: object) -> None:
+        raise ProviderStartError("disk full")
+
+    monkeypatch.setattr(MemorySandbox, "snapshot", snapshot)
+    provider = RoundsProvider()
+    task = _task(tmp_path, rounds=0, mode="separate")
+    result = await _run(tmp_path, provider, task, TurnsHarness(), solver="snapshot")
+
+    assert result.verdict.status is Status.COMPLETED, result.verdict.failure
+    assert result.verdict.rewards == {"reward": 0.333}
+    assert all(box.destroyed for box in provider.sandboxes)
+    assert any(
+        item.outcome == "retention-failed" and item.reason == "disk full"
+        for item in result.record.sandboxes
+    )
+
+
+@pytest.mark.asyncio
 async def test_snapshot_validation_boots_from_the_rounds_snapshot_with_the_verifiers_size(
     tmp_path: Path, verifiers: Verifiers
 ) -> None:

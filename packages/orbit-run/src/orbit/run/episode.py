@@ -410,7 +410,7 @@ class _Lease:
         purpose = {
             "round": "a validation round and the next turn boot from",
             "move": "the solver moves to",
-            None: "its verifier boots from",
+            None: "of its final state",
         }[carried]
         if entry.sanitation != "succeeded":
             raise RetentionFinalizationError(
