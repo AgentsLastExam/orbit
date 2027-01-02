@@ -879,11 +879,21 @@ class EpisodeProtocol:
                 raise
             self._record_progress(ctx, budget, "verifying", solver)
             await self._submission(ctx, solver, budget, handle, viewed)
+            if (
+                mode is VerificationMode.SEPARATE
+                and handle is None
+                and solver.sandbox.request.retention == "snapshot"
+            ):
+                # The verifier needs only the artifacts. Keep this disk out of the checkpoint
+                # and release the solver's resources before provisioning the verifier.
+                solver.saved = True
+                with self._traced(ctx, Phase.AGENT):
+                    await self._retain_before_verification(ctx, solver.sandbox)
             try:
                 rewards = await self._verify_then_release(
                     task,
                     ctx,
-                    solver=solver.sandbox,
+                    solver=None if solver.saved else solver.sandbox,
                     snapshot=handle,
                     viewed=viewed,
                     image=solver.image,
@@ -1058,6 +1068,19 @@ class EpisodeProtocol:
                 raise ProviderStartError(
                     f"saving the solver's snapshot took more than {SNAPSHOT_TIMEOUT_SEC:.0f} s"
                 ) from exc
+
+    async def _retain_before_verification(self, ctx: EpisodeContext, sandbox: Sandbox) -> None:
+        """A failed optional save still leaves the collected artifacts to score."""
+        if await self._sanitize_for_retention(ctx, sandbox):
+            try:
+                await ctx.sandboxes.snapshot(sandbox)
+                return
+            except RetentionFinalizationError:
+                # Destruction failed after saving. The solver may still hold its GPUs.
+                raise
+            except Exception as error:
+                ctx.sandboxes.mark_sanitized(sandbox, succeeded=False, reason=str(error))
+        await ctx.sandboxes.release(sandbox)
 
     async def _verify_then_release(
         self,

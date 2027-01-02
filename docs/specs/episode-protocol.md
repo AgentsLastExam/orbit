@@ -212,8 +212,10 @@ and requested as a verifying Run's, so one it kept as the Task's verification ne
 ### Teardown and retention
 
 `sandbox_retention.solver` and `.verifier` default to `destroy`. `keep` leaves the Sandbox
-running; the solver may instead ask for `snapshot`, which saves its disk once the episode is
-scored and destroys it, so any number of later Sandboxes can boot from it. A snapshot holds
+running. For the solver, `snapshot` saves its disk and destroys the Sandbox so later
+Sandboxes can boot from the disk. For separate verification, Orbit saves this snapshot
+before starting the verifier so both stages can use the same GPUs in turn.
+Shared verification still needs the solver running until scoring ends. A snapshot holds
 files, not processes, memory or a desktop session. Before either, Orbit removes the stages
 it staged (setup, `validation/`, `tests/` and the oracle's calibration case), verification
 data, the result directory and known credentials. A kept solver or snapshot holds only
