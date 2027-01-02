@@ -1,56 +1,104 @@
 # Why Orbit
 
-**What can an agent accomplish with the tools, time and computing power you give it?**
+**Would the same solution earn the same score on another machine?**
 
-Start with a piece of work someone does on a computer. Fix a failing build. Reconcile
-two spreadsheets. Find a training recipe that beats a baseline on the same GPUs.
-Turn it into an **Orbit Task** by specifying the starting machine, what the agent
-can access and how to measure success.
+An agent can type the right totals into a spreadsheet or repair the
+formulas. Both files look right until someone adds a row. A training script
+can beat a baseline simply because one machine let it use twice the memory.
+A credible score needs both a test of the intended outcome and evidence
+that the agent worked within the rules.
 
-Orbit powers **Agents’ Last Exam** and the **OpenRSI Index**. For each attempt,
-or **episode**, Orbit provisions an isolated Sandbox, runs the agent, checks its
-work and cleans up. A **Run** groups episodes so you can repeat an experiment
-across agents or machines and inspect the conditions behind each result.
+Orbit puts the starting machine, allowed resources, instructions and grading
+rules in a [Task](specs/task-authoring.md). Each attempt is an *episode*.
+A *Run* groups episodes so you can compare agents, repeat a measurement or
+investigate a failure.
 
-| Research question | Where to start |
+| What you want to do | Where to start |
 |---|---|
-| Can I reuse a benchmark across agents and machines? | [Define one Task](#one-experiment) or [bring a Harbor Task](#coming-from-harbor). |
-| Two agents earned the same score. What did each do? | [Query their ATIF v2 trajectories](#compare-agent-behavior). |
-| Could a change in hardware explain a gain? | [Check the allocation and failure rate](#inspect-a-result). |
-| Can the agent influence how its work is graded? | [Trace the controls from setup through scoring](#who-can-change-the-grade). |
-| Does feedback help under a fixed compute budget? | [Repeat trials](#parallel-rollouts), [run across jobs](#one-experiment-across-jobs) and [handle interruptions](#when-work-stops). |
+| Run an agent in a real application | [Choose a container or VM](#choose-the-machine-the-work-requires) |
+| Enforce the same rules across machines | [Set resource and access limits](#make-the-task-rules-enforceable) and [protect the grader](#who-can-change-the-grade) |
+| Measure the effect of feedback | [Design a controlled experiment](#one-experiment) and [compare trajectories](#compare-agent-behavior) |
+| Scale up a batch or run past a job deadline | [Run parallel rollouts](#parallel-rollouts) or [continue one episode across jobs](#one-experiment-across-jobs) |
+| Investigate a score or reuse prior work | [Inspect the result](#inspect-a-result), [resume a batch or regrade a submission](#when-work-stops) |
+| Bring a Harbor benchmark | [Compare Orbit and Harbor](#why-choose-orbit-over-harbor) and [check Task compatibility](guides/harbor.md) |
+
+## Choose the machine the work requires
+
+**For a desktop Task**, start from a VM image with the application installed.
+For example, give an agent a workbook in a [Windows VM](guides/windows-task-images.md).
+Let it work through the desktop, then give a separate verifier the saved
+workbook. Have the verifier add a row, recalculate and check the new total.
+The Task rewards a working formula even if the agent used a different sequence
+of clicks from the author.
+
+Orbit can boot full Linux and Windows VMs with [QEMU](../packages/orbit-run/src/orbit/run/providers/qemu/README.md)
+and [macOS VMs on Apple silicon](guides/macos-orchard.md). For computer use,
+you can [inspect the screen the agent saw](#compare-agent-behavior) alongside
+the action it took.
+
+**For a Linux container Task**, use [Orbit's gVisor runtime](../images/runtimes/gvisor/README.md)
+on Docker or rootless Podman. An agent can train on an NVIDIA GPU or, when
+the Task requests nested containers, build and test a service with its own
+Docker daemon. Orbit can save changes to the filesystem between turns.
+Running processes stop when Orbit takes the snapshot.
+
+## Make the Task rules enforceable
+
+Suppose a Task allows 8 GiB of memory and no direct internet access. An agent
+that can use the rest of a large server or fetch an answer online has a
+different problem to solve. Put those constraints in the [Task specification](specs/task-authoring.md#resources-and-network)
+so the runtime can enforce them outside the agent's account.
+
+- **Compute.** On local Docker and Podman with gVisor, the 8 GiB includes
+  gVisor itself. On Slurm, the limit applies to a job step. On Kubernetes,
+  it applies to the Worker container. Orbit's controller runs outside that
+  budget on both schedulers.
+- **Access.** The Provider must enforce the requested network policy or
+  refuse the Task. The model Gateway keeps credentials outside the agent's
+  workspace. A [separate verifier](#who-can-change-the-grade) can check
+  submitted files against private cases on a clean machine.
+- **Evidence.** Compare `resources.requested` and `resources.effective` in
+  `lock.json`. For example, a PBS or LSF site may limit memory for the whole
+  job only. Orbit records `memory_limited = false` when the Sandbox lacks its
+  own cap. Exclude those runs from a strict 8 GiB comparison or report them
+  separately.
+
+Try this after the [Quickstart](../README.md#quickstart). The default local
+run requests 8192 MiB and reports 8192 MiB. Both network modes are `block`.
+
+```bash
+jq '{requested_mb: .resources.requested.memory_mb,
+     effective_mb: .resources.effective.memory_mb,
+     agent: .sandbox.network.mode, verifier: .verification.network.mode}' runs/first/*/lock.json
+```
+
+[Compare enforcement across clusters](../packages/orbit-run/src/orbit/run/providers/cluster/README.md#cluster-comparison) ·
+[Inspect a result](#inspect-a-result)
 
 ## One experiment
 
-**Keep the hard decisions in the Task. Make the rules for success public.**
-Suppose an agent must fit as many meetings as possible into a day without double-booking
-anyone. Give it everyone's availability. If two calendars schedule the same number of
-meetings and satisfy every constraint, both deserve the same score, even if neither
-matches the reference calendar.
+**Does validation feedback help an agent improve a training algorithm?**
 
-In Knossos, domain experts propose and review [Tasks](specs/task-quality-standard.md)
-alongside evidence from Orbit runs. A reviewer can ask whether the grader would accept
-that second calendar and check the answer against the exact Task revision.
+For a recursive self-improvement (RSI) experiment, give the same agent a
+baseline training script, one GPU and a fixed time budget. Run one group
+without feedback and a second with two validation rounds. Keep the image,
+model, GPU type and final tests fixed. Repeat each condition to measure how
+much results vary.
 
-1. **Check the grader first.** Use `orbit calibrate` to test both valid calendars,
-   a schedule with a conflict and a malformed file against their expected scores.
-2. **Give useful feedback.** Let `validation/` explain the first conflict. Orbit
-   saves the submission, runs validation away from the state the agent will resume,
-   and returns the feedback. The agent can edit its calendar under the same time budget.
-3. **Keep the final test independent.** Use private checks in `tests/` to enforce
-   the published rules. A separate verifier receives the calendar in a clean Sandbox.
-   Reusing `tests/` for validation can reveal hidden cases through the score.
-4. **Read the outcome.** A completed final turn can do worse than its previous draft.
-   Orbit grades that final work. If a later turn is interrupted and Orbit restores an
-   earlier submission, `scored_round` identifies what was actually graded.
-
-**What stays consistent when you switch agents or machines?** Claude Code and Codex
-use different tools and logs. Their [Harnesses](specs/autonomous-harness.md) follow
-the same episode lifecycle and turn native logs and failures into comparable records.
-Each [Provider](specs/sandbox-image.md#provider-selection) must enforce the requested
-network policy or refuse the Task. The same grader can use
-[`orbit-verify`](../packages/orbit-verify/README.md) to check either calendar and
-explain exactly where it lost points.
+1. **Calibrate the grader.** Use `orbit calibrate` with the baseline, a known
+   improvement and a broken script. Check that each earns the expected
+   score before running agents.
+2. **Return useful feedback.** After each draft, Orbit saves the submission.
+   A separate verifier runs `validation/` and returns feedback to the same
+   agent session. Its file changes stay out of the agent's next turn.
+3. **Measure generalization.** Grade the final submission with `tests/` on
+   held-out data. The agent's last draft can score worse than its best
+   validation result. A later turn interrupted by a timeout can leave the
+   previous submission as the one graded. Check `scored_round` alongside
+   the final status.
+4. **Report the cost of feedback.** Both groups get the same agent time.
+   Validation can spend additional GPU time. Include that cost when comparing
+   total compute.
 
 <details>
 <summary>How to implement the feedback loop</summary>
@@ -68,8 +116,8 @@ and [validation tests](../tests/integration/test_validation_rounds.py).
 
 ## Compare agent behavior
 
-Suppose Claude Code and Codex submit equally good calendars. Did both run a
-conflict check before submitting? Orbit writes `trajectory.jsonl` in the
+Suppose two agents achieve the same held-out score. Did both run the
+baseline before editing the training script? Orbit writes `trajectory.jsonl` in the
 [Agent Trajectory Interchange Format (ATIF) v2](specs/trace.md#atif-trajectory)
 for both. It pairs each tool call with its recorded output and gives recognized
 actions a common type. Claude Code's `Bash` and Codex's `exec_command` both become
@@ -92,10 +140,10 @@ jq -r '
 ```
 
 A row tells you which command the agent requested. Inspect the action's
-`output` to see whether the check reported a conflict. If the log lacks a
-result, Orbit leaves it missing. A child
-trajectory identifies the action that launched it. An unfamiliar tool keeps
-its native evidence even when it has no common type.
+`output` to see whether the baseline finished. If the log lacks a
+result, Orbit leaves it missing. A child trajectory identifies the
+action that launched it. Tools without a common type keep their native
+names, arguments and outputs.
 
 For [computer use](../packages/orbit-run/src/orbit/run/harnesses/computer_use/README.md#decision-context),
 follow an action to the screenshot the agent received. A desktop policy and a
@@ -105,42 +153,43 @@ to the image in the episode's `blobs/` directory, so keep the two together.
 
 ## Parallel rollouts
 
-Use `--episodes` to choose how many times to run each Task and `--concurrency`
-to limit how many episodes run at once. The same controls work on a single
-machine and on a [cluster](../packages/orbit-run/src/orbit/run/providers/cluster/README.md).
-Each episode gets its own Sandbox and result. For a mix of machines on a
-private network, [Fleet](guides/fleet.md) can place each Sandbox on a compatible
-machine, taking available capacity and cached images into account.
+Use `--episodes 20 --concurrency 4` to request 20 attempts per Task with
+up to four episodes running at once. Start locally, pool machines with
+[Fleet](guides/fleet.md) or select a [cluster](../packages/orbit-run/src/orbit/run/providers/cluster/README.md)
+in the Run configuration. The Task and grader stay the same.
+
+On a cluster, one builder can prepare independent images in parallel and
+reuse layers. Later Runs can use cached archives. Before a GPU agent starts,
+Orbit runs a small CUDA kernel on each assigned GPU. The agent Harness and
+model Gateway run inside the job, so each action avoids a round trip to the
+submission host.
+
+- **Slurm** can choose among compatible partitions in one submission. A
+  [multi-node Task](../packages/orbit-run/src/orbit/run/providers/cluster/README.md#slurm-nodes)
+  gets a shared directory and a private network. The site controls isolation
+  on the InfiniBand fabric.
+- **Kubernetes** can schedule a Job or a bare Pod. Sequential stages with
+  matching resources can reuse the Worker. If the next stage needs a different
+  CPU, memory or GPU allocation, Orbit transfers the saved work to a new Pod.
 
 ## One experiment across jobs
 
-**Recursive self-improvement (RSI).** Give an agent three days on two GPU
-nodes to beat a baseline training recipe. The best recipe may be unknown,
-but each candidate can be measured. After each submission, Orbit can run
-[validation](specs/task-authoring.md#validation) in a separate Sandbox and
-return the score and feedback to the same agent session. The agent revises
-its code under the original budget. Use a held-out dataset for final grading
-to see whether the gains carry over.
+**A 72-hour agent budget can span a series of 12-hour jobs.** The whole
+session counts as one attempt. Shortly before each scheduled deadline,
+Orbit saves the agent's files and session history.
+The next job [resumes the native session](specs/episode-protocol.md#moves)
+with the remaining budget. A hand-off consumes no validation round. Queue
+time does not count against agent time. Use a Harness that can resume and
+have training code write its own checkpoints. GPU memory and processes
+do not survive the move.
 
-What happens if the cluster grants just twelve hours at a time?
-
-**One episode can span many jobs.** Before the deadline, Orbit saves the files
-and session history. In the next job it [resumes the agent's native session](specs/episode-protocol.md#moves)
-with the remaining budget. This requires a Harness that can resume. Processes
-stop, so the training code must write checkpoints. Queue time between jobs
-doesn't count against the agent's budget. The experiment stays one sample.
-
-On [Slurm](../packages/orbit-run/src/orbit/run/providers/cluster/README.md#slurm-nodes),
-the agent can use several nodes with a shared directory and a private network.
-Orbit applies the Task's egress policy on each node. The site controls isolation
-on the InfiniBand fabric.
-[Kubernetes](../packages/orbit-run/src/orbit/run/providers/cluster/README.md#kubernetes)
-currently runs each job in one Pod on one node.
-
-On both systems the Harness and model Gateway run inside the job, so each agent
-action avoids a round trip to the submission host. Validation can reuse local
-snapshots without uploading the workspace or queuing another job. The tradeoff
-is that the job holds enough resources for its largest stage throughout.
+**Unexpected preemption is different.** On single-node Slurm and Kubernetes,
+[recovery](../packages/orbit-run/src/orbit/run/providers/cluster/README.md#recovering-a-submission)
+is on by default. Keep the submitter running and allow space for saved
+submissions on shared storage. If the scheduler confirms preemption during
+validation, Orbit can rerun the verifier on the saved submission. If feedback
+was already saved, the next turn can start from it. Work since the last save
+can be lost. Completed rounds and time already spent still count.
 
 ## When work stops
 
@@ -151,7 +200,7 @@ grader. Each calls for a different action.
 |---|---|---|
 | The launcher stopped after 83 of 100 episodes completed | Repeat the same `orbit run` with the same `--run-id` and runs directory. | With matching inputs and reusable results, 83 count and 17 run. Interrupted work starts again. |
 | The environment failed | Set `--episode-retries N` for eligible failures. The default is zero. | Fresh Sandboxes and sessions, same episode ID and seed. Replaced attempts remain under `attempts/`. A valid zero never buys an extra attempt. |
-| A node disappears without warning | Check the failed attempt and the retry policy. | A [hand-off](#one-experiment-across-jobs) needs advance warning. Orbit loses any work since the last durable save. |
+| A worker disappears | Check the scheduler reason and the last saved submission. | [Confirmed preemption or Slurm node failure](#one-experiment-across-jobs) can preserve the episode. Unexplained loss follows the ordinary failure policy. |
 | A researcher wants a follow-up | Use [`--continue-from`](specs/episode-protocol.md#continuation) with a retained solver or snapshot and compatible Harness. | A new episode links to the earlier one. Restoring native logs alone recovers conversation state only. |
 | A grader needs correction | [Reverify](specs/episode-protocol.md#reverification) compatible retained submissions. | Orbit checks whether agent-visible inputs changed before reusing the work. A changed prompt or changed validation requires a new attempt. |
 
@@ -198,13 +247,14 @@ verification mode that fits the submission.
 
 | Verification mode | Good fit | Exposure |
 |---|---|---|
-| **Separate** | A calendar, patch or model artifact | A fresh environment receives declared artifacts. Treat them as untrusted data, especially executable formats. |
+| **Separate** | A workbook, patch or model artifact | A fresh environment receives declared artifacts. Treat them as untrusted data, especially executable formats. |
 | **Snapshot** | A large project with many modified files | Processes stop, but the agent can have changed programs on disk. |
 | **Shared** | A live service that must answer requests | Agent processes can keep running while the verifier runs, including under its network policy. |
 
 For a file submission, prefer a separate verifier, a narrow artifact list and explicit
 network policies for the agent **and** verifier. The agent defaults to no network.
-The verifier defaults to open. Setup and Harness installation can use the network.
+The verifier inherits the agent's policy unless configured separately.
+Setup and Harness installation can use the network.
 Orbit routes model calls through a Host Gateway with episode credentials. Task authors
 still control what they put in images, environment variables and feedback.
 
@@ -240,7 +290,7 @@ describes its extra kernel boundary. The actual configuration and deployment sti
 
 **How the attempt ended and what it earned are separate facts.** An agent that
 times out after saving a model can still earn credit if the grader can read the
-checkpoint. If the machine disappears before grading, the score stays missing.
+checkpoint. If grading never runs, the score stays missing.
 In the [Quickstart](../README.md#quickstart), inspect the idle agent's actual zero.
 
 ```bash
@@ -301,34 +351,36 @@ Keep raw logs and submitted artifacts private until reviewed for sensitive infor
 
 </details>
 
-## Coming from Harbor
+## Why choose Orbit over Harbor?
 
-**Task compatibility.** Orbit reads a [subset of Harbor Tasks](guides/harbor.md)
-directly, including `task.toml`, Docker image references, health checks and
-[`reward.txt` scores](../tests/integration/test_harbor_fields.py). Multi-step Tasks,
-Compose sidecars and TPU selection need redesign. Check defaults such as time
-limits and network access before comparing scores.
+**Choose Orbit if you need a full desktop on your own hardware, a GPU
+experiment that outlives a cluster job, or evidence that two machines
+enforced the same budget.** You can bring an existing benchmark and
+check those conditions on one Task before moving the suite.
 
-**Trajectory compatibility.** Orbit writes [ATIF v2.0](#compare-agent-behavior)
-directly. The [compatibility test](../tests/conformance/test_harbor_atif.py) reads
-the same episode with the official SDK and the Task verifier, including tools,
-images, audio and a subagent.
+| Decision | Harbor | Orbit |
+|---|---|---|
+| Where will the agent work? | [Local runtimes and hosted sandboxes](https://docs.harborframework.com/sandboxes/pre-integrated-sandboxes), including Docker, Podman and Windows options. | Run Linux containers with [gVisor](../images/runtimes/gvisor/README.md) or boot full Linux, Windows and macOS VMs on your own machines. |
+| How will the lab scale out? | [Built-in integrations](https://github.com/harbor-framework/harbor/blob/47efc985451cfd9f2a8708ad6162c3f999cecc41/docs-mintlify/sandboxes/pre-integrated-sandboxes.mdx#L97-L139) include hosted services and Kubernetes options such as GKE. | Fleet pools your machines. Orbit submits directly to Slurm, Kubernetes, PBS and LSF, including multi-node Slurm allocations. |
+| How do I check the compute budget? | Harbor distinguishes [CPU and memory requests from limits](https://github.com/harbor-framework/harbor/blob/47efc985451cfd9f2a8708ad6162c3f999cecc41/docs-mintlify/sandboxes/pre-integrated-sandboxes.mdx#L212-L223) and checks declared capabilities before launch. | Compare requested and effective resources in each [RunLock](#inspect-a-result), including whether the Sandbox had an independent memory cap. |
+| What carries over between steps? | [Multi-step Tasks](https://docs.harborframework.com/tasks/multi-step) keep the workspace and can resume a compatible agent between steps. | The same agent can revise a saved submission after isolated validation. Even a single turn can span scheduled jobs under one time budget. |
 
-Keep [Harbor](https://github.com/harbor-framework/harbor/tree/b8879c5f53d6e50c594dfed252541cb615213876)
-when you need the official Terminal-Bench 2.0 harness, its dataset registry, or an
-existing adapter that already meets your requirements. Harbor supports
-[job resume and retries](https://github.com/harbor-framework/harbor/blob/b8879c5f53d6e50c594dfed252541cb615213876/src/harbor/job.py#L298-L426),
-[separate verification and network policies](https://github.com/harbor-framework/harbor/blob/b8879c5f53d6e50c594dfed252541cb615213876/src/harbor/trial/trial.py#L262-L359).
-This comparison is scoped to the linked source revision.
+**What happens if the scheduler interrupts grading?** An agent spends 11 hours
+improving a training script. The scheduler reclaims the GPU just as the
+grader starts. Giving the agent another 11 hours changes the experiment.
+Recording a zero charges the agent for a scheduling decision.
 
-**Pilot Orbit when the experiment depends on several guarantees together.** For example,
-you want a session to span Slurm allocations, validation to run against saved work,
-final grading in a separate Sandbox, and enough evidence to explain a partial score.
-Try a single representative Task before moving a suite.
+On single-node Slurm and Kubernetes, Orbit can [recover a saved submission](#one-experiment-across-jobs)
+after confirmed preemption and restart grading without giving the agent
+another turn. In a [Kubernetes CPU test](https://github.com/AgentsLastExam/orbit/pull/364),
+the scheduler preempted the first Pod during verification and the second
+during startup. The third finished grading the original submission with
+ordinary episode retries disabled. **Three Pods, one episode, one score.**
 
-| Trial | What to compare in both systems |
-|---|---|
-| Port one Task | Keep the original. Run `uv run orbit lint TASK` on a copy. Check identity, user, image startup, network, resource limits, artifacts and verifier entry point. |
-| Check scoring | Run a reference answer, an empty answer and a plausible wrong answer. Compare raw checks and rewards. Explain every difference. |
-| Interrupt a batch | Record which attempts are reused, which are retried and what evidence is left after a failure. Measure wasted compute. |
-| Decide | Compare engineering changes, compute cost, time to a verified result and the evidence needed to audit it. Keep the existing runner where the migration buys little. |
+**Bring an existing benchmark.** Orbit runs a [subset of single-step Linux
+Harbor Tasks](guides/harbor.md) in place and writes [ATIF v2 trajectories](#compare-agent-behavior)
+readable by the [official SDK](../tests/conformance/test_harbor_atif.py).
+Check a reference solution, an empty submission and a plausible wrong answer
+in both runners. Align time limits and network defaults before comparing
+scores. Multi-step Harbor Tasks, Compose sidecars and TPU selection
+require redesign. Use Harbor when the benchmark requires its official runner.
