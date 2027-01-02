@@ -226,6 +226,23 @@ class TestLedger:
         assert rows["stale"].failure_type == "HostInterrupted"
         reopened.close()
 
+    def test_reopen_ignores_a_result_from_another_episode(self, tmp_path: Path) -> None:
+        ledger = self.ledger(tmp_path)
+        ledger.start_episode(episode_id="e1", run_id="r1", identity="work", spec=spec())
+        path = ledger.root / "e1" / "result.json"
+        path.parent.mkdir()
+        path.write_text(result("e2").model_dump_json(), encoding="utf-8")
+        ledger.close()
+
+        reopened = Ledger(tmp_path / "run")
+        try:
+            (row,) = reopened.episodes("r1")
+            assert row.status == "interrupted"
+            assert row.rewards is None
+            assert not reopened.completed_identities()
+        finally:
+            reopened.close()
+
     def test_episodes_of_other_runs_are_not_returned(self, tmp_path: Path) -> None:
         ledger = self.ledger(tmp_path)
         ledger.open_run("r2", "sha256:aa")

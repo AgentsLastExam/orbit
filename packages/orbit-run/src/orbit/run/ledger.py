@@ -335,6 +335,8 @@ class Ledger:
                 result = ResultRecord.model_validate_json(result_path.read_text(encoding="utf-8"))
             except Exception:
                 continue
+            if result.episode_id != row["episode_id"]:
+                continue
             self.finish_episode(row["episode_id"], result)
 
     def _interrupt_stale_rows(self) -> None:
