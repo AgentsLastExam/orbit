@@ -396,7 +396,8 @@ kept solver is not retried, since its attempt already changed the solver.
 stopped before it was saved. The episode begins a new solver of the same prepared image and
 writes back, as the agent, the copies of the Harness's logs the earlier episode recorded,
 which a Run keeps with `logging.native_logs = "debug"`; `resumed_from` records the retention
-`native-logs`. Only the native session carries over: every file the earlier agent wrote
+`native-logs` and omits the handle that identifies a kept solver or snapshot. Only the
+native session carries over: every file the earlier agent wrote
 elsewhere is lost, so a caller that needs them gives them back itself, as through the Task's
 setup. A Harness whose logs hold only an export of its session, which it keeps in a
 database, is refused. The new solver takes this Task's resources and verification mode, as
