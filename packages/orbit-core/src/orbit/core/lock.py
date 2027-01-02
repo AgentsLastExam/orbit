@@ -183,12 +183,23 @@ class ResumedFrom(BaseModel):
     retention: Literal["keep", "snapshot", "native-logs"]
     """Whether the episode adopted the kept solver, booted one from its snapshot, or began a
     new one holding only the native logs the earlier episode recorded."""
-    handle: str | None
+    handle: str | None = Field(default=None, min_length=1)
     """The kept solver's or the snapshot's; none where only native logs were restored."""
     continuation: NativeContinuation
     message: str | None = None
     """What the agent was told in place of the Task's instruction, where the Run gave it a
     message."""
+
+    # --- validation ---
+
+    @model_validator(mode="after")
+    def _check_handle(self) -> Self:
+        if self.retention == "native-logs":
+            if self.handle is not None:
+                raise ValueError("a native log continuation has no solver handle")
+        elif self.handle is None:
+            raise ValueError(f"a {self.retention} continuation requires a solver handle")
+        return self
 
 
 class AuthenticationProvenance(BaseModel):

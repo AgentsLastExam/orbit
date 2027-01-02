@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from atif.v2 import Action
+from pydantic import ValidationError
 from tests.support import MemoryProvider, edit_task_config
 from tests.unit.test_runtime_contracts import DIGEST, make_lock
 from typer.testing import CliRunner
@@ -47,6 +48,7 @@ from orbit.core.trajectory import (
 from orbit.core.verdict import Status
 from orbit.run.cli.tasks import _prepare_images
 from orbit.run.episode import _Lease
+from orbit.run.execution import read_episode_result
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
 from orbit.run.harnesses.forgecode import ForgecodeHarness
 from orbit.run.harnesses.hermes import HermesHarness
@@ -58,6 +60,7 @@ from orbit.run.protocol.episode_protocol import (
     _require_agent_episode,
 )
 from orbit.run.providers import ProviderRegistry
+from orbit.run.recording import EpisodeRecording
 from orbit.run.retained import (
     build_resume,
     load_continued_episode,
@@ -691,10 +694,40 @@ def _source(tmp_path: Path, **changes: Any) -> tuple[Path, Any]:
     record = record.model_copy(update=changes.pop("record", {}))
     lock = lock.model_copy(update=changes.pop("lock", {}))
     episode = tmp_path / "earlier"
-    episode.mkdir()
-    (episode / "result.json").write_text(record.model_dump_json())
-    (episode / "lock.json").write_text(lock.model_dump_json())
+    recording = EpisodeRecording(episode)
+    recording.write_result(record)
+    recording.write_lock(lock)
     return episode, task
+
+
+def test_a_native_log_continuation_round_trips_without_a_solver_handle(tmp_path: Path) -> None:
+    source = ResumedFrom(
+        episode_id="prior", retention="native-logs", handle=None, continuation=CONTINUATION
+    )
+    episode, _ = _source(tmp_path, lock={"resumed_from": source})
+
+    result = read_episode_result(episode)
+
+    assert result.lock is not None and result.lock.resumed_from == source
+    assert result.verdict.status is Status.COMPLETED
+    assert result.verdict.rewards == {"reward": 1.0}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"retention": "keep"},
+        {"retention": "snapshot"},
+        {"retention": "keep", "handle": None},
+        {"retention": "snapshot", "handle": ""},
+        {"retention": "native-logs", "handle": "docker:kept"},
+    ],
+)
+def test_a_continuation_requires_a_handle_exactly_when_it_reuses_a_solver(
+    fields: dict[str, str | None],
+) -> None:
+    with pytest.raises(ValidationError, match="handle"):
+        ResumedFrom.model_validate({"episode_id": "prior", "continuation": CONTINUATION, **fields})
 
 
 def continuation(episode: Path, tasks: list[Any], settings: RunConfig, harness: Any) -> Resume:
