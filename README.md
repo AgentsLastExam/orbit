@@ -1,68 +1,57 @@
 # Orbit
 
-**Turn real-world work into rigorous, reproducible evaluations for AI agents.**
+**Five minutes on your desktop. Five days on your GPU cluster.**<br>
+**One framework to evaluate and improve agents.**
 
-Orbit provides unified infrastructure for **agent evaluation, rollouts, and
-recursive self-improvement (RSI)**. It powers **Agents’ Last Exam** and the
-**OpenRSI Index**.
+Use Orbit to benchmark agents on real tasks, collect rollouts at scale and
+study recursive self-improvement (RSI) on your own hardware.
 
-From reconstructing a 3D building from architectural drawings to deploying a
-distributed application or discovering a better training algorithm, Orbit gives
-researchers the building blocks to define complex tasks, run agents in realistic
-computing environments, and verify what they accomplish.
+Define the software, data, resource limits and grading rules once in a Task.
+Run it on any compatible machine in an isolated Linux container or a full
+Linux, Windows or macOS virtual machine. Orbit records the conditions behind
+each score.
 
-[Quickstart](#quickstart) · [Documentation](docs/README.md) · [Roadmap](ROADMAP.md)
+Orbit powers **Agents’ Last Exam** and the **OpenRSI Index**.
+
+[Quickstart](#quickstart) · [Why Orbit?](docs/why-orbit.md) · [Documentation](docs/README.md) · [Roadmap](ROADMAP.md)
 
 ## Why Orbit?
 
-Real-world work spans thousands of applications, specialized tools, operating
-systems and computing environments. Building a rigorous evaluation for each
-workflow can take as much infrastructure engineering as domain expertise.
+- **Evaluate agents in the applications people use.** Have a computer-use
+  agent repair a spreadsheet on Windows or edit a video on macOS. Give a
+  coding agent a Linux service to deploy. Check the resulting files,
+  application state or live service with tests, simulations or model judges.
+- **Make scores comparable across machines.** Define compute limits and
+  network access in the Task. Orbit [applies those controls](docs/why-orbit.md#make-the-task-rules-enforceable)
+  outside the agent's account and keeps model credentials and private tests
+  out of its workspace. Calibrate the grader against shortcuts and check
+  the effective limits before attributing a score difference to the model.
+- **Run more rollouts on the same hardware.** Pool idle machines with
+  Fleet or let your scheduler choose among eligible nodes. Build images in
+  parallel, reuse cached layers and [resume interrupted batches](docs/why-orbit.md#when-work-stops)
+  without repeating completed work when inputs match.
+- **Measure the effect of feedback.** Let an agent refine a training
+  algorithm over [multiple rounds](docs/why-orbit.md#one-experiment) under
+  one time budget. Grade its final submission on held-out data, even when
+  the session [spans multiple jobs](docs/why-orbit.md#one-experiment-across-jobs).
+- **Inspect and reuse every experiment.** Trace a score back to the agent's
+  tool calls, screenshots and subagents in its [ATIF v2 trajectory](docs/why-orbit.md#compare-agent-behavior).
+  [Regrade a retained submission](docs/specs/episode-protocol.md#reverification)
+  after fixing a grader, or [branch a saved session](docs/specs/episode-protocol.md#continuation)
+  to try another approach.
 
-Orbit brings that engineering into a shared framework. Domain experts define the
-work and what counts as success. Agent developers bring their own agents.
-Researchers run experiments on the infrastructure available to them.
+## Run on your own infrastructure
 
-**Capture the full complexity of real work.** Package instructions, software,
-data, machine state and verification logic into a self-contained Task. Use real
-applications on Linux, Windows and macOS, from desktop software to multi-node GPU
-workloads. Combine executable tests, simulations and model-based judges to
-evaluate outcomes that go beyond a single correct answer.
+| Where you run | What Orbit provides |
+|---|---|
+| [Linux containers](docs/guides/setup.md) | Orbit's [gVisor runtime](images/runtimes/gvisor/README.md) isolates workloads on Docker or rootless Podman. It supports NVIDIA GPUs, Docker-in-Docker and limits on CPU, memory and writable storage. |
+| [Linux and Windows VMs](packages/orbit-run/src/orbit/run/providers/qemu/README.md) | Boot a complete operating system from a prepared disk, run desktop applications and capture the screen as the agent works. |
+| [macOS VMs](docs/guides/macos-orchard.md) | Start each attempt from a fresh clone on Apple silicon with the Task's applications and desktop settings. |
+| [Fleet](docs/guides/fleet.md) | Pool machines across a lab and place work using available capacity and cached images. |
+| [Slurm, Kubernetes, PBS and LSF](packages/orbit-run/src/orbit/run/providers/cluster/README.md) | Submit through the scheduler, build images in parallel and reuse them across runs. Slurm also supports multi-node GPU Tasks. |
 
-**Compare agents through a common experimental protocol.** Evaluate native
-coding agents, computer-use models and custom policies on the same tasks. Vary
-the model, tools, agent implementation or resource budget while keeping the
-grading criteria fixed. Orbit can run a subset of Harbor Tasks directly and
-records agent behavior in ATIF v2, giving the community a common format for
-studying actions, observations, tool calls and subagents.
-
-**Keep experiments consistent across infrastructure.** Orbit uses a common
-execution protocol across containers and virtual machines. It checks each
-machine against the Task’s requirements, enforces execution budgets and records
-the hardware and limits each agent actually received. Run locally, pool machines
-across your lab, or scale out to cloud and HPC clusters.
-
-**Protect the integrity of the evaluation.** Isolation extends from the operating
-system to model access, task data and grading. Control network access, protect
-credentials and private tests, and grade submissions in a fresh environment.
-Calibrate graders against known solutions and deliberate shortcuts before
-trusting their scores.
-
-**Run large experiments reliably.** Resume interrupted batches, recover from
-transient failures, and let a single agent session span multiple scheduled jobs.
-Orbit tracks task revisions, images, agent versions and execution settings so
-that completed work can be safely reused and experimental changes remain visible.
-Infrastructure and grading failures are recorded separately from agent performance.
-
-**Build on every experiment.** Inspect the evidence behind a score, regrade
-retained submissions, or branch an agent's session to investigate a different
-approach. For RSI research, give agents repeated opportunities to improve their
-work under controlled budgets and measure progress against held-out tests.
-The same infrastructure supports one-off evaluations and large-scale rollout
-collection.
-
-Read the [researcher’s guide](docs/why-orbit.md) to follow an evaluation from
-task design to the final score.
+[All Providers](packages/orbit-run/src/orbit/run/providers/README.md) ·
+[Why choose Orbit over Harbor?](docs/why-orbit.md#why-choose-orbit-over-harbor)
 
 ## Quickstart
 
@@ -93,8 +82,8 @@ unchanged and Orbit prints `skip` for the completed episode.
 
 In the printed episode directory, read `result.json` for status and rewards,
 `verification.json` for the check, and `lock.json` for what ran. Compare
-`sandbox.network` and `verification.network` in the lock. This example blocks
-direct internet access during the agent turn and allows it during grading.
+`sandbox.network` and `verification.network` in the lock. Here the verifier inherits
+the agent's network policy. Both phases block direct internet access.
 
 Open `trajectory.jsonl` in both episodes. Each starts with the same instruction.
 The oracle writes the file silently, so its trajectory ends there. The idle
@@ -118,7 +107,7 @@ uv run orbit run runs/hello --agent claude-code --model claude-sonnet-5
 
 | Goal | Start here |
 |---|---|
-| Bring a Harbor benchmark | [Check compatibility and try a migration](docs/why-orbit.md#coming-from-harbor) |
+| Bring a Harbor benchmark | [Check compatibility and run a Harbor Task](docs/guides/harbor.md) |
 | Build a benchmark | [Task design](docs/specs/task-quality-standard.md) · [Task format](docs/specs/task-authoring.md) · [Verification API](packages/orbit-verify/README.md) |
 | Analyze agent behavior | [Compare ATIF v2 trajectories](docs/why-orbit.md#compare-agent-behavior) · [Record formats](docs/specs/trace.md) |
 | Run on your infrastructure | [Provider choices](docs/guides/setup.md) · [Fleet](docs/guides/fleet.md) · [Clusters](packages/orbit-run/src/orbit/run/providers/cluster/README.md) · [macOS](docs/guides/macos-orchard.md) |
